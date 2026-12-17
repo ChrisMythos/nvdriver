@@ -2509,53 +2509,73 @@ static void kms_free_vrr_park_slots(struct nv_rs_kms_device *dev)
 }
 
 /* Caller holds nv_rs_kms_lock. When `dev` is non-NULL, transfers ready core-parked
- * GPU/RM-side cleanups directly onto the successor device before publishing it so full
+ * cleanups directly onto the target device before publishing/draining it so full
  * cross-GPU local retention slots never strand this GPU's display protection in core.
  *
- * Across a module unload/reload boundary, monitor continuity cannot be established (a
- * replacement sink may have been attached to the same displayId bit while unloaded).
- * Reconcile by retiring sink-side DP AUX / DPMS power-off obligations here while
- * preserving GPU/RM-side teardown (`KMS_VRR_STEP_RM` and source-side `dsc_fec_mask`). */
-static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_id)
+ * Across a module unload/reload boundary (`same_unload_cookie == 0` or mismatch),
+ * monitor continuity cannot be established (a replacement sink may have been attached
+ * to the same displayId bit while unloaded). Reconcile by retiring sink-side DP AUX /
+ * DPMS power-off obligations while preserving GPU/RM-side teardown (`KMS_VRR_STEP_RM`
+ * and source-side `dsc_fec_mask`). Records parked earlier in the same unload pass
+ * (`same_unload_cookie != 0 && rec->unload_cookie == same_unload_cookie`) retain full
+ * sink continuity so the exit drain can finish them immediately once reclaim confirms
+ * root teardown. */
+static void kms_vrr_reclaim_parked_impl(struct nv_rs_kms_device *dev, u32 gpu_id,
+					u64 same_unload_cookie)
 {
 	for (;;) {
 		struct nv_rs_modeset_parked_vrr *rec = NULL;
 		struct nv_rs_kms_vrr_cleanup slot;
-		u32 dsc_fec;
+		bool same_life;
+		u32 dsc_sink, dsc_fec, dsc_fec_ready, dsc_pwr, dsc_any;
 		u8 vrr_steps;
+		bool power_off;
 		bool placed;
 
 		if (!nv_rs_modeset_vrr_take_one_ready(gpu_id, &rec))
 			break;
+		same_life = (same_unload_cookie != 0ULL &&
+			     rec->unload_cookie == same_unload_cookie);
+		rec->unload_cookie = 0ULL;
 		dsc_fec = rec->dsc_fec_mask;
+		dsc_sink = same_life ? rec->dsc_sink_mask : 0U;
+		dsc_fec_ready = same_life ? rec->dsc_fec_ready_mask : 0U;
+		dsc_pwr = same_life ? rec->dsc_power_off_mask : 0U;
+		dsc_any = dsc_sink | dsc_fec | dsc_fec_ready | dsc_pwr;
 		vrr_steps = rec->vrr_pending ?
-			    ((rec->vrr_steps ? rec->vrr_steps : KMS_VRR_STEP_ALL) &
-			     ~KMS_VRR_STEP_AUX) : 0U;
-		if (vrr_steps == 0U && dsc_fec == 0U) {
-			/* Only sink-side AUX / monitor power-off remained: retire without
-			 * replaying against a potentially replaced sink. */
+			    (rec->vrr_steps ? rec->vrr_steps : KMS_VRR_STEP_ALL) : 0U;
+		if (!same_life)
+			vrr_steps &= ~KMS_VRR_STEP_AUX;
+		power_off = same_life && (rec->power_off_pending != 0U);
+		if (vrr_steps == 0U && !power_off && dsc_any == 0U) {
+			/* Only sink-side AUX / monitor power-off remained across reload:
+			 * retire without replaying against a potentially replaced sink. */
 			kfree(rec);
 			continue;
 		}
-		if (dsc_fec != 0U && vrr_steps == 0U) {
+		if (dsc_any != 0U && vrr_steps == 0U && !power_off) {
 			if (dev != NULL) {
+				dev->dsc_teardown_sink_mask |= dsc_sink;
 				dev->dsc_teardown_fec_mask |= dsc_fec;
+				dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
+				dev->dsc_pending_power_off_mask |= dsc_pwr;
 				if (!dev->dsc_park) {
 					dev->dsc_park = rec;
 					rec = NULL;
 				}
 				dev->dsc_teardown_gen++;
 			} else {
-				kms_dp_retain_masks_locked(gpu_id, 0U, dsc_fec,
-							   0U, 0U, &rec);
+				kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
+							   dsc_fec_ready, dsc_pwr,
+							   &rec);
 			}
 			kfree(rec);
 			continue;
 		}
 		memset(&slot, 0, sizeof(slot));
-		slot.vrr_pending = true;
+		slot.vrr_pending = vrr_steps != 0U;
 		slot.vrr_steps = vrr_steps;
-		slot.power_off_pending = false;
+		slot.power_off_pending = power_off;
 		slot.has_vrr_head = rec->has_vrr_head != 0U;
 		slot.vrr_head = rec->vrr_head;
 		slot.head = rec->head;
@@ -2572,28 +2592,39 @@ static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_
 				placed = kms_vrr_retain_slot_locked(gpu_id, &slot);
 			if (!placed) {
 				/* Both device and local retention tables full: re-link the
-				 * already-allocated core record (with sink-side work cleared)
-				 * without allocating; kms_vrr_drain_dpy_vrr_only() still checks
-				 * core parking before allowing reuse of this display. */
+				 * already-allocated core record without allocating;
+				 * kms_vrr_drain_dpy_vrr_only() still checks core parking
+				 * before allowing reuse of this display. */
+				rec->vrr_pending = slot.vrr_pending ? 1U : 0U;
 				rec->vrr_steps = vrr_steps;
-				rec->power_off_pending = 0U;
-				rec->dsc_sink_mask = 0U;
-				rec->dsc_fec_ready_mask = 0U;
-				rec->dsc_power_off_mask = 0U;
+				rec->power_off_pending = power_off ? 1U : 0U;
+				rec->dsc_sink_mask = dsc_sink;
+				rec->dsc_fec_mask = dsc_fec;
+				rec->dsc_fec_ready_mask = dsc_fec_ready;
+				rec->dsc_power_off_mask = dsc_pwr;
 				nv_rs_modeset_vrr_park_rec(rec);
 				break;
 			}
-			if (dsc_fec != 0U) {
+			if (dsc_any != 0U) {
 				if (adopted_on_dev) {
+					dev->dsc_teardown_sink_mask |= dsc_sink;
 					dev->dsc_teardown_fec_mask |= dsc_fec;
+					dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
+					dev->dsc_pending_power_off_mask |= dsc_pwr;
 					dev->dsc_teardown_gen++;
 				} else {
-					kms_dp_retain_masks_locked(gpu_id, 0U, dsc_fec,
-								   0U, 0U, NULL);
+					kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
+								   dsc_fec_ready, dsc_pwr,
+								   NULL);
 				}
 			}
 		}
 	}
+}
+
+static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_id)
+{
+	kms_vrr_reclaim_parked_impl(dev, gpu_id, 0ULL);
 }
 
 static bool kms_gpu_close_in_progress(u32 gpu_id)
@@ -3126,6 +3157,11 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
 static noinline u8 kms_vrr_teardown_rm_and_dp_steps(
 	struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor_proto,
 	const struct nv_rs_kms_mode_timings *mode, u8 want_steps);
+static bool
+kms_vrr_record_pending_cleanup_steps_mode(
+	struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor_proto,
+	const struct nv_rs_kms_mode_timings *mode, bool power_off,
+	bool fresh_power_off, u32 head, u8 vrr_steps);
 static bool kms_vrr_record_pending_cleanup_steps(
 	struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor_proto,
 	const struct nv_rs_kms_mode_timings *mode, bool power_off,
@@ -3582,7 +3618,9 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						bool keep_power_off =
 							(dev->heads[i].hw_detach_pending ||
 							 dev->heads[i].hw_switch_pending) &&
-							dev->heads[i].hw_detach_power_off_pending;
+							dev->heads[i].hw_detach_power_off_pending &&
+							!kms_vrr_is_power_off_retired(
+								dev, dev->heads[i].hw_dpy_id);
 
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
@@ -3698,8 +3736,10 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				struct nv_rs_kms_head_state *hs = &dev->heads[i];
 				bool head_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
-				bool head_power_off = hs->hw_active ||
-						      hs->hw_detach_power_off_pending;
+				bool head_power_off = (hs->hw_active ||
+						       hs->hw_detach_power_off_pending) &&
+						      !kms_vrr_is_power_off_retired(
+							      dev, hs->hw_dpy_id);
 				bool head_quiesced = nvdisp_freed ||
 						     (!hs->hw_active &&
 						      !hs->hw_vrr_dirty &&
@@ -7489,7 +7529,9 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 			}
 			bool had_detach_power_off = (oh->hw_detach_pending ||
 						     oh->hw_switch_pending) &&
-						    oh->hw_detach_power_off_pending;
+						    oh->hw_detach_power_off_pending &&
+						    !kms_vrr_is_power_off_retired(
+							    dev, oh->hw_dpy_id);
 
 			oh->hw_active = false;
 			oh->hw_detach_pending = false;
@@ -7529,12 +7571,13 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 					KMS_VRR_STEP_ALL);
 
 				if (vrr_rem != 0U) {
-					bool carry_power_off = had_detach_power_off ||
-						kms_dp_has_pending_power_off(dev, old_dpy);
+					bool carry_power_off = (had_detach_power_off ||
+						kms_dp_has_pending_power_off(dev, old_dpy)) &&
+						!kms_vrr_is_power_off_retired(dev, old_dpy);
 
-					(void)kms_vrr_record_pending_cleanup_steps(
+					(void)kms_vrr_record_pending_cleanup_steps_mode(
 						dev, old_dpy, old_proto, &old_mode,
-						carry_power_off, h, vrr_rem);
+						carry_power_off, false, h, vrr_rem);
 					return false;
 				}
 			}
@@ -8035,10 +8078,10 @@ static void kms_vrr_strip_retired_aux_slot(struct nv_rs_kms_vrr_cleanup *slot)
 		kms_vrr_clear_slot_keep_park(slot);
 }
 
-static bool kms_vrr_record_pending_cleanup_steps(
+static bool kms_vrr_record_pending_cleanup_steps_mode(
 	struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor_proto,
 	const struct nv_rs_kms_mode_timings *mode, bool power_off,
-	u32 head, u8 vrr_steps)
+	bool fresh_power_off, u32 head, u8 vrr_steps)
 {
 	struct nv_rs_kms_vrr_cleanup *slot;
 	u8 prev_steps;
@@ -8060,7 +8103,8 @@ static bool kms_vrr_record_pending_cleanup_steps(
 	if (power_off) {
 		slot->head = head;
 		kms_dp_clear_pending_power_off(dev, dpy_id);
-		kms_vrr_clear_power_off_retired(dev, dpy_id);
+		if (fresh_power_off)
+			kms_vrr_clear_power_off_retired(dev, dpy_id);
 	}
 	slot->dpy_id = dpy_id;
 	slot->sor_proto = sor_proto;
@@ -8069,6 +8113,15 @@ static bool kms_vrr_record_pending_cleanup_steps(
 	else
 		memset(&slot->mode, 0, sizeof(slot->mode));
 	return true;
+}
+
+static bool kms_vrr_record_pending_cleanup_steps(
+	struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor_proto,
+	const struct nv_rs_kms_mode_timings *mode, bool power_off,
+	u32 head, u8 vrr_steps)
+{
+	return kms_vrr_record_pending_cleanup_steps_mode(
+		dev, dpy_id, sor_proto, mode, power_off, true, head, vrr_steps);
 }
 
 static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *dev,
@@ -9452,9 +9505,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					KMS_VRR_STEP_ALL);
 
 				if (vrr_rem != 0U) {
-					(void)kms_vrr_record_pending_cleanup_steps(
+					(void)kms_vrr_record_pending_cleanup_steps_mode(
 						dev, prev_dpy, prev_proto, &prev_mode,
-						carry_power_off, head, vrr_rem);
+						carry_power_off, false, head, vrr_rem);
 					carry_power_off = false;
 				}
 			}
@@ -9463,7 +9516,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				if (existing) {
 					existing->power_off_pending = true;
 					existing->head = head;
-					kms_vrr_clear_power_off_retired(dev, prev_dpy);
 					(void)kms_vrr_drain_slot(dev, existing, true);
 				} else {
 					int owner = kms_vrr_dpy_head_ownership(dev, prev_dpy);
@@ -15272,6 +15324,10 @@ static int __init nv_rs_modeset_init(void)
 	return 0;
 }
 
+static u64 nv_rs_exit_cookie_seq;
+static u64 nv_rs_active_exit_cookie;
+static u64 nv_rs_exit_drain_cookie;
+
 static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 			      struct nv_rs_kms_vrr_cleanup *slot)
 {
@@ -15303,6 +15359,7 @@ static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 			 (slot->vrr_steps ? slot->vrr_steps : KMS_VRR_STEP_ALL) : 0U;
 	rec->power_off_pending = slot->power_off_pending ? 1U : 0U;
 	rec->has_vrr_head = slot->has_vrr_head ? 1U : 0U;
+	rec->unload_cookie = nv_rs_active_exit_cookie;
 	rec->mode = slot->mode;
 	nv_rs_modeset_vrr_park_rec(rec);
 	return true;
@@ -15336,6 +15393,7 @@ static void kms_park_dsc_power_off_masks(u32 gpu_id, u32 h_client,
 	rec->dsc_fec_mask = fec_mask;
 	rec->dsc_fec_ready_mask = fec_ready_mask;
 	rec->dsc_power_off_mask = power_off_mask;
+	rec->unload_cookie = nv_rs_active_exit_cookie;
 	nv_rs_modeset_vrr_park_rec(rec);
 	if (parked_out)
 		(*parked_out)++;
@@ -15469,11 +15527,14 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 	}
 	tmp_dev->rm_disp_ready = true;
 
-	/* Adopt retained DSC/FEC teardown prerequisites BEFORE draining VRR slots
-	 * so VRR teardown never powers off a display whose DSC/FEC teardown is
-	 * still pending. */
+	/* Adopt retained DSC/FEC teardown prerequisites and any core records that
+	 * nv_rs_modeset_dma_reclaim() just made ready during this unload pass
+	 * BEFORE draining VRR slots (retaining full sink continuity for records
+	 * parked in this unload while applying the reload sink-continuity rule to
+	 * any records carried over from an earlier module lifetime). */
 	mutex_lock(&nv_rs_kms_lock);
 	kms_dp_adopt_retained_cleanups_locked(tmp_dev);
+	kms_vrr_reclaim_parked_impl(tmp_dev, gpu_id, nv_rs_exit_drain_cookie);
 	mutex_unlock(&nv_rs_kms_lock);
 
 	/* Attempt ready DSC/FEC teardown before the VRR drain so a successful
@@ -15696,6 +15757,7 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	u32 drain_gpus[NV_RS_KMS_MAX_GPUS];
 	u32 n_gpus = 0U;
 	u32 parked_vrr = 0U, dropped_vrr = 0U;
+	u64 exit_cookie;
 	u32 j, g;
 
 	/* 0. Transfer all still-unquiesced modeset-local records (LUTs and
@@ -15703,6 +15765,14 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	 *    runs nv_rs_modeset_dma_reclaim(), so any GPU stop verdict or root
 	 *    FREE confirmation settles both core-owned and modeset-local records
 	 *    for the same root atomically instead of stranding stale handles. */
+	exit_cookie = ((u64)(uintptr_t)&nv_rs_kms_lock << 16) ^
+		      (++nv_rs_exit_cookie_seq);
+#ifdef __KERNEL__
+	exit_cookie ^= (u64)jiffies << 8;
+#endif
+	if (exit_cookie == 0ULL)
+		exit_cookie = 1ULL;
+	nv_rs_active_exit_cookie = exit_cookie;
 	kms_park_retained_luts_at_exit();
 	for (;;) {
 		struct nv_rs_kms_retained_session *s = NULL, *cur;
@@ -15720,6 +15790,7 @@ static void kms_vrr_drain_and_park_at_exit(void)
 			break;
 		kms_park_retained_session(s, &parked_vrr, &dropped_vrr);
 	}
+	nv_rs_active_exit_cookie = 0ULL;
 
 	/* 1. Collect all GPUs with already-quiesced VRR cleanups ready to drain. */
 	mutex_lock(&nv_rs_kms_lock);
@@ -15788,8 +15859,10 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	mutex_unlock(&nv_rs_kms_lock);
 
 	/* 2. Deterministically attempt monitor-side VRR/DP/power-off teardown per GPU. */
+	nv_rs_exit_drain_cookie = exit_cookie;
 	for (g = 0; g < n_gpus; g++)
 		kms_vrr_exit_drain_gpu(drain_gpus[g], &parked_vrr, &dropped_vrr);
+	nv_rs_exit_drain_cookie = 0ULL;
 
 	/* 3. Park remaining quiesced overflow sessions (e.g. GPU open failed during
 	 *    exit drain) in nvidia_rs.ko so a modeset reload adopts and retries them. */

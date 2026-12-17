@@ -1872,7 +1872,9 @@ static bool kms_vrr_has_free_cleanup_slot(struct nv_rs_kms_device *d, u32 id) { 
 static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; }
 static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, u16 hz) { (void)d; (void)hb; (void)en; (void)hz; }
 static inline u8 kms_vrr_teardown_rm_and_dp_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, u8 w) { (void)d; (void)id; (void)p; (void)m; (void)w; return 0U; }
+static inline bool kms_vrr_record_pending_cleanup_steps_mode(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, bool fr, u32 h, u8 st) { (void)d; (void)id; (void)p; (void)m; (void)po; (void)fr; (void)h; (void)st; return true; }
 static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) { (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }
+static inline bool kms_vrr_is_power_off_retired(const struct nv_rs_kms_device *d, u32 id) { return ((d->dsc_disconnected_mask | d->vrr_power_off_retired_mask) & id) != 0U; }
 static inline void kms_vrr_clear_power_off_retired(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; }
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) { (void)d; (void)id; (void)h; return true; }
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return NULL; }
@@ -4225,6 +4227,7 @@ static bool kms_vrr_has_cleanup_slots_for_commit(struct nv_rs_kms_device *d, u32
 static inline void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; }}
 static inline void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, uint16_t hz) {{ (void)d; (void)hb; (void)en; (void)hz; }}
 static inline u8 kms_vrr_teardown_rm_and_dp_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, u8 w) {{ (void)d; (void)id; (void)p; (void)m; (void)w; return 0U; }}
+static inline bool kms_vrr_record_pending_cleanup_steps_mode(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, bool fr, u32 h, u8 st) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)fr; (void)h; (void)st; return true; }}
 static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }}
 static inline bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
 static inline bool kms_vrr_is_power_off_retired(const struct nv_rs_kms_device *d, u32 id) {{ return ((d->dsc_disconnected_mask | d->vrr_power_off_retired_mask) & id) != 0U; }}
