@@ -92,6 +92,7 @@ u32 run_cursor(unsigned int core, unsigned int cursor_width, unsigned int *out_w
         iso0_fn = function(source, "static void kms_hw_push_window_iso0(")
         kick_fn = function(source, "static void kms_hw_kick_window_update(")
         hw_vblank_fn = function(source, "static u64 kms_head_hw_vblank_seq(")
+        src_rect_fn = function(source, "static int nvdisp_win_resolve_src_rect(")
         commit_fn = function(source, "static int kms_hw_commit_head(")
 
         harness = f"""
@@ -155,6 +156,7 @@ struct nv_rs_kms_device {{
 }};
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
@@ -307,6 +309,7 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv
 {iso0_fn}
 {kick_fn}
 {hw_vblank_fn}
+{src_rect_fn}
 {commit_fn}
 
 static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 width,

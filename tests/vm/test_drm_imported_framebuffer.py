@@ -52,7 +52,7 @@ struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
 struct drm_plane { struct drm_device *dev; int type; };
 struct drm_crtc_state { int unused; };
-struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
+struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; unsigned int src_x, src_y, src_w, src_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
 static int mock_prepare_scanout_rc = 0;
 static int mock_prepare_scanout_calls = 0;
@@ -387,6 +387,7 @@ struct drm_plane_state {
     bool visible;
     s32 crtc_x, crtc_y;
     u32 crtc_w, crtc_h;
+    u32 src_x, src_y, src_w, src_h;
 };
 struct drm_plane {
     struct drm_plane_state *state;
@@ -412,6 +413,7 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_kms_head_commit {
     u32 head, enable, dpy_id, connector_type, sor_index;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
