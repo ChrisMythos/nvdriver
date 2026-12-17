@@ -172,6 +172,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
         )
         c9_plus_fn = function(source, "static inline bool nvdisp_core_is_c9_plus(")
         src_rect_fn = function(source, "static int nvdisp_win_resolve_src_rect(")
+        pctl_fn = function(source, "static inline u32 nvdisp_win_present_control(")
         kick_fn = function(source, "static void kms_hw_push_core_update(")
         commit_fn = function(source, "static int kms_hw_commit_head(")
         program = f"""
@@ -273,7 +274,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
 static void nvdisp_pb_kickoff(void __iomem *c, u32 put) {{ (void)c; (void)put; }}
 static bool nvdisp_pb_wait_idle(void __iomem *c, u32 put) {{ (void)c; (void)put; return true; }}
 static bool nvdisp_poll_armed_eq(void __iomem *a, u32 m, u32 e) {{ (void)a;(void)m;(void)e; return true; }}
-static u32 nvdisp_win_present_control(u8 t) {{ (void)t; return 0x00000101U; }}
+{pctl_fn}
 static void kms_hw_push_win_update(struct nv_rs_kms_device *d, u32 w, u32 pctl, u32 flags) {{ (void)d;(void)w;(void)pctl;(void)flags; }}
 static bool kms_uses_fp16_pipe(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
 static bool nvdisp_fourcc_is_fp16(u32 f) {{ (void)f; return false; }}

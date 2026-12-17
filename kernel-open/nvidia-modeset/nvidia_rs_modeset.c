@@ -11062,6 +11062,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 						NVDISP_CORE_HEAD_BASE + req[2] * head_stride, &c);
 			kms_hw_push_core_update(kms_dev, 0U, 0U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			kms_record_cur_latch_locked(kms_dev, &kms_dev->heads[req[2]], &c);
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
 			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
@@ -11641,6 +11642,7 @@ static long nv_rs_modeset_query_dpy_crc32(struct nv_rs_modeset_file *f,
 					  const struct nv_rs_kms_ioctl_params *p)
 {
 	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, head (0..=3) */
+	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	u32 comp_crc = 0, rg_crc = 0, out_crc = 0;
 	u8 reply[24];
@@ -11655,10 +11657,24 @@ static long nv_rs_modeset_query_dpy_crc32(struct nv_rs_modeset_file *f,
 		return rc;
 	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
 		return -EINVAL;
-	if (nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) && kms_dev) {
-		crc_rc = kms_get_crc32(kms_dev, req[2], &comp_crc, &rg_crc, &out_crc);
-		kms_close_device(kms_dev);
+	/* Require exclusive display-control ownership before arming/disarming shared Core CRC
+	 * hardware; keep owner_lock held through kms_get_crc32 so ownership cannot change before
+	 * the Core update, and drop owner_lock before kms_close_device (lock order invariant). */
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = nv_rs_modeset_find_device_locked(f, req[0]);
+	if (!dev || !nv_rs_modeset_is_owner_locked(f, dev)) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return dev ? -EPERM : -EINVAL;
 	}
+	kms_dev = kms_dev_get(dev->kms_dev);
+	mutex_unlock(&f->lock);
+	if (kms_dev)
+		crc_rc = kms_get_crc32(kms_dev, req[2], &comp_crc, &rg_crc, &out_crc);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (kms_dev)
+		kms_close_device(kms_dev);
 
 	/* Exact 580 reply at +0x0c (24 bytes): 3x { u32 value; u8 supported; u8 pad[3]; }.
 	 * Only mark sources supported when backed by actual hardware CRC readout. */
