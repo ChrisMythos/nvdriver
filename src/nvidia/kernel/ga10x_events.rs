@@ -268,6 +268,9 @@ pub(crate) struct Events {
     r620_fault_top_bit: AtomicU32,
     /// Set by `ga10x_top` when `uvm_r620::irq_top` asked for `WAKE_THREAD`.
     r620_fault_wake: AtomicBool,
+    /// Set by `EventsTopBus::fast_post_nonstall` when an engine non-stall IRQ fired while
+    /// lock-decoupled `0x00da` fast SemSurf waiters were armed, upgrading `HANDLED` -> `WAKE_THREAD`.
+    fast_semsurf_wake: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -380,6 +383,7 @@ impl Events {
     }
 
     /// Returns the latest hard-IRQ captured hardware vblank sequence for `head`.
+    #[cfg(test)]
     pub(crate) fn vblank_capture_seq(&self, head: u32) -> u64 {
         let idx = head as usize;
         if idx < self.vblank_capture_seq.len() {
@@ -412,6 +416,7 @@ impl Events {
                 Err(actual) => cur = actual,
             }
         };
+        crate::ga10x::store_vblank_capture_seq(self.gpu.load(Ordering::Relaxed), head, next);
         self.vblank_pending_seq[head].store(next, Ordering::Release);
         next
     }
@@ -944,6 +949,21 @@ impl Events {
             SEMSURF_KCB.dispatch();
         }
     }
+
+    /// Pumps lock-decoupled `0x00da` fast SemSurf waiters outside `nv_rs_rmapi_lock` when
+    /// the hard-IRQ top half observed armed fast waiters during a non-stall interrupt.
+    #[inline(never)]
+    pub(crate) fn dispatch_fast_semsurf_pending(&self, gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.fast_semsurf_wake.swap(false, Ordering::AcqRel) {
+            crate::gsp_route::pump_fast_semsurf_waiters(gpu);
+            if SEMSURF_KCB.has_pending() {
+                SEMSURF_KCB.dispatch();
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = gpu;
+    }
 }
 
 /// Returns the undelivered portion of the snapshot after the first busy event.
@@ -1028,6 +1048,10 @@ impl Ga10xTopBus for EventsTopBus<'_> {
 
     #[inline(always)]
     fn fast_post_nonstall(&mut self, engine_slots: u32) -> u32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        if engine_slots != 0 && crate::gsp_route::has_fast_semsurf_waiters() {
+            self.e.fast_semsurf_wake.store(true, Ordering::Release);
+        }
         let rem = fast_post_nonstall(self.e.gpu.load(Ordering::Acquire), engine_slots);
         if rem != engine_slots {
             self.e.posts.fetch_add(1, Ordering::Relaxed);
@@ -1200,7 +1224,12 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, vector: u32) -> u32 {
         slot_disp: SLOT_DISP,
     };
     let mut bus = EventsTopBus { e, vector };
-    execute_ga10x_top(&mut bus, &cfg)
+    let rc = execute_ga10x_top(&mut bus, &cfg);
+    if rc == HANDLED && e.fast_semsurf_wake.load(Ordering::Acquire) {
+        WAKE_THREAD
+    } else {
+        rc
+    }
 }
 
 unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, vector: u32) {
@@ -1215,7 +1244,10 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, vector: u32) {
         if e.on.load(Ordering::Acquire) {
             let gpu = e.gpu.load(Ordering::Relaxed);
             run_ga10x_thread_dispatch(
-                || e.dispatch_modeset_pending(),
+                || {
+                    e.dispatch_modeset_pending();
+                    e.dispatch_fast_semsurf_pending(gpu);
+                },
                 |on_retry| post_with_hook(gpu, &e.pending, &e.on, &e.posts, &e.busy, on_retry),
             );
         }
@@ -1515,6 +1547,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     e.on.store(false, Ordering::Release);
     e.r620_fault_attached.store(false, Ordering::Release);
     e.r620_fault_wake.store(false, Ordering::Release);
+    e.fast_semsurf_wake.store(false, Ordering::Release);
     e.kcb.stop_begin();
     e.pending.store(0, Ordering::Release);
     let mut closed = true;
@@ -1759,6 +1792,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     r620_fault_attached: AtomicBool::new(false),
     r620_fault_top_bit: AtomicU32::new(0),
     r620_fault_wake: AtomicBool::new(false),
+    fast_semsurf_wake: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
@@ -2663,5 +2697,45 @@ mod tests {
             order.borrow().as_slice(),
             &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
         );
+    }
+
+    #[test]
+    fn record_vblank_capture_publishes_to_active_ga10x_slot_and_stop_clears_fast_semsurf_wake() {
+        let gpu_id = 0x000c_0042u32;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                g.ev.gpu.store(gpu_id, Ordering::Relaxed);
+                assert_eq!(crate::ga10x::vblank_capture_seq_lockfree(gpu_id, 2), 0);
+                assert_eq!(g.ev.record_vblank_capture(2), 1);
+                assert_eq!(crate::ga10x::vblank_capture_seq_lockfree(gpu_id, 2), 1);
+                assert_eq!(g.ev.record_vblank_capture(2), 2);
+                assert_eq!(crate::ga10x::vblank_capture_seq_lockfree(gpu_id, 2), 2);
+
+                g.ev.fast_semsurf_wake.store(true, Ordering::Release);
+                stop(g, false);
+                assert!(!g.ev.fast_semsurf_wake.load(Ordering::Acquire));
+            });
+        });
+    }
+
+    #[test]
+    fn fast_post_nonstall_arms_and_dispatches_fast_semsurf_wake_without_waiter_leak() {
+        let cell = GSP_EVENT_EMPTY;
+        let e = unsafe { &*cell.get() };
+        e.gpu.store(0x000c_0099u32, Ordering::Relaxed);
+
+        // No armed fast SemSurf waiters -> fast_post_nonstall keeps fast_semsurf_wake clear.
+        assert!(!crate::gsp_route::has_fast_semsurf_waiters());
+        {
+            let mut bus = EventsTopBus { e, vector: 0 };
+            let _ = bus.fast_post_nonstall(1);
+        }
+        assert!(!e.fast_semsurf_wake.load(Ordering::Acquire));
+
+        // Explicit wake flag is consumed once by dispatch_fast_semsurf_pending.
+        e.fast_semsurf_wake.store(true, Ordering::Release);
+        e.dispatch_fast_semsurf_pending(0x000c_0099u32);
+        assert!(!e.fast_semsurf_wake.load(Ordering::Acquire));
     }
 }

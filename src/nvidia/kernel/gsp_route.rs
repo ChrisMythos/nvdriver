@@ -8364,8 +8364,9 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
     }
 }
 
-/// A live mapper or published lock-decoupled `0x00da` surface requires IRQ-thread
-/// evaluation even when no RM-owned waiter is currently queued.
+/// A live RM SemSurf waiter or MemMapper requires IRQ-thread evaluation.
+/// Lock-decoupled `0x00da` fast SemSurf waiters wake via `Events::fast_semsurf_wake`
+/// without disabling hardirq OS-event posting or touching `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 fn has_async_waiters(node: &Node) -> bool {
     let rm_semsurf = node.classes.has_semsurf_waiters();
@@ -8374,7 +8375,7 @@ fn has_async_waiters(node: &Node) -> bool {
     }
     let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(|m| m.used);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
-    rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+    rm_async
 }
 
 /// Builds the hardirq non-stall fast-post table (`entries[..entry_count]` for OS-events and
@@ -14038,6 +14039,12 @@ fn pump_fast_semsurf_waiters_inner(
     fired_any
 }
 
+/// Returns `true` when at least one lock-decoupled `0x00da` fast SemSurf waiter is armed.
+#[inline]
+pub(crate) fn has_fast_semsurf_waiters() -> bool {
+    FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::SeqCst) != 0
+}
+
 /// Evaluates lock-decoupled `0x00da` SemaphoreSurface waiters for `gpu` outside
 /// `nv_rs_rmapi_lock` and invokes satisfied kernel callbacks immediately.
 /// Fast-path no-op (single atomic load) when no lock-decoupled waiters exist.
@@ -14238,7 +14245,7 @@ fn fast_semsurf_control_with(
                             FAST_SEMSURF_THRESHOLD_GEN[pin.idx]
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                             FAST_SEMSURF_WAITER_COUNT
-                                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
                             InsertFastWaiter::Inserted(s)
                         } else {
                             InsertFastWaiter::TableFull
@@ -20116,8 +20123,20 @@ mod tests {
         assert!(has_async_waiters(&node));
         assert!(FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
-        assert!(has_async_waiters(&node)); // fast surface still published
+        assert!(!has_async_waiters(&node)); // fast surface alone no longer forces RM async path
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
+        assert!(!has_fast_semsurf_waiters());
+        assert_eq!(
+            fast_semsurf_control_with(client, 0x104, 0x00da_0003, &mut reg, false, &mut fast_os),
+            Some(0)
+        );
+        assert!(has_fast_semsurf_waiters());
+        assert!(!has_async_waiters(&node));
+        assert_eq!(
+            fast_semsurf_control_with(client, 0x104, 0x00da_0005, &mut unreg, false, &mut fast_os),
+            Some(0)
+        );
+        assert!(!has_fast_semsurf_waiters());
     }
 
     fn test_ctxdma_entry(

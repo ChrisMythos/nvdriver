@@ -7012,6 +7012,201 @@ int run_tests(void) {{
             lib.run_tests.restype = ctypes.c_int
             self.assertEqual(lib.run_tests(), 0)
 
+    def test_atomic_commit_tail_nonblocking_latch_retirement_compiled_c(self):
+        """Non-modeset pageflips and cursor swaps retire latched FBs non-blocking (poll_head_latched),
+        while modesets (drm_atomic_crtc_needs_modeset) remain blocking (wait_head_latched)."""
+        drm = DRM_C.read_text(encoding="utf-8")
+        try_ret_ex_fn = extract_function(drm, "static int nv_rs_crtc_try_retire_latched_ex(")
+        tail_fn = extract_function(drm, "static void nv_rs_atomic_commit_tail(")
+        harness = f"""
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define NV_RS_KMS_MAX_HEADS 4U
+#define READ_ONCE(x) (x)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct list_head {{ struct list_head *next, *prev; }};
+#define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
+static inline void INIT_LIST_HEAD(struct list_head *h) {{ h->next = h; h->prev = h; }}
+static inline bool list_empty(const struct list_head *h) {{ return h->next == h; }}
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
+    n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}}
+static inline void list_del_init(struct list_head *e) {{
+    e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
+}}
+static inline void mutex_lock(int *m) {{ (*m)++; }}
+static inline void mutex_unlock(int *m) {{ (*m)--; }}
+
+struct drm_display_mode {{ u32 clock, hdisplay, htotal, hsync_start, hsync_end; }};
+struct drm_crtc_state {{
+    bool enable;
+    bool active;
+    bool needs_modeset;
+    struct drm_display_mode adjusted_mode;
+}};
+struct drm_crtc {{ int dummy; }};
+struct drm_device {{ struct nv_rs_drm_device *dev_private; }};
+struct nv_rs_drm_crtc {{
+    struct drm_crtc base;
+    u32 head;
+    int scanout_pin_lock;
+    struct list_head retiring_fbs;
+    u64 retire_seq;
+    bool disable_pending;
+    struct drm_crtc_state *mock_new_cs;
+}};
+struct nv_rs_drm_caps {{ int dummy; }};
+struct nv_rs_drm_device {{
+    void *kms_dev;
+    u32 num_heads;
+    struct nv_rs_drm_caps caps;
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
+}};
+typedef struct drm_atomic_state {{ struct drm_device *dev; }} nv_rs_drm_atomic_state_t;
+
+static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev) {{ return dev->dev_private; }}
+static struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *crtc) {{
+    return container_of(crtc, struct nv_rs_drm_crtc, base);
+}}
+static bool readonly_probe = false;
+static int poll_calls = 0;
+static int wait_calls = 0;
+static int poll_rc = 0;
+static int wait_rc = 0;
+static int retry_calls = 0;
+static bool last_retry_progress = false;
+static int drain_calls = 0;
+
+static int mock_poll_head_latched(void *kms_dev, u32 head) {{
+    (void)kms_dev; (void)head; poll_calls++; return poll_rc;
+}}
+static int mock_wait_head_latched(void *kms_dev, u32 head) {{
+    (void)kms_dev; (void)head; wait_calls++; return wait_rc;
+}}
+static struct {{
+    int (*poll_head_latched)(void *, u32);
+    int (*wait_head_latched)(void *, u32);
+}} nv_kms = {{
+    .poll_head_latched = mock_poll_head_latched,
+    .wait_head_latched = mock_wait_head_latched,
+}};
+
+static bool nv_rs_drm_supports_2heads1or(struct nv_rs_drm_caps *caps) {{ (void)caps; return false; }}
+static bool nv_rs_drm_validate_mode_timings(struct nv_rs_drm_caps *c, u32 a, u32 b, u32 d, u32 e, u32 f, bool *n) {{
+    (void)c; (void)a; (void)b; (void)d; (void)e; (void)f; (void)n; return true;
+}}
+static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{ (void)d; (void)s; }}
+static void drm_atomic_helper_commit_modeset_enables(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{ (void)d; (void)s; }}
+static void drm_atomic_helper_commit_planes(struct drm_device *d, nv_rs_drm_atomic_state_t *s, u32 f) {{ (void)d; (void)s; (void)f; }}
+static void drm_atomic_helper_commit_planes_on_crtc(struct drm_crtc_state *cs) {{ (void)cs; }}
+static void drm_atomic_helper_fake_vblank(nv_rs_drm_atomic_state_t *s) {{ (void)s; }}
+static void drm_atomic_helper_commit_hw_done(nv_rs_drm_atomic_state_t *s) {{ (void)s; }}
+static void drm_atomic_helper_wait_for_flip_done(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{ (void)d; (void)s; }}
+static void drm_atomic_helper_cleanup_planes(struct drm_device *d, nv_rs_drm_atomic_state_t *s) {{ (void)d; (void)s; }}
+#define for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, idx) \\
+    for ((idx) = 0, (crtc) = NULL, (old_cs) = NULL, (new_cs) = NULL; \\
+         ((void)(state), (void)(crtc), (void)(old_cs), (void)(new_cs), (void)(idx), 0); )
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s, struct drm_crtc *crtc) {{
+    (void)s;
+    return to_nv_crtc(crtc)->mock_new_cs;
+}}
+static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *cs) {{ return cs->needs_modeset; }}
+static void nv_rs_crtc_drain_retiring_fbs_locked(struct nv_rs_drm_crtc *nv_crtc, struct list_head *out_list, u64 target_seq, bool force) {{
+    (void)target_seq; (void)force;
+    drain_calls++;
+    while (!list_empty(&nv_crtc->retiring_fbs)) {{
+        struct list_head *e = nv_crtc->retiring_fbs.next;
+        list_del_init(e);
+        list_add_tail(e, out_list);
+    }}
+}}
+static void nv_rs_put_retiring_fbs(struct list_head *to_put) {{ INIT_LIST_HEAD(to_put); }}
+static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev, bool made_progress) {{
+    (void)nv_dev;
+    retry_calls++;
+    last_retry_progress = made_progress;
+}}
+
+{try_ret_ex_fn}
+{tail_fn}
+
+int run_tests(void) {{
+    struct nv_rs_drm_device nv_dev;
+    struct drm_device dev = {{ .dev_private = &nv_dev }};
+    nv_rs_drm_atomic_state_t state = {{ .dev = &dev }};
+    struct drm_crtc_state cs_flip = {{ .enable = true, .active = true, .needs_modeset = false }};
+    struct drm_crtc_state cs_modeset = {{ .enable = true, .active = true, .needs_modeset = true }};
+    struct list_head fb_node;
+
+    memset(&nv_dev, 0, sizeof(nv_dev));
+    nv_dev.kms_dev = (void *)1;
+    nv_dev.num_heads = 1;
+    nv_dev.crtcs[0].head = 0;
+    INIT_LIST_HEAD(&nv_dev.crtcs[0].retiring_fbs);
+    INIT_LIST_HEAD(&fb_node);
+
+    /* 1. Non-modeset pageflip with pending retiring FB: uses nonblocking poll, schedules retry on -EBUSY */
+    list_add_tail(&fb_node, &nv_dev.crtcs[0].retiring_fbs);
+    nv_dev.crtcs[0].mock_new_cs = &cs_flip;
+    poll_calls = wait_calls = retry_calls = drain_calls = 0;
+    poll_rc = -EBUSY;
+    nv_rs_atomic_commit_tail(&state);
+    if (poll_calls != 1 || wait_calls != 0 || retry_calls != 1 || last_retry_progress || drain_calls != 0)
+        return 1;
+    if (list_empty(&nv_dev.crtcs[0].retiring_fbs))
+        return 2;
+
+    /* 2. Non-modeset pageflip when latched: drains immediately via poll without wait_head_latched */
+    poll_calls = wait_calls = retry_calls = drain_calls = 0;
+    poll_rc = 0;
+    nv_rs_atomic_commit_tail(&state);
+    if (poll_calls != 1 || wait_calls != 0 || retry_calls != 0 || drain_calls != 1)
+        return 3;
+    if (!list_empty(&nv_dev.crtcs[0].retiring_fbs))
+        return 4;
+
+    /* 3. Cursor-only / CRTC absent from commit (new_cs == NULL): uses nonblocking poll */
+    list_add_tail(&fb_node, &nv_dev.crtcs[0].retiring_fbs);
+    nv_dev.crtcs[0].mock_new_cs = NULL;
+    poll_calls = wait_calls = retry_calls = drain_calls = 0;
+    poll_rc = -EBUSY;
+    nv_rs_atomic_commit_tail(&state);
+    if (poll_calls != 1 || wait_calls != 0 || retry_calls != 1 || drain_calls != 0)
+        return 5;
+
+    /* 4. Modeset commit (drm_atomic_crtc_needs_modeset == true): uses blocking wait_head_latched */
+    nv_dev.crtcs[0].mock_new_cs = &cs_modeset;
+    poll_calls = wait_calls = retry_calls = drain_calls = 0;
+    wait_rc = 0;
+    nv_rs_atomic_commit_tail(&state);
+    if (poll_calls != 0 || wait_calls != 1 || retry_calls != 0 || drain_calls != 1)
+        return 6;
+    if (!list_empty(&nv_dev.crtcs[0].retiring_fbs))
+        return 7;
+
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            so_path = Path(tmp) / "atomic_commit_tail_latch_test.so"
+            subprocess.run(
+                ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(so_path)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            lib = ctypes.CDLL(str(so_path))
+            lib.run_tests.restype = ctypes.c_int
+            self.assertEqual(lib.run_tests(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

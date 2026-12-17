@@ -88,6 +88,7 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    vblank_capture_seq: [AtomicU64; 4],
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -99,6 +100,7 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    vblank_capture_seq: [const { AtomicU64::new(0) }; 4],
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 impl Slot {
@@ -116,6 +118,9 @@ impl Slot {
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
+        for seq in self.vblank_capture_seq.iter() {
+            seq.store(0, Ordering::Relaxed);
+        }
         let state = if quarantine { QUARANTINED } else { FREE };
         let previous = self.state.swap(state, Ordering::Release);
         #[cfg(not(any(test, feature = "host")))]
@@ -141,6 +146,9 @@ impl Slot {
         self.pci_token.store(pci as usize, Ordering::Relaxed);
         self.dsn.store(dsn, Ordering::Relaxed);
         self.gpu.store(gpu, Ordering::Relaxed);
+        for seq in self.vblank_capture_seq.iter() {
+            seq.store(0, Ordering::Relaxed);
+        }
         unsafe {
             nv_rs_pci_store_u32_release_for_gen(pci, self.state.as_ptr(), ACTIVE, generation) == 0
         }
@@ -2749,17 +2757,36 @@ impl Ga10xGpu {
 
 // ---- the slot table ----
 
+fn active_slot(gpu_id: u32) -> Option<&'static Slot> {
+    SLOTS
+        .iter()
+        .find(|s| s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+}
+
+/// Publishes the hard-IRQ captured vblank sequence for `(gpu_id, head)` into the active GPU slot
+/// so `nv_rs_modeset_hw_vblank_seq` can read it lock-free without acquiring `nv_rs_rmapi_lock`.
+pub(crate) fn store_vblank_capture_seq(gpu_id: u32, head: usize, seq: u64) {
+    if head < 4
+        && let Some(s) = active_slot(gpu_id)
+    {
+        s.vblank_capture_seq[head].store(seq, Ordering::Release);
+    }
+}
+
+/// Lock-free read of the hard-IRQ captured hardware vblank sequence for `(gpu_id, head)`.
+/// Returns `0` if `head >= 4` or no slot for `gpu_id` is `ACTIVE`.
+pub(crate) fn vblank_capture_seq_lockfree(gpu_id: u32, head: u32) -> u64 {
+    let idx = head as usize;
+    if idx >= 4 {
+        return 0;
+    }
+    active_slot(gpu_id).map_or(0, |s| s.vblank_capture_seq[idx].load(Ordering::Acquire))
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
-    for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
-            let p = s.gpu.load(Ordering::Relaxed);
-            if !p.is_null() {
-                return Some(unsafe { &mut *p });
-            }
-        }
-    }
-    None
+    let p = active_slot(gpu_id)?.gpu.load(Ordering::Relaxed);
+    (!p.is_null()).then(|| unsafe { &mut *p })
 }
 
 /// Whether `gpu_id` is actively running a GSP-RM 620 (`g.gmc()`) session.
@@ -3588,6 +3615,9 @@ fn with_test_control_gpu_in_slot<T>(
     impl Drop for ActiveSlot {
         fn drop(&mut self) {
             self.0.gpu.store(ptr::null_mut(), Ordering::Relaxed);
+            for seq in self.0.vblank_capture_seq.iter() {
+                seq.store(0, Ordering::Relaxed);
+            }
             self.0.state.store(FREE, Ordering::Release);
         }
     }
@@ -3596,6 +3626,9 @@ fn with_test_control_gpu_in_slot<T>(
     let _active = ActiveSlot(slot);
     slot.gpu.store(gpu, Ordering::Relaxed);
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    for seq in slot.vblank_capture_seq.iter() {
+        seq.store(0, Ordering::Relaxed);
+    }
     slot.state.store(ACTIVE, Ordering::Release);
     run()
 }
@@ -3611,6 +3644,9 @@ pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
     slot.dsn.store(0, Ordering::Relaxed);
     slot.dma_leaked.store(false, Ordering::Relaxed);
     slot.pending_hbm_baseline.store(0, Ordering::Relaxed);
+    for seq in slot.vblank_capture_seq.iter() {
+        seq.store(0, Ordering::Relaxed);
+    }
     slot.state
         .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
 }
@@ -3644,6 +3680,9 @@ pub(crate) fn reset_slots_for_test() {
         s.dsn.store(0, Ordering::Relaxed);
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
+        for seq in s.vblank_capture_seq.iter() {
+            seq.store(0, Ordering::Relaxed);
+        }
         s.state.store(FREE, Ordering::Release);
     }
 }
@@ -3980,6 +4019,50 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn lockfree_vblank_capture_seq_tracks_active_slots_and_clears_on_teardown() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        let gpu_a = 0x0005_0010u32;
+        let gpu_b = 0x0005_0020u32;
+
+        // Inactive slot reads return 0 and stores are ignored.
+        store_vblank_capture_seq(gpu_a, 0, 11);
+        assert_eq!(vblank_capture_seq_lockfree(gpu_a, 0), 0);
+
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let gsp_ptr = gsp as *mut Ga10xGsp;
+            with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
+                with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, || {
+                    store_vblank_capture_seq(gpu_a, 0, 17);
+                    store_vblank_capture_seq(gpu_a, 3, 99);
+                    store_vblank_capture_seq(gpu_a, 4, 123); // out of bounds
+                    store_vblank_capture_seq(gpu_b, 1, 44);
+
+                    assert_eq!(vblank_capture_seq_lockfree(gpu_a, 0), 17);
+                    assert_eq!(vblank_capture_seq_lockfree(gpu_a, 1), 0);
+                    assert_eq!(vblank_capture_seq_lockfree(gpu_a, 3), 99);
+                    assert_eq!(vblank_capture_seq_lockfree(gpu_a, 4), 0);
+                    assert_eq!(vblank_capture_seq_lockfree(gpu_a, u32::MAX), 0);
+                    assert_eq!(vblank_capture_seq_lockfree(gpu_b, 1), 44);
+                });
+            });
+        });
+
+        // Slot teardown / Drop zeroes all 4 vblank_capture_seq entries.
+        assert_eq!(vblank_capture_seq_lockfree(gpu_a, 0), 0);
+        assert_eq!(vblank_capture_seq_lockfree(gpu_b, 1), 0);
+
+        SLOTS[0].vblank_capture_seq[2].store(55, Ordering::Relaxed);
+        SLOTS[0].finish_teardown(0, 0, false, 0);
+        assert_eq!(SLOTS[0].vblank_capture_seq[2].load(Ordering::Acquire), 0);
+
+        SLOTS[0].vblank_capture_seq[2].store(66, Ordering::Relaxed);
+        set_gsp_slot_for_test(gpu_a, true);
+        assert_eq!(SLOTS[0].vblank_capture_seq[2].load(Ordering::Acquire), 0);
+        reset_slots_for_test();
     }
 }
 

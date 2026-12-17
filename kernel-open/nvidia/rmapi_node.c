@@ -385,6 +385,22 @@ void nv_rs_kcb_lock_release(unsigned long flags)
 {
     spin_unlock_irqrestore(&nv_rs_kcb_lock, flags);
 }
+/* Dedicated strict-leaf IRQ-safe spinlock guarding DISP_IRQS and NVOS61_VBLANK_CBS.
+ * Lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock -> nv_rs_disp_irq_lock
+ * (spin_lock_irqsave, zero inner locks, never held across callbacks or GSP calls). */
+static DEFINE_SPINLOCK(nv_rs_disp_irq_lock);
+unsigned long nv_rs_disp_irq_lock_acquire(void);
+unsigned long nv_rs_disp_irq_lock_acquire(void)
+{
+    unsigned long flags;
+    spin_lock_irqsave(&nv_rs_disp_irq_lock, flags);
+    return flags;
+}
+void nv_rs_disp_irq_lock_release(unsigned long flags);
+void nv_rs_disp_irq_lock_release(unsigned long flags)
+{
+    spin_unlock_irqrestore(&nv_rs_disp_irq_lock, flags);
+}
 /* Leaf mutex serializing GLOBAL_VERSION_STORE reads/writes so preemptible and PREEMPT_RT
  * kernels cannot livelock a same-CPU reader against a preempted writer. Zero inner locks. */
 static DEFINE_MUTEX(nv_rs_version_lock_mtx);

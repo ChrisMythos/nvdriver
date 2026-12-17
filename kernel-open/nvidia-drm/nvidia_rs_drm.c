@@ -7274,11 +7274,12 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 	if (!nv_dev)
 		return;
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-		bool in_commit =
-			drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base) != NULL;
+		struct drm_crtc_state *new_cs =
+			drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base);
+		bool blocking_modeset = new_cs && drm_atomic_crtc_needs_modeset(new_cs);
 
 		if (nv_rs_crtc_try_retire_latched_ex(nv_dev, &nv_dev->crtcs[i],
-						     &to_put, !in_commit) != 0)
+						     &to_put, !blocking_modeset) != 0)
 			need_retry = true;
 	}
 	made_progress = !list_empty(&to_put);

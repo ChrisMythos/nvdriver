@@ -11603,6 +11603,104 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_stutter_lock_decoupled_vblank_semsurf_and_disp_irq_spinlock(self) -> None:
+        """Verify lock-free hw_vblank_seq, lock-decoupled 0x00da wakeup, and nv_rs_disp_irq_lock."""
+        root = DRM_SOURCE.parents[2]
+        ga10x_src = (root / "src/nvidia/kernel/ga10x.rs").read_text(encoding="utf-8")
+        events_src = (root / "src/nvidia/kernel/ga10x_events.rs").read_text(encoding="utf-8")
+        ffi_src = (root / "src/nvidia/kernel/modeset_ffi.rs").read_text(encoding="utf-8")
+        route_src = (root / "src/nvidia/kernel/gsp_route.rs").read_text(encoding="utf-8")
+        node_c_src = (root / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
+
+        # Fix 1: nv_rs_modeset_hw_vblank_seq is lock-free via ga10x::vblank_capture_seq_lockfree.
+        hw_vbl = ffi_src[ffi_src.index('pub unsafe extern "C" fn nv_rs_modeset_hw_vblank_seq(') :]
+        hw_vbl = hw_vbl[: hw_vbl.index("unsafe fn dispatch_irq_inner(")]
+        self.assertNotIn("RmapiNodeLockGuard", hw_vbl)
+        self.assertIn("crate::ga10x::vblank_capture_seq_lockfree(gpu_id, head)", hw_vbl)
+        self.assertIn("crate::ga10x::store_vblank_capture_seq(", events_src)
+        self.assertIn("pub(crate) fn store_vblank_capture_seq(", ga10x_src)
+        self.assertIn("pub(crate) fn vblank_capture_seq_lockfree(", ga10x_src)
+
+        # Fix 2: has_async_waiters excludes FAST_SEMSURF_COUNT; fast_semsurf_wake wakes ga10x_thread.
+        async_fn = route_src[route_src.index("fn has_async_waiters(") :]
+        async_fn = async_fn[: async_fn.index("fn build_fast_nonstall_table(")]
+        self.assertNotIn("FAST_SEMSURF_COUNT", async_fn)
+        self.assertIn("pub(crate) fn has_fast_semsurf_waiters()", route_src)
+        self.assertIn("fast_semsurf_wake: AtomicBool", events_src)
+        top_fn = events_src[events_src.index("unsafe extern \"C\" fn ga10x_top(") :]
+        top_fn = top_fn[: top_fn.index("unsafe extern \"C\" fn ga10x_thread(")]
+        self.assertIn("e.fast_semsurf_wake.load(Ordering::Acquire)", top_fn)
+        thr_fn = events_src[events_src.index("unsafe extern \"C\" fn ga10x_thread(") :]
+        thr_fn = thr_fn[: thr_fn.index("unsafe extern \"C\" fn ga10x_mask(")]
+        self.assertIn("e.dispatch_fast_semsurf_pending(gpu);", thr_fn)
+
+        # Fix 3: nv_rs_disp_irq_lock leaf spinlock for Display IRQ dispatch & registration.
+        self.assertNotIn("LockGuard::try_acquire", ffi_src)
+        disp_guard_src = ffi_src[ffi_src.index("struct DispIrqLockGuard") :]
+        disp_guard_src = disp_guard_src[: disp_guard_src.index("struct Nvos61VblankCb")]
+        self.assertIn("nv_rs_disp_irq_lock_acquire()", disp_guard_src)
+        self.assertIn("nv_rs_disp_irq_lock_release(", disp_guard_src)
+        disp_locked = ffi_src[ffi_src.index("unsafe fn dispatch_irq_locked(") :]
+        disp_locked = disp_locked[: disp_locked.index("pub(crate) unsafe fn dispatch_vblank_irq(")]
+        self.assertIn("guard: DispIrqLockGuard", disp_locked)
+        self.assertLess(
+            disp_locked.index("drop(guard);"),
+            disp_locked.index("batch[i].callback_fn"),
+        )
+        self.assertIn("spin_then_sleep_pause(", ffi_src)
+
+        # Compile and run nv_rs_disp_irq_lock_acquire/release in C harness (outside NV_RS_PCI_TEST_EDU).
+        disp_acq_idx = node_c_src.index("unsigned long nv_rs_disp_irq_lock_acquire(")
+        self.assertGreater(disp_acq_idx, node_c_src.index("void nv_rs_kcb_lock_release("))
+        self.assertGreater(
+            node_c_src.index("#ifndef NV_RS_PCI_TEST_EDU", node_c_src.index("void nv_rs_kcb_lock_release(")),
+            disp_acq_idx,
+        )
+        funcs = "\n".join(
+            [
+                extract_function(node_c_src, "unsigned long nv_rs_disp_irq_lock_acquire("),
+                extract_function(node_c_src, "void nv_rs_disp_irq_lock_release("),
+            ]
+        )
+        harness = r"""
+#include <assert.h>
+typedef struct { int depth; int acquires; int releases; unsigned long saved_flags; } spinlock_t;
+static spinlock_t nv_rs_disp_irq_lock = { 0, 0, 0, 0 };
+static unsigned long mock_irq_flags = 0x123456789abcdef0UL;
+#define spin_lock_irqsave(l, flags) do { \
+    assert((l)->depth == 0); \
+    (l)->depth = 1; \
+    (l)->acquires++; \
+    (l)->saved_flags = mock_irq_flags; \
+    (flags) = mock_irq_flags; \
+} while (0)
+#define spin_unlock_irqrestore(l, flags) do { \
+    assert((l)->depth == 1); \
+    assert((flags) == (l)->saved_flags); \
+    (l)->depth = 0; \
+    (l)->releases++; \
+} while (0)
+"""
+        cases = r"""
+int main(void) {
+    unsigned long flags = nv_rs_disp_irq_lock_acquire();
+    assert(flags == mock_irq_flags);
+    assert(nv_rs_disp_irq_lock.depth == 1 && nv_rs_disp_irq_lock.acquires == 1);
+    nv_rs_disp_irq_lock_release(flags);
+    assert(nv_rs_disp_irq_lock.depth == 0 && nv_rs_disp_irq_lock.releases == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "disp_irq_spinlock_test"
+            subprocess.run(
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input="\n".join([harness, funcs, cases]),
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
 
 class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
     def test_lazy_ctxdma_prepare_scanout_and_ida_slots_compiled_c(self) -> None:

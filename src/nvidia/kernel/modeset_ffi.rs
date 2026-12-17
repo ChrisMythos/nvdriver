@@ -20,11 +20,75 @@ use nv_rs_core::gpu::display::{
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
-    fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
+}
+
+#[cfg(not(any(test, feature = "host")))]
+unsafe extern "C" {
+    fn nv_rs_disp_irq_lock_acquire() -> core::ffi::c_ulong;
+    fn nv_rs_disp_irq_lock_release(flags: core::ffi::c_ulong);
+}
+
+#[cfg(any(test, feature = "host"))]
+static DISP_IRQ_TEST_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Strict-leaf IRQ-safe spinlock guard for `DISP_IRQS` and `NVOS61_VBLANK_CBS`.
+/// Lock order: `nv_rs_rm_api_lock -> nv_rs_rmapi_lock -> nv_rs_disp_irq_lock`.
+struct DispIrqLockGuard {
+    #[cfg(not(any(test, feature = "host")))]
+    flags: core::ffi::c_ulong,
+}
+
+impl DispIrqLockGuard {
+    #[inline(always)]
+    fn lock() -> Self {
+        #[cfg(not(any(test, feature = "host")))]
+        {
+            Self {
+                flags: unsafe { nv_rs_disp_irq_lock_acquire() },
+            }
+        }
+        #[cfg(any(test, feature = "host"))]
+        {
+            while DISP_IRQ_TEST_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            Self {}
+        }
+    }
+}
+
+impl Drop for DispIrqLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cfg(not(any(test, feature = "host")))]
+        unsafe {
+            nv_rs_disp_irq_lock_release(self.flags);
+        }
+        #[cfg(any(test, feature = "host"))]
+        DISP_IRQ_TEST_LOCK.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn wait_inflight_zero(inflight: &AtomicU32) {
+    let mut spins = 0u32;
+    while inflight.load(Ordering::Acquire) != 0 {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = &mut spins;
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -60,14 +124,14 @@ struct IrqDispatchItem {
 }
 
 /// Per-slot in-flight callback counters for `DISP_IRQS`.
-/// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects a slot
+/// Incremented under `nv_rs_disp_irq_lock` when `dispatch_irq_locked` collects a slot
 /// and decremented (`Release`) after its callback returns, so `nv_rs_modeset_unregister_irq_callback`
-/// can wait (`Acquire`) outside `nv_rs_rm_api_lock` for any in-flight invocation to finish.
+/// can wait (`Acquire`) outside all locks for any in-flight invocation to finish.
 static IRQ_SLOT_INFLIGHT: [AtomicU32; MAX_DISP_IRQ_CALLBACKS] =
     [const { AtomicU32::new(0) }; MAX_DISP_IRQ_CALLBACKS];
 
 /// Per-slot in-flight callback counters for `NVOS61_VBLANK_CBS`.
-/// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects an entry
+/// Incremented under `nv_rs_disp_irq_lock` when `dispatch_irq_locked` collects an entry
 /// and decremented (`Release`) after its callback returns, so `NVOS61` removal can release
 /// `nv_rs_rm_api_lock` and wait (`Acquire`) before returning `NV_OK` or allowing slot reuse.
 static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
@@ -126,15 +190,6 @@ impl LockGuard {
             Self
         }
     }
-
-    #[inline(always)]
-    unsafe fn try_acquire() -> Option<Self> {
-        if unsafe { nv_rs_rm_api_trylock() } {
-            Some(Self)
-        } else {
-            None
-        }
-    }
 }
 
 impl Drop for LockGuard {
@@ -159,7 +214,8 @@ unsafe fn vblank_cbs_mut() -> &'static mut [Nvos61VblankCb; MAX_NVOS61_VBLANK_CB
     unsafe { &mut *ptr::addr_of_mut!(NVOS61_VBLANK_CBS) }
 }
 
-unsafe fn any_vblank_listener(gpu_id: u32, head: u32) -> bool {
+/// Caller must hold `DispIrqLockGuard`.
+unsafe fn any_vblank_listener_locked(gpu_id: u32, head: u32) -> bool {
     unsafe {
         if irqs_mut().has_active(DispIrqEventKind::Vblank, gpu_id, head) {
             return true;
@@ -210,28 +266,36 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
                 ptr::write_unaligned(status_ptr, 0x1f); // NV_ERR_INVALID_ARGUMENT
                 return;
             }
-            let cbs = vblank_cbs_mut();
-            let mut slot = None;
-            for (i, cb) in cbs.iter().enumerate() {
-                if !cb.active && NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire) == 0 {
-                    slot = Some(i);
-                    break;
+            let allocated = {
+                let _irq_guard = DispIrqLockGuard::lock();
+                let cbs = vblank_cbs_mut();
+                let mut slot = None;
+                for (i, cb) in cbs.iter().enumerate() {
+                    if !cb.active && NVOS61_VBLANK_INFLIGHT[i].load(Ordering::Acquire) == 0 {
+                        slot = Some(i);
+                        break;
+                    }
                 }
-            }
-            let Some(idx) = slot else {
+                if let Some(idx) = slot {
+                    cbs[idx] = Nvos61VblankCb {
+                        active: true,
+                        h_client,
+                        h_vblank,
+                        gpu_id,
+                        head,
+                        p_proc,
+                        p_parm1,
+                        p_parm2,
+                    };
+                    true
+                } else {
+                    false
+                }
+            };
+            if !allocated {
                 ptr::write_unaligned(status_ptr, 0x26); // NV_ERR_INSUFFICIENT_RESOURCES
                 return;
-            };
-            cbs[idx] = Nvos61VblankCb {
-                active: true,
-                h_client,
-                h_vblank,
-                gpu_id,
-                head,
-                p_proc,
-                p_parm1,
-                p_parm2,
-            };
+            }
             #[cfg(not(nv_rs_edu_guest))]
             {
                 let _node_guard = RmapiNodeLockGuard::acquire();
@@ -242,31 +306,38 @@ unsafe fn handle_nvos61_vblank_cb(nvos61: *mut u8, guard: LockGuard) {
             }
             ptr::write_unaligned(status_ptr, NV_OK);
         } else {
-            let cbs = vblank_cbs_mut();
-            let mut removed: Option<(usize, u32, u32)> = None;
-            for (i, cb) in cbs.iter_mut().enumerate() {
-                if cb.active && cb.h_client == h_client && cb.h_vblank == h_vblank {
-                    removed = Some((i, cb.gpu_id, cb.head));
-                    cb.active = false;
-                    cb.p_proc = 0;
-                    break;
+            let (removed, disable_vblank) = {
+                let _irq_guard = DispIrqLockGuard::lock();
+                let cbs = vblank_cbs_mut();
+                let mut removed: Option<(usize, u32, u32)> = None;
+                for (i, cb) in cbs.iter_mut().enumerate() {
+                    if cb.active && cb.h_client == h_client && cb.h_vblank == h_vblank {
+                        removed = Some((i, cb.gpu_id, cb.head));
+                        cb.active = false;
+                        cb.p_proc = 0;
+                        break;
+                    }
                 }
-            }
+                let disable = match removed {
+                    Some((_, rem_gpu, rem_head)) => !any_vblank_listener_locked(rem_gpu, rem_head),
+                    None => false,
+                };
+                (removed, disable)
+            };
             #[cfg(not(nv_rs_edu_guest))]
-            if let Some((_, rem_gpu, rem_head)) = removed {
-                if !any_vblank_listener(rem_gpu, rem_head) {
+            if disable_vblank {
+                if let Some((_, rem_gpu, rem_head)) = removed {
                     let _node_guard = RmapiNodeLockGuard::acquire();
                     if let Some(g) = crate::ga10x::get(rem_gpu) {
                         crate::ga10x_events::set_vblank_intr(g, rem_head, false);
                     }
                 }
             }
+            #[cfg(nv_rs_edu_guest)]
+            let _ = disable_vblank;
             drop(guard);
             if let Some((idx, _, _)) = removed {
-                let inflight = &NVOS61_VBLANK_INFLIGHT[idx];
-                while inflight.load(Ordering::Acquire) != 0 {
-                    core::hint::spin_loop();
-                }
+                wait_inflight_zero(&NVOS61_VBLANK_INFLIGHT[idx]);
             }
             ptr::write_unaligned(status_ptr, NV_OK);
         }
@@ -370,7 +441,10 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32) {
     unsafe {
         let suspend_fn = {
             let _guard = LockGuard::acquire();
-            irqs_mut().set_gpu_suspended(gpu_id & 0x1f, true);
+            {
+                let _irq_guard = DispIrqLockGuard::lock();
+                irqs_mut().set_gpu_suspended(gpu_id & 0x1f, true);
+            }
             reg_mut().callbacks().map_or(0, |cb| cb.suspend)
         };
         if suspend_fn != 0 {
@@ -387,7 +461,10 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     unsafe {
         let resume_fn = {
             let _guard = LockGuard::acquire();
-            irqs_mut().set_gpu_suspended(gpu_id & 0x1f, false);
+            {
+                let _irq_guard = DispIrqLockGuard::lock();
+                irqs_mut().set_gpu_suspended(gpu_id & 0x1f, false);
+            }
             reg_mut().callbacks().map_or(0, |cb| cb.resume)
         };
         if resume_fn != 0 {
@@ -412,16 +489,19 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             return -22;
         };
         let _guard = LockGuard::acquire();
-        let slot = match irqs_mut().register(
-            ev,
-            gpu_id,
-            head_or_dpy_mask,
-            rg_line_num,
-            callback_fn,
-            user_data,
-        ) {
-            Ok(slot) => slot as i32,
-            Err(_) => return -22,
+        let slot = {
+            let _irq_guard = DispIrqLockGuard::lock();
+            match irqs_mut().register(
+                ev,
+                gpu_id,
+                head_or_dpy_mask,
+                rg_line_num,
+                callback_fn,
+                user_data,
+            ) {
+                Ok(slot) => slot as i32,
+                Err(_) => return -22,
+            }
         };
         #[cfg(not(nv_rs_edu_guest))]
         if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
@@ -431,6 +511,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
                 crate::ga10x_events::arm(g);
                 if ev == DispIrqEventKind::Vblank {
                     if !crate::ga10x_events::is_armed(g) {
+                        let _irq_guard = DispIrqLockGuard::lock();
                         irqs_mut().unregister(slot as usize);
                         return -19; // -ENODEV: hardware vblank IRQ unavailable (e.g. ga10x_events=0)
                     }
@@ -449,49 +530,53 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
     unsafe {
         let removed = {
             let _guard = LockGuard::acquire();
-            let info = irqs_mut().slot_info(slot as usize);
-            let removed = irqs_mut().unregister(slot as usize);
-            #[cfg(not(nv_rs_edu_guest))]
-            if removed {
-                if let Some(cb) = info {
-                    if cb.kind == DispIrqEventKind::Vblank as u32
-                        && !any_vblank_listener(cb.gpu_id, cb.head_or_dpy_mask)
+            let (info, removed, disable_vblank) = {
+                let _irq_guard = DispIrqLockGuard::lock();
+                let info = irqs_mut().slot_info(slot as usize);
+                let removed = irqs_mut().unregister(slot as usize);
+                let disable = match info {
+                    Some(cb)
+                        if removed && cb.kind == DispIrqEventKind::Vblank as u32 =>
                     {
-                        let _node_guard = RmapiNodeLockGuard::acquire();
-                        if let Some(g) = crate::ga10x::get(cb.gpu_id) {
-                            crate::ga10x_events::set_vblank_intr(g, cb.head_or_dpy_mask, false);
-                        }
+                        !any_vblank_listener_locked(cb.gpu_id, cb.head_or_dpy_mask)
+                    }
+                    _ => false,
+                };
+                (info, removed, disable)
+            };
+            #[cfg(not(nv_rs_edu_guest))]
+            if disable_vblank {
+                if let Some(cb) = info {
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    if let Some(g) = crate::ga10x::get(cb.gpu_id) {
+                        crate::ga10x_events::set_vblank_intr(g, cb.head_or_dpy_mask, false);
                     }
                 }
             }
             #[cfg(nv_rs_edu_guest)]
-            let _ = info;
+            let _ = (info, disable_vblank);
             removed
         };
         if removed && (slot as usize) < MAX_DISP_IRQ_CALLBACKS {
-            let inflight = &IRQ_SLOT_INFLIGHT[slot as usize];
-            while inflight.load(Ordering::Acquire) != 0 {
-                core::hint::spin_loop();
-            }
+            wait_inflight_zero(&IRQ_SLOT_INFLIGHT[slot as usize]);
         }
         removed
     }
 }
 
-/// Returns the hard-IRQ captured hardware vblank sequence for `(gpu_id, head)`,
-/// or `0` if the GPU is not active in the GA10x event table.
+/// Returns the hard-IRQ captured hardware vblank sequence for `(gpu_id, head)` lock-free,
+/// or `0` if the GPU is not active in the GA10x slot table or `head >= 4`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_hw_vblank_seq(gpu_id: u32, head: u32) -> u64 {
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        let _node_guard = RmapiNodeLockGuard::acquire();
-        if let Some(g) = crate::ga10x::get(gpu_id) {
-            return g.ev.vblank_capture_seq(head);
-        }
+    {
+        crate::ga10x::vblank_capture_seq_lockfree(gpu_id, head)
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = (gpu_id, head);
-    0
+    {
+        let _ = (gpu_id, head);
+        0
+    }
 }
 
 #[inline(never)]
@@ -507,7 +592,7 @@ unsafe fn dispatch_irq_inner(
     };
     unsafe {
         dispatch_irq_locked(
-            LockGuard::acquire(),
+            DispIrqLockGuard::lock(),
             ev,
             gpu_id,
             head_or_dpy,
@@ -517,7 +602,8 @@ unsafe fn dispatch_irq_inner(
     }
 }
 
-/// Returns false on contention, before any IRQ state or callback slot changes.
+/// Dispatches display IRQ callbacks under the dedicated leaf `DispIrqLockGuard` without
+/// contending on `nv_rs_rm_api_lock`. Always returns `true`.
 pub(crate) fn try_dispatch_irq(
     ev: DispIrqEventKind,
     gpu_id: u32,
@@ -526,11 +612,8 @@ pub(crate) fn try_dispatch_irq(
     capture_seq: u64,
 ) -> bool {
     unsafe {
-        let Some(guard) = LockGuard::try_acquire() else {
-            return false;
-        };
         dispatch_irq_locked(
-            guard,
+            DispIrqLockGuard::lock(),
             ev,
             gpu_id,
             head_or_dpy,
@@ -543,7 +626,7 @@ pub(crate) fn try_dispatch_irq(
 
 #[inline(never)]
 unsafe fn dispatch_irq_locked(
-    guard: LockGuard,
+    guard: DispIrqLockGuard,
     ev: DispIrqEventKind,
     gpu_id: u32,
     head_or_dpy: u32,
@@ -723,6 +806,7 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
+        let _irq_guard = DispIrqLockGuard::lock();
         disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
     }
 }
@@ -4145,5 +4229,80 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU64};
+
+    static CB_CALLED: AtomicU32 = AtomicU32::new(0);
+    static CB_HEAD: AtomicU32 = AtomicU32::new(0);
+    static CB_SEQ: AtomicU64 = AtomicU64::new(0);
+    static CB_SAW_LOCK_HELD: AtomicBool = AtomicBool::new(true);
+
+    extern "C" fn test_vblank_cb(user_data: usize, head: u32, capture_seq: u64) {
+        assert_eq!(user_data, 0x55aa);
+        CB_SAW_LOCK_HELD.store(DISP_IRQ_TEST_LOCK.load(Ordering::Acquire), Ordering::Release);
+        CB_HEAD.store(head, Ordering::Release);
+        CB_SEQ.store(capture_seq, Ordering::Release);
+        CB_CALLED.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[test]
+    fn disp_irq_lock_try_dispatch_runs_callback_outside_leaf_lock_and_clears_inflight() {
+        let gpu_id = 0x000b_0077u32;
+        let slot = unsafe {
+            let _irq_guard = DispIrqLockGuard::lock();
+            irqs_mut()
+                .register(
+                    DispIrqEventKind::Vblank,
+                    gpu_id,
+                    2,
+                    0,
+                    test_vblank_cb as *const () as usize,
+                    0x55aa,
+                )
+                .expect("register vblank slot")
+        };
+
+        CB_CALLED.store(0, Ordering::Release);
+        CB_HEAD.store(0, Ordering::Release);
+        CB_SEQ.store(0, Ordering::Release);
+        CB_SAW_LOCK_HELD.store(true, Ordering::Release);
+
+        assert!(try_dispatch_irq(
+            DispIrqEventKind::Vblank,
+            gpu_id,
+            2,
+            0,
+            0x1234_5678
+        ));
+        assert_eq!(CB_CALLED.load(Ordering::Acquire), 1);
+        assert_eq!(CB_HEAD.load(Ordering::Acquire), 2);
+        assert_eq!(CB_SEQ.load(Ordering::Acquire), 0x1234_5678);
+        assert!(!CB_SAW_LOCK_HELD.load(Ordering::Acquire));
+        assert!(!DISP_IRQ_TEST_LOCK.load(Ordering::Acquire));
+        assert_eq!(IRQ_SLOT_INFLIGHT[slot].load(Ordering::Acquire), 0);
+
+        unsafe {
+            let _irq_guard = DispIrqLockGuard::lock();
+            assert!(irqs_mut().unregister(slot));
+        }
+    }
+
+    #[test]
+    fn modeset_hw_vblank_seq_reads_active_slot_lockfree() {
+        let gpu_id = 0x000b_0088u32;
+        assert_eq!(unsafe { nv_rs_modeset_hw_vblank_seq(gpu_id, 0) }, 0);
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                crate::ga10x::store_vblank_capture_seq(gpu_id, 1, 77);
+                assert_eq!(unsafe { nv_rs_modeset_hw_vblank_seq(gpu_id, 1) }, 77);
+                assert_eq!(unsafe { nv_rs_modeset_hw_vblank_seq(gpu_id, 4) }, 0);
+            });
+        });
+        assert_eq!(unsafe { nv_rs_modeset_hw_vblank_seq(gpu_id, 1) }, 0);
     }
 }
