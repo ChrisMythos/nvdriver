@@ -4162,7 +4162,7 @@ typedef int64_t s64;
 #define pr_warn_ratelimited pr_warn
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
-static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
+static inline __attribute__((unused)) void writel(u32 v, void *p) {{ (void)v; (void)p; }}
 static inline void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
 typedef struct {{ int counter; }} atomic_t;
 typedef struct {{ int64_t counter; }} atomic64_t;
@@ -4276,8 +4276,16 @@ static bool mock_sor_confirmed = true;
 static u32 mock_assigned_sor = 0xffffffffU;
 static u32 sor_ctrl_writes = 0U;
 static u32 core_update_pushes = 0U;
+static u32 last_core_update_put = 0U;
+static u32 last_core_kickoff_put = 0U;
+static u32 kickoff_seq_counter = 0U;
+static u32 last_core_kickoff_seq = 0U;
+static u32 last_win_kickoff_seq = 0U;
 static u32 win_kickoff_calls = 0U;
 static u32 last_win_kickoff_put = 0U;
+static void *mock_idle_fail_only_ctrl = NULL;
+static u32 mock_idle_fail_only_put = 0U;
+static u32 mock_idle_fail_hits = 0U;
 static u32 last_win_ctrl_val = 0xffffffffU;
 static u32 last_win_ctrl_put = 0U;
 static u32 last_win_update_val = 0xffffffffU;
@@ -4314,8 +4322,10 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
             last_win_surf_lo_put = *put;
         }}
     }} else {{
-        if (m == NVDISP_CORE_UPDATE)
+        if (m == NVDISP_CORE_UPDATE) {{
             core_update_pushes++;
+            last_core_update_put = *put;
+        }}
         if (m >= NVDISP_CORE_SOR_SET_CTRL_BASE && m < NVDISP_CORE_SOR_SET_CTRL_BASE + 4U * 0x20U) {{
             (void)d;
             sor_ctrl_writes++;
@@ -4326,11 +4336,25 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
     if (c != NULL && *(const u8 *)c == 0x57U) {{
         win_kickoff_calls++;
         last_win_kickoff_put = put;
+        last_win_kickoff_seq = ++kickoff_seq_counter;
     }} else {{
         detach_kickoff_calls++;
+        last_core_kickoff_put = put;
+        last_core_kickoff_seq = ++kickoff_seq_counter;
     }}
 }}
-static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return mock_idle_ok; }}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
+    if (mock_idle_fail_only_ctrl != NULL) {{
+        u32 target_put = mock_idle_fail_only_put ? mock_idle_fail_only_put : last_win_kickoff_put;
+        if (c == mock_idle_fail_only_ctrl && target_put != 0U && put == target_put) {{
+            mock_idle_fail_hits++;
+            return false;
+        }}
+        return true;
+    }}
+    (void)c; (void)put;
+    return mock_idle_ok;
+}}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb, bool *out_confirmed) {{
     (void)d; (void)dpy;
     if (out_confirmed)
@@ -5044,12 +5068,20 @@ int main(void) {{
         assert(dev.heads[0].hw_vblank_seq.counter == 57);
         dev.rm_open = false;
 
-        /* PRRT_kwDOV-kH5s7EqlB8: cursor submitted to Core before a tearing Window -ETIMEDOUT
-         * reports cursor_submitted == 1 alongside primary_submitted == 1, whereas a pre-Core
-         * Window make_room failure leaves cursor_submitted == 0. */
+        /* PRRT_kwDOV-kH5s7EqlB8 + PRRT_kwDOV-kH5s7FWtNd: cursor submitted to Core before a
+         * tearing Window -ETIMEDOUT must emit a fresh Core kickoff covering the cursor UPDATE
+         * followed by a fresh Window kickoff covering the primary UPDATE, with only the wait
+         * on that Window channel and submitted PUT timing out, and both flags set; pre-Core
+         * Window make_room -EBUSY must leave both doorbells untouched and both flags clear. */
         {{
             struct nv_rs_kms_memory cur_a = {{ .handle_id = 0x701ULL, .is_vidmem = 1U, .vram_offset = 0x20000ULL, .rm_ctxdma_handle = 0xfeed0701U }};
             struct nv_rs_kms_memory cur_b = {{ .handle_id = 0x702ULL, .is_vidmem = 1U, .vram_offset = 0x30000ULL, .rm_ctxdma_handle = 0xfeed0702U }};
+            u32 core_kicks_before = detach_kickoff_calls;
+            u32 win_kicks_before = win_kickoff_calls;
+            u32 core_upd_before = core_update_pushes;
+            u32 core_put_before = dev.core_put;
+            u32 win_put_before = dev.win_put[0];
+
             c.tearing = 1U;
             c.cursor_mem = &cur_a;
             c.cursor_w = 64U;
@@ -5057,11 +5089,31 @@ int main(void) {{
             mock_make_room_ok = false;
             assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
             assert(c.cursor_submitted == 0U && c.primary_submitted == 0U);
+            assert(detach_kickoff_calls == core_kicks_before && win_kickoff_calls == win_kicks_before);
+            assert(core_update_pushes == core_upd_before);
+
             mock_make_room_ok = true;
-            mock_idle_ok = false;
             c.cursor_mem = &cur_b;
+            /* Target ONLY the post-commit Window idle wait on head 0's Window channel + submitted PUT. */
+            mock_idle_fail_only_ctrl = (void *)(bar0 + 0x10000U);
+            mock_idle_fail_only_put = 0U;
+            mock_idle_fail_hits = 0U;
             assert(kms_hw_commit_head(&dev, &c) == -ETIMEDOUT);
+            assert(mock_idle_fail_hits == 1U);
+            assert(detach_kickoff_calls == core_kicks_before + 1U);
+            assert(core_update_pushes == core_upd_before + 1U);
+            assert(last_core_update_put > core_put_before &&
+                   last_core_kickoff_put >= last_core_update_put);
+            assert(win_kickoff_calls == win_kicks_before + 1U);
+            assert(last_win_update_put > win_put_before &&
+                   last_win_kickoff_put >= last_win_update_put);
+            assert(last_core_kickoff_seq < last_win_kickoff_seq);
+            /* Other channels / other PUTs still report idle. */
+            assert(nvdisp_pb_wait_idle(bar0, last_core_kickoff_put));
+            assert(nvdisp_pb_wait_idle((void *)(bar0 + 0x10000U), last_win_kickoff_put - 8U));
             assert(c.cursor_submitted == 1U && c.primary_submitted == 1U);
+            mock_idle_fail_only_ctrl = NULL;
+            mock_idle_fail_only_put = 0U;
             mock_idle_ok = true;
             c.tearing = 0U;
             c.cursor_mem = NULL;
@@ -5752,10 +5804,6 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
         if (mock_c5_null_track && mock_c5_saw_ctx_zero && mock_c5_saw_upd_zero &&
             mock_c5_upd_put != 0U && put >= mock_c5_upd_put)
             mock_win_armed_val = 0U;
-        if (mock_c9_null_track && mock_c9_saw_hi_zero &&
-            mock_c9_saw_lo_zero && mock_c9_saw_upd_zero &&
-            mock_c9_upd_put != 0U && put >= mock_c9_upd_put)
-            mock_win_armed_val = 0U;
         record_op(OP_WIN_KICK, (u32)off, put);
     }} else {{
         mock_core_kicked = true;
@@ -5766,8 +5814,13 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     uintptr_t off = (uintptr_t)((const u8 *)c - mock_bar0);
     if (off >= 0x10000U) {{
+        bool ok = mock_win_idle_ok && mock_win_kicked && put != 0U && put == mock_win_kicked_put;
         record_op(OP_WIN_IDLE, (u32)off, put);
-        return mock_win_idle_ok && mock_win_kicked && put != 0U && put == mock_win_kicked_put;
+        if (ok && mock_c9_null_track && off == 0x10000U &&
+            mock_c9_saw_hi_zero && mock_c9_saw_lo_zero && mock_c9_saw_upd_zero &&
+            mock_c9_upd_put != 0U && put >= mock_c9_upd_put)
+            mock_win_armed_val = 0U;
+        return ok;
     }}
     record_op(OP_CORE_IDLE, (u32)off, put);
     return mock_core_idle_ok && mock_core_kicked && put != 0U &&
@@ -5994,27 +6047,48 @@ int main(void) {{
            mock_win_armed_val == 0U);
     assert(!dev.heads[0].hw_scanout_armed);
     {{
-        int hi_idx = -1, lo_idx = -1, c9_win_upd_idx = -1, c9_win_kick_idx = -1, c9_armed_idx = -1, c9_core_kick_idx = -1;
+        int hi_idx = -1, lo_idx = -1, c9_win_ctrl_idx = -1, c9_win_upd_idx = -1;
+        int c9_win_kick_idx = -1, c9_win_idle_idx = -1, c9_armed_idx = -1;
+        int c9_core_first_idx = -1, c9_core_kick_idx = -1;
+        u32 c9_win_kick_off = 0U, c9_win_kick_put = 0U;
+        u32 c9_win_idle_off = 0U, c9_win_idle_put = 0U;
 
         for (i = 0; i < op_n; i++) {{
             if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_SURF_HI_ISO0 && ops[i].val == 0U)
                 hi_idx = (int)i;
             if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_SURF_LO_ISO0 && ops[i].val == 0U)
                 lo_idx = (int)i;
+            if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_CONTROL && ops[i].val == 0U)
+                c9_win_ctrl_idx = (int)i;
             if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_UPDATE && ops[i].val == 0U)
                 c9_win_upd_idx = (int)i;
-            if (ops[i].kind == OP_WIN_KICK)
+            if (ops[i].kind == OP_WIN_KICK) {{
                 c9_win_kick_idx = (int)i;
+                c9_win_kick_off = ops[i].off;
+                c9_win_kick_put = ops[i].val;
+            }}
+            if (ops[i].kind == OP_WIN_IDLE) {{
+                c9_win_idle_idx = (int)i;
+                c9_win_idle_off = ops[i].off;
+                c9_win_idle_put = ops[i].val;
+            }}
             if (ops[i].kind == OP_WIN_ARMED &&
                 ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_SURF_LO_ISO0 &&
                 ops[i].val == 0U)
                 c9_armed_idx = (int)i;
+            if (ops[i].kind == OP_CORE_PUSH && c9_core_first_idx < 0)
+                c9_core_first_idx = (int)i;
             if (ops[i].kind == OP_CORE_KICK)
                 c9_core_kick_idx = (int)i;
         }}
-        assert(hi_idx >= 0 && lo_idx >= 0 && c9_win_upd_idx > hi_idx &&
-               c9_win_upd_idx > lo_idx && c9_win_kick_idx > c9_win_upd_idx);
-        assert(c9_armed_idx > c9_win_kick_idx && c9_core_kick_idx > c9_armed_idx);
+        assert(hi_idx >= 0 && lo_idx >= 0 && c9_win_ctrl_idx >= 0 &&
+               c9_win_upd_idx > hi_idx && c9_win_upd_idx > lo_idx &&
+               c9_win_upd_idx > c9_win_ctrl_idx && c9_win_kick_idx > c9_win_upd_idx);
+        assert(c9_win_idle_idx > c9_win_kick_idx &&
+               c9_win_idle_off == c9_win_kick_off && c9_win_idle_off == 0x10000U &&
+               c9_win_idle_put == c9_win_kick_put && c9_win_kick_put >= mock_c9_upd_put);
+        assert(c9_armed_idx > c9_win_idle_idx &&
+               c9_core_first_idx > c9_armed_idx && c9_core_kick_idx > c9_core_first_idx);
     }}
 
     /* Case 6: Failed replacement modeset (hw_active=false, hw_scanout_armed=true) STILL runs
@@ -6330,12 +6404,18 @@ static u64 last_vram_freed_token = 0;
 static u32 iounmap_calls = 0, vunmap_calls = 0, prime_unmaps = 0, prime_detaches = 0;
 static u32 prime_buf_puts = 0, dev_puts = 0, rm_free_calls = 0;
 static u32 mock_rm_free_status = 0x65U;
+static struct device *expected_sysmem_dev = NULL;
+static struct dma_buf_attachment *expected_prime_attach = NULL;
+static struct sg_table *expected_prime_sgt = NULL;
 
 static void iounmap(void *p) {{ (void)p; iounmap_calls++; }}
 static void vunmap(void *p) {{ (void)p; vunmap_calls++; }}
 static void dma_unmap_sgtable(struct device *d, struct sg_table *s, int dir, unsigned long attrs) {{
-    (void)d; (void)dir; (void)attrs;
-    /* DMA unmap MUST happen before pages are put! */
+    (void)attrs;
+    /* DMA unmap MUST happen with the expected live device and DMA_TO_DEVICE before pages are put! */
+    assert(d != NULL && d->refs > 0 && dir == DMA_TO_DEVICE);
+    if (expected_sysmem_dev != NULL)
+        assert(d == expected_sysmem_dev);
     assert(pages_put == 0U && s->unmapped == 0);
     s->unmapped++;
     sysmem_dma_unmaps++;
@@ -6351,10 +6431,19 @@ static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {{
 static void nv_rs_rmapi_os_release_kms_pages(u64 token) {{ (void)token; sysmem_released++; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ b->os_handle = NULL; }}
 static void dma_buf_unmap_attachment(struct dma_buf_attachment *a, struct sg_table *s, int d) {{
-    (void)a; (void)d; s->unmapped++; prime_unmaps++;
+    /* PRIME DMA unmap MUST use DMA_BIDIRECTIONAL and occur strictly before detach! */
+    assert(a != NULL && s != NULL && d == DMA_BIDIRECTIONAL);
+    assert(a->detached == 0 && s->unmapped == 0);
+    if (expected_prime_attach != NULL)
+        assert(a == expected_prime_attach && s == expected_prime_sgt);
+    s->unmapped++;
+    prime_unmaps++;
 }}
 static void dma_buf_detach(struct dma_buf *b, struct dma_buf_attachment *a) {{
-    (void)b; a->detached++; prime_detaches++;
+    assert(b != NULL && a != NULL && a->dmabuf == b && a->detached == 0 && b->refs > 0);
+    assert(prime_unmaps > prime_detaches);
+    a->detached++;
+    prime_detaches++;
 }}
 static void dma_buf_put(struct dma_buf *b) {{ assert(b->refs > 0); b->refs--; prime_buf_puts++; }}
 static void put_device(struct device *d) {{ assert(d->refs > 0); d->refs--; dev_puts++; }}
@@ -6414,7 +6503,13 @@ int main(void) {{
     assert(rm_free_calls == 1U && vram_freed == 0U && sysmem_released == 0U &&
            sysmem_dma_unmaps == 0U && d_sys.refs == 1 && prime_unmaps == 0U);
     mock_rm_free_status = 0U;
+    expected_sysmem_dev = &d_sys;
+    expected_prime_attach = &a1;
+    expected_prime_sgt = &s1;
     assert(nv_rs_modeset_dma_reclaim(0x10U) == 3U);
+    expected_sysmem_dev = NULL;
+    expected_prime_attach = NULL;
+    expected_prime_sgt = NULL;
     assert(rm_free_calls == 2U && vram_freed == 1U && bar1_unmapped == 1U && iounmap_calls == 1U);
     assert(sysmem_dma_unmaps == 1U && sysmem_sg_frees == 1U && d_sys.refs == 0);
     assert(sysmem_released == 1U && pages_put == 2U && vunmap_calls == 1U);
@@ -6461,13 +6556,40 @@ int main(void) {{
                list_empty(&nv_rs_retained_prime_pin_list));
     }}
 
-    /* 3. Confirmed GPU stop immediately releases already-parked scanout backing! */
-    nv_rs_modeset_scanout_mem_park(make_vidmem(0x30U, 0xc3U));
-    nv_rs_modeset_prime_pin_park(make_prime(&b3, &a3, &s3, &d3), 0x30U, 0xc3U);
-    nv_rs_modeset_dma_note_gpu_quiescence(0x30U, false);
-    assert(vram_freed == 4U && prime_unmaps == 4U);
-    nv_rs_modeset_dma_note_gpu_quiescence(0x30U, true);
-    assert(vram_freed == 5U && prime_unmaps == 5U);
+    /* 3. Confirmed GPU stop immediately releases ONLY GPU 0x30's already-parked scanout backing,
+     * leaving another unconfirmed GPU's (0x35) parked vidmem and PRIME pin untouched (PRRT_kwDOV-kH5s7FWtNn). */
+    {{
+        struct dma_buf b35 = {{0}};
+        struct dma_buf_attachment a35 = {{0}};
+        struct sg_table s35 = {{0}};
+        struct device d35 = {{0}};
+
+        nv_rs_modeset_scanout_mem_park(make_vidmem(0x35U, 0xc35U));
+        nv_rs_modeset_prime_pin_park(make_prime(&b35, &a35, &s35, &d35), 0x35U, 0xc35U);
+        nv_rs_modeset_dma_note_gpu_quiescence(0x35U, false);
+
+        nv_rs_modeset_scanout_mem_park(make_vidmem(0x30U, 0xc3U));
+        nv_rs_modeset_prime_pin_park(make_prime(&b3, &a3, &s3, &d3), 0x30U, 0xc3U);
+        nv_rs_modeset_dma_note_gpu_quiescence(0x30U, false);
+        assert(vram_freed == 4U && prime_unmaps == 4U);
+
+        nv_rs_modeset_dma_note_gpu_quiescence(0x30U, true);
+        assert(vram_freed == 5U && prime_unmaps == 5U);
+        assert(last_vram_freed_gpu == 0x30U && last_vram_freed_token == ((0x30ULL << 32) | 0xc3ULL));
+        assert(s3.unmapped == 1 && a3.detached == 1 && b3.refs == 0 && d3.refs == 0);
+        /* Both 0x35 controls MUST stay parked across GPU 0x30's stop sweep! */
+        assert(s35.unmapped == 0 && a35.detached == 0 && b35.refs == 1 && d35.refs == 1);
+        assert(!list_empty(&nv_rs_retained_scanout_mem_list) &&
+               !list_empty(&nv_rs_retained_prime_pin_list));
+
+        /* Release GPU 0x35 controls separately after verifying isolation. */
+        nv_rs_modeset_dma_release_client(0x35U, 0xc35U);
+        assert(vram_freed == 6U && prime_unmaps == 6U);
+        assert(last_vram_freed_gpu == 0x35U && last_vram_freed_token == ((0x35ULL << 32) | 0xc35ULL));
+        assert(s35.unmapped == 1 && a35.detached == 1 && b35.refs == 0 && d35.refs == 0);
+        assert(list_empty(&nv_rs_retained_scanout_mem_list) &&
+               list_empty(&nv_rs_retained_prime_pin_list));
+    }}
 
     /* 4. Round-4 Finding 5 (PRRT_kwDOV-kH5s7DiqsV): Park-after-sweep MUST release immediately
      * when GPU stop was already confirmed (without waiting for drain or reopen)! */
@@ -6479,7 +6601,7 @@ int main(void) {{
 
         nv_rs_modeset_scanout_mem_park(make_vidmem(0x30U, 0xc4U));
         nv_rs_modeset_prime_pin_park(make_prime(&b5, &a5, &s5, &d5), 0x30U, 0xc4U);
-        assert(vram_freed == 6U && prime_unmaps == 6U);
+        assert(vram_freed == 7U && prime_unmaps == 7U);
         assert(list_empty(&nv_rs_retained_scanout_mem_list) &&
                list_empty(&nv_rs_retained_prime_pin_list));
     }}
@@ -6488,15 +6610,15 @@ int main(void) {{
      * on GPU 0x30 stays parked until that new session is freed or confirmed stopped! */
     assert(nv_rs_modeset_dma_reclaim(0x30U) == 0U);
     nv_rs_modeset_scanout_mem_park(make_vidmem(0x30U, 0xc6U));
-    assert(vram_freed == 6U && !list_empty(&nv_rs_retained_scanout_mem_list));
+    assert(vram_freed == 7U && !list_empty(&nv_rs_retained_scanout_mem_list));
     mock_rm_free_status = 0U;
-    assert(nv_rs_modeset_dma_reclaim(0x30U) == 1U && vram_freed == 7U);
+    assert(nv_rs_modeset_dma_reclaim(0x30U) == 1U && vram_freed == 8U);
 
     /* 6. Unconfirmed GPU stop keeps entries parked even across nv_rs_modeset_dma_drain()! */
     nv_rs_modeset_prime_pin_park(make_prime(&b4, &a4, &s4, &d4), 0x40U, 0xc5U);
     nv_rs_modeset_dma_note_gpu_quiescence(0x40U, false);
     nv_rs_modeset_dma_drain();
-    assert(vram_freed == 7U && prime_unmaps == 6U); /* 0x40 stayed pinned! */
+    assert(vram_freed == 8U && prime_unmaps == 7U); /* 0x40 stayed pinned! */
     return 0;
 }}
 """
