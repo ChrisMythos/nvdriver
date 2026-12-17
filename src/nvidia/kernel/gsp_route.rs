@@ -28093,6 +28093,13 @@ mod tests {
             Some((0x1c, ST_INVALID_STATE)),
             "bystander must remain fenced on the unsettled gpu0"
         );
+        // UVM PTE writers (including gpu==0 sysmem map_external) on unsettled gpu0 are fenced,
+        // while healthy sibling gpu1 UVM trees remain ready.
+        assert_eq!(
+            crate::uvm_node::test_tree_ensure_ready(gpu0, cl_b),
+            Err(nv_rs_core::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(crate::uvm_node::test_tree_ensure_ready(gpu1, cl_b), Ok(()));
 
         // 2. Transport recovers after cooldown -> background retained retry worker automatically
         //    settles cl_b's gpu0 root WITHOUT cl_b closing its live FD on gpu1!
@@ -28111,6 +28118,7 @@ mod tests {
         );
         assert_eq!(probed, vec![(gpu0, cl_b)]);
         assert!(!is_client_unconfirmed_on_gpu(gpu0, cl_b));
+        assert_eq!(crate::uvm_node::test_tree_ensure_ready(gpu0, cl_b), Ok(()));
         assert!(
             find_root(gpu1, cl_b).is_some_and(|r| r.owner == owner_b),
             "settling gpu0 must leave cl_b's live gpu1 root intact"
