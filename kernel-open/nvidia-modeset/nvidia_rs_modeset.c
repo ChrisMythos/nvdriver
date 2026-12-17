@@ -7155,12 +7155,14 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	struct nv_rs_kms_semsurf *ss;
 	nv_rs_kms_semsurf_cb_t cb = NULL;
 	void *ctx = NULL;
+	int err = 0;
 	unsigned long flags;
 
 	(void)data;
 	(void)h_event;
 	(void)data_val;
-	(void)status;
+	if (status != 0U)
+		err = (status == 0x65U) ? -ETIMEDOUT : -ENODEV;
 
 	if (!w || !w->ss)
 		return;
@@ -7175,7 +7177,7 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	spin_unlock_irqrestore(&ss->lock, flags);
 
 	if (cb)
-		cb(ctx);
+		cb(ctx, err);
 	kms_semsurf_waiter_put(w);
 }
 
@@ -7277,7 +7279,7 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		list_del_init(&w->link);
 		kms_semsurf_waiter_put(w);
 		if (cb)
-			cb(ctx);
+			cb(ctx, 0);
 	}
 	return 0;
 }

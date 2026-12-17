@@ -42,7 +42,7 @@ const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 /// `nv_rs_rmapi_close`, keeping their local DMA mappings and sysmem backings pinned until
 /// GSP-RM confirms teardown on retry or the GPU is cleanly removed.
 #[cfg(not(nv_rs_edu_guest))]
-const RETAINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 1;
+pub(crate) const RETAINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 1;
 /// Synthetic `owner` for clients whose GPU was removed with unresolved `dma_quarantined`:
 /// permanently skipped by reclamation so DMA pages are never freed while hardware may write them.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1056,7 +1056,21 @@ pub(crate) fn uvm_may_use_rm_object_on_node(
     if let Err(st) = node.server.may_share(caller, client, handle) {
         return st;
     }
-    if crate::gsp_route::is_client_teardown_only(node, client) {
+    if crate::gsp_route::is_client_teardown_only(node, client)
+        || node
+            .classes
+            .find(client, handle)
+            .is_some_and(|e| {
+                e.gpu_id != 0 && crate::gsp_route::is_client_unconfirmed_on_gpu(e.gpu_id, client)
+            })
+        || node
+            .classes
+            .memory
+            .find(client, handle)
+            .is_some_and(|m| {
+                m.gpu != 0 && crate::gsp_route::is_client_unconfirmed_on_gpu(m.gpu, client)
+            })
+    {
         return nv_rs_core::rmapi::status::INVALID_STATE;
     }
     nv_rs_core::rmapi::status::OK
@@ -2212,7 +2226,9 @@ pub(crate) fn drain_gpu_nice_sync_node(node: &mut Node) {
                 !timed_out_gpus[..timed_out_count].contains(&gid)
             })
     {
-        if crate::gsp_route::is_client_teardown_only(node, action.client) {
+        if crate::gsp_route::is_client_teardown_only(node, action.client)
+            || crate::gsp_route::is_client_unconfirmed_on_gpu(action.gpu_id, action.client)
+        {
             node.gpu_nice.finish_tsg_sync_result(
                 &action,
                 SchedSyncOutcome::UnchangedFailed,
@@ -8613,6 +8629,35 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                         }
                     },
                 );
+                // Also park any client still owned by `owner` whose only remaining unconfirmed
+                // mirror was already transferred to `RETAINED_UNCONFIRMED_OWNER` as a skipped
+                // bystander during an earlier final GPU detach, so `close_full` never releases
+                // its pinned DMA pages before that GPU confirms teardown.
+                loop {
+                    let mut parked = [0u32; 32];
+                    let mut count = 0usize;
+                    server.for_each_client_of_owner(owner, |client| {
+                        if count < parked.len()
+                            && crate::gsp_route::has_any_unconfirmed_client_root(client)
+                        {
+                            parked[count] = client;
+                            count += 1;
+                        }
+                    });
+                    if count == 0 {
+                        break;
+                    }
+                    for &client in &parked[..count] {
+                        let target_owner = if crate::gsp_route::has_quarantined_client_root(client)
+                        {
+                            crate::gsp_route::clear_quarantined_client_roots(client);
+                            QUARANTINED_UNCONFIRMED_OWNER
+                        } else {
+                            RETAINED_UNCONFIRMED_OWNER
+                        };
+                        let _ = Node::retain_client_owner_parts(events, server, client, target_owner);
+                    }
+                }
             }
             // Reclaim any already-confirmed retained clients without issuing cross-GPU RPCs.
             reclaim_confirmed_retained_clients(
@@ -9947,6 +9992,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         let Some(obj) = (&*node).classes.memory.find(h_client, h_memory) else {
             return status::OBJECT_NOT_FOUND.0;
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        if obj.gpu != 0 && crate::gsp_route::is_client_unconfirmed_on_gpu(obj.gpu, h_client) {
+            return status::INVALID_STATE.0;
+        }
         let Backing::Video {
             offset: vram_offset,
             bytes,

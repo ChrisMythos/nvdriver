@@ -222,7 +222,7 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
