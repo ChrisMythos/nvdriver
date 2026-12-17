@@ -7171,8 +7171,9 @@ pub(crate) fn invalidate_fast_nonstall_table() {
     // can never clobber an RM waiter's threshold with `u64::MAX` during registration.
     // `sync_fast_nonstall_table()` restores the exact live RM waiter state on guard drop.
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(true, core::sync::atomic::Ordering::SeqCst);
+    let mut spins = 0u32;
     while FAST_THRESHOLD_RAISE_INFLIGHT.load(core::sync::atomic::Ordering::SeqCst) != 0 {
-        core::hint::spin_loop();
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
     }
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
@@ -9503,8 +9504,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         while bits != 0 {
             let bit = bits.trailing_zeros() as usize;
             let idx = (w << 6) + bit;
+            let mut spins = 0u32;
             while FAST_SEMSURF_INFLIGHT[idx].load(core::sync::atomic::Ordering::Acquire) > 1 {
-                core::hint::spin_loop();
+                crate::ga10x_events::spin_then_sleep_pause(&mut spins);
             }
             bits &= bits - 1;
         }
@@ -9586,8 +9588,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         }
         w += 1;
     }
+    let mut spins = 0u32;
     while FAST_SEMSURF_CB_INFLIGHT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-        core::hint::spin_loop();
+        crate::ga10x_events::spin_then_sleep_pause(&mut spins);
     }
 }
 
