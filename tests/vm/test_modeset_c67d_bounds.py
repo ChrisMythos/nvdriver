@@ -171,6 +171,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             or line.startswith("#define NV_UDISP_CHANNEL_STRIDE")
         )
         c9_plus_fn = function(source, "static inline bool nvdisp_core_is_c9_plus(")
+        src_rect_fn = function(source, "static int nvdisp_win_resolve_src_rect(")
         kick_fn = function(source, "static void kms_hw_push_core_update(")
         commit_fn = function(source, "static int kms_hw_commit_head(")
         program = f"""
@@ -240,6 +241,7 @@ struct nv_rs_kms_head_commit {{
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
@@ -305,6 +307,7 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv
 static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
 
 {c9_plus_fn}
+{src_rect_fn}
 {kick_fn}
 {commit_fn}
 

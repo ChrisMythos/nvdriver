@@ -59,6 +59,10 @@ optional_step() {
     fi
 }
 STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+ORACLE_PYTHON=${REA_PYTHON:-python3}
+if [ "$ORACLE_PYTHON" = "python3" ] && [ -x "$HOME/.local/opt/rea-python/bin/python" ]; then
+    ORACLE_PYTHON="$HOME/.local/opt/rea-python/bin/python"
+fi
 if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
     step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check || exit "$rc"
 else
@@ -67,10 +71,26 @@ fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step test cargo test --workspace
+# Stock clock-gating oracle: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
+# is unavailable, as tools/gp106/check.sh does; an oracle mismatch still fails (exit 1).
+clock_gating_oracle() {
+    if ! "$ORACLE_PYTHON" -c 'import unicorn, elftools' >/dev/null 2>&1; then
+        echo "SKIP: $ORACLE_PYTHON cannot import Unicorn and pyelftools (set REA_PYTHON to run)"
+        return 2
+    fi
+    if ! "$ORACLE_PYTHON" -c 'import sys; sys.path.insert(0, "tools"); from _binary_path import resolve_580_binary; sys.exit(0 if resolve_580_binary().is_file() else 1)' >/dev/null 2>&1; then
+        echo "SKIP: reference 580.178.04 object not found (set NV_RS_580_BINARY to run)"
+        return 2
+    fi
+    "$ORACLE_PYTHON" tools/check_gpu_clock_gating_binary.py --chip-hal "$1" --check || return 1
+}
+optional_step gpu_clock_gating_gv100 clock_gating_oracle 0x23
+optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step board_reference python3 tests/offline/test_board_reference.py
+step hda_audio_probe python3 tests/offline/test_hda_audio_probe.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
@@ -83,7 +103,9 @@ skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit
 step gpu_load_gate python3 tests/vm/test_gpu_load_gate.py
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
+step test_capture_verdict_tools python3 tests/offline/test_capture_hello_and_verdict_tools.py
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
+step connector_edid python3 tests/vm/test_connector_edid.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py

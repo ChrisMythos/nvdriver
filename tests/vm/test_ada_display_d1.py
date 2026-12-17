@@ -1727,7 +1727,7 @@ struct drm_device {{ struct nv_rs_drm_device *dev_private; int event_lock; }};
 struct drm_crtc_state;
 struct drm_crtc {{ struct drm_device *dev; struct drm_plane *primary; struct drm_plane *cursor; struct drm_crtc_state *state; int mutex; }};
 struct drm_plane {{ struct drm_plane_state *state; }};
-struct drm_plane_state {{ struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y; u32 crtc_w, crtc_h; }};
+struct drm_plane_state {{ struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y; u32 crtc_w, crtc_h; u32 src_x, src_y, src_w, src_h; }};
 struct drm_display_mode {{ u32 clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal, flags; }};
 struct drm_crtc_state {{ bool enable, active, async_flip; struct drm_display_mode adjusted_mode; struct drm_pending_vblank_event *event; }};
 struct nv_rs_retiring_fb;
@@ -1759,6 +1759,7 @@ struct nv_rs_kms_head_commit {{
     u8 enable, tearing;
     struct nv_rs_kms_mode_timings mode;
     u32 fb_width, fb_height, fb_pitch, fb_format; u64 fb_modifier; u32 fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     struct nv_rs_kms_memory *primary_mem; u64 primary_dma_addr;
     int cursor_x, cursor_y; u32 cursor_w, cursor_h;
     struct nv_rs_kms_memory *cursor_mem;
@@ -3931,6 +3932,7 @@ int run_tests(void) {{
         attach_fn = extract_function(ms, "static bool kms_hw_attach_window_owner(")
         blank_fn = extract_function(ms, "static bool kms_hw_blank_window_sync(")
         disable_fn = extract_function(ms, "static int kms_hw_disable_head_commit(")
+        src_rect_fn = extract_function(ms, "static int nvdisp_win_resolve_src_rect(")
         commit_fn = extract_function(ms, "static int kms_hw_commit_head(")
         core_upd_fn = extract_function(ms, "static void kms_hw_push_core_update(")
         win_upd_fn = extract_function(ms, "static void kms_hw_push_win_update(")
@@ -3979,6 +3981,7 @@ struct nv_rs_kms_head_commit {{
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem; u64 primary_dma_addr;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset; u64 fb_modifier;
+    u32 src_x, src_y, src_w, src_h;
     struct nv_rs_kms_memory *cursor_mem; s32 cursor_x, cursor_y; u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
@@ -4131,6 +4134,7 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 cls, u32 f) {{ (void)cls;(void)f; return 
 {attach_fn}
 {blank_fn}
 {disable_fn}
+{src_rect_fn}
 {commit_fn}
 static int run_hw_commit_d1(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{
     void __iomem *wait_win_ctrl = NULL;

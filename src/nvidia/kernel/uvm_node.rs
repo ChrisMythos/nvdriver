@@ -10,6 +10,7 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
+use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
@@ -20,7 +21,7 @@ use nv_rs_core::uvm::va_space::{
     GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, UnmapOutcome,
     Vma, FILE_CHANNELS, FILE_RANGES,
 };
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -40,6 +41,13 @@ unsafe extern "C" {
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_uvm_cached_dma_prefix(
+        gpu_id: u32,
+        cpu_pages: *const *mut c_void,
+        first_dma: u64,
+        count: u32,
+    ) -> i32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
@@ -90,6 +98,10 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_uvm_tools_lock();
+    fn nv_rs_uvm_tools_unlock();
+    fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
+    fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -3009,6 +3021,8 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+/// Global UVM parent indices, protected by `nv_rs_uvm_lock`.
+static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
 /// Writes up to `count` contiguous 4 KiB VRAM (local or peer) PTEs within a single 2 MiB PDE0
 /// window using 64-entry DMA-batched `write64_batch` calls. Returns the exact number of 4 KiB
@@ -3328,6 +3342,10 @@ impl Backend for KernelUvmBackend {
         };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
+        let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+        if slots.retain(uuid).is_none() {
+            return Ok(Err(status::INSUFFICIENT_RESOURCES));
+        }
         Ok(Ok(GpuProperties::for_arch_impl(
             minor,
             *uuid,
@@ -3336,7 +3354,8 @@ impl Backend for KernelUvmBackend {
         )))
     }
 
-    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, _gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
+        unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(uuid);
         Ok(())
     }
 
@@ -4883,17 +4902,43 @@ impl FaultPageMapper for ManagedFaultMapper {
                     if !base_cpu.is_null() {
                         let base_dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, base_cpu) };
                         if base_dma != 0 && (base_dma & (PAGE_2M - 1)) == 0 {
-                            let mut contiguous = true;
-                            for i in 1..512usize {
-                                let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
-                                if c.is_null()
-                                    || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, c) }
-                                        != base_dma + (i as u64) * PAGE_4K
-                                {
-                                    contiguous = false;
-                                    break;
-                                }
-                            }
+                            // Restrict cached batches to the active faulting engine;
+                            // no mapping is created by a probe, and a cache miss
+                            // resumes the original ordered translation path.
+                            let contiguous =
+                                nv_rs_core::rmapi::alloc_registry::check_cached_dma_contiguity(
+                                    base_dma,
+                                    512,
+                                    cfg!(not(nv_rs_edu_guest)) && is_faulting,
+                                    |start, expected, count| {
+                                        #[cfg(not(nv_rs_edu_guest))]
+                                        {
+                                            let matched = unsafe {
+                                                nv_rs_uvm_cached_dma_prefix(
+                                                    tree.gpu_id,
+                                                    range.cpu_pages.add(base_idx + start),
+                                                    expected,
+                                                    count as u32,
+                                                )
+                                            };
+                                            (matched >= 0).then_some(matched as usize)
+                                        }
+                                        #[cfg(nv_rs_edu_guest)]
+                                        {
+                                            let _ = (start, expected, count);
+                                            Some(0)
+                                        }
+                                    },
+                                    |i| {
+                                        let c =
+                                            unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
+                                        if c.is_null() {
+                                            None
+                                        } else {
+                                            Some(unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, c) })
+                                        }
+                                    },
+                                );
                             if contiguous {
                                 let pte = mmu_v2::make_pte_4k_kind(
                                     base_dma,
@@ -5172,6 +5217,119 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
     }
+}
+
+/// [`tools::ToolsIo`] of the kernel: the C adapter copies to and from user memory; the VA space and
+/// the managed backing (`MANAGED_RANGES`) are read under `nv_rs_uvm_lock`, which the caller of
+/// [`nv_rs_uvm_file_tools_copy`] does not hold.
+struct KernelToolsIo {
+    file: *mut UvmFile,
+}
+
+impl tools::ToolsIo for KernelToolsIo {
+    fn copy_to_user(&mut self, user: u64, bytes: &[u8]) -> bool {
+        unsafe { nv_rs_uvm_copy_to_user(user, bytes.as_ptr().cast(), bytes.len()) == 0 }
+    }
+
+    fn copy_from_user(&mut self, bytes: &mut [u8], user: u64) -> bool {
+        unsafe { nv_rs_uvm_copy_from_user(bytes.as_mut_ptr().cast(), user, bytes.len()) == 0 }
+    }
+
+    fn uuid_table(&mut self, command: u32, table: &mut [u8]) {
+        unsafe {
+            nv_rs_uvm_tools_lock();
+            let slots = &*ptr::addr_of!(PARENT_GPU_SLOTS);
+            (*self.file).fill_processor_uuid_table(command, table, |uuid| slots.slot(uuid));
+            nv_rs_uvm_tools_unlock();
+        }
+    }
+
+    fn access_managed(&mut self, target: u64, bytes: &mut [u8], is_write: bool) -> NvStatus {
+        unsafe {
+            nv_rs_uvm_tools_lock();
+            let result = managed_tools_access(self.file, target, bytes, is_write);
+            nv_rs_uvm_tools_unlock();
+            nv_rs_uvm_cond_resched();
+            result
+        }
+    }
+}
+
+/// With `nv_rs_uvm_lock` held: copy `bytes` to (`is_write`) or from the CPU page backing `target`
+/// in a managed range of `file` (`MANAGED_RANGES`: every managed page is a CPU page from `mmap` on).
+/// `bytes` ends inside that page.
+fn managed_tools_access(
+    file: *mut UvmFile,
+    target: u64,
+    bytes: &mut [u8],
+    is_write: bool,
+) -> NvStatus {
+    if !unsafe { &*file }.tools_page_is_managed(target) {
+        return status::INVALID_ADDRESS;
+    }
+    let owner = file as usize;
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    let Some(range) = ranges.iter().find(|r| {
+        r.active
+            && r.owner == owner
+            && target >= r.base
+            && (target - r.base) / PAGE_4K < u64::from(r.pages)
+    }) else {
+        return status::INVALID_ADDRESS;
+    };
+    let offset = (target % PAGE_4K) as usize;
+    if offset + bytes.len() > PAGE_4K as usize || range.cpu_pages.is_null() {
+        return status::INVALID_ADDRESS;
+    }
+    let page = unsafe { ptr::read(range.cpu_pages.add(((target - range.base) / PAGE_4K) as usize)) };
+    if page.is_null() {
+        return status::INVALID_ADDRESS;
+    }
+    let backing =
+        unsafe { slice::from_raw_parts_mut(page.cast::<u8>().add(offset), bytes.len()) };
+    if is_write {
+        nv_rs_core::le::idx::copy(backing, bytes);
+    } else {
+        nv_rs_core::le::idx::copy(bytes, backing);
+    }
+    status::OK
+}
+
+/// Completes `UVM_TOOLS_READ/WRITE_PROCESS_MEMORY` and `UVM_TOOLS_GET_PROCESSOR_UUID_TABLE(_V2)`
+/// after [`nv_rs_uvm_file_ioctl`] has run them (`uvm::tools::finish`), with a staging buffer of
+/// [`tools::STAGE_BYTES`]; does nothing for any other command. Returns 0, or -EINVAL for a bad
+/// argument.
+///
+/// # Safety
+/// `file` was initialized and stays open; `block` holds `length` bytes. The caller holds neither
+/// the RM node lock nor `nv_rs_uvm_lock`: this takes `nv_rs_uvm_lock` itself, between user copies.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_tools_copy(
+    file: *mut UvmFile,
+    command: u32,
+    block: *mut u8,
+    length: usize,
+) -> i32 {
+    if !tools::copies_user_memory(command) {
+        return 0;
+    }
+    if !valid(file) || block.is_null() {
+        return EINVAL;
+    }
+    unsafe {
+        let block = slice::from_raw_parts_mut(block, length);
+        let stage = nv_rs_uvm_kvzalloc(tools::STAGE_BYTES).cast::<u8>();
+        let staging = if stage.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts_mut(stage, tools::STAGE_BYTES))
+        };
+        tools::finish(&mut KernelToolsIo { file }, command, block, staging);
+        if !stage.is_null() {
+            nv_rs_uvm_kvfree(stage.cast());
+        }
+    }
+    0
 }
 
 /// nvidia_rs dma-buf export by GPU virtual address: the RM memory object of `[va, va + len)` in this UVM file's

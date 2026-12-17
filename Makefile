@@ -71,6 +71,7 @@ check:
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
 	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
 	cd $(ROOT) && python3 tools/generate_class_db_580.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
@@ -124,6 +125,8 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_base_load_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_base_post_load_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_bus_stage_binary.py
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_device_names.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_bios_info_v2_oracle.py --check
 	cd $(ROOT) && python3 tools/gen_engine_set_tables.py --check
 	cd $(ROOT) && python3 tools/bringup_verdict.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_engine_dispatch_binary.py

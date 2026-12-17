@@ -32,6 +32,10 @@ pub mod clock_cache;
 pub mod clock_factory;
 pub mod clock_gating;
 pub mod clock_gating_feature_tables;
+#[cfg(test)]
+mod clock_gating_gm200_tables;
+#[cfg(test)]
+mod clock_gating_gm200_tests;
 pub mod clock_gating_providers;
 pub mod clock_gating_tables;
 pub mod clock_inputs;
@@ -120,6 +124,7 @@ pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_ucode;
+pub mod gsp_xid;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
