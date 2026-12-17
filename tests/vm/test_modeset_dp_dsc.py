@@ -1873,10 +1873,8 @@ static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) { (v
 static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, u16 hz) { (void)d; (void)hb; (void)en; (void)hz; }
 static inline u8 kms_vrr_teardown_rm_and_dp_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, u8 w) { (void)d; (void)id; (void)p; (void)m; (void)w; return 0U; }
 static inline bool kms_vrr_record_pending_cleanup_steps_mode(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, bool fr, u32 h, u8 st) { (void)d; (void)id; (void)p; (void)m; (void)po; (void)fr; (void)h; (void)st; return true; }
-static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) { (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }
 static inline bool kms_vrr_is_power_off_retired(const struct nv_rs_kms_device *d, u32 id) { return ((d->dsc_disconnected_mask | d->vrr_power_off_retired_mask) & id) != 0U; }
 static inline void kms_vrr_clear_power_off_retired(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; }
-static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) { (void)d; (void)id; (void)h; return true; }
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return NULL; }
 static bool kms_vrr_drain_slot(struct nv_rs_kms_device *d, struct nv_rs_kms_vrr_cleanup *s, bool a) { (void)d; (void)s; (void)a; return true; }
 static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return 0; }
@@ -3566,7 +3564,7 @@ static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {
 static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }}
 static inline void kms_vrr_strip_retired_aux_slot(struct nv_rs_kms_vrr_cleanup *s) {{ (void)s; }}
 static inline bool kms_vrr_is_aux_retired(const struct nv_rs_kms_device *d, u32 id) {{ return ((d->dsc_disconnected_mask | d->vrr_aux_retired_mask) & id) != 0U; }}
-static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
+static inline bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *d, u32 s, bool a) {{ (void)d; (void)s; (void)a; }}
 static bool kms_vrr_retain_slot_locked(u32 g, struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; return true; }}
 static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {{ (void)d; (void)m; }}
@@ -4143,9 +4141,10 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
+struct nv_rs_kms_color_state;
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
-    bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty;
+    bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, last_commit_color_applied;
     u16 hw_vrr_min_hz;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
@@ -4175,6 +4174,7 @@ struct nv_rs_kms_head_commit {{
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+    const struct nv_rs_kms_color_state *color;
 }};
 
 static bool mock_make_room_ok = true;
@@ -4232,7 +4232,7 @@ static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device 
 static inline bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
 static inline bool kms_vrr_is_power_off_retired(const struct nv_rs_kms_device *d, u32 id) {{ return ((d->dsc_disconnected_mask | d->vrr_power_off_retired_mask) & id) != 0U; }}
 static inline void kms_vrr_clear_power_off_retired(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; }}
-static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
+static inline bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return NULL; }}
 static bool kms_vrr_drain_slot(struct nv_rs_kms_device *d, struct nv_rs_kms_vrr_cleanup *s, bool a) {{ (void)d; (void)s; (void)a; return true; }}
 static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return 0; }}
@@ -4244,7 +4244,9 @@ static void kms_hw_push_olut_core(struct nv_rs_kms_device *d, u32 hb, const stru
 static void kms_hw_push_win_color(struct nv_rs_kms_device *d, u32 h, const struct nv_rs_kms_head_state *hs) {{ (void)d; (void)h; (void)hs; }}
 static void kms_vrr_cancel_pending_power_off(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; }}
 static void kms_vrr_retry_head_power_off_only(struct nv_rs_kms_device *d, u32 h, u32 skip) {{ (void)d; (void)h; (void)skip; }}
-static int kms_hw_apply_vrr_transition(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 hb, const struct nv_rs_kms_head_commit *c, bool wv, bool cc, bool *os, bool *ot) {{ (void)d; (void)hs; (void)hb; (void)c; (void)wv; (void)cc; (void)os; (void)ot; return 0; }}
+static inline int kms_validate_color_locked(struct nv_rs_kms_device *d, u32 h, const struct nv_rs_kms_color_state *c, u8 **dst) {{ (void)d; (void)h; (void)c; if (dst) *dst = NULL; return -EOPNOTSUPP; }}
+static inline int kms_stage_color_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_color_state *c, u8 *dst) {{ (void)d; (void)hs; (void)c; (void)dst; return -EOPNOTSUPP; }}
+static int kms_hw_apply_vrr_transition(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 hb, const struct nv_rs_kms_head_commit *c, bool wv, bool cc, u8 *cl, bool *ocs, bool *os, bool *ot) {{ (void)d; (void)hs; (void)hb; (void)c; (void)wv; (void)cc; (void)cl; if (ocs) *ocs = false; if (os) *os = false; if (ot) *ot = false; return 0; }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
     (void)pb; (void)m; (void)d; *put += 8U;
 }}

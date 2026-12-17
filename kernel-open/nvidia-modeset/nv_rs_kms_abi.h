@@ -261,6 +261,8 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+struct nv_rs_kms_color_state;
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -271,7 +273,7 @@ struct nv_rs_kms_head_commit {
 	u8  vrr_enabled;
 	u8  out_applied;          /* Set to 1 by commit_head iff HW Core/Window work submitted */
 	u8  out_scanout_applied;  /* Set to 1 by commit_head iff effective head state applied (Window commit when primary flip requested, or active head state on Core-only/no-op commits) */
-	u8  pad2;
+	u8  out_color_applied;    /* Set to 1 by commit_head iff commit->color was staged and submitted with this commit */
 	u16 vrr_min_hz;           /* Connector EDID VRR min refresh (Hz), 0 if unset */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
@@ -291,6 +293,7 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	const struct nv_rs_kms_color_state *color;
 };
 
 /* Layout-identical to Linux UAPI struct drm_color_lut (4 x u16 = 8 bytes). */

@@ -4632,8 +4632,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	bool head_applied = true;
 	bool had_prev_hw_fb = false;
 	bool color_requested = false;
+	bool color_prepared_under_head = false;
+	bool color_applied_with_head = false;
 	bool flip_failed = false;
+	struct nv_rs_kms_color_state staged_color;
 	struct drm_pending_vblank_event *settled_flip = NULL;
+	struct drm_pending_vblank_event *settled_color = NULL;
+	bool settle_color_cancel = false;
+	int settle_color_err = 0;
 	struct drm_framebuffer *settled_flip_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
 	u32 settled_flip_fb_count = 0;
 	bool own_color_change = crtc_state &&
@@ -4743,10 +4749,39 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			int tries;
 			bool any_submitted = false;
 			bool any_scanout_applied = false;
+			bool any_color_applied = false;
 			bool pin_slots_full = false;
 			bool win_idle = false;
 
-			if (commit_has_surface &&
+			if (nv_crtc->color_mgmt_supported) {
+				color_prepared_under_head = true;
+				if (own_color_change) {
+					nv_crtc->color_dirty = true;
+					nv_crtc->color_dirty_gen++;
+					/* Supersede any older pending color retry BEFORE submitting
+					 * commit_head so a stale worker cannot race with this commit. */
+					nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+					settled_color = nv_rs_crtc_take_pending_color_event_locked(crtc);
+					if (settled_color) {
+						settle_color_cancel = true;
+						settle_color_err = -ECANCELED;
+					}
+				}
+				if (nv_crtc->color_dirty && commit_has_surface) {
+					int brc = nv_rs_crtc_build_color_req(
+						nv_crtc, crtc_state, &staged_color);
+
+					if (brc == 0) {
+						commit.color = &staged_color;
+					} else {
+						pin_slots_full = true;
+						head_commit_rc = brc;
+						head_applied = false;
+					}
+				}
+			}
+
+			if (!pin_slots_full && commit_has_surface &&
 			    nv_crtc->pending_flip_old_fb_count >= NV_RS_CRTC_MAX_PENDING_FLIP_FBS &&
 			    (!nv_crtc->hw_scanout_fb || new_fb != nv_crtc->hw_scanout_fb)) {
 				if (!nv_kms.poll_win_idle ||
@@ -4770,14 +4805,24 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				for (tries = 0; tries < 3; tries++) {
 					commit.out_applied = 0;
 					commit.out_scanout_applied = 0;
+					commit.out_color_applied = 0;
 					head_commit_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 					any_submitted |= (commit.out_applied != 0);
 					any_scanout_applied |= (commit.out_scanout_applied != 0);
+					any_color_applied |= (commit.out_color_applied != 0);
 					if (head_commit_rc != -EBUSY)
 						break;
 					usleep_range(1000, 2000);
 				}
 				head_applied = any_scanout_applied;
+			}
+			if (any_color_applied) {
+				color_applied_with_head = true;
+				nv_rs_crtc_publish_color_state(nv_crtc, &staged_color);
+				nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+				if (!settled_color)
+					settled_color =
+						nv_rs_crtc_take_pending_color_event_locked(crtc);
 			}
 			if (head_commit_rc == 0 && head_applied &&
 			    (!nv_kms.poll_win_idle ||
@@ -4838,13 +4883,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 	flip_failed = (head_commit_rc != 0 &&
 		       (!head_applied || (crtc_state && crtc_state->async_flip)));
-	if (crtc_state && crtc_state->active && nv_crtc->color_mgmt_supported) {
-		struct drm_pending_vblank_event *settled = NULL;
-		bool settle_cancel = false;
-		int settle_err = 0;
+	if (color_applied_with_head) {
+		nv_rs_crtc_settle_color_event(crtc, settled_color, settle_color_cancel,
+					      settle_color_err);
+	} else if (crtc_state && crtc_state->active && nv_crtc->color_mgmt_supported) {
+		struct drm_pending_vblank_event *settled = settled_color;
+		bool settle_cancel = settle_color_cancel;
+		int settle_err = settle_color_err;
 
 		mutex_lock(&nv_crtc->cursor_lock);
-		if (own_color_change) {
+		if (own_color_change && !color_prepared_under_head) {
 			nv_crtc->color_dirty = true;
 			nv_crtc->color_dirty_gen++;
 			/* Supersede any older pending color retry so an earlier CTM/LUT

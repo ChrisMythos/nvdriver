@@ -872,7 +872,7 @@ struct nv_rs_kms_mode_timings {
 };
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, pad2;
+    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, out_color_applied;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
     void *primary_mem;
@@ -883,6 +883,7 @@ struct nv_rs_kms_head_commit {
     void *cursor_mem;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
+    const struct nv_rs_kms_color_state *color;
 };
 struct nv_rs_kms_connector_info { u32 dpy_id, type, sor_index; };
 struct drm_display_mode {
@@ -1119,6 +1120,7 @@ static int commit_calls = 0;
 static int mock_commit_rc = 0;
 static u8 mock_commit_applied = 0;
 static u8 mock_commit_scanout_applied = 1;
+static u8 mock_commit_color_applied = 0;
 static struct nv_rs_kms_color_state last_color;
 static int set_lut_calls = 0;
 static int mock_set_lut_rc = 0;
@@ -1139,6 +1141,7 @@ static int mock_commit_head(void *dev, struct nv_rs_kms_head_commit *c) {
     } else {
         c->out_scanout_applied = mock_commit_scanout_applied;
     }
+    c->out_color_applied = (c->color != NULL && mock_commit_color_applied != 0) ? 1 : 0;
     last_commit = *c;
     commit_calls++;
     return mock_commit_rc;
@@ -2076,6 +2079,69 @@ int main(void) {
             mock_commit_rc = 0;
             mock_commit_applied = 1;
             mock_commit_scanout_applied = 1;
+        }
+
+        /* Atomic FB + CTM commit (PRRT_kwDOV-kH5s7FWdEH): commit_head receives commit.color
+         * and when out_color_applied == 1 publishes CTM state directly without a second set_lut! */
+        {
+            struct drm_color_ctm atomic_ctm = { .matrix = {
+                1ULL << 31, 0, 0,
+                0, 1ULL << 32, 0,
+                0, 0, 1ULL << 31,
+            } };
+            struct drm_property_blob atomic_ctm_blob = { .length = sizeof(atomic_ctm), .data = &atomic_ctm };
+            struct drm_format_info fmt_a = { .format = 0x34325258U };
+            struct nv_rs_kms_memory mem_a = { .is_vidmem = 1 };
+            struct nv_rs_gem_object gem_a = { .kind = 0, .kms_mem = &mem_a };
+            struct nv_rs_drm_fb fb_a = { .base = { .base = { .id = 701 }, .refs = 1, .width = 1920, .height = 1080, .pitches = { 7680 }, .format = &fmt_a }, .nv_gem = &gem_a };
+            struct drm_plane_state ps_a = { .fb = &fb_a.base, .visible = true };
+            struct drm_plane prim_a = { .state = &ps_a };
+            struct drm_plane *saved_prim = nv_crtc.base.primary;
+            struct drm_framebuffer *saved_hw_fb = nv_crtc.hw_scanout_fb;
+            int lut_before = set_lut_calls;
+
+            nv_crtc.base.primary = &prim_a;
+            st.crtc_state.ctm = &atomic_ctm_blob;
+            st.crtc_state.color_mgmt_changed = true;
+            st.crtc_state.event = NULL;
+            mock_commit_rc = 0;
+            mock_commit_applied = 1;
+            mock_commit_scanout_applied = 1;
+            mock_commit_color_applied = 1;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(last_commit.color != NULL);
+            assert(set_lut_calls == lut_before);
+            assert(!nv_crtc.color_dirty && nv_crtc.ctm_enabled);
+            assert(nv_crtc.hw_scanout_fb == &fb_a.base);
+
+            /* If commit_head returns -EBUSY on a combined FB + CTM update, leave hw_scanout_fb
+             * unchanged, keep color_dirty set, and do NOT call set_lut! */
+            {
+                struct nv_rs_drm_fb fb_b = fb_a;
+                fb_b.base.base.id = 702;
+                fb_b.base.refs = 1;
+                ps_a.fb = &fb_b.base;
+                st.crtc_state.color_mgmt_changed = true;
+                mock_commit_rc = -EBUSY;
+                mock_commit_applied = 0;
+                mock_commit_scanout_applied = 0;
+                mock_commit_color_applied = 0;
+                nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                assert(nv_crtc.hw_scanout_fb == &fb_a.base);
+                assert(nv_crtc.color_dirty);
+                assert(set_lut_calls == lut_before);
+            }
+            if (nv_crtc.hw_scanout_fb == &fb_a.base) {
+                drm_framebuffer_put(&fb_a.base);
+                nv_crtc.hw_scanout_fb = saved_hw_fb;
+            }
+            nv_crtc.base.primary = saved_prim;
+            st.crtc_state.ctm = NULL;
+            st.crtc_state.color_mgmt_changed = false;
+            mock_commit_rc = 0;
+            mock_commit_applied = 1;
+            mock_commit_scanout_applied = 1;
+            mock_commit_color_applied = 0;
         }
     }
 
@@ -3332,6 +3398,231 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_modeset_revoke_bar1_unmaps_static_lut_only_on_permanent_removal(self) -> None:
+        """PRRT_kwDOV-kH5s7FWdD8: permanent GPU removal (`include_static == true`) must
+        unmap and clear each head's static LUT BAR1 mapping under `dev->commit_lock`,
+        while dynamic-only revocation (`include_static == false`) preserves it."""
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        funcs = "\n".join(
+            [
+                extract_function(source, "static bool kms_head_lut_backed("),
+                extract_function(source, "static int kms_validate_color_locked("),
+                extract_function(source, "static int kms_stage_color_locked("),
+                extract_function(source, "static u32 kms_get_head_features_locked("),
+                extract_function(source, "static noinline int kms_set_lut("),
+                extract_function(source, "static void kms_revoke_bar1("),
+            ]
+        )
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t  s32;
+#define __iomem
+#define noinline
+#define GFP_KERNEL 0
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
+#define NV_RS_KMS_LUT_SURFACE_BYTES 0x2080U
+#define NV_RS_KMS_ILUT_OFF 0x0000U
+#define NV_RS_KMS_OLUT_OFF 0x2100U
+#define NV_RS_KMS_LUT_BUF_SIZE 0x5000U
+#define NV_RS_KMS_HEAD_FEAT_COLOR_MGMT (1U << 0)
+#define NV_RS_KMS_HEAD_FEAT_VRR        (1U << 1)
+#define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define NVDISP_CORE_HEAD_BASE   0x2000U
+#define NVDISP_CORE_UPDATE      0x0200U
+#define NVDISP_WIN_SET_CONTROL  0x0208U
+#define NVDISP_WIN_UPDATE       0x0200U
+#define kvzalloc(sz, fl) calloc(1, (sz))
+#define wmb() ((void)0)
+#define dma_wmb() ((void)0)
+
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
+}
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, __typeof__(*pos), member))
+
+static int nv_rs_kms_lock = 0;
+#define mutex_lock(m) do { (*(m))++; } while (0)
+#define mutex_unlock(m) do { assert(*(m) > 0); (*(m))--; } while (0)
+
+struct nv_rs_kms_lut_entry { u16 red, green, blue, reserved; };
+struct nv_rs_kms_color_state {
+    u32 head;
+    u8 degamma_enabled, gamma_enabled, ctm_enabled, pad;
+    u32 degamma_len, gamma_len;
+    const struct nv_rs_kms_lut_entry *degamma_lut;
+    const struct nv_rs_kms_lut_entry *gamma_lut;
+    s32 ctm_csc[3][4];
+};
+struct nv_rs_modeset_dma_buf { void *cpu_va; };
+struct nv_rs_kms_memory {
+    u64 handle_id;
+    u8 is_vidmem;
+    u64 bar1_phys;
+    u64 bar1_cookie;
+    bool bar1_zap_done;
+    u32 refcount;
+};
+struct nv_rs_kms_mem_entry {
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    void *bar1_va;
+    bool bar1_is_static;
+    bool bar1_revoked;
+    u32 bar1_revoke_refs;
+};
+struct nv_rs_kms_head_state {
+    bool hw_active;
+    struct nv_rs_modeset_dma_buf lut_buf;
+    struct nv_rs_kms_memory *lut_mem;
+    void *lut_bar1_va;
+    bool lut_bar1_revoked;
+    u8 *lut_shadow;
+    bool lut_ready;
+    bool color_programmed;
+    bool hw_win_color_dirty;
+    bool color_degamma_en, color_gamma_en, color_ctm_en;
+    s32 color_ctm_csc[3][4];
+    u32 lut_seq;
+};
+struct nv_rs_kms_device {
+    struct list_head link;
+    u32 gpu_id;
+    u32 refcount;
+    u64 bar1_revoke_epoch;
+    u32 num_heads;
+    bool has_physical_connectors, hw_channels_ready, is_placeholder;
+    struct { u8 display_present; u32 core_channel_class, window_channel_class; } caps;
+    u8 *disp_bar0;
+    struct nv_rs_modeset_dma_buf core_pb;
+    u32 core_put;
+    struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct list_head mem_list;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    int commit_lock;
+};
+
+static LIST_HEAD(nv_rs_kms_devices);
+static int iounmap_calls = 0;
+static void *last_iounmap_va = NULL;
+static int iounmap_commit_lock_held = 0;
+static int iounmap_kms_lock_held = -1;
+static struct nv_rs_kms_device *active_test_dev = NULL;
+static int bar1_touch_calls = 0;
+
+static void iounmap(void *va) {
+    iounmap_calls++;
+    last_iounmap_va = va;
+    if (active_test_dev)
+        iounmap_commit_lock_held = active_test_dev->commit_lock;
+    iounmap_kms_lock_held = nv_rs_kms_lock;
+}
+static void memcpy_toio(void *dst, const void *src, size_t n) {
+    bar1_touch_calls++;
+    memcpy(dst, src, n);
+}
+static u32 readl(const void *p) { (void)p; return 0U; }
+static int nv_rs_drm_pack_ilut_direct10(const struct nv_rs_kms_lut_entry *e, u32 n, u8 *dst, u32 sz) {
+    (void)e; (void)n; memset(dst, 0x11, sz); return 0;
+}
+static int nv_rs_drm_pack_olut_direct10(const struct nv_rs_kms_lut_entry *e, u32 n, u8 *dst, u32 sz) {
+    (void)e; (void)n; memset(dst, 0x22, sz); return 0;
+}
+static bool nvdisp_pb_has_room(void *c, u32 put, u32 n, bool *w) { (void)c; (void)put; (void)n; if (w) *w = false; return true; }
+static void nvdisp_pb_apply_wrap(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, bool w) { (void)c; (void)pb; (void)put; (void)w; }
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) { (void)pb; (void)m; (void)d; *put += 8U; }
+static void nvdisp_pb_kickoff(void *c, u32 put) { (void)c; (void)put; }
+static void kms_hw_push_olut_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_state *hs) { (void)d; (void)hb; (void)hs; }
+static void kms_hw_push_win_color(struct nv_rs_kms_device *d, u32 h, const struct nv_rs_kms_head_state *hs) { (void)d; (void)h; (void)hs; }
+static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
+static void kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) { (void)d; (void)m; }
+static void kms_close_device(struct nv_rs_kms_device *d) { assert(d->refcount > 0U); d->refcount--; }
+static u32 kms_get_head_features_locked(const struct nv_rs_kms_device *dev, u32 head);
+"""
+        cases = r"""
+int main(void) {
+    struct nv_rs_kms_device dev;
+    struct nv_rs_kms_color_state col;
+    u8 bar0[0x20000];
+    u8 core_pb_buf[4096], win_pb_buf[4096], lut_bar1_buf[NV_RS_KMS_LUT_BUF_SIZE];
+
+    memset(&dev, 0, sizeof(dev));
+    memset(&col, 0, sizeof(col));
+    memset(bar0, 0, sizeof(bar0));
+    INIT_LIST_HEAD(&dev.mem_list);
+    dev.gpu_id = 0x200U;
+    dev.refcount = 1U;
+    dev.num_heads = 1U;
+    dev.has_physical_connectors = true;
+    dev.hw_channels_ready = true;
+    dev.caps.display_present = 1;
+    dev.caps.core_channel_class = 0xc77dU;
+    dev.caps.window_channel_class = 0xc67eU;
+    dev.disp_bar0 = bar0;
+    dev.core_pb.cpu_va = core_pb_buf;
+    dev.win_pb[0].cpu_va = win_pb_buf;
+    dev.win_ready[0] = true;
+    dev.heads[0].lut_bar1_va = lut_bar1_buf;
+    dev.heads[0].lut_ready = true;
+    list_add_tail(&dev.link, &nv_rs_kms_devices);
+    active_test_dev = &dev;
+
+    /* 1. Dynamic-only revocation (suspend/resume) leaves static LUT BAR1 mapping intact. */
+    kms_revoke_bar1(0x200U, false);
+    assert(iounmap_calls == 0);
+    assert(dev.heads[0].lut_bar1_va == lut_bar1_buf && dev.heads[0].lut_ready);
+    assert(dev.refcount == 1U && nv_rs_kms_lock == 0 && dev.commit_lock == 0);
+    col.head = 0U;
+    assert(kms_set_lut(&dev, &col) == 0 && bar1_touch_calls == 1);
+
+    /* 2. Permanent GPU removal (`include_static == true`) unmaps & clears lut_bar1_va under
+     * dev->commit_lock (with nv_rs_kms_lock dropped), and subsequent kms_set_lut fails closed
+     * with -EOPNOTSUPP without touching BAR1! */
+    kms_revoke_bar1(0x200U, true);
+    assert(iounmap_calls == 1 && last_iounmap_va == lut_bar1_buf);
+    assert(iounmap_commit_lock_held == 1 && iounmap_kms_lock_held == 0);
+    assert(dev.heads[0].lut_bar1_va == NULL && !dev.heads[0].lut_ready && dev.heads[0].lut_bar1_revoked);
+    assert(dev.refcount == 1U && nv_rs_kms_lock == 0 && dev.commit_lock == 0);
+    assert(kms_set_lut(&dev, &col) == -EOPNOTSUPP && bar1_touch_calls == 1);
+
+    /* 3. Second permanent revoke is a safe no-op (no double-iounmap). */
+    kms_revoke_bar1(0x200U, true);
+    assert(iounmap_calls == 1 && dev.refcount == 1U);
+
+    free(dev.heads[0].lut_shadow);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "modeset_revoke_bar1_lut_test"
+            subprocess.run(
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input="\n".join([harness, funcs, cases]),
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
     def test_modeset_hw_color_mgmt_and_vrr_pushbuffer_emission(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         nv0073_macros = "\n".join(
@@ -3364,6 +3655,8 @@ int main(void) {
                 extract_function(source, "static void kms_head_lut_c9_addr("),
                 extract_function(source, "static noinline void kms_hw_push_olut_core("),
                 extract_function(source, "static noinline void kms_hw_push_win_color("),
+                extract_function(source, "static int kms_validate_color_locked("),
+                extract_function(source, "static int kms_stage_color_locked("),
                 extract_function(source, "static noinline u8 kms_vrr_teardown_rm_and_dp_steps(\n\tstruct nv_rs_kms_device *dev, u32 dpy_id, u32 sor_proto,\n\tconst struct nv_rs_kms_mode_timings *mode, u8 want_steps)\n{"),
                 extract_function(source, "static bool kms_vrr_slot_in_use("),
                 extract_function(source, "static int kms_vrr_dpy_head_ownership("),
@@ -3576,9 +3869,10 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_kms_memory {
     u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle;
 };
+struct nv_rs_kms_color_state;
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, pad2;
+    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, out_color_applied;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem;
@@ -3591,6 +3885,7 @@ struct nv_rs_kms_head_commit {
     u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
     u8 audio_eld_len, audio_max_freq;
+    const struct nv_rs_kms_color_state *color;
 };
 struct nv_rs_kms_lut_entry { u16 red, green, blue, reserved; };
 struct nv_rs_kms_color_state {
@@ -3638,6 +3933,7 @@ struct nv_rs_kms_head_state {
     bool lut_ready;
     bool color_programmed;
     bool hw_win_color_dirty;
+    bool last_commit_color_applied;
     bool color_degamma_en, color_gamma_en, color_ctm_en;
     s32 color_ctm_csc[3][4];
     bool hw_audio_active;
@@ -3719,6 +4015,7 @@ static inline void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_
 static inline void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {
     (void)d; (void)h; (void)hs; (void)c;
 }
+static u32 kms_get_head_features_locked(const struct nv_rs_kms_device *dev, u32 head);
 
 /* Pushbuffer & RM control event recorders. */
 struct pb_rec { u32 off; u32 val; };
@@ -6030,6 +6327,121 @@ int main(void) {
         dev.vrr_power_off_retired_mask &= ~0x200U;
         c.enable = 0; c.head = 0;
         assert(kms_commit_head(&dev, &c) == 0);
+
+        /* Subcase H (PRRT_kwDOV-kH5s7FWdEH): combined FB + CTM commit MUST apply the new CTM
+         * in the SAME Window UPDATE as the new framebuffer, and when Window OR Core lacks room
+         * MUST return -EBUSY without submitting the new framebuffer or mutating color state! */
+        dev.core_put = 0; dev.win_put[0] = 0; mock_core_get = 0U;
+        memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        c.color = NULL; c.fb_offset = 0x1000U;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        {
+            struct nv_rs_kms_color_state ctm_req;
+            u32 prev_c00 = (u32)dev.heads[0].color_ctm_csc[0][0];
+            u32 saved_core, saved_win;
+
+            memset(&ctm_req, 0, sizeof(ctm_req));
+            ctm_req.head = 0U;
+            ctm_req.ctm_enabled = 1U;
+            ctm_req.ctm_csc[0][0] = 0x0c000;
+            ctm_req.ctm_csc[1][1] = 0x08000;
+            ctm_req.ctm_csc[2][2] = 0x04000;
+            c.color = &ctm_req;
+            c.fb_offset = 0x2000U;
+
+            /* 1. Busy Window ring -> -EBUSY, zero Core/Window writes, old CTM preserved. */
+            saved_core = dev.core_put; saved_win = dev.win_put[0];
+            core_log_n = win_log_n = 0;
+            pb_win_room_fail = true;
+            assert(kms_commit_head(&dev, &c) == -EBUSY);
+            assert(c.out_applied == 0 && c.out_scanout_applied == 0 && c.out_color_applied == 0);
+            assert(dev.core_put == saved_core && dev.win_put[0] == saved_win);
+            assert(core_log_n == 0 && win_log_n == 0);
+            assert((u32)dev.heads[0].color_ctm_csc[0][0] == prev_c00);
+            pb_win_room_fail = false;
+
+            /* 2. Busy Core ring -> -EBUSY, zero Core/Window writes, old CTM preserved. */
+            dev.core_put = 4000U; mock_core_get = 16U;
+            saved_core = dev.core_put; saved_win = dev.win_put[0];
+            core_log_n = win_log_n = 0;
+            assert(kms_commit_head(&dev, &c) == -EBUSY);
+            assert(c.out_applied == 0 && c.out_scanout_applied == 0 && c.out_color_applied == 0);
+            assert(dev.core_put == saved_core && dev.win_put[0] == saved_win);
+            assert(core_log_n == 0 && win_log_n == 0);
+            assert((u32)dev.heads[0].color_ctm_csc[0][0] == prev_c00);
+            dev.core_put = 0U; mock_core_get = 0U;
+
+            /* 3. Room available -> single Window UPDATE carries BOTH new FB and new CTM! */
+            core_log_n = win_log_n = 0;
+            assert(kms_commit_head(&dev, &c) == 0);
+            assert(c.out_applied == 1 && c.out_scanout_applied == 1 && c.out_color_applied == 1);
+            assert(dev.heads[0].color_ctm_en && dev.heads[0].color_ctm_csc[0][0] == 0x0c000);
+            assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CSC11_CONTROL, 1U));
+            assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CSC11_COEFF_C00, 0x0c000U));
+            assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CSC11_COEFF_C00 + 20, 0x08000U));
+            assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CSC11_COEFF_C00 + 40, 0x04000U));
+            {
+                u32 upd_cnt = 0;
+                for (u32 ui = 0; ui < win_log_n; ui++)
+                    if (win_log[ui].off == NVDISP_WIN_UPDATE)
+                        upd_cnt++;
+                assert(upd_cnt == 1U);
+            }
+            c.color = NULL;
+            c.fb_offset = 0U;
+        }
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+
+        /* Subcase I (PRRT_kwDOV-kH5s7FWdED): timed-out detach whose monitor OFF was retired
+         * after disconnect+reconnect MUST NOT replay OFF on disable retry (nor mark inherited OFF
+         * as fresh when recording a pending VRR cleanup slot)! */
+        dev.core_put = 0; dev.win_put[0] = 0;
+        memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+        dev.dsc_disconnected_mask = 0U;
+        dev.vrr_power_off_retired_mask = 0U;
+        dev.dsc_pending_power_off_mask = 0U;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == 0);
+        pb_wait_idle_ok = false;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY &&
+               dev.heads[0].hw_detach_pending && dev.heads[0].hw_detach_power_off_pending);
+        /* Disconnect+reconnect retires the stale OFF while dsc_disconnected_mask is now clear. */
+        dev.vrr_power_off_retired_mask |= 0x100U;
+        pb_wait_idle_ok = true;
+        {
+            u32 attempts_before_i = monitor_power_off_attempts;
+            u32 pstate_off_before_i = rm_pstate_off;
+            /* Retry disable while RM VRR teardown fails -> records cleanup slot WITHOUT clearing
+             * vrr_power_off_retired_mask and WITHOUT sending OFF! */
+            rm_pstate_fail_mode = 3;
+            assert(kms_commit_head(&dev, &c) == -EIO);
+            rm_pstate_fail_mode = 0;
+            assert((dev.vrr_power_off_retired_mask & 0x100U) != 0U);
+            assert(monitor_power_off_attempts == attempts_before_i);
+            /* Draining the recorded cleanup finishes RM VRR teardown with ZERO monitor OFF! */
+            assert(kms_vrr_drain_head_cleanups(&dev, 0U, 0U));
+            assert(rm_pstate_off == pstate_off_before_i + 1U);
+            assert(monitor_power_off_attempts == attempts_before_i);
+        }
+        dev.vrr_power_off_retired_mask &= ~0x100U;
+
+        /* Contrast: without disconnect (vrr_power_off_retired_mask == 0), retry disable DOES
+         * send the deferred monitor OFF! */
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == 0);
+        pb_wait_idle_ok = false;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_detach_pending);
+        pb_wait_idle_ok = true;
+        {
+            u32 attempts_before_i2 = monitor_power_off_attempts;
+            assert(kms_commit_head(&dev, &c) == 0);
+            assert(monitor_power_off_attempts == attempts_before_i2 + 1U &&
+                   monitor_power_off_attempt_last_dpy == 0x100U);
+        }
     }
 
     free(dev.heads[0].lut_shadow);
