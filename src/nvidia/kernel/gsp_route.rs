@@ -2824,6 +2824,13 @@ pub(crate) fn pre(
         if let Some(object) = nv_rs_core::rmapi::node::vid_heap_free_handle(top) {
             // NVOS32: hRoot, hObjectParent (the device), status at +0x14
             let client = rd(top, 0);
+            if client != 0 && node.server.client_owner(client) == Some(owner) {
+                if object == client {
+                    unpublish_fast_semsurf_client(client);
+                } else if object != 0 {
+                    unpublish_fast_semsurf(client, object);
+                }
+            }
             if let Some(st) = pre_free(node, owner, client, rd(top, 4), object) {
                 wr(top, 0x14, st);
                 return Some(0);
@@ -5720,7 +5727,8 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
             let mut flush_pending = false;
             if let Some(root) = find_root_by_client(client) {
                 if let Some(g) = ga10x::get(root.gpu) {
-                    if disp_instmem_unbind_all(g, client, object) {
+                    if disp_instmem_unbind_all(g, client, object) == DispUnbindOutcome::FlushPending
+                    {
                         record_client_disp_fb_flush_pending(root.gpu, client);
                         let _ = node.server.mark_client_teardown_only(client);
                         flush_pending = true;
@@ -5751,9 +5759,8 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
                             let _ = node.server.mark_client_teardown_only(client);
                             return Some(ST_INVALID_STATE);
                         }
-                        let st = err(res.rm);
-                        if st != 0 {
-                            return Some(st);
+                        if !rm_free_confirmed(res.rm) {
+                            return Some(err(res.rm));
                         }
                     }
                 }
@@ -7595,20 +7602,33 @@ fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
 /// client's `CLASS_ROOT` mirror whenever cleared bindings fail their FB flush.
 fn unbind_non_mirrored_disp_object(client: u32, object: u32) -> bool {
     let mut flush_pending = false;
+    let modeset_gpu = if modeset_may_have_client(client) {
+        find_root_by_client(client).map(|root_m| root_m.gpu)
+    } else {
+        None
+    };
+    let mut modeset_gpu_outcome = DispUnbindOutcome::NoFlush;
     if disp_bind_may_have_client(client) {
         ga10x::each_active(|g| {
-            if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0
-                && disp_instmem_unbind_all(g, client, object)
-            {
-                record_client_disp_fb_flush_pending(g.gpu_id, client);
-                flush_pending = true;
+            if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
+                let outcome = disp_instmem_unbind_all(g, client, object);
+                if Some(g.gpu_id) == modeset_gpu {
+                    modeset_gpu_outcome = combine_disp_unbind(modeset_gpu_outcome, outcome);
+                } else if outcome == DispUnbindOutcome::FlushPending {
+                    record_client_disp_fb_flush_pending(g.gpu_id, client);
+                    flush_pending = true;
+                }
             }
         });
     }
     if modeset_may_have_client(client) {
-        if let Some(root_m) = find_root_by_client(client) {
-            if purge_and_unbind_modeset(ga10x::get(root_m.gpu), client, object) {
-                record_client_disp_fb_flush_pending(root_m.gpu, client);
+        if let Some(mgpu) = modeset_gpu {
+            let outcome = combine_disp_unbind(
+                modeset_gpu_outcome,
+                purge_and_unbind_modeset(ga10x::get(mgpu), client, object),
+            );
+            if outcome == DispUnbindOutcome::FlushPending {
+                record_client_disp_fb_flush_pending(mgpu, client);
                 flush_pending = true;
             }
         } else {
@@ -7685,15 +7705,17 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         err(r),
     );
     let confirmed = rm_free_confirmed(r);
-    let mut flush_pending = false;
+    let mut unbind_outcome = DispUnbindOutcome::NoFlush;
     if confirmed {
         if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
-            flush_pending = disp_instmem_unbind_object(g, root, object, m.is_device());
+            unbind_outcome = disp_instmem_unbind_object(g, root, object, m.is_device());
         }
         if modeset_may_have_client(root) {
-            flush_pending |= purge_and_unbind_modeset(Some(g), root, object);
+            unbind_outcome =
+                combine_disp_unbind(unbind_outcome, purge_and_unbind_modeset(Some(g), root, object));
         }
     }
+    let flush_pending = unbind_outcome == DispUnbindOutcome::FlushPending;
     // kernel-side state (and memory) goes only once GSP-RM freed the object (or confirmed
     // absence via OBJECT_NOT_FOUND) and any display unbind FB flush succeeded; after a refusal,
     // transport error, or failed display FB flush GSP-RM / display HW may still use it, so that
@@ -9575,10 +9597,9 @@ fn disp_instmem_unbind(
     0
 }
 
-/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
-/// Returns `true` when one or more bindings were cleared without a confirmed FB flush.
-#[inline(never)]
-fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> bool {
+/// Clears all display instance-memory hash slots for `(client, h_ctxdma)` without issuing an FB
+/// flush. Returns `true` if at least one binding was cleared.
+fn disp_instmem_clear_ctxdma_slots(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> bool {
     if g.disp_instmem_pa == 0 {
         return false;
     }
@@ -9591,7 +9612,35 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> bool
             cleared = true;
         }
     }
-    cleared && g.fb_flush().is_err()
+    cleared
+}
+
+/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free and performs one GPU-wide
+/// FB flush when any binding was cleared.
+#[inline(never)]
+fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> DispUnbindOutcome {
+    if !disp_instmem_clear_ctxdma_slots(g, client, h_ctxdma) {
+        return DispUnbindOutcome::NoFlush;
+    }
+    if g.fb_flush().is_ok() {
+        DispUnbindOutcome::FlushConfirmed
+    } else {
+        DispUnbindOutcome::FlushPending
+    }
+}
+
+/// Combines sequential display unbind outcomes on the same GPU: a later confirmed GPU-wide FB
+/// flush covers every earlier cleared binding, while `NoFlush` preserves the prior state.
+#[inline]
+fn combine_disp_unbind(
+    first: DispUnbindOutcome,
+    second: DispUnbindOutcome,
+) -> DispUnbindOutcome {
+    match second {
+        DispUnbindOutcome::NoFlush => first,
+        DispUnbindOutcome::FlushConfirmed => DispUnbindOutcome::FlushConfirmed,
+        DispUnbindOutcome::FlushPending => DispUnbindOutcome::FlushPending,
+    }
 }
 
 enum DispUnbindFlush<'a> {
@@ -9653,12 +9702,10 @@ fn disp_instmem_unbind_matching(
 }
 
 /// Unbinds all hash entries for `(client, device)` on single-device teardown without disturbing
-/// bindings owned by sibling devices of the same client on `g`. Returns `true` when one or more
-/// bindings were cleared without a confirmed FB flush.
+/// bindings owned by sibling devices of the same client on `g`.
 #[inline(never)]
-fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) -> bool {
+fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) -> DispUnbindOutcome {
     disp_instmem_unbind_matching(g, client, Some(device), DispUnbindFlush::Unbounded)
-        == DispUnbindOutcome::FlushPending
 }
 
 /// Unbinds display instance-memory hash entries for a freed mirrored object:
@@ -9667,7 +9714,12 @@ fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) -> boo
 /// `ctxdma == object` via `disp_instmem_unbind_all` without disturbing unrelated `device == 0`
 /// bindings.
 #[inline]
-fn disp_instmem_unbind_object(g: &mut Ga10xGpu, client: u32, object: u32, is_device: bool) -> bool {
+fn disp_instmem_unbind_object(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    is_device: bool,
+) -> DispUnbindOutcome {
     if is_device {
         disp_instmem_unbind_device(g, client, object)
     } else {
@@ -9750,9 +9802,13 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 fn cancel_kernel_event_excluding(gpu: u32, skip_gpu: Option<u32>, client: u32, handle: u32) {
     if gpu != 0 {
-        crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, handle, Some(&[gpu]));
+        crate::ga10x_events::SEMSURF_KCB.cancel_scoped_preserving_teardown(
+            client,
+            handle,
+            Some(&[gpu]),
+        );
     } else {
-        crate::ga10x_events::SEMSURF_KCB.cancel(client, handle);
+        crate::ga10x_events::SEMSURF_KCB.cancel_scoped_preserving_teardown(client, handle, None);
     }
     if !kcb_may_exist(client, handle) {
         return;
@@ -9969,9 +10025,11 @@ fn pre_free_mirrored_object(
                     let Some(g) = g else {
                         return false;
                     };
-                    let mut flush_pending = disp_instmem_unbind_object(g, client, object, is_device);
-                    flush_pending |= purge_and_unbind_modeset(Some(g), client, object);
-                    flush_pending
+                    let outcome = combine_disp_unbind(
+                        disp_instmem_unbind_object(g, client, object, is_device),
+                        purge_and_unbind_modeset(Some(g), client, object),
+                    );
+                    outcome == DispUnbindOutcome::FlushPending
                 },
                 |cl| {
                     let _ = server.mark_client_teardown_only(cl);
@@ -11802,7 +11860,8 @@ where
             .find(|m| m.used && m.gpu == gpu && m.class == 0x80)
             .copied();
         let Some(m) = next else { break };
-        let outcome = if skip_rpc {
+        let skipped = skip_rpc;
+        let outcome = if skipped {
             DetachDeviceOutcome::Unconfirmed { timed_out: false }
         } else {
             let outcome = rm_free_device(g.as_deref_mut(), m.client, m.parent, m.object);
@@ -11825,9 +11884,17 @@ where
         );
         let release_fw = outcome == DetachDeviceOutcome::Confirmed;
         if !release_fw {
-            on_unconfirmed(m.client);
-            if !mark_client_unconfirmed_on_gpu(gpu, m.client) {
+            let tracked = mark_client_unconfirmed_on_gpu(gpu, m.client);
+            if !tracked {
                 all_tracked = false;
+            }
+            // Only permanently latch `server.mark_client_teardown_only` when this client's own
+            // detach RPC failed/refused/flush-timed-out or had no `CLASS_ROOT` mirror to track
+            // GPU-scoped unconfirmed state. Bystanders skipped due to an earlier GPU timeout
+            // stay gated via their GPU-scoped unconfirmed mirror until `gpu` settles, without
+            // permanently revoking access to their healthy sibling GPUs after transport recovery.
+            if !skipped || !tracked {
+                on_unconfirmed(m.client);
             }
         }
         drop_subtree_with(
@@ -11946,9 +12013,11 @@ pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
                 0,
             );
             detach_confirmed_device_disp_unbind(gpu, client, r, || {
-                let mut flush_pending = disp_instmem_unbind_device(g, client, object);
-                flush_pending |= purge_and_unbind_modeset(Some(g), client, object);
-                flush_pending
+                let outcome = combine_disp_unbind(
+                    disp_instmem_unbind_device(g, client, object),
+                    purge_and_unbind_modeset(Some(g), client, object),
+                );
+                outcome == DispUnbindOutcome::FlushPending
             })
         },
         |client| {
@@ -12479,9 +12548,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
                         };
                         let queued = if waiters[w_idx].kcb_reserved {
                             waiters[w_idx].kcb_reserved = false;
-                            crate::ga10x_events::SEMSURF_KCB.queue_reserved(cb)
+                            crate::ga10x_events::SEMSURF_KCB.queue_reserved_teardown(cb)
                         } else {
-                            crate::ga10x_events::SEMSURF_KCB.queue(cb)
+                            crate::ga10x_events::SEMSURF_KCB.queue_teardown(cb)
                         };
                         if queued {
                             queued_teardown_kcb = true;
@@ -12504,16 +12573,24 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
             let bit = bits.trailing_zeros() as usize;
             let idx = (w << 6) + bit;
             let hold_pin = (unpin_mask[w] & (1u64 << bit)) != 0;
-            let (sem_pages, max_pages, same_as_sem) = if hold_pin {
+            let (slot_client, slot_handle, sem_pages, max_pages, same_as_sem) = {
                 let e = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURFS))[idx] };
-                let sp = e.sem_pages;
-                let mp = e.max_pages;
-                let same = e.same_as_sem;
-                e.atomic_pinned = false;
-                (sp, mp, same)
-            } else {
-                (0, 0, true)
+                let sc = e.client;
+                let sh = e.handle;
+                let (sp, mp, same) = if hold_pin {
+                    let sp = e.sem_pages;
+                    let mp = e.max_pages;
+                    let same = e.same_as_sem;
+                    e.atomic_pinned = false;
+                    (sp, mp, same)
+                } else {
+                    (0, 0, true)
+                };
+                (sc, sh, sp, mp, same)
             };
+            if !notify_gpu_teardown {
+                crate::ga10x_events::SEMSURF_KCB.cancel(slot_client, slot_handle);
+            }
             FAST_SEMSURF_INFLIGHT[idx].fetch_sub(1, core::sync::atomic::Ordering::Release);
             if hold_pin {
                 if sem_pages != 0 {
@@ -12543,6 +12620,9 @@ pub(crate) fn unpublish_fast_semsurf(client: u32, handle: u32) {
         |e| e.client == client && (e.handle == handle || e.parent == handle || e.device == handle),
         false,
     );
+    // Also cancel any still-queued or in-flight teardown completion for `(client, handle)` when
+    // the surface was already unpublished earlier by GPU detach before explicit `kms_rm_free`.
+    crate::ga10x_events::SEMSURF_KCB.cancel(client, handle);
 }
 
 /// Unpublishes every fast `0x00da` surface belonging to `client` and drains in-flight users.
@@ -12552,6 +12632,7 @@ pub(crate) fn unpublish_fast_semsurf_client(client: u32) {
         return;
     }
     unpublish_fast_semsurf_matching(|e| e.client == client, false);
+    crate::ga10x_events::SEMSURF_KCB.cancel(client, 0);
 }
 
 /// Unpublishes every fast `0x00da` surface on `gpu`, notifies armed kernel-callback waiters
@@ -15186,14 +15267,19 @@ fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
 ///
 /// Entries of another GPU are left alone when the caller knows which GPU it is freeing on: the same
 /// client number can be live in two GSP-RM sessions at once.
-/// Returns `true` when one or more display bindings were cleared without a confirmed FB flush.
-fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) -> bool {
+/// Unbinds every cleared modeset ContextDma from display instance memory and performs a single
+/// GPU-wide FB flush when any display binding was cleared.
+fn purge_and_unbind_modeset(
+    g: Option<&mut Ga10xGpu>,
+    client: u32,
+    object: u32,
+) -> DispUnbindOutcome {
     if !modeset_may_have_client(client) {
-        return false;
+        return DispUnbindOutcome::NoFlush;
     }
     let mut g = g;
     let gpu = g.as_deref().map(|gpu| gpu.gpu_id);
-    let mut flush_pending = false;
+    let mut cleared_disp = false;
     unsafe {
         let mems = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
@@ -15224,7 +15310,7 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
                                 *ctxs_live = ctxs_live.saturating_sub(1);
                                 clients.dec(c.gpu, client);
                                 if let Some(gpu) = g.as_deref_mut() {
-                                    flush_pending |= disp_instmem_unbind_all(gpu, client, h_ctx);
+                                    cleared_disp |= disp_instmem_clear_ctxdma_slots(gpu, client, h_ctx);
                                 }
                             }
                         }
@@ -15245,13 +15331,25 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
                     *ctxs_live = ctxs_live.saturating_sub(1);
                     clients.dec(c.gpu, client);
                     if let Some(gpu) = g.as_deref_mut() {
-                        flush_pending |= disp_instmem_unbind_all(gpu, client, h_ctx);
+                        cleared_disp |= disp_instmem_clear_ctxdma_slots(gpu, client, h_ctx);
                     }
                 }
             }
         }
     }
-    flush_pending
+    if !cleared_disp {
+        return DispUnbindOutcome::NoFlush;
+    }
+    match g {
+        Some(gpu) => {
+            if gpu.fb_flush().is_ok() {
+                DispUnbindOutcome::FlushConfirmed
+            } else {
+                DispUnbindOutcome::FlushPending
+            }
+        }
+        None => DispUnbindOutcome::FlushPending,
+    }
 }
 
 fn find_root_by_client(client: u32) -> Option<Mirror> {
@@ -16265,10 +16363,21 @@ mod tests {
             *slot = EMPTY_RETIRE_CURSOR;
         }
         set_next_retire_gpu_index(0);
-        let kcb_buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
-        for slot in kcb_buf.iter_mut() {
-            slot.used = false;
+    }
+
+    fn has_deferred_kcb_for(gpu: u32, client: u32, h_event: u32) -> bool {
+        let _guard = FastSemSurfLockGuard::acquire();
+        let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
+        if buf
+            .iter()
+            .any(|s| s.used && s.gpu == gpu && s.cb.client == client && s.cb.h_event == h_event)
+        {
+            return true;
         }
+        let ov = unsafe { &*core::ptr::addr_of!(DEFERRED_KCB_OVERFLOW) };
+        ov.as_slice()
+            .iter()
+            .any(|s| s.used && s.gpu == gpu && s.cb.client == client && s.cb.h_event == h_event)
     }
 
 
@@ -18658,6 +18767,7 @@ mod tests {
     fn fast_semsurf_invalidate_protects_rm_threshold_chain_cap_kicks_and_deferred_kcb() {
         use core::sync::atomic::Ordering;
 
+        let _mirror_guard = lock_mirror();
         let _serial = FastSemSurfTestGuard::acquire();
         struct Reset;
         impl Drop for Reset {
@@ -19842,6 +19952,8 @@ mod tests {
     fn set_error_notifier_retains_more_than_768_kernel_callbacks_across_flushes() {
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_KERNEL_CALLBACK_EX};
 
+        let _mirror_guard = lock_mirror();
+
         extern "C" fn count_kcb(
             arg: *mut core::ffi::c_void,
             _ev: *mut core::ffi::c_void,
@@ -19943,6 +20055,8 @@ mod tests {
     #[test]
     fn cross_gpu_error_notifier_callback_cancels_across_all_active_rings() {
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_KERNEL_CALLBACK_EX};
+
+        let _mirror_guard = lock_mirror();
 
         extern "C" fn record_kcb(
             arg: *mut core::ffi::c_void,
@@ -20078,6 +20192,7 @@ mod tests {
     fn purge_deferred_kcbs_scoped_preserves_unauthorized_gpu_overflow() {
         use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
 
+        let _mirror_guard = lock_mirror();
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         let gpu_a = 0x51a0u32;
         let gpu_b = 0x51b0u32;
@@ -20124,6 +20239,8 @@ mod tests {
     fn defer_kcb_or_grow_preserves_duplicate_explicit_deliveries_while_irq_coalesces() {
         use core::sync::atomic::{AtomicU32, Ordering};
         use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
+        let _mirror_guard = lock_mirror();
 
         unsafe extern "C" fn count_kcb(
             arg: *mut core::ffi::c_void,
@@ -20941,6 +21058,8 @@ mod tests {
         assert!(!has_client_root(cl));
         assert!(!has_any_unconfirmed_root());
 
+        purge_deferred_kcbs_gpu(gpu_ok);
+        purge_deferred_kcbs_gpu(gpu_fail);
         clear_all_mirrors_for_test();
     }
 
@@ -21925,7 +22044,10 @@ mod tests {
             |cl| unconfirmed.push(cl),
         ));
         assert_eq!(calls, 0, "cooldown must skip device FREE RPCs");
-        assert_eq!(unconfirmed, vec![cl1, cl2]);
+        assert!(
+            unconfirmed.is_empty(),
+            "cooldown-skipped bystanders must not be permanently server-latched"
+        );
         assert!(is_client_unconfirmed_on_gpu(gpu, cl1));
         assert!(is_client_unconfirmed_on_gpu(gpu, cl2));
         assert!(
@@ -21973,6 +22095,7 @@ mod tests {
         ));
 
         let mut timeout_calls = 0usize;
+        let mut latched = Vec::new();
         let now_timeout = 2_000_000_000u64;
         assert!(detach_gpu_devices_with(
             &mut gpu_nice,
@@ -21984,9 +22107,17 @@ mod tests {
                 timeout_calls += 1;
                 Err(ETIMEDOUT)
             },
-            |_| {},
+            |cl| latched.push(cl),
         ));
         assert_eq!(timeout_calls, 1, "must stop after first timeout in pass");
+        assert_eq!(
+            latched,
+            vec![0xc1d0_b000],
+            "only the timed-out client gets permanently latched; skipped bystanders rely on GPU-scoped unconfirmed mirrors"
+        );
+        assert!(is_client_unconfirmed_on_gpu(gpu, 0xc1d0_b000));
+        assert!(is_client_unconfirmed_on_gpu(gpu, 0xc1d0_b001));
+        assert!(is_client_unconfirmed_on_gpu(gpu, 0xc1d0_b002));
         assert!(gpu_in_retry_backoff(gpu, now_timeout + 1_000_000_000));
         assert!(
             mem_mappers()[0].used && mem_mappers()[0].queue.q_len == 1,
@@ -25611,6 +25742,7 @@ mod tests {
 
         mm_clear_queue(1);
         mem_mapper_clear(1);
+        purge_deferred_kcbs_gpu(gpu);
         clear_all_mirrors_for_test();
         test_clear_fast_nonstall_state();
     }
@@ -27182,6 +27314,8 @@ mod tests {
     fn cancel_kernel_event_active_gpu_purges_deferred_callback_tracked_on_other_gpu() {
         extern "C" fn noop_kcb(_arg: *mut core::ffi::c_void) {}
 
+        let _mirror_guard = lock_mirror();
+
         let gpu_a = 0x7777_00c3u32;
         let gpu_b = 0x7777_00d4u32;
         let client = 0xc1e3_0002u32;
@@ -27251,6 +27385,8 @@ mod tests {
     #[test]
     fn flush_deferred_kcbs_reuses_held_guard_and_roots_match_mirrors() {
         extern "C" fn noop_kcb(_arg: *mut core::ffi::c_void) {}
+
+        let _mirror_guard = lock_mirror();
 
         assert_eq!(MAX_ROOTS, MAX_MIRRORS);
 
@@ -27497,11 +27633,11 @@ mod tests {
         };
         assert!(defer_kcb_or_grow(gpu_a, cb1));
         assert!(defer_kcb_or_grow(gpu_a, cb2));
-        assert!(kcb_may_exist_gpu(gpu_a, client, ev_h1));
-        assert!(kcb_may_exist_gpu(gpu_a, client, ev_h2));
+        assert!(has_deferred_kcb_for(gpu_a, client, ev_h1));
+        assert!(has_deferred_kcb_for(gpu_a, client, ev_h2));
 
         // 1. Confirmed subtree free on GPU B must cancel ev_h1's cross-GPU deferred KCB on GPU A
-        //    and clear its KCB_TRACK entry, without disturbing ev_h2 (different parent).
+        //    without disturbing ev_h2 (different parent).
         let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
         drop_subtree_with(
             &mut gpu_nice,
@@ -27514,17 +27650,92 @@ mod tests {
             ctxdma_b,
             |_, _, _| {},
         );
-        assert!(!kcb_may_exist(client, ev_h1));
-        assert!(!kcb_may_exist_gpu(gpu_a, client, ev_h1));
-        assert!(kcb_may_exist_gpu(gpu_a, client, ev_h2));
+        assert!(!has_deferred_kcb_for(gpu_a, client, ev_h1));
+        assert!(has_deferred_kcb_for(gpu_a, client, ev_h2));
 
         // 2. release_confirmed_gpu_client_events(&[gpu_b]) must likewise cancel ev_h2's
-        //    cross-GPU deferred KCB on GPU A and clear its KCB_TRACK entry.
+        //    cross-GPU deferred KCB on GPU A.
         release_confirmed_gpu_client_events(Some(&mut ev_table), client, &[gpu_b]);
-        assert!(!kcb_may_exist(client, ev_h2));
-        assert!(!kcb_may_exist_gpu(gpu_a, client, ev_h2));
+        assert!(!has_deferred_kcb_for(gpu_a, client, ev_h2));
         assert!(!has_deferred_kcbs(gpu_a));
 
+        purge_deferred_kcbs_gpu(gpu_a);
         clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn fast_semsurf_teardown_completion_survives_native_cancel_but_explicit_free_cancels() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        let _mirror_guard = lock_mirror();
+        let _serial = FastSemSurfTestGuard::acquire();
+
+        static FIRED: AtomicU32 = AtomicU32::new(0);
+        static LAST_STATUS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn record_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h_event: u32,
+            _data: u32,
+            status: u32,
+        ) {
+            LAST_STATUS.store(status, Ordering::Release);
+            FIRED.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let gpu = 0x7777_00f1u32;
+        let client = 0xc1e4_0001u32;
+        let h_surf = 0x00da_0001u32;
+        let cb = crate::ga10x_events::PendingKernelCb {
+            gpu,
+            client,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            h_event: h_surf,
+            data: 0,
+            status: 0x0000_0059,
+            callback_fn: record_cb as *const () as usize as u64,
+            callback_arg: 0,
+            ev_data: [0, 0],
+            ev_data_words: 0,
+        };
+
+        // 1. Native device-release cancellation (`cancel_kernel_event`) preserves a GPU-teardown
+        //    error completion so it still delivers once outside RM locks.
+        FIRED.store(0, Ordering::Release);
+        LAST_STATUS.store(0, Ordering::Release);
+        assert!(crate::ga10x_events::SEMSURF_KCB.queue_teardown(cb));
+        cancel_kernel_event(gpu, client, h_surf);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(FIRED.load(Ordering::Acquire), 1);
+        assert_eq!(LAST_STATUS.load(Ordering::Acquire), 0x0000_0059);
+
+        // 2. Explicit object free (`unpublish_fast_semsurf`) cancels even a queued teardown
+        //    completion so `kms_semsurf_destroy()` never suffers use-after-free.
+        FIRED.store(0, Ordering::Release);
+        assert!(crate::ga10x_events::SEMSURF_KCB.queue_teardown(cb));
+        unpublish_fast_semsurf(client, h_surf);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert_eq!(FIRED.load(Ordering::Acquire), 0);
+
+        // 3. `combine_disp_unbind` supersedes an earlier FlushPending when a later GPU-wide flush
+        //    succeeds, preserves FlushPending on NoFlush, and reports FlushPending on failure.
+        assert_eq!(
+            combine_disp_unbind(
+                DispUnbindOutcome::FlushPending,
+                DispUnbindOutcome::FlushConfirmed
+            ),
+            DispUnbindOutcome::FlushConfirmed
+        );
+        assert_eq!(
+            combine_disp_unbind(DispUnbindOutcome::FlushPending, DispUnbindOutcome::NoFlush),
+            DispUnbindOutcome::FlushPending
+        );
+        assert_eq!(
+            combine_disp_unbind(
+                DispUnbindOutcome::FlushConfirmed,
+                DispUnbindOutcome::FlushPending
+            ),
+            DispUnbindOutcome::FlushPending
+        );
     }
 }
