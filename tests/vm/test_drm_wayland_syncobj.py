@@ -880,6 +880,7 @@ struct nv_rs_kms_head_commit {
     u32 fb_width, fb_height, fb_pitch, fb_format;
     u64 fb_modifier;
     u32 fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     void *cursor_mem;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
@@ -904,7 +905,7 @@ static inline void drm_framebuffer_get(struct drm_framebuffer *fb) { if (fb) fb-
 static inline void drm_framebuffer_put(struct drm_framebuffer *fb) { if (fb) fb->refs--; }
 struct sg_table { unsigned int nents; void *sgl; };
 struct drm_device { void *dev_private; int event_lock; };
-struct drm_plane_state { struct drm_framebuffer *fb; bool visible; s32 crtc_x, crtc_y; u32 crtc_w, crtc_h; };
+struct drm_plane_state { struct drm_framebuffer *fb; bool visible; s32 crtc_x, crtc_y; u32 crtc_w, crtc_h; u32 src_x, src_y, src_w, src_h; };
 struct drm_plane { struct drm_plane_state *state; };
 struct drm_crtc_state;
 struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; struct drm_crtc_state *state; };
@@ -3684,6 +3685,7 @@ int main(void) {
                 extract_function(source, "static noinline int kms_vrr_setup_rm_and_dp("),
                 extract_function(source, "static noinline int kms_hw_apply_vrr_transition("),
                 extract_function(source, "static bool kms_hw_cursor_imm_move("),
+                extract_function(source, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(source, "static int kms_hw_commit_head("),
                 extract_function(source, "static int kms_commit_head("),
                 extract_function(source, "static u32 kms_get_head_features_locked("),
@@ -3840,6 +3842,7 @@ struct nv_rs_kms_connector_info {
 #define NVDISP_WIN_SET_PLANAR_STRG0    0x0230U
 #define NVDISP_WIN_SET_CTX_DMA_ISO0    0x0240U
 #define NVDISP_WIN_SET_OFFSET_ISO0     0x0260U
+#define NVDISP_WIN_SET_POINT_IN0       0x0290U
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
@@ -3880,6 +3883,7 @@ struct nv_rs_kms_head_commit {
     u32 fb_width, fb_height, fb_pitch, fb_format;
     u64 fb_modifier;
     u32 fb_offset;
+    u32 src_x, src_y, src_w, src_h;
     struct nv_rs_kms_memory *cursor_mem;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
