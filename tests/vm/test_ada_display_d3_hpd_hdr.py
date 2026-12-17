@@ -167,7 +167,7 @@ typedef uint64_t u64;
 typedef int32_t s32;
 typedef struct {{ int v; }} atomic_t;
 typedef struct {{ }} spinlock_t;
-typedef struct {{ }} mutex_t;
+typedef struct {{ bool locked; }} mutex_t;
 #define __iomem
 #define noinline
 #define __aligned(x) __attribute__((aligned(x)))
@@ -186,8 +186,14 @@ typedef struct {{ }} mutex_t;
 #define spin_lock_init(l) ((void)(l))
 #define spin_lock_irqsave(l, f) ((void)(l), (void)(f))
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
-#define mutex_lock(m) ((void)(m))
-#define mutex_unlock(m) ((void)(m))
+static inline void mutex_lock(mutex_t *m) {{
+    assert(!m->locked);
+    m->locked = true;
+}}
+static inline void mutex_unlock(mutex_t *m) {{
+    assert(m->locked);
+    m->locked = false;
+}}
 #define down_read(l) ((void)(l))
 #define up_read(l) ((void)(l))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
@@ -418,7 +424,11 @@ static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u3
                                     bool is_10bpc, bool two_head_one_or,
                                     struct nv_rs_dp_link_prep *prep,
                                     struct nv_rs_dp_dsc_plan *out_plan) {{
-    (void)dev; (void)dpy_id; (void)sor; (void)m; (void)pclk_hz; (void)is_10bpc; (void)two_head_one_or; (void)prep; (void)out_plan;
+    (void)dpy_id; (void)sor; (void)m; (void)pclk_hz; (void)is_10bpc; (void)two_head_one_or; (void)prep; (void)out_plan;
+    assert(!nv_rs_kms_lock.locked);
+    assert(dev->commit_lock.locked);
+    mutex_lock(&nv_rs_kms_lock);
+    mutex_unlock(&nv_rs_kms_lock);
     return true;
 }}
 static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
@@ -427,7 +437,11 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
                                            bool two_head_one_or,
                                            const struct nv_rs_dp_link_prep *prep,
                                            struct nv_rs_dp_dsc_plan *out_plan) {{
-    (void)dev; (void)dpy_id; (void)sor; (void)head; (void)sor_proto; (void)m; (void)pclk_hz; (void)is_10bpc; (void)two_head_one_or; (void)prep;
+    (void)dpy_id; (void)sor; (void)head; (void)sor_proto; (void)m; (void)pclk_hz; (void)is_10bpc; (void)two_head_one_or; (void)prep;
+    assert(!nv_rs_kms_lock.locked);
+    assert(dev->commit_lock.locked);
+    mutex_lock(&nv_rs_kms_lock);
+    mutex_unlock(&nv_rs_kms_lock);
     retrain_calls++;
     if (!mock_retrain_succeeds)
         return false;
@@ -628,7 +642,9 @@ int main(void) {{
     mock_dpcd_160 = 0x01U;
     retrain_calls = 0U;
     od_pkt_calls = 0U;
+    mutex_lock(&dev.commit_lock);
     assert(!kms_dp_recover_active_head_gsp(&dev, hs, true));
+    mutex_unlock(&dev.commit_lock);
     assert(retrain_calls == 0U);
     assert(dev.dp_link_bad_mask == 0U);
     assert(od_pkt_calls >= 2U);
@@ -636,7 +652,9 @@ int main(void) {{
     /* 7c. Dropped dsc_160 (or bad DPCD 0x200) on DSC head STILL retrains even with force_retrain=true. */
     mock_dpcd_160 = 0x00U;
     retrain_calls = 0U;
+    mutex_lock(&dev.commit_lock);
     assert(kms_dp_recover_active_head_gsp(&dev, hs, true));
+    mutex_unlock(&dev.commit_lock);
     assert(retrain_calls == 1U);
     assert(mock_dpcd_160 == 0x01U);
 
@@ -644,7 +662,9 @@ int main(void) {{
     mock_dpcd_200_nacks = 2U;
     mock_msleep_calls = 0U;
     retrain_calls = 0U;
+    mutex_lock(&dev.commit_lock);
     assert(!kms_dp_recover_active_head_gsp(&dev, hs, false));
+    mutex_unlock(&dev.commit_lock);
     assert(mock_msleep_calls == 2U);
     assert(retrain_calls == 0U);
     assert((dev.dp_link_bad_mask & 0x200U) == 0U);
@@ -653,7 +673,9 @@ int main(void) {{
     mock_msleep_calls = 0U;
     mock_retrain_succeeds = true;
     retrain_calls = 0U;
+    mutex_lock(&dev.commit_lock);
     assert(kms_dp_recover_active_head_gsp(&dev, hs, true));
+    mutex_unlock(&dev.commit_lock);
     assert(mock_msleep_calls == 2U);
     assert(retrain_calls == 1U);
     assert((dev.dp_link_bad_mask & 0x200U) == 0U);
@@ -670,6 +692,7 @@ int main(void) {{
     assert(dev.dsc_teardown_sink_mask == 0U);
     assert(dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x200U);
+    assert(!dev.commit_lock.locked && !nv_rs_kms_lock.locked);
 
     printf("ALL_D3_MODESET_CHECKS_PASSED\\n");
     return 0;

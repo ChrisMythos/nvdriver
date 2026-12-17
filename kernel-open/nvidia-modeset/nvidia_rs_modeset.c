@@ -14585,13 +14585,13 @@ static void kms_hdr_sdr_work_fn(struct work_struct *work)
 
 	if (!dev || atomic_read(&dev->closing))
 		return;
-	mutex_lock(&nv_rs_kms_lock);
+	mutex_lock(&dev->commit_lock);
 	if (!atomic_read(&dev->closing) && hs->hw_active &&
 	    hs->hdr_sdr_transitioning && !hs->hw_hdr.enabled) {
 		hs->hdr_sdr_transitioning = false;
 		kms_apply_head_color_and_hdr_gsp(dev, hs, false);
 	}
-	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&dev->commit_lock);
 }
 
 static bool kms_dpcd_link_healthy(const u8 link_status[NV_DPCD_LINK_STATUS_LEN],
@@ -14700,7 +14700,8 @@ static bool kms_dp_recover_active_head_gsp(struct nv_rs_kms_device *dev,
 	}
 	if (!aux_ok) {
 		if (!force_retrain) {
-			dev->dp_link_bad_mask |= hs->hw_dpy_id;
+			WRITE_ONCE(dev->dp_link_bad_mask,
+				   dev->dp_link_bad_mask | hs->hw_dpy_id);
 			return false;
 		}
 		pr_warn("nvidia_rs_modeset: DPCD 0x200 AUX NACK after retries on active HPD head=%u dpy=0x%x; attempting retrain\n",
@@ -14724,7 +14725,8 @@ static bool kms_dp_recover_active_head_gsp(struct nv_rs_kms_device *dev,
 		}
 		link_ok = kms_dpcd_link_healthy(dpcd_200, lanes, hs->hw_dsc_enabled, dsc_160);
 		if (link_ok) {
-			dev->dp_link_bad_mask &= ~hs->hw_dpy_id;
+			WRITE_ONCE(dev->dp_link_bad_mask,
+				   dev->dp_link_bad_mask & ~hs->hw_dpy_id);
 			if (force_retrain)
 				kms_apply_head_color_and_hdr_gsp(dev, hs, true);
 			return false;
@@ -14754,7 +14756,8 @@ static bool kms_dp_recover_active_head_gsp(struct nv_rs_kms_device *dev,
 						    &hs->pending_dp_prep,
 						    &hs->pending_dsc_plan);
 	if (!retrain_ok) {
-		dev->dp_link_bad_mask |= hs->hw_dpy_id;
+		WRITE_ONCE(dev->dp_link_bad_mask,
+			   dev->dp_link_bad_mask | hs->hw_dpy_id);
 		pr_warn("nvidia_rs_modeset: DP link recovery failed head=%u dpy=0x%x\n",
 			hs->head, hs->hw_dpy_id);
 		return true;
@@ -14764,7 +14767,8 @@ static bool kms_dp_recover_active_head_gsp(struct nv_rs_kms_device *dev,
 	hs->hw_dp_link_bw = (u8)hs->pending_dsc_plan.link_bw;
 	hs->hw_dp_lanes = (u8)hs->pending_dsc_plan.lane_count;
 	hs->hw_dsc_plan = hs->pending_dsc_plan;
-	dev->dp_link_bad_mask &= ~hs->hw_dpy_id;
+	WRITE_ONCE(dev->dp_link_bad_mask,
+		   dev->dp_link_bad_mask & ~hs->hw_dpy_id);
 
 	core_ctrl = dev->disp_bar0;
 	head_stride = nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U;
@@ -14804,7 +14808,8 @@ static bool kms_dp_recover_active_head_gsp(struct nv_rs_kms_device *dev,
 							      post_200, &post_160);
 
 		if (!post_ok) {
-			dev->dp_link_bad_mask |= hs->hw_dpy_id;
+			WRITE_ONCE(dev->dp_link_bad_mask,
+				   dev->dp_link_bad_mask | hs->hw_dpy_id);
 			pr_warn("nvidia_rs_modeset: DP link/DSC recovery post-check unhealthy head=%u dpy=0x%x dsc=%u bw=0x%x lanes=%u st200=[%02x,%02x,%02x,%02x,%02x] dsc160=0x%02x\n",
 				hs->head, hs->hw_dpy_id,
 				hs->hw_dsc_enabled ? 1U : 0U,
@@ -14860,23 +14865,34 @@ static void kms_hpd_work_fn(struct work_struct *work)
 		need_query ? 1U : 0U);
 
 	mutex_lock(&dev->commit_lock);
-	mutex_lock(&nv_rs_kms_lock);
 	if (atomic_read(&dev->closing)) {
-		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&dev->commit_lock);
 		return;
 	}
 	if (unplug_mask != 0U) {
 		u32 net_unplug = unplug_mask & ~plug_mask;
 
-		dev->dp_link_bad_mask &= ~unplug_mask;
+		/* Lock order: dev->commit_lock -> nv_rs_kms_lock. */
+		mutex_lock(&nv_rs_kms_lock);
+		WRITE_ONCE(dev->dp_link_bad_mask,
+			   dev->dp_link_bad_mask & ~unplug_mask);
 		if (net_unplug != 0U) {
 			dev->dsc_teardown_sink_mask &= ~net_unplug;
 			dev->dsc_teardown_fec_ready_mask &= ~net_unplug;
 			dev->dsc_teardown_gen++;
 		}
+		mutex_unlock(&nv_rs_kms_lock);
 	}
 
+	/*
+	 * Drop nv_rs_kms_lock before calling kms_dp_recover_active_head_gsp():
+	 * lock order is dev->commit_lock -> nv_rs_kms_lock, and both
+	 * kms_dp_prepare_link_gsp() and kms_train_dp_link_prepared_gsp()
+	 * acquire nv_rs_kms_lock internally (via kms_dp_clear_disconnected(),
+	 * kms_dp_mark_dsc_cleanup(), kms_dp_pending_dsc_mask(), and
+	 * kms_dp_teardown_dsc_gsp()). Holding nv_rs_kms_lock across recovery
+	 * would self-deadlock on the non-recursive mutex.
+	 */
 	for (i = 0U; i < dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_kms_head_state *hs = &dev->heads[i];
 		u32 dpy = hs->hw_dpy_id;
@@ -14889,7 +14905,6 @@ static void kms_hpd_work_fn(struct work_struct *work)
 							     (plug_mask & dpy) != 0U);
 		}
 	}
-	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&dev->commit_lock);
 
 	notify_mask = plug_mask | unplug_mask | dp_irq_mask;
