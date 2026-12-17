@@ -7972,12 +7972,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 						&nv_rs_crtc_funcs, NULL);
 		if (ret)
 			goto err_cleanup;
-		mutex_init(&nv_dev->crtcs[i].cursor_lock);
 		mutex_init(&nv_dev->crtcs[i].pending_quiesce_lock);
 		spin_lock_init(&nv_dev->crtcs[i].retiring_lock);
 		INIT_LIST_HEAD(&nv_dev->crtcs[i].pending_quiesce_fbs[0]);
 		INIT_LIST_HEAD(&nv_dev->crtcs[i].pending_quiesce_fbs[1]);
-		INIT_LIST_HEAD(&nv_dev->crtcs[i].retiring_fbs);
+		INIT_LIST_HEAD(&nv_dev->crtcs[i].vblank_retiring_fbs);
 		INIT_WORK(&nv_dev->crtcs[i].retire_work, nv_rs_crtc_retire_work_fn);
 		nv_dev->crtcs[i].pending_quiesce_lock_init = true;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
