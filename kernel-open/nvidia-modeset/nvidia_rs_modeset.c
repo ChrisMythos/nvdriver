@@ -1061,6 +1061,7 @@ struct nv_rs_kms_device {
 	u32 dsc_disconnected_mask;       /* displayId bits confirmed disconnected by probe */
 	u32 vrr_aux_retired_mask;        /* displayId bits whose DPCD 0x107 teardown was retired by disconnect */
 	u32 vrr_power_off_retired_mask;  /* displayId bits whose VRR power-off was retired by disconnect */
+	bool last_vrr_ctrl_unconfirmed;  /* true when last VRR AUX write or RM display-info control timed out */
 	u32 dsc_pending_power_off_mask;  /* displayId bits needing DPMS off after DSC cleanup */
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct nv_rs_modeset_parked_vrr *dsc_park;
@@ -3176,6 +3177,9 @@ static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *dev,
 					   u32 dpy_id, u32 sor_proto,
 					   const struct nv_rs_kms_mode_timings *mode,
 					   bool power_off, u32 head);
+static bool kms_vrr_record_pending_power_off_mode(struct nv_rs_kms_device *dev,
+						  u32 dpy_id, u32 head,
+						  bool fresh_power_off);
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,
 					     u32 dpy_id, u32 head);
 static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *dev,
@@ -7610,6 +7614,7 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 	u8 p[48];
 	u32 cmd = (1U << 3) | (is_write ? 0U : 1U); /* AUX | WRITE/READ */
 	u32 attempt;
+	bool timed_out = false;
 
 	if (!dev || !dev->h_client || dpy_id == 0 || !val)
 		return false;
@@ -7629,6 +7634,8 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 
 		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				    NV0073_CMD_DP_AUXCH_CTRL, p, sizeof(p));
+		if (is_write && (st == NV_ERR_TIMEOUT || st == NV_ERR_TIMEOUT_RETRY))
+			timed_out = true;
 		memcpy(&ret_size, p + 0x24, sizeof(ret_size));
 		memcpy(&reply_type, p + 0x28, sizeof(reply_type));
 		memcpy(&retry_ms, p + 0x2c, sizeof(retry_ms));
@@ -7637,6 +7644,7 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 		    (reply_type & 0xfU) == 0U && ret_size >= 1U) {
 			if (!is_write)
 				*val = p[0x14];
+			dev->last_vrr_ctrl_unconfirmed = false;
 			return true;
 		}
 
@@ -7656,6 +7664,7 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 		}
 		break;
 	}
+	dev->last_vrr_ctrl_unconfirmed = timed_out;
 	return false;
 }
 
@@ -7667,6 +7676,8 @@ static noinline bool kms_vrr_set_dp_ignore_msa_gsp(struct nv_rs_kms_device *dev,
 	 * DEFER/NACK/short-read can never clobber unrelated bits (e.g. SPREAD_AMP). */
 	u8 dpcd_val = 0U;
 
+	if (dev)
+		dev->last_vrr_ctrl_unconfirmed = false;
 	if (!kms_dp_auxch_xfer_1byte(dev, dpy_id, 0x00107U, false, &dpcd_val))
 		return false;
 	if (enable)
@@ -7681,14 +7692,19 @@ static noinline bool kms_vrr_tell_rm_display_info_gsp(struct nv_rs_kms_device *d
 {
 	/* NV0073_CTRL_SYSTEM_VRR_DISPLAY_INFO_PARAMS (12 bytes, ctrl0073system.h:1481). */
 	u8 p[12];
+	u32 st;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
+	dev->last_vrr_ctrl_unconfirmed = false;
 	memset(p, 0, sizeof(p));
 	memcpy(p + 0x04, &dpy_id, sizeof(dpy_id));
 	p[0x08] = addition ? 1U : 0U;
-	return kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			      NV0073_CMD_SYSTEM_VRR_DISPLAY_INFO, p, sizeof(p)) == 0U;
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SYSTEM_VRR_DISPLAY_INFO, p, sizeof(p));
+	if (st == NV_ERR_TIMEOUT || st == NV_ERR_TIMEOUT_RETRY)
+		dev->last_vrr_ctrl_unconfirmed = true;
+	return st == 0U;
 }
 
 static noinline void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *dev,
@@ -8259,8 +8275,9 @@ static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *dev,
 						    KMS_VRR_STEP_ALL);
 }
 
-static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,
-					     u32 dpy_id, u32 head)
+static bool kms_vrr_record_pending_power_off_mode(struct nv_rs_kms_device *dev,
+						  u32 dpy_id, u32 head,
+						  bool fresh_power_off)
 {
 	struct nv_rs_kms_vrr_cleanup *slot;
 
@@ -8277,8 +8294,15 @@ static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,
 	slot->head = head;
 	slot->dpy_id = dpy_id;
 	kms_dp_clear_pending_power_off(dev, dpy_id);
-	kms_vrr_clear_power_off_retired(dev, dpy_id);
+	if (fresh_power_off)
+		kms_vrr_clear_power_off_retired(dev, dpy_id);
 	return true;
+}
+
+static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,
+					     u32 dpy_id, u32 head)
+{
+	return kms_vrr_record_pending_power_off_mode(dev, dpy_id, head, true);
 }
 
 static void kms_vrr_cancel_pending_power_off(struct nv_rs_kms_device *dev,
@@ -9017,19 +9041,26 @@ static noinline int kms_vrr_setup_rm_and_dp(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 	if (is_dp) {
 		if (!kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, true)) {
-			if (was_active && out_rollback_failed)
+			if ((was_active || dev->last_vrr_ctrl_unconfirmed) &&
+			    out_rollback_failed)
 				*out_rollback_failed = true;
 			return -EIO;
 		}
 		kms_vrr_clear_aux_retired(dev, dpy_id);
 	}
 	if (!kms_vrr_tell_rm_display_info_gsp(dev, dpy_id, true)) {
+		bool add_unconfirmed = dev->last_vrr_ctrl_unconfirmed;
+
 		if (was_active) {
 			/* Keep active VRR intact; mark dirty so next commit reconciles. */
 			if (out_rollback_failed)
 				*out_rollback_failed = true;
-		} else if (is_dp && !kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, false)) {
-			if (out_rollback_failed)
+		} else {
+			bool rb_ok = !add_unconfirmed;
+
+			if (is_dp && !kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, false))
+				rb_ok = false;
+			if (!rb_ok && out_rollback_failed)
 				*out_rollback_failed = true;
 		}
 		return -EIO;
@@ -9134,14 +9165,18 @@ static noinline int kms_hw_apply_vrr_transition(struct nv_rs_kms_device *dev,
 
 		if (crc != 0) {
 			if (want_vrr) {
-				u8 vrr_rem = kms_vrr_teardown_rm_and_dp_steps(
-					dev, commit->dpy_id, hs->hw_sor_proto,
-					&hs->hw_mode, KMS_VRR_STEP_ALL);
-
-				if (vrr_rem != 0U)
-					(void)kms_vrr_record_pending_cleanup_steps(
+				if (prev_vrr || hs->hw_vrr_dirty) {
+					hs->hw_vrr_dirty = true;
+				} else {
+					u8 vrr_rem = kms_vrr_teardown_rm_and_dp_steps(
 						dev, commit->dpy_id, hs->hw_sor_proto,
-						&hs->hw_mode, false, hs->head, vrr_rem);
+						&hs->hw_mode, KMS_VRR_STEP_ALL);
+
+					if (vrr_rem != 0U)
+						(void)kms_vrr_record_pending_cleanup_steps(
+							dev, commit->dpy_id, hs->hw_sor_proto,
+							&hs->hw_mode, false, hs->head, vrr_rem);
+				}
 			}
 			return crc;
 		}
@@ -9292,15 +9327,19 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		bool prev_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
 		bool prev_dsc = hs->hw_dsc_enabled;
 		bool was_detach_retry = hs->hw_detach_pending;
+		bool was_switch_pending = hs->hw_switch_pending;
 		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
-		bool inherited_disable = was_cleanup_only || was_detach_retry;
+		bool inherited_disable = was_cleanup_only || was_detach_retry ||
+					 was_switch_pending;
 		bool power_off_blocked = kms_dp_is_disconnected(dev, prev_dpy) ||
 			(inherited_disable && kms_vrr_is_power_off_retired(dev, prev_dpy));
 		bool want_power_off =
 			(prev_dpy != 0U && !power_off_blocked) &&
 			(was_cleanup_only
 				 ? kms_dp_has_pending_power_off(dev, prev_dpy)
-				 : (was_detach_retry ? hs->hw_detach_power_off_pending : true));
+				 : ((was_detach_retry || was_switch_pending)
+					    ? hs->hw_detach_power_off_pending
+					    : true));
 
 		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_switch_pending &&
 		    prev_dpy == 0U && !prev_vrr) {
@@ -9468,10 +9507,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					int owner = kms_vrr_dpy_head_ownership(dev, prev_dpy);
 
 					if (owner == 1) {
-						if (!kms_vrr_record_pending_cleanup_steps_mode(
-							    dev, prev_dpy, 0U, NULL, true,
-							    !inherited_disable, head, 0U)) {
-							/* VRR cleanup table is full with 16 other
+						if (!kms_vrr_record_pending_power_off_mode(
+							    dev, prev_dpy, head,
+							    !inherited_disable)) {
+							/* VRR cleanup table is full with reserved/other
 							 * displays: preserve deferred power-off in
 							 * dsc_pending_power_off_mask + head mask. */
 							kms_dp_set_pending_power_off(dev, prev_dpy, true);
@@ -9568,9 +9607,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 			if (!is_vid && commit->primary_dma_addr == 0ULL)
 				return -EINVAL;
-			if (addr == 0ULL)
+			if (addr == 0ULL || (addr & 0xfULL) != 0ULL)
 				return -EINVAL;
-		} else if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0U) {
+		} else if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0U ||
+			   (commit->fb_offset & 0xffU) != 0U) {
 			return -EINVAL;
 		}
 	}
@@ -9850,18 +9890,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			return -EBUSY;
 		}
-		if (commit->color && will_flip) {
-			int crc = kms_stage_color_locked(dev, hs, commit->color, color_lut_dst);
-
-			if (crc != 0) {
-				kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-				hs->hw_active = false;
-				hs->hw_dsc_enabled = false;
-				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				return crc;
-			}
-			color_staged = true;
-		}
 		if (want_vrr) {
 			bool rb_failed = false;
 			int vrr_setup_rc = kms_vrr_setup_rm_and_dp(
@@ -9883,6 +9911,32 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return vrr_setup_rc;
 			}
+		}
+		if (commit->color && will_flip) {
+			int crc = kms_stage_color_locked(dev, hs, commit->color, color_lut_dst);
+
+			if (crc != 0) {
+				if (want_vrr) {
+					if (same_dpy_vrr) {
+						hs->hw_vrr_dirty = true;
+					} else {
+						u8 vrr_rem = kms_vrr_teardown_rm_and_dp_steps(
+							dev, commit->dpy_id, sor_proto,
+							m, KMS_VRR_STEP_ALL);
+
+						if (vrr_rem != 0U)
+							(void)kms_vrr_record_pending_cleanup_steps(
+								dev, commit->dpy_id, sor_proto,
+								m, false, head, vrr_rem);
+					}
+				}
+				kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
+				hs->hw_active = false;
+				hs->hw_dsc_enabled = false;
+				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+				return crc;
+			}
+			color_staged = true;
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 		/* ctrl0073system.h:1552: clear ELV block before any Core modeset update

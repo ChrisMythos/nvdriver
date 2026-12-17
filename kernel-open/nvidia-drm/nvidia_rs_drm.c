@@ -3619,6 +3619,52 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY && plane->dev) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+
+		if (nv_dev && nv_dev->caps.display_present &&
+		    nv_dev->caps.window_channel_class != 0U) {
+			struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
+
+			if (nv_fb->nv_gem && nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF) {
+				u64 dma_addr;
+
+				if (nv_dev->caps.window_channel_class < 0xc97eU)
+					return -EINVAL;
+				if (!nv_fb->nv_gem->import_sgt ||
+				    nv_fb->nv_gem->import_sgt->nents != 1U ||
+				    !nv_fb->nv_gem->import_sgt->sgl)
+					return -EINVAL;
+				dma_addr = sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+				if (dma_addr == 0ULL ||
+				    (dma_addr + new_state->fb->offsets[0]) == 0ULL ||
+				    ((dma_addr + new_state->fb->offsets[0]) & 0xfULL) != 0ULL)
+					return -EINVAL;
+			} else if (nv_dev->caps.window_channel_class >= 0xc97eU) {
+				u64 scanout_addr = 0ULL;
+
+				if (!nv_fb->nv_gem || !nv_fb->nv_gem->kms_mem ||
+				    nv_fb->nv_gem->kms_mem->no_scanout)
+					return -EINVAL;
+				if (nv_fb->nv_gem->kms_mem->is_vidmem) {
+					scanout_addr = nv_fb->nv_gem->kms_mem->vram_offset;
+				} else if (nv_fb->nv_gem->fbdev_sgt &&
+					   nv_fb->nv_gem->fbdev_sgt->nents == 1U &&
+					   nv_fb->nv_gem->fbdev_sgt->sgl) {
+					scanout_addr = sg_dma_address(nv_fb->nv_gem->fbdev_sgt->sgl);
+				}
+				if (scanout_addr == 0ULL ||
+				    (scanout_addr + new_state->fb->offsets[0]) == 0ULL ||
+				    ((scanout_addr + new_state->fb->offsets[0]) & 0xfULL) != 0ULL)
+					return -EINVAL;
+			} else if (!nv_fb->nv_gem || !nv_fb->nv_gem->kms_mem ||
+				   nv_fb->nv_gem->kms_mem->no_scanout ||
+				   nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U ||
+				   (new_state->fb->offsets[0] & 0xffU) != 0U) {
+				return -EINVAL;
+			}
+		}
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -4919,8 +4965,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			}
 		}
 		color_requested = nv_crtc->color_dirty;
-		if (head_applied && color_requested) {
-			color_rc = nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
+		if (color_requested && (head_applied || head_commit_rc == -EBUSY)) {
+			color_rc = head_applied
+				? nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state)
+				: -EBUSY;
 			if (color_rc == 0) {
 				nv_rs_crtc_clear_pending_color_locked(nv_crtc);
 				if (!settled)
