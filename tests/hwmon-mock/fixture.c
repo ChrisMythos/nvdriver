@@ -29,9 +29,50 @@ static void (*mock_on_poll)(void);
 
 static int mock_rmapi_lock_calls;
 static int mock_rmapi_lock_depth;
+static int mock_rmapi_trylock_calls;
+static int mock_rmapi_trylock_fail;
+static int mock_rusd_read_calls;
+static int mock_rusd_read_rc;
+static struct nv_rs_hwmon_sample mock_rusd_sample;
+static void (*mock_on_rusd_read)(void);
+static int mock_volt_poll_calls;
+static int mock_volt_poll_rc;
+static u32 mock_volt_mv;
 
 void nv_rs_rmapi_node_lock(void) { mock_rmapi_lock_calls++; mock_rmapi_lock_depth++; }
+int nv_rs_rmapi_node_trylock(void)
+{
+    mock_rmapi_trylock_calls++;
+    if (mock_rmapi_trylock_fail)
+        return 0;
+    mock_rmapi_lock_depth++;
+    return 1;
+}
 void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rmapi_lock_depth--; }
+
+int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len, struct nv_rs_hwmon_sample *out)
+{
+    assert(kaddr != NULL && len >= 3184u && out != NULL);
+    /* Lock-free fast path invariant: must NEVER hold nv_rs_rmapi_node_lock. */
+    assert(mock_rmapi_lock_depth == 0);
+    mock_rusd_read_calls++;
+    if (mock_on_rusd_read)
+        mock_on_rusd_read();
+    if (mock_rusd_read_rc == 0)
+        *out = mock_rusd_sample;
+    return mock_rusd_read_rc;
+}
+
+int nv_rs_ga10x_hwmon_poll_volt(u32 gpu_id, u32 *volt_mv_out)
+{
+    (void)gpu_id;
+    assert(mock_rmapi_lock_depth > 0);
+    assert(volt_mv_out != NULL);
+    mock_volt_poll_calls++;
+    if (mock_volt_poll_rc == 0)
+        *volt_mv_out = mock_volt_mv;
+    return mock_volt_poll_rc;
+}
 
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 {
@@ -122,6 +163,13 @@ static long read_power_cap(void)
     return rc ? rc : val;
 }
 
+static long read_volt(void)
+{
+    long val = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, &val);
+    return rc ? rc : val;
+}
+
 static void sample_temp(int mc)
 {
     memset(&mock_sample, 0, sizeof(mock_sample));
@@ -150,6 +198,15 @@ static void reset_slot(void)
     mock_on_poll = NULL;
     mock_rmapi_lock_calls = 0;
     mock_rmapi_lock_depth = 0;
+    mock_rmapi_trylock_calls = 0;
+    mock_rmapi_trylock_fail = 0;
+    mock_rusd_read_calls = 0;
+    mock_rusd_read_rc = 0;
+    memset(&mock_rusd_sample, 0, sizeof(mock_rusd_sample));
+    mock_on_rusd_read = NULL;
+    mock_volt_poll_calls = 0;
+    mock_volt_poll_rc = 0;
+    mock_volt_mv = 0;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -779,6 +836,98 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
+static u32 detach_mid_read_gpu_id;
+static void detach_rusd_during_read(void)
+{
+    nv_rs_hwmon_detach_rusd(detach_mid_read_gpu_id);
+}
+
+static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
+{
+    static const u64 fake_rusd_buf[400]; /* >= 3184 bytes, 8-byte aligned */
+    char buf[64];
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 40) == 0, "register rusd slot");
+    CHECK(nv_rs_hwmon_poll_enabled(), "poll_enabled reflects default hwmon_poll_ms");
+
+    /* Attach RUSD coherent mapping: uninitialized (valid_mask=0) returns -ENODATA lock-free. */
+    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u);
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "uninitialized RUSD returns -ENODATA");
+    CHECK(mock_rusd_read_calls == 1 && mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
+          "RUSD fast path takes zero rmapi_node_lock and zero ga10x_hwmon_poll calls");
+
+    /* Populate all 8 RUSD channels + static thermal limits: served lock-free with exact units. */
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP |
+                                  NV_RS_HWMON_VALID_POWER |
+                                  NV_RS_HWMON_VALID_POWER_CAP |
+                                  NV_RS_HWMON_VALID_GPC_CLK |
+                                  NV_RS_HWMON_VALID_MEM_CLK |
+                                  NV_RS_HWMON_VALID_GPU_UTIL |
+                                  NV_RS_HWMON_VALID_MEM_UTIL |
+                                  NV_RS_HWMON_VALID_PSTATE;
+    mock_rusd_sample.temp_mc = 46250;
+    mock_rusd_sample.power_uw = 16090000ULL;
+    mock_rusd_sample.power_cap_uw = 450000000ULL;
+    mock_rusd_sample.gpc_mhz = 2520;
+    mock_rusd_sample.mem_mhz = 10501;
+    mock_rusd_sample.gpu_util_pct = 0;
+    mock_rusd_sample.mem_util_pct = 17;
+    mock_rusd_sample.pstate = 8;
+    nv_rs_hwmon_set_limits(40, 0, 84, 92);
+
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "RUSD temp1_input in mC");
+    CHECK(read_power() == 16090000L, "RUSD power1_average in uW");
+    CHECK(read_power_cap() == 450000000L, "RUSD power1_cap in uW");
+    CHECK(read_temp_max() == 84000, "static temp1_max preserved");
+    CHECK(read_temp_crit() == 92000, "static temp1_crit preserved");
+    CHECK(read_gpc_clock_mhz() == 2520, "RUSD gpc_clock_mhz");
+    CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) > 0 &&
+          strcmp(buf, "10501\n") == 0, "RUSD mem_clock_mhz");
+    CHECK(gpu_util_pct_show(&mock_dev, &dev_attr_gpu_util_pct, buf) > 0 &&
+          strcmp(buf, "0\n") == 0, "RUSD gpu_util_pct allows 0%");
+    CHECK(mem_util_pct_show(&mock_dev, &dev_attr_mem_util_pct, buf) > 0 &&
+          strcmp(buf, "17\n") == 0, "RUSD mem_util_pct");
+    CHECK(pstate_show(&mock_dev, &dev_attr_pstate, buf) > 0 &&
+          strcmp(buf, "P8\n") == 0, "RUSD pstate");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 0 && mock_rmapi_trylock_calls == 0,
+          "reading all 10 non-volt channels never touches rmapi_node_lock or trylock");
+
+    /* Reading in0_input uses non-blocking trylock; contended trylock never blocks. */
+    mock_volt_mv = 865;
+    mock_rmapi_trylock_fail = 1;
+    CHECK(read_volt() == -ENODATA, "contended trylock returns -ENODATA without blocking");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_rmapi_trylock_calls == 1 && mock_volt_poll_calls == 0,
+          "contended volt poll skips RPC cleanly");
+
+    /* Uncontended trylock populates in0_input, and subsequent RUSD refresh preserves it. */
+    mock_rmapi_trylock_fail = 0;
+    CHECK(read_volt() == 865, "uncontended volt poll returns mV");
+    CHECK(mock_volt_poll_calls == 1 && mock_rmapi_lock_calls == 0,
+          "volt poll uses trylock only");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "subsequent RUSD refresh succeeds");
+    mock_rmapi_trylock_fail = 1; /* block new volt poll to prove cached volt survived RUSD */
+    CHECK(read_volt() == 865, "RUSD refresh does not wipe valid cached in0_input");
+    mock_rmapi_trylock_fail = 0;
+
+    /* Detach racing a RUSD read must discard the raced snapshot and return -ENODATA. */
+    mock_jiffies += 600;
+    detach_mid_read_gpu_id = 40;
+    mock_on_rusd_read = detach_rusd_during_read;
+    CHECK(read_temp() == -ENODATA, "detach racing RUSD read discards stale snapshot");
+    mock_on_rusd_read = NULL;
+    CHECK(read_power() == -ENODATA, "detach invalidated remaining live channels");
+
+    /* Re-attach resets attempt cooldown so recovery is immediate. */
+    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u);
+    CHECK(read_temp() == 46250, "re-attach recovers immediately without waiting poll_ms");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -806,6 +955,9 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_attach_rusd(77, &m, 3184u);
+    nv_rs_hwmon_detach_rusd(77);
+    CHECK(!nv_rs_hwmon_poll_enabled(), "disabled poll_enabled returns false");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -843,6 +995,7 @@ int main(void)
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_rusd_lock_free_fast_path_and_volt_trylock();
 #else
     test_disabled_hwmon_stubs();
 #endif

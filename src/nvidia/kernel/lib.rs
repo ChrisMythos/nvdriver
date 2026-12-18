@@ -442,6 +442,51 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
     }
 }
 
+/// Polls live core logic voltage (mV) for `/sys/class/hwmon` (`in0_input`) on a GMCAPI GSP-RM GPU.
+/// Caller must hold `nv_rs_rmapi_node_lock` (acquired non-blockingly via `nv_rs_rmapi_node_trylock`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_hwmon_poll_volt(gpu_id: u32, volt_mv_out: *mut u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::hwmon_poll_volt(gpu_id, volt_mv_out)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, volt_mv_out);
+        -19
+    }
+}
+
+/// Lock-free seqlock reader decoding a 615/620/621 DMA-coherent `NV00DE_SHARED_DATA` buffer
+/// into an `HwmonSample` without holding `nv_rs_rmapi_node_lock` or issuing any GSP RPC.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_hwmon_read_rusd_620(
+    kaddr: *const core::ffi::c_void,
+    len: u32,
+    out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> i32 {
+    use nv_rs_core::gpu::hwmon_telemetry::decode_rusd_620_hwmon_sample;
+    use nv_rs_core::rmapi::rusd::SHARED_DATA_BYTES_620;
+
+    let base = kaddr as usize;
+    let limit = len as usize;
+    if kaddr.is_null() || !valid(out) || (base & 7) != 0 || limit < SHARED_DATA_BYTES_620 {
+        return -22; // -EINVAL
+    }
+    let sample = decode_rusd_620_hwmon_sample(|off| {
+        if off > limit - 8 || (off & 7) != 0 {
+            return 0;
+        }
+        // SAFETY: `kaddr` is an 8-byte-aligned kernel virtual mapping of at least `len` bytes
+        // whose lifetime outlives every active hwmon sysfs reader (`hwmon_device_unregister`
+        // drains sysfs before `nv_rs_rmapi_node_gpu_remove` releases RUSD); volatile load is
+        // required because GSP-RM writes the coherent DMA page concurrently.
+        unsafe { core::ptr::read_volatile((base + off) as *const u64) }
+    });
+    unsafe { core::ptr::write(out, sample) };
+    0
+}
+
 /// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GPU.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
@@ -479,5 +524,110 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     {
         let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
         -19
+    }
+}
+
+#[cfg(test)]
+mod hwmon_rusd_ffi_tests {
+    use super::nv_rs_hwmon_read_rusd_620;
+    use core::ffi::c_void;
+    use nv_rs_core::gpu::hwmon_telemetry::{
+        HwmonSample, VALID_GPC_CLK, VALID_GPU_UTIL, VALID_MEM_CLK, VALID_MEM_UTIL, VALID_POWER,
+        VALID_POWER_CAP, VALID_PSTATE, VALID_TEMP,
+    };
+    use nv_rs_core::rmapi::rusd::{
+        OFF_620_AVG_POWER_USAGE, OFF_620_CLK_PUBLIC_DOMAIN_INFOS, OFF_620_PERF_CURRENT_PSTATE,
+        OFF_620_PERF_DEV_UTIL, OFF_620_POWER_LIMIT_GPU, OFF_620_TEMP_GPU,
+        SHARED_DATA_BYTES_620,
+    };
+
+    fn write_u32(buf: &mut [u64], byte_off: usize, value: u32) {
+        let idx = byte_off / 8;
+        let shift = (byte_off % 8) * 8;
+        let mask = !(0xffff_ffffu64 << shift);
+        buf[idx] = (buf[idx] & mask) | ((value as u64) << shift);
+    }
+
+    fn write_u64(buf: &mut [u64], byte_off: usize, value: u64) {
+        buf[byte_off / 8] = value;
+    }
+
+    #[test]
+    fn hwmon_read_rusd_620_validates_args_and_decodes_aligned_buffer() {
+        let mut out = HwmonSample::default();
+        let mut buf = [0u64; SHARED_DATA_BYTES_620 / 8];
+        let ptr = buf.as_ptr() as *const c_void;
+
+        assert_eq!(
+            nv_rs_hwmon_read_rusd_620(core::ptr::null(), SHARED_DATA_BYTES_620 as u32, &mut out),
+            -22
+        );
+        assert_eq!(
+            nv_rs_hwmon_read_rusd_620(ptr, SHARED_DATA_BYTES_620 as u32, core::ptr::null_mut()),
+            -22
+        );
+        assert_eq!(
+            nv_rs_hwmon_read_rusd_620(
+                unsafe { (ptr as *const u8).add(4) as *const c_void },
+                SHARED_DATA_BYTES_620 as u32,
+                &mut out,
+            ),
+            -22
+        );
+        assert_eq!(
+            nv_rs_hwmon_read_rusd_620(ptr, (SHARED_DATA_BYTES_620 - 8) as u32, &mut out),
+            -22
+        );
+
+        // Zeroed buffer: succeeds with valid_mask == 0 so sysfs reports -ENODATA.
+        assert_eq!(
+            nv_rs_hwmon_read_rusd_620(ptr, SHARED_DATA_BYTES_620 as u32, &mut out),
+            0
+        );
+        assert_eq!(out.valid_mask, 0);
+
+        // Populate all 8 live RUSD channels with even committed sequence numbers.
+        write_u64(&mut buf, OFF_620_TEMP_GPU, 2);
+        write_u32(&mut buf, OFF_620_TEMP_GPU + 8, (48u32 << 8) + 128); // 48.5 C
+        write_u64(&mut buf, OFF_620_AVG_POWER_USAGE, 2);
+        write_u32(&mut buf, OFF_620_AVG_POWER_USAGE + 8, 125_000); // 125 W
+        write_u64(&mut buf, OFF_620_POWER_LIMIT_GPU, 2);
+        write_u32(&mut buf, OFF_620_POWER_LIMIT_GPU + 12, 450_000); // 450 W
+        write_u64(&mut buf, OFF_620_CLK_PUBLIC_DOMAIN_INFOS, 2);
+        write_u32(&mut buf, OFF_620_CLK_PUBLIC_DOMAIN_INFOS + 12, 2_520_000); // 2520 MHz
+        write_u32(&mut buf, OFF_620_CLK_PUBLIC_DOMAIN_INFOS + 20, 10_501_000); // 10501 MHz
+        write_u64(&mut buf, OFF_620_PERF_DEV_UTIL, 2);
+        write_u32(&mut buf, OFF_620_PERF_DEV_UTIL + 8, 37);
+        write_u32(&mut buf, OFF_620_PERF_DEV_UTIL + 12, 19);
+        write_u64(&mut buf, OFF_620_PERF_CURRENT_PSTATE, 2);
+        write_u32(&mut buf, OFF_620_PERF_CURRENT_PSTATE + 8, 1 << 8); // P8
+
+        assert_eq!(
+            nv_rs_hwmon_read_rusd_620(
+                buf.as_ptr() as *const c_void,
+                SHARED_DATA_BYTES_620 as u32,
+                &mut out,
+            ),
+            0
+        );
+        assert_eq!(
+            out.valid_mask,
+            VALID_TEMP
+                | VALID_POWER
+                | VALID_POWER_CAP
+                | VALID_GPC_CLK
+                | VALID_MEM_CLK
+                | VALID_GPU_UTIL
+                | VALID_MEM_UTIL
+                | VALID_PSTATE
+        );
+        assert_eq!(out.temp_mc, 48_500);
+        assert_eq!(out.power_uw, 125_000_000);
+        assert_eq!(out.power_cap_uw, 450_000_000);
+        assert_eq!(out.gpc_mhz, 2_520);
+        assert_eq!(out.mem_mhz, 10_501);
+        assert_eq!(out.gpu_util_pct, 37);
+        assert_eq!(out.mem_util_pct, 19);
+        assert_eq!(out.pstate, 8);
     }
 }

@@ -601,3 +601,85 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
         assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
     }
 }
+
+#[test]
+fn kernel_mask_persists_across_link_and_object_free_reconcile() {
+    let mut t = Table::<DefaultAlloc>::new();
+    let d = poll_interval_default_ms();
+    t.add_buffer(GPU, 0x1000, false, false).unwrap();
+    t.set_kernel_mask_pending(GPU, POLL_HWMON);
+
+    // link() sends stock init (0, default) then immediately arms kernel_mask (POLL_HWMON, default).
+    let mut sent = Vec::new();
+    let st = t.link(GPU, |g, req| {
+        assert_eq!(g, GPU);
+        sent.push(req);
+        status::OK
+    });
+    assert_eq!(st, status::OK);
+    assert_eq!(
+        sent,
+        vec![
+            PollRequest {
+                mask: 0,
+                interval_ms: d
+            },
+            PollRequest {
+                mask: POLL_HWMON,
+                interval_ms: d
+            },
+        ]
+    );
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, POLL_HWMON);
+
+    // User 0xde client adds POLL_PCI -> union includes both POLL_HWMON and POLL_PCI.
+    assert_eq!(t.add_object(GPU, 10, 100), status::OK);
+    sent.clear();
+    assert_eq!(
+        t.alloc_poll(10, 100, POLL_PCI, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(
+        sent,
+        vec![PollRequest {
+            mask: POLL_HWMON | POLL_PCI,
+            interval_ms: d
+        }]
+    );
+
+    // Freeing the user 0xde object + reconcile() drops POLL_PCI but keeps POLL_HWMON active!
+    t.remove_object(10, 100);
+    assert!(t.needs_reconcile());
+    sent.clear();
+    t.reconcile(|_, req| {
+        sent.push(req);
+        status::OK
+    });
+    assert_eq!(
+        sent,
+        vec![PollRequest {
+            mask: POLL_HWMON,
+            interval_ms: d
+        }]
+    );
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, POLL_HWMON);
+
+    // Updating kernel_mask post-link reconciles immediately and marks dirty on failure.
+    sent.clear();
+    let st_fail = t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, req| {
+        sent.push(req);
+        REFUSED
+    });
+    assert_eq!(st_fail, REFUSED);
+    assert!(t.needs_reconcile());
+    assert_eq!(
+        sent,
+        vec![PollRequest {
+            mask: POLL_HWMON | POLL_FAN,
+            interval_ms: d
+        }]
+    );
+}

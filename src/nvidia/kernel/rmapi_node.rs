@@ -432,6 +432,22 @@ pub(crate) unsafe fn ga10x_rusd_link(g: &mut crate::ga10x::Ga10xGpu) {
     }
 }
 
+/// Arms RUSD hwmon polling and attaches the coherent buffer for a GMCAPI GPU whose hwmon polling
+/// was deferred (e.g. `hwmon_poll_ms=0` at boot, later enabled). Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_arm_hwmon(
+    g: &mut crate::ga10x::Ga10xGpu,
+    out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> i32 {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return -19;
+        }
+        crate::gsp_route::rusd_arm_hwmon(&mut *node_ptr, g, out)
+    }
+}
+
 // hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
 unsafe extern "C" {
     fn nv_rs_hwmon_update_sample(
