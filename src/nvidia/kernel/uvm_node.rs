@@ -6169,6 +6169,16 @@ fn managed_tlb_flushed(tree: &SysmemPageTree, rmapi_lock_held: bool) -> bool {
 }
 
 fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
+    // Fast path: avoid acquiring exclusive ManagedWrite (which stalls behind concurrent
+    // CPU/GPU managed fault migrations holding ManagedRead while we may hold
+    // nv_rs_rmapi_node_lock) whenever no deferred TLB flush or pending-free range exists.
+    // Every pending_free=true transition publishes TLB_FLUSH_PENDING=true with Release, and
+    // TLB_FLUSH_PENDING is cleared below only when all_flushed && !any_pending_failed.
+    if !TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+        && !TRACKED_TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
     let mut w = ManagedWrite::lock();
     let has_pending_free = ranges(&w).iter().any(|s| s.pending_free);
     let tlb_pending = TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire);
@@ -6318,10 +6328,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
     } else {
-        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         slot.active = false;
         slot.pending_free = true;
         slot.base = 0;
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         arm_managed_flush_worker();
         unsafe { nv_rs_uvm_schedule_deferred_drain() };
     }
@@ -6847,21 +6857,31 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         *ptr::addr_of_mut!(CURRENT_RESIDENCY) = residency;
         *ptr::addr_of_mut!(CURRENT_MMAP_LOCKED) = mmap_locked;
-        let call_ioctl = || match (&mut *file).ioctl(
-            &environment(),
-            &mut backend,
-            command,
-            slice,
-            mm_same,
-            other,
-        ) {
-            Ok(rc) => rc,
-            Err(_) => EOPNOTSUPP,
-        };
-        let rc = if rm_lock_held {
-            with_rmapi_lock(call_ioctl)
+        let rc = if !rm_lock_held
+            && let Some(fast) = (&mut *file).try_ioctl_without_rm(&environment(), command, slice)
+        {
+            match fast {
+                Ok(Some(rc)) => rc,
+                Ok(None) => 1,
+                Err(_) => EOPNOTSUPP,
+            }
         } else {
-            call_ioctl()
+            let call_ioctl = || match (&mut *file).ioctl(
+                &environment(),
+                &mut backend,
+                command,
+                slice,
+                mm_same,
+                other,
+            ) {
+                Ok(rc) => rc,
+                Err(_) => EOPNOTSUPP,
+            };
+            if rm_lock_held {
+                with_rmapi_lock(call_ioctl)
+            } else {
+                call_ioctl()
+            }
         };
         if !diagnostic.is_null() {
             ptr::write(diagnostic, backend.diagnostic);
