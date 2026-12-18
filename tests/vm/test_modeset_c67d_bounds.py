@@ -95,6 +95,8 @@ u32 run_cursor(unsigned int core, unsigned int cursor_width, unsigned int *out_w
         ca_check_fn = function(source, "static int ca_check_route(")
         ca_rgb8_fn = function(source, "static bool ca_use_rgb8(")
         ca_sec_tile_fn = function(source, "static int ca_secondary_tile(")
+        ca_boot_idx = source.index("struct ca_boot_state {")
+        ca_boot_struct = source[ca_boot_idx:source.index("};", ca_boot_idx) + 2]
         ca_restore_fn = function(source, "static void ca_restore_boot(")
         iso0_fn = function(source, "static void kms_hw_push_window_iso0(")
         kick_fn = function(source, "static void kms_hw_kick_window_update(")
@@ -319,7 +321,7 @@ static bool kms_sor_has_other_claimant(const struct nv_rs_kms_device *d, u32 hea
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
-struct ca_boot_state {{ u32 sor, window, display, cursor; }};
+{ca_boot_struct}
 
 {c9_plus_fn}
 {ca_indep_fn}
@@ -328,9 +330,9 @@ struct ca_boot_state {{ u32 sor, window, display, cursor; }};
 {ca_check_fn}
 {ca_rgb8_fn}
 {ca_sec_tile_fn}
-{ca_restore_fn}
 {iso0_fn}
 {kick_fn}
+{ca_restore_fn}
 {hw_vblank_fn}
 {src_rect_fn}
 {commit_fn}

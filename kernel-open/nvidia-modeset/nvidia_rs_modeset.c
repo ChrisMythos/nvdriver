@@ -881,7 +881,6 @@ struct nv_rs_kms_head_state {
 	u32 head;
 	u8  active;
 	atomic_t vblank_enabled;
-	atomic_t hw_vblank_seen;
 	u32 dpy_id;
 	u32 vblank_seq;
 	u32 flip_seq;
@@ -896,6 +895,7 @@ struct nv_rs_kms_head_state {
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
+	atomic64_t hw_vblank_pending_seq;
 	spinlock_t vblank_work_lock;
 	struct mutex vblank_deliver_lock;
 	struct nv_rs_kms_mode_timings mode;
@@ -1229,7 +1229,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	struct nv_rs_kms_device *dev = hs->dev;
 	LIST_HEAD(pending);
 	struct nv_rs_vblank_waiter *w, *tmp;
-	u64 cur_hw_seq;
+	u64 cur_hw_seq, pending_hw_seq, cb_hw_seq;
 	bool hw_vblank;
 	bool keep_running;
 	bool need_virtual_rearm = false;
@@ -1237,11 +1237,12 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	if (!dev)
 		return;
 
-	/* Sample hw_vblank_seen BEFORE reading hw_vblank_seq (paired with the
-	 * increment-before-set barrier in kms_vblank_irq_trampoline) so every
-	 * hw_vblank == true callback carries the updated hardware vblank sequence
-	 * and synthetic delayed-work ticks report hw_vblank == false. */
-	hw_vblank = atomic_xchg(&hs->hw_vblank_seen, 0) != 0;
+	/* Claim the pending hardware-vblank capture sequence atomically in one
+	 * operation so a newer capture arriving before hw_vblank_seq is read
+	 * cannot overwrite this pass's capture identity or be delivered twice.
+	 * Synthetic delayed-work ticks see 0 and report hw_vblank == false. */
+	pending_hw_seq = (u64)atomic64_xchg(&hs->hw_vblank_pending_seq, 0);
+	hw_vblank = pending_hw_seq != 0ULL;
 
 	/* Hold vblank_deliver_lock across detach + delivery so FREE_DEVICE can
 	 * synchronize with already-detached waiters without cancelling other clients. */
@@ -1278,9 +1279,10 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	mutex_unlock(&hs->vblank_deliver_lock);
 
 	if (keep_running) {
+		cb_hw_seq = hw_vblank ? pending_hw_seq : cur_hw_seq;
 		down_read(&nv_rs_drm_cbs_rwsem);
 		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
-			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head, hw_vblank, cur_hw_seq);
+			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head, hw_vblank, cb_hw_seq);
 		up_read(&nv_rs_drm_cbs_rwsem);
 	}
 
@@ -1312,29 +1314,68 @@ static u64 kms_head_hw_vblank_seq(struct nv_rs_kms_device *dev, u32 head)
 static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head, u64 capture_seq)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+	struct nv_rs_kms_head_state *hs;
+	u64 seq;
+	bool advanced = false;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
+	hs = &dev->heads[head];
 	if (capture_seq != 0ULL) {
-		s64 cur = atomic64_read(&dev->heads[head].hw_vblank_seq);
+		s64 cur = atomic64_read(&hs->hw_vblank_seq);
 
 		while ((s64)(capture_seq - (u64)cur) > 0) {
-			s64 old = atomic64_cmpxchg(&dev->heads[head].hw_vblank_seq,
+			s64 old = atomic64_cmpxchg(&hs->hw_vblank_seq,
 						   cur, (s64)capture_seq);
-			if (old == cur)
+			if (old == cur) {
+				advanced = true;
 				break;
+			}
 			cur = old;
 		}
+		seq = capture_seq;
 	} else {
-		atomic64_inc(&dev->heads[head].hw_vblank_seq);
+		s64 cur = atomic64_read(&hs->hw_vblank_seq);
+
+		for (;;) {
+			u64 cand = (u64)cur + 1ULL;
+			s64 old;
+
+			if (cand == 0ULL)
+				cand = 1ULL;
+			old = atomic64_cmpxchg(&hs->hw_vblank_seq, cur, (s64)cand);
+			if (old == cur) {
+				seq = cand;
+				advanced = true;
+				break;
+			}
+			cur = old;
+		}
 	}
-	smp_mb__after_atomic();
-	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
-	smp_mb__after_atomic();
-	if ((atomic_read(&dev->heads[head].vblank_enabled) ||
-	     atomic_read(&dev->heads[head].vblank_waiters_count) > 0) &&
+	if (!advanced)
+		return;
+	/* Publish the pending capture sequence atomically as one word so the
+	 * worker consumes both the hardware-vblank flag and its exact capture
+	 * identity together, while hw_vblank_seq remains the monotonic latest
+	 * sequence for waiters and submission baselines. */
+	{
+		s64 pcur = atomic64_read(&hs->hw_vblank_pending_seq);
+
+		while ((pcur == 0 &&
+			(s64)(seq - (u64)atomic64_read(&hs->hw_vblank_seq)) >= 0) ||
+		       (pcur != 0 && (s64)(seq - (u64)pcur) > 0)) {
+			s64 old = atomic64_cmpxchg(&hs->hw_vblank_pending_seq,
+						   pcur, (s64)seq);
+			if (old == pcur)
+				break;
+			pcur = old;
+		}
+	}
+	smp_mb();
+	if ((atomic_read(&hs->vblank_enabled) ||
+	     atomic_read(&hs->vblank_waiters_count) > 0) &&
 	    nv_rs_kms_wq)
-		mod_delayed_work(nv_rs_kms_wq, &dev->heads[head].vblank_work, 0);
+		mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
 }
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
@@ -2473,6 +2514,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
 		atomic_set(&dev->heads[i].vblank_waiters_count, 0);
 		atomic64_set(&dev->heads[i].hw_vblank_seq, 0);
+		atomic64_set(&dev->heads[i].hw_vblank_pending_seq, 0);
 		spin_lock_init(&dev->heads[i].vblank_work_lock);
 		mutex_init(&dev->heads[i].vblank_deliver_lock);
 		dev->heads[i].vblank_irq_slot = -1;
@@ -6873,23 +6915,33 @@ EXPORT_SYMBOL(nv_rs_kms_boot_route);
 
 struct ca_boot_state {
 	u32 sor, window, display, cursor;
+	u32 win_iso0_hi, win_iso0_lo, win_present_ctrl;
+	bool win_active;
 };
 
 /* Best effort only. Restoring the old Core bindings cannot undo a lost
  * physical link. Keep the binding pending for detach on the next attempt.
+ * Re-attach Core BEFORE restoring the saved firmware Window ISO0 descriptor
+ * (inverse of BlankHeadEvo) so Window never presents onto a detached head.
  */
 static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 			    const struct ca_boot_state *boot)
 {
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	void __iomem *core_ctrl = dev->disp_bar0;
+	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U +
+				 head * NV_UDISP_CHANNEL_STRIDE;
 	u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
 	u32 sor = NVDISP_CORE_SOR_SET_CTRL_BASE + dev->ca_boot_sor * 0x20U;
+	bool has_win = dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL;
 
-	dev->heads[head].hw_detach_pending = true;
-	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+	hs->hw_detach_pending = true;
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
 		return;
-	dev->heads[head].hw_sor = dev->ca_boot_sor;
-	dev->heads[head].hw_sor_claimed = true;
-	dev->heads[head].hw_scanout_armed = true;
+	hs->hw_sor = dev->ca_boot_sor;
+	hs->hw_sor_claimed = true;
+	hs->hw_scanout_armed = true;
+	hs->hw_win_blanked = has_win;
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, sor, boot->sor);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_WIN_SET_CTRL_BASE + head * 0x80U, boot->window);
@@ -6899,9 +6951,24 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, boot->display);
 	ca_independent_core_update(dev, head);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0U);
-	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
-	if (!nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put))
+	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+	if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
 		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u restore timed out\n", head);
+		return;
+	}
+	if (!boot->win_active || !has_win)
+		return;
+	if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 64U)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u window restore make_room timeout\n",
+				    head);
+		return;
+	}
+	kms_hw_push_window_iso0(dev, head, boot->win_iso0_hi, boot->win_iso0_lo);
+	kms_hw_kick_window_update(dev, head, win_ctrl, boot->win_present_ctrl, 0x1U);
+	hs->hw_win_blanked = false;
+	if (!nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u window restore timed out\n",
+				    head);
 }
 
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
@@ -7464,13 +7531,47 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			/* Recheck ownership immediately before the first detach. */
 			if ((!boot_id || boot_id == commit->dpy_id) &&
 			    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
-				/* Reserve detach plus the largest follow-up before blanking. */
+				bool has_win = dev->win_ready[head] &&
+					       dev->win_pb[head].cpu_va != NULL;
+				u32 win_hi = 0U, win_lo = 0U, win_ctrl_val = 0U;
+				bool win_active = false;
+
+				if (has_win) {
+					void __iomem *win_armed =
+						dev->disp_bar0 + NVDISP_WIN_ARMED_BAR0_BASE +
+						head * NV_UDISP_CHANNEL_STRIDE;
+
+					if (dev->caps.window_channel_class >= 0xc97eU) {
+						win_hi = readl(win_armed + NVDISP_WIN_SET_SURF_HI_ISO0);
+						win_lo = readl(win_armed + NVDISP_WIN_SET_SURF_LO_ISO0);
+						win_active = (win_lo != 0U && win_lo != 0xffffffffU &&
+							      win_hi != 0xffffffffU);
+					} else {
+						win_hi = readl(win_armed + NVDISP_WIN_SET_CTX_DMA_ISO0);
+						win_lo = readl(win_armed + NVDISP_WIN_SET_OFFSET_ISO0);
+						win_active = (win_hi != 0U && win_hi != 0xffffffffU &&
+							      win_lo != 0xffffffffU);
+					}
+					win_ctrl_val = readl(win_armed + NVDISP_WIN_SET_CONTROL);
+					if (win_ctrl_val == 0xffffffffU)
+						win_ctrl_val = NVDISP_WIN_PRESENT_CTRL_NON_TEARING;
+				}
+				/* Reserve detach plus the largest follow-up (Core + Window)
+				 * before blanking so rollback cannot fail on ring space. */
 				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
+					return -EBUSY;
+				if (has_win &&
+				    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head],
+							 &dev->win_put[head], 192U))
 					return -EBUSY;
 				boot.sor = ctrl;
 				boot.window = owner;
 				boot.display = boot_id;
 				boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
+				boot.win_iso0_hi = win_hi;
+				boot.win_iso0_lo = win_lo;
+				boot.win_present_ctrl = win_ctrl_val;
+				boot.win_active = win_active;
 				hs->hw_sor = dev->ca_boot_sor;
 				hs->hw_sor_claimed = true;
 				hs->hw_scanout_armed = true;
@@ -7484,8 +7585,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (secondary_tile < 0)
 				return secondary_tile;
 		}
-		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
+		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id)) {
+			if (adopted && !hs->hw_detach_pending)
+				ca_restore_boot(dev, head, &boot);
 			return -EBUSY;
+		}
 		/* GET catching PUT only confirms consumption of the boot detach. */
 		if (adopted)
 			msleep(40);
@@ -7535,8 +7639,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			sor = fallback_sor;
 			sor_confirmed = false;
 		}
-		if (kms_sor_has_other_claimant(dev, head, sor, !sor_confirmed))
+		if (kms_sor_has_other_claimant(dev, head, sor, !sor_confirmed)) {
+			if (adopted)
+				ca_restore_boot(dev, head, &boot);
 			return -EBUSY;
+		}
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
 						      commit->connector_type, tmds_hz);
 		if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
@@ -7552,8 +7659,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				link_ok = false;
 		}
 		if (link_ok) {
-			if (!kms_hw_quiesce_sor_heads(dev, head, sor))
+			if (!kms_hw_quiesce_sor_heads(dev, head, sor)) {
+				if (adopted)
+					ca_restore_boot(dev, head, &boot);
 				return -EBUSY;
+			}
 			if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 				kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
 				if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
@@ -7587,6 +7697,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
+				if (adopted)
+					ca_restore_boot(dev, head, &boot);
 				hs->hw_pending_cleanup_dpy_mask |= commit->dpy_id;
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
@@ -8013,10 +8125,18 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	if (dev->rm_open && dev->has_physical_connectors && hs->vblank_irq_slot < 0)
 		return -EOPNOTSUPP;
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
-	atomic_set(&hs->hw_vblank_seen, 0);
-	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
-		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
-				   kms_vblank_delay_jiffies(hs));
+	if (atomic_read(&hs->vblank_enabled) == 0) {
+		atomic64_set(&hs->hw_vblank_pending_seq, 0);
+		smp_mb();
+		atomic_set(&hs->vblank_enabled, 1);
+		smp_mb();
+		if (nv_rs_kms_wq) {
+			unsigned long delay =
+				atomic64_read(&hs->hw_vblank_pending_seq) != 0 ?
+				0UL : kms_vblank_delay_jiffies(hs);
+			queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, delay);
+		}
+	}
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	return 0;
 }

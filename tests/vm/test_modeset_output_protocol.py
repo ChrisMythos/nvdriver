@@ -30,6 +30,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
 }
 #define kms_dp_prepare_link_gsp(...) (dp_prep_calls++, true)
 #define kms_hw_quiesce_sor_heads(...) true
+#define ca_restore_boot(...) ((void)0)
 #define kms_train_dp_link_prepared_gsp(...) (dp_calls++, dp_ok)
 #define kms_enable_hdmi_gsp(...) ((void)hdmi_calls++)
 #define kms_train_hdmi_frl_gsp(...) (frl_calls++, true)
@@ -91,7 +92,9 @@ static bool setup_link(u32 port, u64 tmds_hz) {
     u64 pclk_hz = tmds_hz;
     bool is_10bpc = false;
     bool link_ok = true;
-    (void)sor; (void)head; (void)m; (void)pclk_hz; (void)is_10bpc; (void)hs;
+    bool adopted = false;
+    int boot = 0;
+    (void)sor; (void)head; (void)m; (void)pclk_hz; (void)is_10bpc; (void)hs; (void)boot;
 ''' + commit[start:end] + "return link_ok; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
