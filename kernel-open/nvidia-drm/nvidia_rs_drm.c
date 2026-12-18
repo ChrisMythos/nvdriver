@@ -3868,7 +3868,11 @@ static const struct drm_plane_funcs nv_rs_plane_funcs = {
 	.update_plane           = drm_atomic_helper_update_plane,
 	.disable_plane          = drm_atomic_helper_disable_plane,
 	.destroy                = drm_plane_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_plane_create_state,
+#else
 	.reset                  = drm_atomic_helper_plane_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_plane_destroy_state,
 	.format_mod_supported   = nv_rs_plane_format_mod_supported,
@@ -3890,6 +3894,21 @@ struct nv_rs_crtc_state {
 
 #define to_nv_crtc_state(s) container_of((s), struct nv_rs_crtc_state, base)
 
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+/* 7.3+ .atomic_create_state: allocate the pristine subclassed state without
+ * touching crtc->state (drm_mode_config_reset() installs it and destroys any old
+ * state through nv_rs_crtc_destroy_state()). */
+static struct drm_crtc_state *nv_rs_crtc_create_state(struct drm_crtc *crtc)
+{
+	struct nv_rs_crtc_state *nv_state;
+
+	nv_state = kzalloc(sizeof(*nv_state), GFP_KERNEL);
+	if (!nv_state)
+		return ERR_PTR(-ENOMEM);
+	__drm_atomic_helper_crtc_state_init(&nv_state->base, crtc);
+	return &nv_state->base;
+}
+#else
 static void nv_rs_crtc_reset(struct drm_crtc *crtc)
 {
 	struct nv_rs_crtc_state *nv_state;
@@ -3907,6 +3926,7 @@ static void nv_rs_crtc_reset(struct drm_crtc *crtc)
 	if (nv_state)
 		__drm_atomic_helper_crtc_reset(crtc, &nv_state->base);
 }
+#endif
 
 static struct drm_crtc_state *nv_rs_crtc_duplicate_state(struct drm_crtc *crtc)
 {
@@ -5245,7 +5265,11 @@ static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = nv_rs_crtc_create_state,
+#else
 	.reset                  = nv_rs_crtc_reset,
+#endif
 	.atomic_duplicate_state = nv_rs_crtc_duplicate_state,
 	.atomic_destroy_state   = nv_rs_crtc_destroy_state,
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
@@ -5573,6 +5597,34 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	kfree(conns);
 
 	drm_mode_config_reset(dev);
+	/* drm_mode_config_reset() drops a failed state allocation (.reset and, from 7.4, .atomic_create_state), and
+	 * an object without state oopses at its first atomic check (a connector's at its first duplicate). Stock
+	 * nvidia-drm allocates the initial plane and CRTC state when it creates them and fails the init on -ENOMEM
+	 * (nvidia-drm-crtc.c); fail it here instead, for the connectors too, before they are probed. */
+	{
+		struct drm_plane *plane;
+		struct drm_crtc *crtc;
+
+		for (i = 0; i < nv_dev->num_connectors; i++) {
+			if (!nv_dev->connectors[i].base.state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+
+		drm_for_each_plane(plane, dev) {
+			if (!plane->state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+		drm_for_each_crtc(crtc, dev) {
+			if (!crtc->state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+	}
 	mutex_lock(&dev->mode_config.mutex);
 	for (i = 0; i < nv_dev->num_connectors; i++) {
 		(void)drm_helper_probe_single_connector_modes(
