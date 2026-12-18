@@ -4354,26 +4354,12 @@ impl Backend for KernelUvmBackend {
             }
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
             if !on_demand {
-                for tree in trees.iter() {
-                    if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
-                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                        }
-                    }
-                }
+                flush_owner_trees_trylock(trees, owner);
             }
             return Ok(status::NO_MEMORY);
         }
         if !on_demand {
-            for tree in trees.iter() {
-                if takes_owner_mappings(tree, owner) {
-                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
+            flush_owner_trees_trylock(trees, owner);
         }
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
@@ -4674,6 +4660,24 @@ fn managed_flush_worker_retry() -> bool {
     }
     MANAGED_FLUSH_TRIES_LEFT.store(left - 1, core::sync::atomic::Ordering::Release);
     true
+}
+
+fn flush_owner_trees_trylock(trees: &KernelVec<SysmemPageTree>, owner: usize) {
+    let mut deferred = false;
+    for tree in trees.iter() {
+        // SAFETY: `flush_gpu_tlb_trylock` never blocks on `nv_rs_rmapi_lock` and is safe under `mmap_lock -> nv_rs_uvm_lock`.
+        if takes_owner_mappings(tree, owner)
+            && !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+        {
+            deferred = true;
+        }
+    }
+    if deferred {
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        arm_managed_flush_worker();
+        // SAFETY: Scheduling the deferred drain work item is safe under `nv_rs_uvm_lock`.
+        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+    }
 }
 
 fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
@@ -5176,6 +5180,18 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
     }
 }
 
+/// Drains any deferred managed-range TLB invalidations / backing frees, and returns `true`
+/// when `rm_lock_held` is `false` and `TLB_FLUSH_PENDING` STILL could not be cleared (meaning
+/// `flush_gpu_tlb_trylock` contended). Callers must then escalate (`return 1`) through the
+/// two-phase RM-lock path before mutating state or returning to userspace so `cuMemAllocManaged`
+/// (`mmap` + `UVM_SET_RANGE_GROUP` / policy ioctl) never returns with stale GPU TLB entries
+/// pointing at `pending_free` pages.
+#[inline]
+fn drain_deferred_tlb_or_escalate(rm_lock_held: bool) -> bool {
+    drain_deferred_tlb_and_frees(rm_lock_held);
+    !rm_lock_held && TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// # Safety
 /// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
 /// another initialized `UvmFile` distinct from `file`. `diagnostic` is writable.
@@ -5194,7 +5210,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
         }
-        drain_deferred_tlb_and_frees(rm_lock_held);
+        if drain_deferred_tlb_or_escalate(rm_lock_held) {
+            return 1;
+        }
         let slice = if length == 0 {
             &mut []
         } else {
@@ -7207,6 +7225,75 @@ mod tests {
         assert!(ranges.as_slice()[stuck].cpu_pages.is_null());
         assert!(ranges.as_slice()[again].cpu_pages.is_null());
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        ranges.clear_and_free();
+        let mut pools = SemaphorePoolTable::new();
+        trees.as_mut_slice()[0].destroy(&mut pools);
+        trees.clear_and_free();
+    }
+
+    #[test]
+    fn uvm_ioctl_without_rm_lock_escalates_when_deferred_tlb_flush_remains_pending() {
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, cpu_pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+
+        // Simulate `vma_close` / `.mmap` deferring a GPU TLB flush because trylock contended.
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], false);
+        assert!(ranges.as_slice()[slot].pending_free);
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        // Phase 1 (`rm_lock_held = false`): trylock drain still fails -> must escalate (`true`)
+        // so `nv_rs_uvm_file_ioctl` returns `1` before mutating state or returning to userspace.
+        assert!(
+            drain_deferred_tlb_or_escalate(false),
+            "contended deferred TLB flush must escalate to RM lock"
+        );
+        assert!(ranges.as_slice()[slot].pending_free);
+        assert_eq!(ranges.as_slice()[slot].cpu_pages, cpu_pages);
+
+        // Phase 2 (`rm_lock_held = true`): blocking TLB flush succeeds, frees `pending_free`
+        // backing, clears `TLB_FLUSH_PENDING`, and proceeds without escalating.
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert!(!drain_deferred_tlb_or_escalate(true));
+        assert!(!ranges.as_slice()[slot].pending_free);
+        assert!(ranges.as_slice()[slot].cpu_pages.is_null());
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            TLB_FLUSHES.with(|flushes| flushes.take()),
+            [(3, false), (3, false), (3, true)]
+        );
+
+        // Fast path: with `TLB_FLUSH_PENDING == false`, an RM-free ioctl does not escalate or
+        // issue any TLB flush.
+        assert!(!drain_deferred_tlb_or_escalate(false));
+        assert!(TLB_FLUSHES.with(|flushes| flushes.take()).is_empty());
+
+        // Non-blocking drain success: when `TLB_FLUSH_PENDING == true` and trylock succeeds,
+        // no RM-lock escalation is needed.
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert!(!drain_deferred_tlb_or_escalate(false));
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(TLB_FLUSHES.with(|flushes| flushes.take()), [(3, false)]);
+
+        // Guard against infinite retry when a quarantined/failed GPU keeps TLB_FLUSH_PENDING set
+        // even under `rm_lock_held = true`.
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        assert!(!drain_deferred_tlb_or_escalate(true));
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
 
         ranges.clear_and_free();
         let mut pools = SemaphorePoolTable::new();
