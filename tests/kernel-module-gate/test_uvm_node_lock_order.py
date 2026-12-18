@@ -818,14 +818,33 @@ class TestNodeLockOrder(unittest.TestCase):
             "uvm_node.rs must define nv_rs_uvm_file_mmap(..., tracked_out: *mut u8)",
         )
 
-        # 2. Fault / page-insert helpers must never mutate vma->vm_page_prot under read mmap_lock.
+        # 2. Fault / page-insert helpers must never inject _PAGE_DIRTY into vma->vm_page_prot
+        #    (CET hazard on mprotect(PROT_READ)) and must synchronize pure vm_get_page_prot(vma->vm_flags)
+        #    updates through nv_rs_uvm_vma_prot_read_lock() (matching stock uvm_va_block_map rwsem).
+        prot_helper = c_body(uvm_c, "nv_rs_uvm_vma_prot_read_lock")
+        self.assertNotRegex(prot_helper, r"_PAGE_DIRTY", "must never store _PAGE_DIRTY in vm_page_prot")
+        self.assertRegex(
+            prot_helper,
+            r"(?s)vm_get_page_prot\s*\(\s*vma->vm_flags\s*\).*down_read\s*\(\s*lock\s*\).*"
+            r"up_read\s*\(\s*lock\s*\).*down_write\s*\(\s*lock\s*\).*"
+            r"vma->vm_page_prot\s*=\s*target_prot\s*;.*downgrade_write\s*\(\s*lock\s*\)",
+            "nv_rs_uvm_vma_prot_read_lock must serialize vm_page_prot updates under down_write/downgrade_write",
+        )
         for fn_name in ("nv_rs_uvm_insert_pages", "nv_rs_uvm_insert_page"):
             body = c_body(uvm_c, fn_name)
             self.assertNotRegex(
                 body,
-                r"vm_page_prot",
-                f"{fn_name} must not mutate vma->vm_page_prot",
+                r"vm_page_prot|_PAGE_DIRTY",
+                f"{fn_name} must not mutate vma->vm_page_prot directly or set _PAGE_DIRTY",
             )
+            self.assertIn("nv_rs_uvm_vma_prot_read_lock", body, f"{fn_name} must acquire vma_prot_lock")
+            self.assertIn("up_read(prot_lock)", body, f"{fn_name} must release vma_prot_lock")
+        ins_pages_body = c_body(uvm_c, "nv_rs_uvm_insert_pages")
+        self.assertLess(
+            ins_pages_body.index("unmap_mapping_range"),
+            ins_pages_body.index("nv_rs_uvm_vma_prot_read_lock"),
+            "unmap_mapping_range must run before acquiring vma_prot_lock",
+        )
 
         # 3. Every active UVM vm_operations_struct must handle .open, .close, and .fault.
         for ops_name in (
@@ -839,9 +858,10 @@ class TestNodeLockOrder(unittest.TestCase):
             for hook in (".open", ".close", ".fault"):
                 self.assertIn(hook, ops_body, f"{ops_name} must define {hook}")
 
-        # 4. Per-file address_space must be allocated unconditionally in nv_rs_uvm_open.
+        # 4. Per-file address_space and vma_prot_lock must be initialized unconditionally in nv_rs_uvm_open.
         open_body = c_body(uvm_c, "nv_rs_uvm_open")
         self.assertNotRegex(open_body, r"\bif\s*\(\s*uvm_managed\s*\)")
+        self.assertRegex(open_body, r"\binit_rwsem\s*\(\s*&handle->vma_prot_lock\s*\)\s*;")
         self.assertRegex(open_body, r"\bfile->f_mapping\s*=\s*handle->mapping\s*;")
 
 

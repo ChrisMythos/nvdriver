@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -1002,13 +1003,49 @@ int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 
     return -ENOMEM;
 }
 
+struct nv_rs_uvm_handle {
+    void *state;
+    /* Per-file address_space (stock uvm_open, uvm.c:152-177) so unmap_mapping_range
+     * never zaps PTEs of another /dev/nvidia-uvm open sharing the same offset. */
+    struct address_space *mapping;
+    /* Leaf rw_semaphore matching stock uvm_va_block_map's vma_wrapper->lock: serializes
+     * restoring vma->vm_page_prot = vm_get_page_prot(vma->vm_flags) against concurrent
+     * faults/inserts after Linux vma_wants_writenotify() strips _PAGE_RW on .page_mkwrite VMAs. */
+    struct rw_semaphore vma_prot_lock;
+};
+
+/* Synchronize vma->vm_page_prot with pure vm_get_page_prot(vma->vm_flags) (never _PAGE_DIRTY,
+ * preventing x86 CET _PAGE_DIRTY && !_PAGE_RW shadow-stack PTEs on mprotect(PROT_READ)) while
+ * returning handle->vma_prot_lock held for reading across vm_insert_page(s). Matches stock
+ * nvidia-uvm.ko (uvm_va_block_map: down_read -> compare -> up_read/down_write/store/downgrade_write). */
+static struct rw_semaphore *nv_rs_uvm_vma_prot_read_lock(struct vm_area_struct *vma)
+{
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    struct rw_semaphore *lock = handle ? &handle->vma_prot_lock : NULL;
+    pgprot_t target_prot = vm_get_page_prot(vma->vm_flags);
+
+    if (!lock)
+        return NULL;
+    down_read(lock);
+    if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot)) {
+        up_read(lock);
+        down_write(lock);
+        if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot))
+            vma->vm_page_prot = target_prot;
+        downgrade_write(lock);
+    }
+    return lock;
+}
+
 int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
                            u64 upgrade_va)
 {
     struct vm_area_struct *vma = vma_ptr;
+    struct rw_semaphore *prot_lock;
     struct page *batch[64];
     u64 va0, va1;
     u32 cur_i, end_i;
+    int ret = 0;
 
     if (!vma || !chunk || first > 512 || count > 512 - first)
         return -EINVAL;
@@ -1020,6 +1057,7 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
         return 0;
     cur_i = (u32)((va0 - window_va) >> PAGE_SHIFT);
     end_i = (u32)((va1 - window_va) >> PAGE_SHIFT);
+    prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);
     while (cur_i < end_i) {
         u32 run = 0;
         u32 run_start = cur_i;
@@ -1039,8 +1077,10 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
         if (run == 1) {
             int rc = vm_insert_page(vma, (unsigned long)(window_va + (u64)run_start * PAGE_SIZE),
                                     batch[0]);
-            if (rc && rc != -EBUSY)
-                return rc;
+            if (rc && rc != -EBUSY) {
+                ret = rc;
+                goto out;
+            }
         } else {
             unsigned long nr = run;
             u64 run_addr = window_va + (u64)run_start * PAGE_SIZE;
@@ -1054,15 +1094,21 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
                     int rc2 = vm_insert_page(vma,
                                              (unsigned long)(run_addr + (u64)k * PAGE_SIZE),
                                              batch[k]);
-                    if (rc2 && rc2 != -EBUSY)
-                        return rc2;
+                    if (rc2 && rc2 != -EBUSY) {
+                        ret = rc2;
+                        goto out;
+                    }
                 }
             } else if (rc) {
-                return rc;
+                ret = rc;
+                goto out;
             }
         }
     }
-    return 0;
+out:
+    if (prot_lock)
+        up_read(prot_lock);
+    return ret;
 }
 
 static const struct vm_operations_struct nv_rs_uvm_vm_ops_managed;
@@ -1274,19 +1320,19 @@ u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset)
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;
+    struct rw_semaphore *prot_lock;
     struct page *page;
+    int rc;
+
     if (!vma || !cpu_ptr)
         return -EINVAL;
     page = virt_to_page(cpu_ptr);
-    return vm_insert_page(vma, (unsigned long)addr, page);
+    prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);
+    rc = vm_insert_page(vma, (unsigned long)addr, page);
+    if (prot_lock)
+        up_read(prot_lock);
+    return rc;
 }
-
-struct nv_rs_uvm_handle {
-    void *state;
-    /* Per-file address_space (stock uvm_open, uvm.c:152-177) so unmap_mapping_range
-     * never zaps PTEs of another /dev/nvidia-uvm open sharing the same offset. */
-    struct address_space *mapping;
-};
 
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
@@ -1298,6 +1344,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);
     if (!handle)
         return -ENOMEM;
+    init_rwsem(&handle->vma_prot_lock);
     handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
     if (!handle->state) {
         kfree(handle);
