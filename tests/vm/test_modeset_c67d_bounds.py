@@ -992,13 +992,25 @@ typedef uint64_t u64;
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
 static inline void INIT_LIST_HEAD(struct list_head *h) {{ h->next = h; h->prev = h; }}
+static inline bool list_empty(const struct list_head *h) {{ return h->next == h; }}
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }}
 static inline void list_del(struct list_head *e) {{ e->prev->next = e->next; e->next->prev = e->prev; }}
 static inline void list_del_init(struct list_head *e) {{ list_del(e); INIT_LIST_HEAD(e); }}
+static struct list_head *watch_mem_list = NULL;
+static struct list_head *watch_retained_mems = NULL;
+static unsigned int mem_list_walks = 0U;
+static unsigned int retained_mems_walks = 0U;
+static inline void count_list_walk(const struct list_head *h) {{
+    if (h == watch_mem_list)
+        mem_list_walks++;
+    if (h == watch_retained_mems)
+        retained_mems_walks++;
+}}
 #define list_for_each_entry_safe(pos, n, head, member) \\
-    for (pos = container_of((head)->next, __typeof__(*pos), member), \\
+    for (count_list_walk(head), \\
+         pos = container_of((head)->next, __typeof__(*pos), member), \\
          n = container_of(pos->member.next, __typeof__(*pos), member); \\
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
@@ -1029,6 +1041,7 @@ struct nv_rs_kms_head_state {{
 struct nv_rs_kms_memory {{ u32 refcount; }};
 struct nv_rs_kms_mem_entry {{
     struct list_head link;
+    struct list_head retained_scanout_link;
     struct nv_rs_kms_memory mem;
     bool retained_scanout;
     u32 retained_scanout_head_mask;
@@ -1047,6 +1060,7 @@ struct nv_rs_kms_device {{
     int commit_lock;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    struct list_head retained_scanout_mems;
     struct list_head retained_prime_pins;
 }};
 
@@ -1123,6 +1137,7 @@ int main(void) {{
     memset(&dev, 0, sizeof(dev));
     dev.num_heads = 2U;
     INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.retained_scanout_mems);
     INIT_LIST_HEAD(&dev.retained_prime_pins);
 
     /* Case 1: Core detach already confirmed on head 0 (hw_disable_cleanup_pending=true,
@@ -1323,6 +1338,103 @@ int main(void) {{
     assert(mock_pin_put_calls == 5 && mock_last_put_pin == &pin_rearm && pin_rearm.refs.refs == 1U);
     assert(!mem_rearm.retained_scanout && mem_rearm.retained_scanout_head_mask == 0U && mem_rearm.mem.refcount == 0U);
     assert(!pin_rearm.retained && pin_rearm.retained_head_mask == 0U);
+    assert(list_empty(&dev.retained_scanout_mems) && list_empty(&dev.retained_prime_pins));
+
+    /* Case 7: Keep dev->mem_list walks off the page-flip path.
+     * With ordinary non-retained GEM allocations on dev.mem_list and unused heads
+     * present:
+     * (a) An ordinary Window-only flip with nothing retained does zero list walks.
+     * (b) Even while another head holds a retained scanout entry, a flip never walks
+     *     dev.mem_list (only dev.retained_scanout_mems when a stopped head exists).
+     * (c) A cleanup-only disable (detached_heads_since_reclaim == 0) still reclaims
+     *     the retained entry off dev.retained_scanout_mems without walking dev.mem_list,
+     *     and subsequent flips return to zero list walks. */
+    {{
+        struct nv_rs_kms_mem_entry gem0, gem1, mem_ret;
+        struct sg_table sgt_ret = {{ 6 }};
+
+        memset(&gem0, 0, sizeof(gem0));
+        INIT_LIST_HEAD(&gem0.link);
+        INIT_LIST_HEAD(&gem0.retained_scanout_link);
+        gem0.mem.refcount = 1U;
+        list_add_tail(&gem0.link, &dev.mem_list);
+
+        memset(&gem1, 0, sizeof(gem1));
+        INIT_LIST_HEAD(&gem1.link);
+        INIT_LIST_HEAD(&gem1.retained_scanout_link);
+        gem1.mem.refcount = 1U;
+        list_add_tail(&gem1.link, &dev.mem_list);
+
+        dev.num_heads = 3U;
+        dev.heads[0].hw_active = true;
+        dev.heads[0].hw_scanout_armed = true;
+        dev.heads[0].hw_detach_pending = false;
+        dev.heads[1].hw_active = false;
+        dev.heads[1].hw_scanout_armed = false;
+        dev.heads[1].hw_detach_pending = false;
+        dev.heads[2].hw_active = false;
+        dev.heads[2].hw_scanout_armed = false;
+        dev.heads[2].hw_detach_pending = false;
+        dev.detached_heads_since_reclaim = 0U;
+
+        watch_mem_list = &dev.mem_list;
+        watch_retained_mems = &dev.retained_scanout_mems;
+        mem_list_walks = 0U;
+        retained_mems_walks = 0U;
+
+        /* (a) Ordinary Window-only flip on head 0 with unused heads 1 & 2. */
+        commit.head = 0U;
+        commit.enable = 1U;
+        mock_hw_commit_rc = 0;
+        assert(kms_commit_head(&dev, &commit) == 0);
+        assert(mem_list_walks == 0U && retained_mems_walks == 0U);
+        assert(gem0.mem.refcount == 1U && gem1.mem.refcount == 1U);
+
+        /* (b) Head 1 retains mem_ret while head 0 flips and head 2 is unused:
+         * dev.mem_list is STILL never walked; only dev.retained_scanout_mems is checked. */
+        memset(&mem_ret, 0, sizeof(mem_ret));
+        INIT_LIST_HEAD(&mem_ret.link);
+        INIT_LIST_HEAD(&mem_ret.retained_scanout_link);
+        mem_ret.mem.refcount = 1U;
+        list_add_tail(&mem_ret.link, &dev.mem_list);
+        dev.heads[1].hw_detach_pending = true;
+        sgt_ptr = &sgt_ret;
+        kms_retain_scanout_backing(&dev, 1U, &mem_ret.mem, NULL, &sgt_ptr, &dma_dev);
+        assert(mem_ret.retained_scanout && mem_ret.retained_scanout_head_mask == 2U);
+        assert(!list_empty(&dev.retained_scanout_mems));
+        mem_ret.mem.refcount--; /* user drops its ref; only retention remains */
+
+        mem_list_walks = 0U;
+        retained_mems_walks = 0U;
+        assert(kms_commit_head(&dev, &commit) == 0);
+        assert(mem_list_walks == 0U && retained_mems_walks == 1U);
+        assert(mem_ret.retained_scanout && mem_ret.retained_scanout_head_mask == 2U &&
+               mem_ret.mem.refcount == 1U && mock_free_mem_calls == 5);
+
+        /* (c) Cleanup-only disable on head 1 (confirmed stopped, no new detach bit):
+         * reclaims mem_ret without walking dev.mem_list. */
+        dev.heads[1].hw_detach_pending = false;
+        dev.detached_heads_since_reclaim = 0U;
+        mem_list_walks = 0U;
+        retained_mems_walks = 0U;
+        commit.head = 1U;
+        commit.enable = 0U;
+        assert(kms_commit_head(&dev, &commit) == 0);
+        assert(mem_list_walks == 0U && retained_mems_walks == 1U);
+        assert(mock_free_mem_calls == 6 && mock_last_freed_mem == &mem_ret);
+        assert(!mem_ret.retained_scanout && mem_ret.retained_scanout_head_mask == 0U &&
+               mem_ret.mem.refcount == 0U && list_empty(&dev.retained_scanout_mems));
+
+        /* Next ordinary Window-only flip returns to zero walks on both lists. */
+        mem_list_walks = 0U;
+        retained_mems_walks = 0U;
+        commit.head = 0U;
+        commit.enable = 1U;
+        assert(kms_commit_head(&dev, &commit) == 0);
+        assert(mem_list_walks == 0U && retained_mems_walks == 0U);
+        assert(gem0.mem.refcount == 1U && gem1.mem.refcount == 1U);
+        assert(!list_empty(&dev.mem_list));
+    }}
     return 0;
 }}
 """

@@ -2266,6 +2266,7 @@ struct nv_rs_kms_mem_entry {
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    struct list_head retained_scanout_link;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;

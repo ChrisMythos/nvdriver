@@ -815,6 +815,7 @@ struct nv_rs_kms_mem_entry {
 	bool exported;
 	bool retained_scanout;
 	u32 retained_scanout_head_mask;
+	struct list_head retained_scanout_link;
 };
 
 #define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
@@ -1005,6 +1006,7 @@ struct nv_rs_kms_device {
 	struct list_head mem_list;
 	spinlock_t retained_mem_lock;
 	struct list_head retained_mem_list;
+	struct list_head retained_scanout_mems;
 	struct list_head retained_prime_pins;
 	u32 detached_heads_since_reclaim;
 	struct nv_rs_modeset_dma_buf notify_pb;
@@ -2463,6 +2465,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	INIT_LIST_HEAD(&dev->mem_list);
 	spin_lock_init(&dev->retained_mem_lock);
 	INIT_LIST_HEAD(&dev->retained_mem_list);
+	INIT_LIST_HEAD(&dev->retained_scanout_mems);
 	INIT_LIST_HEAD(&dev->retained_prime_pins);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		dev->heads[i].dev = dev;
@@ -2592,6 +2595,7 @@ static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_init(&entry->mem.bar1_lock);
 	mutex_init(&entry->mem.bar1_revoke_lock);
 	INIT_LIST_HEAD(&entry->mem.bar1_revokers);
+	INIT_LIST_HEAD(&entry->retained_scanout_link);
 }
 
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
@@ -2835,6 +2839,9 @@ static void kms_close_device_locked(struct nv_rs_kms_device *dev)
 		list_del(&entry->link);
 		kms_free_memory_entry(dev, entry);
 	}
+	list_for_each_entry_safe(entry, tmp, &dev->retained_scanout_mems,
+				 retained_scanout_link)
+		list_del_init(&entry->retained_scanout_link);
 	mutex_unlock(&nv_rs_kms_lock);
 
 	/* Quiesce the display engine before the DMA-backed push buffers are
@@ -4339,6 +4346,8 @@ static void kms_retain_scanout_backing(struct nv_rs_kms_device *dev,
 		if (!entry->retained_scanout) {
 			entry->retained_scanout = true;
 			entry->mem.refcount++;
+			list_add_tail(&entry->retained_scanout_link,
+				      &dev->retained_scanout_mems);
 		}
 		if (dma_sgt_io && *dma_sgt_io && !entry->sysmem_dma_sgt) {
 			entry->sysmem_dma_sgt = *dma_sgt_io;
@@ -7895,11 +7904,20 @@ static void kms_collect_recovered_scanout_backing_locked(
 	struct list_head *free_mems,
 	struct list_head *free_pins)
 {
-	u32 stopped_mask = dev->detached_heads_since_reclaim;
+	u32 stopped_mask;
 	struct nv_rs_kms_mem_entry *entry, *entry_tmp;
 	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
 	u32 h;
 
+	/* Fast path: when no scanout backing is retained, avoid scanning heads or
+	 * walking any allocation list on ordinary Window-only page flips. */
+	if (list_empty(&dev->retained_scanout_mems) &&
+	    list_empty(&dev->retained_prime_pins)) {
+		dev->detached_heads_since_reclaim = 0U;
+		return;
+	}
+
+	stopped_mask = dev->detached_heads_since_reclaim;
 	/* Also include any head whose Core detach is already confirmed stopped so
 	 * a cleanup-only disable that sets no new detach bit still releases backing. */
 	for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
@@ -7910,13 +7928,13 @@ static void kms_collect_recovered_scanout_backing_locked(
 		return;
 	dev->detached_heads_since_reclaim = 0U;
 
-	list_for_each_entry_safe(entry, entry_tmp, &dev->mem_list, link) {
-		if (!entry->retained_scanout)
-			continue;
+	list_for_each_entry_safe(entry, entry_tmp, &dev->retained_scanout_mems,
+				 retained_scanout_link) {
 		entry->retained_scanout_head_mask &= ~stopped_mask;
 		if (entry->retained_scanout_head_mask != 0U)
 			continue;
 		entry->retained_scanout = false;
+		list_del_init(&entry->retained_scanout_link);
 		if (entry->mem.refcount > 0)
 			entry->mem.refcount--;
 		if (entry->mem.refcount == 0) {

@@ -2719,7 +2719,7 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; bool retained_scanout; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; bool retained_scanout; struct list_head retained_scanout_link; }};
 struct nv_rs_kms_prime_pin {{ struct list_head link; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
@@ -2783,6 +2783,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list;
     int retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head retained_scanout_mems;
     struct list_head retained_prime_pins;
     u32 detached_heads_since_reclaim;
     int fb_slot_ida;
@@ -2941,6 +2942,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->closing_link);
     INIT_LIST_HEAD(&d->mem_list);
     INIT_LIST_HEAD(&d->retained_mem_list);
+    INIT_LIST_HEAD(&d->retained_scanout_mems);
     INIT_LIST_HEAD(&d->retained_prime_pins);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
@@ -3041,8 +3043,10 @@ int main(void) {{
     struct nv_rs_kms_mem_entry scanout_mem = {{ .retained_scanout = true }};
     struct nv_rs_kms_prime_pin scanout_prime = {{0}};
     INIT_LIST_HEAD(&scanout_mem.link);
+    INIT_LIST_HEAD(&scanout_mem.retained_scanout_link);
     INIT_LIST_HEAD(&scanout_prime.link);
     list_add_tail(&scanout_mem.link, &d4->mem_list);
+    list_add_tail(&scanout_mem.retained_scanout_link, &d4->retained_scanout_mems);
     list_add_tail(&scanout_prime.link, &d4->retained_prime_pins);
     retained_mem_freed = 0U;
     retained_prime_freed = 0U;
@@ -3054,6 +3058,7 @@ int main(void) {{
     d4->dsc_teardown_sink_mask = 0x0800U;
     d4->dsc_pending_power_off_mask = 0x0800U | 0x2000U;
     kms_close_device(d4);
+    assert(list_empty(&scanout_mem.retained_scanout_link));
     assert(dma_free_calls == 0U && released_client == 0U &&
            retained_mem_freed == 0U && retained_prime_freed == 0U);
     assert(!list_empty(&nv_rs_retained_session_list));
@@ -3521,7 +3526,7 @@ static bool mock_teardown_return = true;
     pthread_mutex_unlock(&(wq)->m); \\
 }} while (0)
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; bool retained_scanout; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; bool retained_scanout; struct list_head retained_scanout_link; }};
 struct nv_rs_kms_prime_pin {{ struct list_head link; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
@@ -3578,6 +3583,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head retained_scanout_mems;
     struct list_head retained_prime_pins;
     u32 detached_heads_since_reclaim;
     int fb_slot_ida;

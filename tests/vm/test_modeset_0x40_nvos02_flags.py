@@ -189,6 +189,7 @@ struct nv_rs_kms_mem_entry {
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
     bool exported;
+    struct list_head retained_scanout_link;
 };
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
