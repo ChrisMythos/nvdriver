@@ -1234,29 +1234,20 @@ impl Ga10xGpu {
             }
         }
         if self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING {
+            let shutdown_ev = self.hwmon_shutdown_thermal_event_id();
             let mut saw_transient = false;
             let mut found_mc: Option<i32> = None;
-            for ev in [ht::THERMAL_EVENT_SHUTDOWN, ht::THERMAL_EVENT_SHUTDOWN_OVERT] {
-                match self.scratch_subdev_control_status(
-                    ht::CMD_THERMAL_EVENT_TEMP,
-                    ht::LEN_THERMAL_EVENT_TEMP,
-                    |buf| {
-                        let _ = ht::encode_thermal_event_temp_req(buf, ev);
-                    },
-                ) {
-                    Ok(rsp) => {
-                        if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
-                            found_mc = Some(mc);
-                            break;
-                        }
-                    }
-                    Err(SubdevCtrlErr::RmPermanent) => {}
-                    Err(SubdevCtrlErr::RmTransient) => {
-                        saw_transient = true;
-                        break;
-                    }
-                    Err(SubdevCtrlErr::Transport) => return (false, progress),
-                }
+            match self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_EVENT_TEMP,
+                ht::LEN_THERMAL_EVENT_TEMP,
+                |buf| {
+                    let _ = ht::encode_thermal_event_temp_req(buf, shutdown_ev);
+                },
+            ) {
+                Ok(rsp) => found_mc = ht::decode_thermal_event_temp(rsp),
+                Err(SubdevCtrlErr::RmPermanent) => {}
+                Err(SubdevCtrlErr::RmTransient) => saw_transient = true,
+                Err(SubdevCtrlErr::Transport) => return (false, progress),
             }
             if !saw_transient {
                 if let Some(mc) = found_mc {
@@ -1415,6 +1406,22 @@ impl Ga10xGpu {
     pub(crate) fn has_discovered_temp_crit(&self) -> bool {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0
+    }
+
+    pub(crate) fn hwmon_shutdown_thermal_event_id(&self) -> u8 {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let is_pre_ampere = matches!(
+            self.boot_id().arch_family(),
+            Some(
+                ArchFamily::Kepler
+                    | ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
+                    | ArchFamily::Volta
+                    | ArchFamily::Turing
+            )
+        );
+        nv_rs_core::gpu::hwmon_telemetry::shutdown_thermal_event_id(self.gmc(), is_pre_ampere)
     }
 
     pub(crate) fn thermal_limits_pending(&self) -> bool {
@@ -2442,8 +2449,9 @@ impl Ga10xGpu {
                 Err(_) => return,
             }
         }
-        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
-        for ev in [0x0du8, 0x16u8] {
+        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (`0x16` Ampere+ 580, `0x03` pre-Ampere).
+        let shutdown_ev = self.hwmon_shutdown_thermal_event_id();
+        for ev in [0x0du8, shutdown_ev] {
             let b = &mut p.get()[..24];
             fw::zero(b);
             b[0] = ev;
@@ -2452,7 +2460,7 @@ impl Ga10xGpu {
                     if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
                         if id == 0x0d {
                             self.hwmon_temp_max_c = temp_c;
-                        } else if id == 0x16 {
+                        } else if id == shutdown_ev {
                             self.hwmon_temp_crit_c = temp_c;
                         }
                     }

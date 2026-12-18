@@ -1372,7 +1372,13 @@ fn sync_hwmon_after_power_limit_set(
             g.pwr_tgp_policy_idx = eff_policy_idx;
             g.pwr_tgp_valid = true;
         }
-        sync_hwmon_from_gsp_reply(node, gpu_id, 0x2080_a61f, &cap);
+        sync_hwmon_from_gsp_reply(
+            node,
+            gpu_id,
+            0x2080_a61f,
+            &cap,
+            g.hwmon_shutdown_thermal_event_id(),
+        );
     }
 }
 
@@ -1648,7 +1654,7 @@ fn pass_through_gmc(
                     params,
                     g.primary_hwmon_volt_rail(),
                     !g.has_discovered_temp_max(),
-                    !g.has_discovered_temp_crit(),
+                    (!g.has_discovered_temp_crit()).then(|| g.hwmon_shutdown_thermal_event_id()),
                     &mut sample,
                 ) {
                     #[cfg(not(test))]
@@ -3269,7 +3275,13 @@ pub(crate) fn pre(
             0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
         )
     {
-        sync_hwmon_from_gsp_reply(node, m.gpu, cmd, params);
+        sync_hwmon_from_gsp_reply(
+            node,
+            m.gpu,
+            cmd,
+            params,
+            g.hwmon_shutdown_thermal_event_id(),
+        );
     }
     // Zero-extra-RPC hwmon mirroring: forward any telemetry reply already fetched by NVML
     // (only when GSP-RM actually copied reply bytes back into `params`).
@@ -3904,7 +3916,13 @@ fn get_pid_info(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
 /// from the current reply via a field-masked `HwmonSample` so partial replies (such as clocks)
 /// never republish stale cached fields or touch unrelated hwmon sensors.
 #[inline(never)]
-fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u8]) {
+fn sync_hwmon_from_gsp_reply(
+    node: &mut Node,
+    gpu_id: u32,
+    cmd: u32,
+    params: &[u8],
+    shutdown_ev: u8,
+) {
     use nv_rs_core::gpu::hwmon_telemetry as ht;
     use nv_rs_core::rmapi::nvml_ctrl;
     let mut sample = ht::HwmonSample::default();
@@ -3917,16 +3935,12 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
         }
         0x2080_8546 => {
             if let Some((ev, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(params) {
-                match ev {
-                    0x0d => {
-                        sample.temp_max_mc = (temp_c as i32).saturating_mul(1000);
-                        sample.valid_mask |= ht::VALID_TEMP_MAX;
-                    }
-                    0x16 => {
-                        sample.temp_crit_mc = (temp_c as i32).saturating_mul(1000);
-                        sample.valid_mask |= ht::VALID_TEMP_CRIT;
-                    }
-                    _ => {}
+                if ev == ht::THERMAL_EVENT_SLOWDOWN {
+                    sample.temp_max_mc = (temp_c as i32).saturating_mul(1000);
+                    sample.valid_mask |= ht::VALID_TEMP_MAX;
+                } else if ev == shutdown_ev {
+                    sample.temp_crit_mc = (temp_c as i32).saturating_mul(1000);
+                    sample.valid_mask |= ht::VALID_TEMP_CRIT;
                 }
             }
         }

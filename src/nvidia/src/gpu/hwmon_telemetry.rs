@@ -25,8 +25,31 @@ pub const THERMAL_EVENT_SLOWDOWN: u8 = 0x0d;
 pub const THERMAL_SLOWDOWN_EVENTS: [u8; 12] = [
     0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
 ];
-pub const THERMAL_EVENT_SHUTDOWN_OVERT: u8 = 0x15;
+/// Pre-Ampere (Kepler–Turing) shutdown thermal event ID (`0x03`), used by both
+/// `libnvidia-ml.so.580.178.04` (`0xb6960..0xb6989`) and `libnvidia-ml.so.620.85.02`
+/// (`0xc1cff..0xc1d28`).
+pub const THERMAL_EVENT_SHUTDOWN_PRE_AMPERE: u8 = 0x03;
+/// Ampere+ shutdown thermal event ID on 615/620+ GMCAPI GSP-RM (`0x15`), matching
+/// `libnvidia-ml.so.620.85.02` (`cDeviceGetShutdownTemperatureThresholdInternal` @ `0xc1cff`).
+/// On 615/620+, `0x16` shifted to the higher emergency/OVERT threshold (e.g. 117 °C vs 101 °C
+/// shutdown on AD107GLM under 615.71.09).
+pub const THERMAL_EVENT_SHUTDOWN_GMC: u8 = 0x15;
+/// Ampere+ shutdown thermal event ID on 580 GSP-RM (`0x16`), matching
+/// `libnvidia-ml.so.580.178.04` (`cDeviceGetShutdownTemperatureThresholdInternal` @ `0xb6960`).
 pub const THERMAL_EVENT_SHUTDOWN: u8 = 0x16;
+
+/// Returns the exact `0x2080_8546` (`THERMAL_EVENT_TEMP`) shutdown event ID queried by
+/// `libnvidia-ml` for the active GSP-RM ABI (`gmc`: 615/620+ vs 580) and GPU architecture.
+#[inline]
+pub const fn shutdown_thermal_event_id(gmc: bool, is_pre_ampere: bool) -> u8 {
+    if is_pre_ampere {
+        THERMAL_EVENT_SHUTDOWN_PRE_AMPERE
+    } else if gmc {
+        THERMAL_EVENT_SHUTDOWN_GMC
+    } else {
+        THERMAL_EVENT_SHUTDOWN
+    }
+}
 
 /// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO` (1784 B). Ada GSP-RM answers `0x2080_8546`
 /// with `NV_ERR_NOT_SUPPORTED`; libnvidia-ml then derives the limits from this policy pair.
@@ -789,7 +812,7 @@ pub fn mirror_gmc_control_reply(
     params: &[u8],
     primary_volt_rail: Option<u8>,
     allow_temp_max_fallback: bool,
-    allow_temp_crit_fallback: bool,
+    allow_temp_crit_event: Option<u8>,
     out: &mut HwmonSample,
 ) -> bool {
     match cmd {
@@ -817,7 +840,7 @@ pub fn mirror_gmc_control_reply(
                         out.valid_mask |= VALID_TEMP_MAX;
                         return true;
                     }
-                    Some(THERMAL_EVENT_SHUTDOWN) if allow_temp_crit_fallback => {
+                    Some(ev) if allow_temp_crit_event == Some(ev) => {
                         out.temp_crit_mc = mc;
                         out.valid_mask |= VALID_TEMP_CRIT;
                         return true;
@@ -1746,7 +1769,7 @@ mod tests {
             &st,
             None,
             true,
-            true,
+            Some(THERMAL_EVENT_SHUTDOWN_GMC),
             &mut unprobed,
         ));
         assert_eq!(unprobed.valid_mask, 0);
@@ -1757,7 +1780,7 @@ mod tests {
             &st,
             Some(2),
             true,
-            true,
+            Some(THERMAL_EVENT_SHUTDOWN_GMC),
             &mut sample,
         ));
         assert_eq!(sample.valid_mask, VALID_VOLT);
@@ -1770,10 +1793,28 @@ mod tests {
             &cap,
             Some(2),
             true,
-            true,
+            Some(THERMAL_EVENT_SHUTDOWN_GMC),
             &mut sample,
         ));
         assert_eq!(sample.power_cap_uw, 450_000_000);
+
+        // Exact 580 vs 615/620 shutdown thermal event IDs (libnvidia-ml 580 0xb6960 vs 620 0xc1cff).
+        assert_eq!(
+            shutdown_thermal_event_id(false, false),
+            THERMAL_EVENT_SHUTDOWN
+        );
+        assert_eq!(
+            shutdown_thermal_event_id(true, false),
+            THERMAL_EVENT_SHUTDOWN_GMC
+        );
+        assert_eq!(
+            shutdown_thermal_event_id(false, true),
+            THERMAL_EVENT_SHUTDOWN_PRE_AMPERE
+        );
+        assert_eq!(
+            shutdown_thermal_event_id(true, true),
+            THERMAL_EVENT_SHUTDOWN_PRE_AMPERE
+        );
 
         // Passive 0x2080_8546 replies populate limits only when authoritative discovery has not settled them.
         let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
@@ -1785,7 +1826,7 @@ mod tests {
             &ev,
             Some(2),
             false,
-            false,
+            None,
             &mut suppressed,
         ));
         assert_eq!(suppressed.valid_mask, 0);
@@ -1796,20 +1837,50 @@ mod tests {
             &ev,
             Some(2),
             true,
-            true,
+            Some(THERMAL_EVENT_SHUTDOWN_GMC),
             &mut sample,
         ));
         assert_eq!(sample.temp_max_mc, 84_000);
+
+        // On 615/620 GMCAPI, event 0x16 (higher emergency/OVERT threshold, e.g. 117 C on AD107GLM)
+        // must NOT mirror into temp1_crit; only the active profile's shutdown event (0x15 Ampere+,
+        // 0x03 pre-Ampere) populates temp1_crit.
         ev[0] = THERMAL_EVENT_SHUTDOWN;
-        wr32(&mut ev, 0x04, 92 << 8);
+        wr32(&mut ev, 0x04, 117 << 8);
+        let mut ignored_overt = HwmonSample::default();
+        assert!(!mirror_gmc_control_reply(
+            CMD_THERMAL_EVENT_TEMP,
+            &ev,
+            Some(2),
+            true,
+            Some(THERMAL_EVENT_SHUTDOWN_GMC),
+            &mut ignored_overt,
+        ));
+        assert_eq!(ignored_overt.valid_mask, 0);
+
+        ev[0] = THERMAL_EVENT_SHUTDOWN_GMC;
+        wr32(&mut ev, 0x04, 101 << 8);
         assert!(mirror_gmc_control_reply(
             CMD_THERMAL_EVENT_TEMP,
             &ev,
             Some(2),
             true,
-            true,
+            Some(THERMAL_EVENT_SHUTDOWN_GMC),
             &mut sample,
         ));
-        assert_eq!(sample.temp_crit_mc, 92_000);
+        assert_eq!(sample.temp_crit_mc, 101_000);
+
+        ev[0] = THERMAL_EVENT_SHUTDOWN_PRE_AMPERE;
+        wr32(&mut ev, 0x04, 95 << 8);
+        let mut turing_sample = HwmonSample::default();
+        assert!(mirror_gmc_control_reply(
+            CMD_THERMAL_EVENT_TEMP,
+            &ev,
+            Some(2),
+            true,
+            Some(THERMAL_EVENT_SHUTDOWN_PRE_AMPERE),
+            &mut turing_sample,
+        ));
+        assert_eq!(turing_sample.temp_crit_mc, 95_000);
     }
 }
