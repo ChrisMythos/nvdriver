@@ -1233,15 +1233,20 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	bool hw_vblank;
 	bool keep_running;
 	bool need_virtual_rearm = false;
+	unsigned long flags;
 
 	if (!dev)
 		return;
 
-	/* Claim the pending hardware-vblank capture sequence atomically in one
-	 * operation so a newer capture arriving before hw_vblank_seq is read
-	 * cannot overwrite this pass's capture identity or be delivered twice.
+	/* Claim the pending hardware-vblank capture sequence under vblank_work_lock
+	 * so producer sequence advancement, pending publication, and worker claim are
+	 * strictly serialized: an older producer can never publish after a newer
+	 * capture has already been claimed, while unconsumed captures still coalesce.
 	 * Synthetic delayed-work ticks see 0 and report hw_vblank == false. */
-	pending_hw_seq = (u64)atomic64_xchg(&hs->hw_vblank_pending_seq, 0);
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	pending_hw_seq = (u64)atomic64_read(&hs->hw_vblank_pending_seq);
+	atomic64_set(&hs->hw_vblank_pending_seq, 0);
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	hw_vblank = pending_hw_seq != 0ULL;
 
 	/* Hold vblank_deliver_lock across detach + delivery so FREE_DEVICE can
@@ -1315,67 +1320,43 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head, u64 cap
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
 	struct nv_rs_kms_head_state *hs;
-	u64 seq;
+	unsigned long flags;
+	u64 seq = 0ULL;
 	bool advanced = false;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
 	hs = &dev->heads[head];
+	/* Serialize hardware sequence advancement, pending publication, and work
+	 * scheduling with kms_vblank_work_fn() and kms_enable/disable_vblank() under
+	 * the leaf vblank_work_lock so concurrent callbacks can never publish an
+	 * older sequence after a newer capture has been claimed. */
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	if (capture_seq != 0ULL) {
-		s64 cur = atomic64_read(&hs->hw_vblank_seq);
+		u64 cur = (u64)atomic64_read(&hs->hw_vblank_seq);
 
-		while ((s64)(capture_seq - (u64)cur) > 0) {
-			s64 old = atomic64_cmpxchg(&hs->hw_vblank_seq,
-						   cur, (s64)capture_seq);
-			if (old == cur) {
-				advanced = true;
-				break;
-			}
-			cur = old;
+		if ((s64)(capture_seq - cur) > 0) {
+			atomic64_set(&hs->hw_vblank_seq, (s64)capture_seq);
+			seq = capture_seq;
+			advanced = true;
 		}
-		seq = capture_seq;
 	} else {
-		s64 cur = atomic64_read(&hs->hw_vblank_seq);
+		u64 cand = (u64)atomic64_read(&hs->hw_vblank_seq) + 1ULL;
 
-		for (;;) {
-			u64 cand = (u64)cur + 1ULL;
-			s64 old;
-
-			if (cand == 0ULL)
-				cand = 1ULL;
-			old = atomic64_cmpxchg(&hs->hw_vblank_seq, cur, (s64)cand);
-			if (old == cur) {
-				seq = cand;
-				advanced = true;
-				break;
-			}
-			cur = old;
-		}
+		if (cand == 0ULL)
+			cand = 1ULL;
+		atomic64_set(&hs->hw_vblank_seq, (s64)cand);
+		seq = cand;
+		advanced = true;
 	}
-	if (!advanced)
-		return;
-	/* Publish the pending capture sequence atomically as one word so the
-	 * worker consumes both the hardware-vblank flag and its exact capture
-	 * identity together, while hw_vblank_seq remains the monotonic latest
-	 * sequence for waiters and submission baselines. */
-	{
-		s64 pcur = atomic64_read(&hs->hw_vblank_pending_seq);
-
-		while ((pcur == 0 &&
-			(s64)(seq - (u64)atomic64_read(&hs->hw_vblank_seq)) >= 0) ||
-		       (pcur != 0 && (s64)(seq - (u64)pcur) > 0)) {
-			s64 old = atomic64_cmpxchg(&hs->hw_vblank_pending_seq,
-						   pcur, (s64)seq);
-			if (old == pcur)
-				break;
-			pcur = old;
-		}
+	if (advanced) {
+		atomic64_set(&hs->hw_vblank_pending_seq, (s64)seq);
+		if ((atomic_read(&hs->vblank_enabled) ||
+		     atomic_read(&hs->vblank_waiters_count) > 0) &&
+		    nv_rs_kms_wq)
+			mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
 	}
-	smp_mb();
-	if ((atomic_read(&hs->vblank_enabled) ||
-	     atomic_read(&hs->vblank_waiters_count) > 0) &&
-	    nv_rs_kms_wq)
-		mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);

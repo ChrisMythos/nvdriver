@@ -4179,13 +4179,9 @@ typedef struct {{ int64_t counter; }} atomic64_t;
 static inline int atomic_read(const atomic_t *v) {{ return v->counter; }}
 static inline void atomic_set(atomic_t *v, int i) {{ v->counter = i; }}
 static inline int64_t atomic64_read(const atomic64_t *v) {{ return v->counter; }}
-static inline void atomic64_inc(atomic64_t *v) {{ v->counter++; }}
-static inline int64_t atomic64_cmpxchg(atomic64_t *v, int64_t old, int64_t nw) {{
-    int64_t cur = v->counter;
-    if (cur == old)
-        v->counter = nw;
-    return cur;
-}}
+static inline void atomic64_set(atomic64_t *v, int64_t i) {{ v->counter = i; }}
+#define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0UL; }} while (0)
+#define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 #define smp_mb__after_atomic() ((void)0)
 #define smp_mb() ((void)0)
 static void *nv_rs_kms_wq = NULL;
@@ -4212,6 +4208,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     int vblank_irq_slot;
+    int vblank_work_lock;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
@@ -6806,18 +6803,13 @@ typedef struct {{ int64_t counter; }} atomic64_t;
 static inline int atomic_read(const atomic_t *v) {{ return v->counter; }}
 static inline void atomic_set(atomic_t *v, int i) {{ v->counter = i; }}
 static inline void atomic_dec(atomic_t *v) {{ v->counter--; }}
+static bool vblank_lock_held = false;
+static bool require_vblank_lock_on_set = false;
 static inline int64_t atomic64_read(const atomic64_t *v) {{ return v->counter; }}
-static inline void atomic64_set(atomic64_t *v, int64_t i) {{ v->counter = i; }}
-static inline int64_t atomic64_xchg(atomic64_t *v, int64_t nw) {{
-    int64_t old = v->counter;
-    v->counter = nw;
-    return old;
-}}
-static inline int64_t atomic64_cmpxchg(atomic64_t *v, int64_t old, int64_t nw) {{
-    int64_t cur = v->counter;
-    if (cur == old)
-        v->counter = nw;
-    return cur;
+static inline void atomic64_set(atomic64_t *v, int64_t i) {{
+    if (require_vblank_lock_on_set)
+        assert(vblank_lock_held);
+    v->counter = i;
 }}
 
 struct work_struct {{ int dummy; }};
@@ -6881,8 +6873,16 @@ static void mutex_lock(int *m) {{
     }}
 }}
 static void mutex_unlock(int *m) {{ (void)m; }}
-static void spin_unlock_irqrestore(int *l, unsigned long f) {{ (void)l; (void)f; }}
-#define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0UL; }} while (0)
+static void spin_unlock_irqrestore(int *l, unsigned long f) {{
+    (void)l; (void)f;
+    assert(vblank_lock_held);
+    vblank_lock_held = false;
+}}
+#define spin_lock_irqsave(l, f) do {{ \\
+    (void)(l); (f) = 0UL; \\
+    assert(!vblank_lock_held); \\
+    vblank_lock_held = true; \\
+}} while (0)
 static void down_read(int *r) {{ (void)r; }}
 static void up_read(int *r) {{ (void)r; }}
 static void nv_rs_modeset_signal_unicast_file(struct file *f) {{ (void)f; signaled_waiters++; }}
@@ -6941,6 +6941,7 @@ int main(void) {{
     hs->vblank_irq_slot = 0;
     INIT_LIST_HEAD(&hs->vblank_waiters);
     atomic_set(&hs->vblank_enabled, 1);
+    require_vblank_lock_on_set = true;
 
     /* Case 1: Capture 10 arrives, worker claims pending_seq=10, then capture 11 arrives
      * BEFORE worker reads hw_vblank_seq. Pass 1 MUST deliver (true, 10) (preserving capture 10's
@@ -7134,6 +7135,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     int vblank_irq_slot;
+    int vblank_work_lock;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
@@ -7193,7 +7195,11 @@ static u8 mock_bar0[0x20000];
 static u32 core_pb_tag = 0U;
 static u32 win_pb_tag = 1U;
 static u32 staged_win_hi = 0U, staged_win_lo = 0U, staged_win_ctrl = 0U;
+static u32 staged_win_upd_put = 0U, last_win_kick_put = 0U, last_win_kick_head = 0xffffffffU;
 static bool staged_win_hi_set = false, staged_win_lo_set = false, staged_win_ctrl_set = false;
+static u32 staged_core_off[32], staged_core_val[32], staged_core_n = 0U;
+static u32 staged_core_upd_put = 0U, last_core_kick_put = 0U;
+static bool core_kicked_since_upd = false;
 static bool mock_dp_prepare_ok = true;
 static bool mock_link_train_ok = true;
 static bool mock_fail_win_make_room = false;
@@ -7234,44 +7240,70 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
             staged_win_lo = d; staged_win_lo_set = true;
         }} else if (m == NVDISP_WIN_SET_CONTROL) {{
             staged_win_ctrl = d; staged_win_ctrl_set = true;
+        }} else if (m == NVDISP_WIN_UPDATE) {{
+            staged_win_upd_put = *put;
         }}
     }} else {{
         record_op(OP_CORE_PUSH, m, d);
-        if (m >= NVDISP_CORE_SOR_SET_CTRL_BASE && m < NVDISP_CORE_HEAD_BASE + 4U * 0x800U)
-            bar0_w32(m, d);
+        if (m >= NVDISP_CORE_SOR_SET_CTRL_BASE && m < NVDISP_CORE_HEAD_BASE + 4U * 0x800U) {{
+            assert(staged_core_n < 32U);
+            staged_core_off[staged_core_n] = m;
+            staged_core_val[staged_core_n] = d;
+            staged_core_n++;
+        }} else if (m == NVDISP_CORE_UPDATE) {{
+            staged_core_upd_put = *put;
+            core_kicked_since_upd = false;
+        }}
     }}
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
     uintptr_t off = (uintptr_t)c - (uintptr_t)mock_bar0;
     if (off == 0U) {{
         record_op(OP_CORE_KICK, 0U, put);
+        last_core_kick_put = put;
+        if (staged_core_upd_put != 0U && put >= staged_core_upd_put) {{
+            u32 i;
+            for (i = 0U; i < staged_core_n; i++)
+                bar0_w32(staged_core_off[i], staged_core_val[i]);
+            staged_core_n = 0U;
+            staged_core_upd_put = 0U;
+            core_kicked_since_upd = true;
+        }}
     }} else {{
         u32 head = (u32)((off - 0x10000U) / NV_UDISP_CHANNEL_STRIDE);
         u32 armed_base = NVDISP_WIN_ARMED_BAR0_BASE + head * NV_UDISP_CHANNEL_STRIDE;
         record_op(OP_WIN_KICK, head, put);
-        if (staged_win_hi_set) {{
-            bar0_w32(armed_base + NVDISP_WIN_SET_SURF_HI_ISO0, staged_win_hi);
-            staged_win_hi_set = false;
-        }}
-        if (staged_win_lo_set) {{
-            bar0_w32(armed_base + NVDISP_WIN_SET_SURF_LO_ISO0, staged_win_lo);
-            staged_win_lo_set = false;
-        }}
-        if (staged_win_ctrl_set) {{
-            bar0_w32(armed_base + NVDISP_WIN_SET_CONTROL, staged_win_ctrl);
-            staged_win_ctrl_set = false;
+        last_win_kick_head = head;
+        last_win_kick_put = put;
+        if (staged_win_upd_put != 0U && put >= staged_win_upd_put) {{
+            if (staged_win_hi_set) {{
+                bar0_w32(armed_base + NVDISP_WIN_SET_SURF_HI_ISO0, staged_win_hi);
+                staged_win_hi_set = false;
+            }}
+            if (staged_win_lo_set) {{
+                bar0_w32(armed_base + NVDISP_WIN_SET_SURF_LO_ISO0, staged_win_lo);
+                staged_win_lo_set = false;
+            }}
+            if (staged_win_ctrl_set) {{
+                bar0_w32(armed_base + NVDISP_WIN_SET_CONTROL, staged_win_ctrl);
+                staged_win_ctrl_set = false;
+            }}
+            staged_win_upd_put = 0U;
         }}
     }}
 }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     uintptr_t off = (uintptr_t)c - (uintptr_t)mock_bar0;
     if (off == 0U) {{
+        assert(core_kicked_since_upd && put == last_core_kick_put);
         core_idle_calls++;
         record_op(OP_CORE_IDLE, core_idle_calls, put);
         if (mock_fail_core_idle_on_call != 0U && core_idle_calls == mock_fail_core_idle_on_call)
             return false;
         return true;
     }}
+    assert((u32)((off - 0x10000U) / NV_UDISP_CHANNEL_STRIDE) == last_win_kick_head &&
+           put == last_win_kick_put);
     record_op(OP_WIN_IDLE, (u32)((off - 0x10000U) / NV_UDISP_CHANNEL_STRIDE), put);
     return true;
 }}
@@ -7366,6 +7398,10 @@ static void setup_firmware_ca7d(struct nv_rs_kms_device *dev, struct nv_rs_kms_h
     mock_fail_core_idle_on_call = 0U;
     mock_assigned_sor = sor;
     staged_win_hi_set = staged_win_lo_set = staged_win_ctrl_set = false;
+    staged_win_upd_put = last_win_kick_put = 0U;
+    last_win_kick_head = 0xffffffffU;
+    staged_core_n = staged_core_upd_put = last_core_kick_put = 0U;
+    core_kicked_since_upd = false;
 
     dev->rm_disp_ready = true;
     dev->connector_probe_ok = true;
