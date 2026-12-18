@@ -894,7 +894,7 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     CHECK(nv_rs_hwmon_poll_enabled(), "poll_enabled reflects default hwmon_poll_ms");
 
     /* Attach RUSD coherent mapping: uninitialized (valid_mask=0) returns -ENODATA lock-free. */
-    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u);
+    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
     mock_jiffies += 1000;
     CHECK(read_temp() == -ENODATA, "uninitialized RUSD returns -ENODATA");
     CHECK(mock_rusd_read_calls == 1 && mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
@@ -964,7 +964,7 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     CHECK(read_power() == -ENODATA, "detach invalidated remaining live channels");
 
     /* Re-attach resets attempt cooldown so recovery is immediate. */
-    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u);
+    nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
     CHECK(read_temp() == 46250, "re-attach recovers immediately without waiting poll_ms");
 
     /* Producer timestamp freshness: equal values stay valid while producer timestamp
@@ -987,15 +987,18 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
 }
 
 static long concurrent_rusd_temp_result;
+static long concurrent_limit_read_result;
 static void read_temp_during_volt_rpc(void)
 {
     /* Temporarily drop rmapi lock depth to simulate another thread calling read_temp()
-     * concurrently while volt_lock is held by the in-flight voltage RPC: if poll_lock
-     * were shared with volt_lock, mutex_lock(&slot->poll_lock) would assert-abort. */
+     * and read_temp_max() concurrently while volt_lock is held by the in-flight voltage
+     * RPC: read_temp() must not contend on poll_lock, and read_temp_max() must skip via
+     * mutex_trylock(&slot->volt_lock) instead of blocking/asserting. */
     int saved_depth = mock_rmapi_lock_depth;
     mock_rmapi_lock_depth = 0;
     mock_jiffies += 600;
     concurrent_rusd_temp_result = read_temp();
+    concurrent_limit_read_result = read_temp_max();
     mock_rmapi_lock_depth = saved_depth;
 }
 
@@ -1005,32 +1008,38 @@ static void test_rusd_volt_lock_isolation_and_limit_retry(void)
 
     reset_slot();
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 41) == 0, "register rusd isolation slot");
-    nv_rs_hwmon_attach_rusd(41, fake_rusd_buf, 3184u);
+    nv_rs_hwmon_attach_rusd(41, fake_rusd_buf, 3184u, false);
     mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
     mock_rusd_sample.temp_mc = 51000;
     mock_jiffies += 1000;
     CHECK(read_temp() == 51000, "initial RUSD temp before volt RPC");
 
-    /* Reading temp1_input while volt_lock is held must not contend on poll_lock. */
+    /* Reading temp1_input and temp1_max while volt_lock is held must not block. */
     mock_volt_mv = 910;
     concurrent_rusd_temp_result = -1;
+    concurrent_limit_read_result = 0;
     mock_on_volt_poll = read_temp_during_volt_rpc;
     CHECK(read_volt() == 910, "volt RPC completes");
     CHECK(concurrent_rusd_temp_result == 51000,
           "non-voltage RUSD read runs independently of volt_lock");
+    CHECK(concurrent_limit_read_result == -ENODATA,
+          "limit retry skips without blocking while volt_lock is held");
+    CHECK(mock_limits_retry_calls == 0,
+          "contended volt_lock skips limit retry RPC");
     mock_on_volt_poll = NULL;
 
-    /* Pending thermal limit retry: transient failure (rc=1) keeps retrying on temp1_max
-     * read, then publishes discovered limits and stops retrying once settled (rc=0). */
+    /* Even when a passive 0x0d fallback already populated temp1_max (92 C), unsettled
+     * discovery must keep retrying until authoritative limits settle (86 C / 95 C). */
+    nv_rs_hwmon_set_limits(41, 0, 92, 0);
     mock_limits_retry_rc = 1;
-    CHECK(read_temp_max() == -ENODATA, "pending temp1_max returns -ENODATA on transient failure");
-    CHECK(mock_limits_retry_calls == 1, "temp1_max read invoked thermal limit retry once");
+    CHECK(read_temp_max() == 92000, "unsettled temp1_max serves fallback during transient failure");
+    CHECK(mock_limits_retry_calls == 1, "temp1_max read invoked thermal limit retry despite fallback");
 
     mock_limits_retry_rc = 0;
     mock_limits_retry_temp_max_c = 86;
     mock_limits_retry_temp_crit_c = 95;
     mock_jiffies += 600;
-    CHECK(read_temp_max() == 86000, "retried temp1_max discovered and published");
+    CHECK(read_temp_max() == 86000, "retried temp1_max replaces fallback with authoritative limit");
     CHECK(read_temp_crit() == 95000, "retried temp1_crit discovered and published");
     CHECK(mock_limits_retry_calls == 2, "second retry settled pending limits");
 
@@ -1069,7 +1078,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
-    nv_rs_hwmon_attach_rusd(77, &m, 3184u);
+    nv_rs_hwmon_attach_rusd(77, &m, 3184u, true);
     nv_rs_hwmon_detach_rusd(77);
     CHECK(!nv_rs_hwmon_poll_enabled(), "disabled poll_enabled returns false");
     nv_rs_hwmon_unregister_dev(&mock_dev);

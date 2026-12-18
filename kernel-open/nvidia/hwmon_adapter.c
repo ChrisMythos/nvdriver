@@ -553,9 +553,10 @@ static void nv_rs_hwmon_maybe_refresh_volt(struct nv_rs_hwmon_slot *slot)
 }
 
 /* Non-blocking retry for static thermal limit discovery (temp1_max/temp1_crit)
- * when boot init_hwmon_gmc hit a transient RPC error. Runs under volt_lock +
- * rmapi_node_trylock() only when a missing limit attribute is read, keeping live
- * RUSD reads completely free of discovery RPCs; stops permanently once settled. */
+ * when boot init_hwmon_gmc hit a transient RPC error. Runs under volt_lock
+ * trylock + rmapi_node_trylock() when a limit attribute is read while discovery
+ * is unsettled, keeping live RUSD reads completely free of discovery RPCs; stops
+ * permanently once settled. */
 static void nv_rs_hwmon_maybe_retry_limits(struct nv_rs_hwmon_slot *slot)
 {
     unsigned int poll_ms = READ_ONCE(hwmon_poll_ms);
@@ -576,7 +577,8 @@ static void nv_rs_hwmon_maybe_retry_limits(struct nv_rs_hwmon_slot *slot)
         time_before(jiffies, READ_ONCE(slot->last_limits_poll_jiffies) + ttl))
         return;
 
-    mutex_lock(&slot->volt_lock);
+    if (!mutex_trylock(&slot->volt_lock))
+        return;
     if (READ_ONCE(slot->removing) || READ_ONCE(slot->limits_settled) ||
         (READ_ONCE(slot->limits_attempted) &&
          time_before(jiffies, READ_ONCE(slot->last_limits_poll_jiffies) + ttl))) {
@@ -736,7 +738,7 @@ static int nv_rs_hwmon_read(struct device *dev,
         nv_rs_hwmon_maybe_refresh(slot);
         mask = (u32)atomic_read(&slot->valid_mask);
         if (attr == hwmon_temp_max) {
-            if (!(mask & NV_RS_HWMON_VALID_TEMP_MAX) && nv_rs_hwmon_has_rusd(slot)) {
+            if (!READ_ONCE(slot->limits_settled) && nv_rs_hwmon_has_rusd(slot)) {
                 nv_rs_hwmon_maybe_retry_limits(slot);
                 mask = (u32)atomic_read(&slot->valid_mask);
             }
@@ -746,7 +748,7 @@ static int nv_rs_hwmon_read(struct device *dev,
             return 0;
         }
         if (attr == hwmon_temp_crit) {
-            if (!(mask & NV_RS_HWMON_VALID_TEMP_CRIT) && nv_rs_hwmon_has_rusd(slot)) {
+            if (!READ_ONCE(slot->limits_settled) && nv_rs_hwmon_has_rusd(slot)) {
                 nv_rs_hwmon_maybe_retry_limits(slot);
                 mask = (u32)atomic_read(&slot->valid_mask);
             }
@@ -1163,7 +1165,7 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
     WRITE_ONCE(slot->attempted, true);
 }
 
-void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len)
+void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits_settled)
 {
     struct nv_rs_hwmon_slot *slot;
     unsigned long flags;
@@ -1181,7 +1183,7 @@ void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len)
         memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
         WRITE_ONCE(slot->attempted, false);
         WRITE_ONCE(slot->volt_attempted, false);
-        WRITE_ONCE(slot->limits_settled, false);
+        WRITE_ONCE(slot->limits_settled, limits_settled);
         WRITE_ONCE(slot->limits_attempted, false);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
@@ -1298,9 +1300,9 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
     (void)gpu_id;
 }
 
-void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len)
+void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits_settled)
 {
-    (void)gpu_id; (void)kaddr; (void)len;
+    (void)gpu_id; (void)kaddr; (void)len; (void)limits_settled;
 }
 
 void nv_rs_hwmon_detach_rusd(u32 gpu_id)

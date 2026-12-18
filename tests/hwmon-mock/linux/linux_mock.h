@@ -48,6 +48,13 @@ struct mutex { int locked; };
 #define mutex_init(m) do { (m)->locked = 0; } while (0)
 #define mutex_lock(m) do { assert(!(m)->locked); (m)->locked = 1; } while (0)
 #define mutex_unlock(m) do { assert((m)->locked); (m)->locked = 0; } while (0)
+static inline int mutex_trylock(struct mutex *m)
+{
+    if (m->locked)
+        return 0;
+    m->locked = 1;
+    return 1;
+}
 
 typedef struct { int locked; } spinlock_t;
 #define spin_lock_init(l) do { (l)->locked = 0; } while (0)

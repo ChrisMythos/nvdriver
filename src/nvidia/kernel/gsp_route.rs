@@ -61,7 +61,12 @@ unsafe extern "C" {
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
     #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_hwmon_attach_rusd(gpu_id: u32, kaddr: *const core::ffi::c_void, len: u32);
+    fn nv_rs_hwmon_attach_rusd(
+        gpu_id: u32,
+        kaddr: *const core::ffi::c_void,
+        len: u32,
+        limits_settled: bool,
+    );
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_poll_enabled() -> bool;
     #[cfg(not(test))]
@@ -12766,7 +12771,7 @@ pub(crate) fn rusd_link(
             && link_st == nv_rs_core::rmapi::status::OK
             && node.classes.rusd.kernel_mask_confirmed(gpu, rusd::POLL_HWMON)
         {
-            rusd_attach_hwmon_kaddr(gpu, b.pages);
+            rusd_attach_hwmon_kaddr(gpu, b.pages, !g.thermal_limits_pending());
         }
     }
     rusd_refresh_gpu(node, gpu);
@@ -12786,7 +12791,11 @@ fn hwmon_poll_enabled() -> bool {
 }
 
 #[inline]
-fn rusd_attach_hwmon_kaddr(gpu: u32, pages: nv_rs_core::rmapi::memory::OsToken) -> usize {
+fn rusd_attach_hwmon_kaddr(
+    gpu: u32,
+    pages: nv_rs_core::rmapi::memory::OsToken,
+    limits_settled: bool,
+) -> usize {
     // SAFETY: `pages` is the live RUSD coherent allocation token owned by `node.classes.rusd`.
     let kaddr = unsafe { nv_rs_rmapi_os_kernel_address(pages) } as usize;
     if kaddr != 0 {
@@ -12798,9 +12807,10 @@ fn rusd_attach_hwmon_kaddr(gpu: u32, pages: nv_rs_core::rmapi::memory::OsToken) 
                 gpu,
                 kaddr as *const core::ffi::c_void,
                 rusd::SHARED_DATA_BYTES_620 as u32,
+                limits_settled,
             );
         }
-        let _ = gpu;
+        let _ = (gpu, limits_settled);
     }
     kaddr
 }
@@ -12845,7 +12855,7 @@ pub(crate) fn rusd_arm_hwmon(
     if !g.transport_running() {
         return -19;
     }
-    let kaddr = rusd_attach_hwmon_kaddr(gpu, b.pages);
+    let kaddr = rusd_attach_hwmon_kaddr(gpu, b.pages, !g.thermal_limits_pending());
     if kaddr == 0 {
         return -19;
     }

@@ -1413,7 +1413,7 @@ impl Ga10xGpu {
         self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0
     }
 
-    fn thermal_limits_pending(&self) -> bool {
+    pub(crate) fn thermal_limits_pending(&self) -> bool {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         self.hwmon_disc.temp_max_state == ht::PROBE_PENDING
             || self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
@@ -1438,13 +1438,13 @@ impl Ga10xGpu {
         if self.hwmon_disc.should_probe() {
             let (ok_th, prog_th) = self.probe_hwmon_thermal_limits();
             self.hwmon_disc.finish_probe(prog_th);
-            if !ok_th {
-                return -19;
-            }
             let mut limits = ht::HwmonSample::default();
             self.fill_hwmon_static_thermal_limits(&mut limits);
             if limits.valid_mask != 0 {
                 publish_hwmon_sample(self.gpu_id, &limits);
+            }
+            if !ok_th {
+                return -19;
             }
         }
         if self.thermal_limits_pending() { 1 } else { 0 }
