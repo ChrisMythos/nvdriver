@@ -616,7 +616,12 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
             e.bar1_identity_bytes
         };
     }
-    crate::gsp_bringup::bar1_identity_window_locked(gpu_id).1
+    let gsp_bytes = crate::gsp_bringup::bar1_identity_window_locked(gpu_id).1;
+    if gsp_bytes != 0 {
+        gsp_bytes
+    } else {
+        crate::ga10x::bar1_mapped_end(gpu_id)
+    }
 }
 
 /// True when `gpu_id` has an active Volta/GSP runtime engine whose BAR1 identity map

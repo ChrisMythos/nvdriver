@@ -2639,6 +2639,17 @@ pub(crate) fn has_static_bar1_client_prefix(gpu_id: u32) -> bool {
     get(gpu_id).is_some_and(|g| g.mem.bar1_phys != 0 && g.mem.bar1_mapped > g.mem.client_base)
 }
 
+/// Verified 1:1 static BAR1 mapped length `[0, bar1_mapped)` for `gpu_id` (`0` when absent or
+/// BAR1 has not been mapped yet). Unlike [`static_bar1_prefix_end`], this also bounds static
+/// BAR1 mappings when dynamic BAR1 is inactive (including after a failed dynamic-BAR1 fallback
+/// that kept only the verified static prefix).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_mapped_end(gpu_id: u32) -> u64 {
+    get(gpu_id)
+        .filter(|g| g.mem.bar1_phys != 0)
+        .map_or(0, |g| g.mem.bar1_mapped)
+}
+
 /// End offset of the permanent 1:1 static BAR1 prefix `[0, static_end)` on a hybrid
 /// dynamic BAR1 GSP-RM GPU (`0` when hybrid dynamic BAR1 is not active).
 #[cfg(not(nv_rs_edu_guest))]

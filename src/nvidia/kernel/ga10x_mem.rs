@@ -988,7 +988,12 @@ impl Ga10xMem {
         }
         if let Some(plan) = dyn_plan {
             if let Err(e) = self.activate_dynamic_bar1(dyn_bar1, root, pd1, vram, plan) {
-                let mut pt_freed = dyn_bar1.teardown_if_restored(self);
+                if !dyn_bar1.teardown_if_restored(self) {
+                    // Owned PDE0 / PT pages may still be linked from PD1/PDE0 until
+                    // `restore_hw_tables` succeeds; mark dynamic BAR1 inactive while keeping
+                    // page ownership tracked so GPU teardown can retry unlinking and reclaim.
+                    dyn_bar1.deactivate_retaining_pt_pages();
+                }
                 let mut writes_ok = true;
                 let mut fb = static_end;
                 while fb < vram {
@@ -1004,10 +1009,6 @@ impl Ga10xMem {
                 let restored_hw =
                     writes_ok && self.fb_flush().is_ok() && kind.issue(self, root).is_ok();
                 if restored_hw {
-                    if !pt_freed {
-                        dyn_bar1.free_tracked_pt_pages_and_clear(self);
-                        pt_freed = true;
-                    }
                     let upper_probe_ok = fw::bar1_static_fallback_probe_va(
                         self.client_base,
                         self.client_last,
@@ -1039,9 +1040,6 @@ impl Ga10xMem {
                         );
                     }
                 } else {
-                    if !pt_freed {
-                        dyn_bar1.clear_and_free();
-                    }
                     crate::ga10x_gsp::error(
                         self.regs.0,
                         b"BAR1 dynamic init failed; static restore failed, keeping verified prefix (err, static_mapped)\0",

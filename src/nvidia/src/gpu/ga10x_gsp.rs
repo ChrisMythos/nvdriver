@@ -8366,8 +8366,9 @@ mod tests {
                 },
             ]
         );
-        // Suppose dynamic BAR1 split the 144 MiB remainder into two discontiguous BAR1 VA chunks.
-        let dyn_chunks = [(106 * MIB, 170 * MIB - 1), (180 * MIB, 260 * MIB - 1)];
+        // Suppose dynamic BAR1 split the 144 MiB remainder into two discontiguous BAR1 VA chunks
+        // inside the TU106 dynamic arena (< 256 MiB).
+        let dyn_chunks = [(106 * MIB, 170 * MIB - 1), (175 * MIB, 255 * MIB - 1)];
         let mut out = Vec::new();
         assert!(merge_hybrid_bar1_extents(&pieces, &dyn_chunks, |b, l| {
             out.push((b, l));
@@ -8378,7 +8379,7 @@ mod tests {
             vec![
                 (98 * MIB, 106 * MIB - 1),
                 (106 * MIB, 170 * MIB - 1),
-                (180 * MIB, 260 * MIB - 1),
+                (175 * MIB, 255 * MIB - 1),
             ]
         );
 

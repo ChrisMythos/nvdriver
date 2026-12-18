@@ -636,8 +636,8 @@ impl DynamicBar1Hw {
     }
 
     #[inline(never)]
-    pub(crate) fn retry_pending_unmaps(&mut self, io: &impl DynBar1Io) {
-        if !self.is_active() || !io.hw_live() {
+    fn drain_pending_unmaps_hw(&mut self, io: &impl DynBar1Io) {
+        if self.pde3 == 0 || !io.hw_live() {
             return;
         }
         let pending_count = self.pending_unmap_ops.len();
@@ -656,6 +656,14 @@ impl DynamicBar1Hw {
                 .finish_unmap_va(self.pending_unmap_ops.as_slice());
             self.pending_unmap_ops.clear();
         }
+    }
+
+    #[inline(never)]
+    pub(crate) fn retry_pending_unmaps(&mut self, io: &impl DynBar1Io) {
+        if !self.is_active() || !io.hw_live() {
+            return;
+        }
+        self.drain_pending_unmaps_hw(io);
     }
 
     #[inline(never)]
@@ -814,7 +822,7 @@ impl DynamicBar1Hw {
     #[inline(never)]
     fn restore_hw_tables(&mut self, io: &impl DynBar1Io) -> Result<(), NvStatus> {
         if io.hw_live() && self.pde3 != 0 && !self.pending_unmap_ops.is_empty() {
-            self.retry_pending_unmaps(io);
+            self.drain_pending_unmaps_hw(io);
         }
         if self.alloc.active_span_count() != 0 {
             return Err(status::IN_USE);
@@ -895,10 +903,11 @@ impl DynamicBar1Hw {
     /// Frees every dynamic BAR1 `PT4K`, `PT64K` slab, and owned `PDE0` page tracked in `self`
     /// and clears host-side vectors.
     ///
-    /// Caller must ensure every GPU BAR1 PDE0 entry referencing these pages has already been
-    /// replaced or re-sparsified, flushed, and BAR1-TLB-invalidated.
+    /// Private to ensure every caller first succeeds [`Self::restore_hw_tables`], guaranteeing
+    /// all parent `PDE1`/`PDE0` links are replaced with `BAR1_SPARSE_ENTRY` and BAR1-TLB-invalidated
+    /// before any tracked page returns to the VRAM pool.
     #[inline(never)]
-    pub(crate) fn free_tracked_pt_pages_and_clear(&mut self, io: &mut impl DynBar1Io) {
+    fn free_tracked_pt_pages_and_clear(&mut self, io: &mut impl DynBar1Io) {
         for s in self.slots.as_slice() {
             if s.pt4k_phys != 0 {
                 io.free_pt_page(s.pt4k_phys);
@@ -917,11 +926,20 @@ impl DynamicBar1Hw {
         self.clear_and_free();
     }
 
+    /// Disables dynamic BAR1 allocation (`is_active() == false`) while retaining tracked
+    /// hardware page-table ownership (`pde3`, `pde1`, `dirs`, `slots`, `pt64k_slab_pages`,
+    /// `pending_unmap_ops`) so a later [`Self::teardown_and_free`] can still retry unlinking
+    /// parent `PDE1`/`PDE0` entries, invalidate the BAR1 TLB, and reclaim the pages once
+    /// hardware allows.
+    #[inline(never)]
+    pub(crate) fn deactivate_retaining_pt_pages(&mut self) {
+        self.alloc.clear_and_free();
+    }
+
     /// Attempts hardware restore + BAR1 TLB invalidation; on success frees all tracked PT
     /// pages and clears host state, returning `true`. On failure retains tracked PT page
-    /// addresses so a caller that subsequently replaces and invalidates the dynamic aperture
-    /// (such as boot static-BAR1 fallback) can still reclaim them via
-    /// [`Self::free_tracked_pt_pages_and_clear`].
+    /// addresses without freeing them so parent `PDE1`/`PDE0` links can be safely removed
+    /// and reclaimed by a subsequent [`Self::teardown_and_free`].
     #[inline(never)]
     pub(crate) fn teardown_if_restored(&mut self, io: &mut impl DynBar1Io) -> bool {
         if self.pde3 != 0 && self.restore_hw_tables(io).is_ok() {
@@ -1126,16 +1144,19 @@ mod tests {
     }
 
     #[test]
-    fn teardown_if_restored_retains_pt_pages_on_failure_until_fallback_reclaims() {
+    fn teardown_if_restored_retains_owned_pde0_until_parent_links_removed() {
         const PDE3: u64 = 0x0100_0000;
         const PDE1: u64 = 0x0100_2000;
         const PDE0: u64 = 0x0100_4000;
-        const STATIC_END: u64 = 106 << 20;
-        const DYN_END: u64 = 256 << 20;
+        // Start dynamic arena at 512 MiB (dir_idx = 1) where PD1[1] is sparse so mapping
+        // allocates both an owned PDE0 page linked from PD1[1] and a PT64K slab page.
+        const DYN_START: u64 = 512 << 20;
+        const DYN_END: u64 = 768 << 20;
 
-        let mut io = CellMockBar1Io::new(PDE1, PDE0, STATIC_END >> 21);
+        let mut io = CellMockBar1Io::new(PDE1, PDE0, 53);
+        io.mem.borrow_mut().insert(PDE1 + 8, BAR1_SPARSE_ENTRY);
         let mut hw = DynamicBar1Hw::new();
-        hw.init_range(PDE3, PDE1, STATIC_END, DYN_END, true)
+        hw.init_range(PDE3, PDE1, DYN_START, DYN_END, true)
             .expect("init_range");
 
         let mut ext = KernelVec::new();
@@ -1148,17 +1169,34 @@ mod tests {
                 &mut ext,
             )
             .expect("map");
-        hw.unmap(&io, c);
-        assert!(!io.allocated_pages.is_empty());
+        assert!(io.allocated_pages.len() >= 2);
+        assert_ne!(io.rd(PDE1 + 8), BAR1_SPARSE_ENTRY);
 
-        // Hardware restore fails -> PT pages stay tracked (not freed prematurely and not leaked).
+        // Unmap fails invalidation -> pending_unmap_ops stays non-empty, so teardown_if_restored
+        // returns false before unlinking PD1[1] and MUST NOT free owned PDE0 or PT64K pages.
         io.fail_inv = true;
+        hw.unmap(&io, c);
+        assert!(hw.has_pinned_vram());
         assert!(!hw.teardown_if_restored(&mut io));
         assert!(io.freed_pages.is_empty());
+        assert_ne!(io.rd(PDE1 + 8), BAR1_SPARSE_ENTRY);
 
-        // Caller replaces dynamic PDE0 entries with static 1:1 + invalidates -> now reclaims PTs.
-        hw.free_tracked_pt_pages_and_clear(&mut io);
+        // Deactivate allocator while retaining PT ownership: runtime sees dynamic BAR1 inactive
+        // and retry_pending_unmaps is a no-op (never disturbs restored static PD0 entries).
+        hw.deactivate_retaining_pt_pages();
         assert!(!hw.is_active());
+        assert!(hw.has_pinned_vram());
+        io.fail_inv = false;
+        hw.retry_pending_unmaps(&io);
+        assert!(hw.has_pinned_vram());
+        assert!(io.freed_pages.is_empty());
+
+        // Later GPU teardown retries pending unmaps, replaces PD1[1] with BAR1_SPARSE_ENTRY,
+        // invalidates BAR1 TLB, and frees every retained owned PDE0 + PT64K page.
+        hw.teardown_and_free(&mut io, true);
+        assert!(!hw.is_active());
+        assert!(!hw.has_pinned_vram());
+        assert_eq!(io.rd(PDE1 + 8), BAR1_SPARSE_ENTRY);
         let mut want = io.allocated_pages.clone();
         want.sort();
         let mut got = io.freed_pages.clone();
