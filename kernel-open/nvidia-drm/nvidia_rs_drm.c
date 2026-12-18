@@ -567,9 +567,11 @@ struct nv_rs_semsurf_wait_cb {
 	struct nv_rs_gem_object *ctx_gem;
 	u64 ctx_gen;
 	u64 index;
+	u64 pre_wait_value;
 	u64 post_wait_value;
 	bool fired;
 	bool drop_only;
+	unsigned int retry_us;
 };
 
 struct nv_rs_drm_fb {
@@ -1000,6 +1002,13 @@ static int nv_rs_gem_open_object(struct drm_gem_object *obj,
 	if (nv_gem->fence_ctx_open_handles == 0) {
 		u64 next_gen = nv_gem->fence_ctx_gen + 1;
 
+		if (nv_gem->kind == NV_RS_GEM_FENCE_CTX &&
+		    nv_gem->fence_ctx_closing &&
+		    !nv_rs_kms_semsurf_cancel_advances(nv_gem->semsurf)) {
+			mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
+			return -EBUSY;
+		}
+
 		/* Any previous handle generation has completely drained while
 		 * holding fence_ctx_lifecycle_lock. Advance the generation
 		 * before clearing fence_ctx_closing so no stale work/ioctl
@@ -1073,8 +1082,10 @@ static void nv_rs_gem_close_object(struct drm_gem_object *obj,
 	nv_rs_cancel_active_fences(nv_gem);
 	if (nv_rs_fence_wq)
 		flush_workqueue(nv_rs_fence_wq);
-	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX)
+	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX) {
 		nv_rs_semsurf_drop_queued(nv_gem);
+		nv_rs_kms_semsurf_cancel_advances(nv_gem->semsurf);
+	}
 
 	mutex_unlock(&nv_gem->fence_ctx_lifecycle_lock);
 }
@@ -1672,14 +1683,14 @@ static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem)
 
 static int nv_rs_semsurf_signal_retry(struct nv_rs_gem_object *ctx_gem,
 				      struct nv_rs_kms_semsurf *semsurf,
-				      u64 index, u64 value)
+				      u64 index, u64 pre, u64 value)
 {
 	int attempt, rc = -EINVAL;
 
-	if (!semsurf || !nv_kms.semsurf_signal)
+	if (!semsurf || pre >= value)
 		return -EINVAL;
 	for (attempt = 0; attempt < 20; attempt++) {
-		rc = nv_kms.semsurf_signal(semsurf, index, value);
+		rc = nv_rs_kms_semsurf_advance(semsurf, index, pre, value);
 		if (rc != -EAGAIN || nv_rs_drm_exiting ||
 		    (ctx_gem && READ_ONCE(ctx_gem->fence_ctx_closing)))
 			return rc;
@@ -1712,8 +1723,27 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 			break;
 		if (!drop_only) {
 			rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
+							wcb->pre_wait_value,
 							wcb->post_wait_value);
-			if (rc < 0) {
+			if (rc == -ENOMEM || rc == -EAGAIN) {
+				/* Keep the list ref until registration succeeds or last
+				 * close drains it. Back off outside the signal mutex. */
+				unsigned int delay = READ_ONCE(wcb->retry_us);
+
+				spin_lock_irqsave(&ctx_gem->fence_signal_lock, flags);
+				if (!ctx_gem->fence_ctx_closing && !nv_rs_drm_exiting &&
+				    ctx_gem->fence_ctx_gen == wcb->ctx_gen && nv_rs_fence_wq) {
+					if (delay < 16000)
+						WRITE_ONCE(wcb->retry_us, delay ? delay * 2 : 1000);
+					list_add_tail(&wcb->node, &ctx_gem->fence_signal_list);
+					refcount_inc(&wcb->refs);
+					if (!queue_work(nv_rs_fence_wq, &wcb->signal_work))
+						refcount_dec(&wcb->refs);
+					spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+					return;
+				}
+				spin_unlock_irqrestore(&ctx_gem->fence_signal_lock, flags);
+			} else if (rc < 0) {
 				pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_signal failed (rc=%d, index=%llu, val=%llu)\n",
 						   rc, wcb->index, wcb->post_wait_value);
 				atomic_cmpxchg(&ctx_gem->fence_signal_err, 0, rc);
@@ -1728,7 +1758,10 @@ static void nv_rs_semsurf_wait_cb_work(struct work_struct *work)
 	struct nv_rs_semsurf_wait_cb *wcb =
 		container_of(work, struct nv_rs_semsurf_wait_cb, signal_work);
 	struct nv_rs_gem_object *ctx_gem = wcb->ctx_gem;
+	unsigned int delay = READ_ONCE(wcb->retry_us);
 
+	if (delay && !READ_ONCE(ctx_gem->fence_ctx_closing))
+		usleep_range(delay, delay + 500);
 	mutex_lock(&ctx_gem->fence_signal_mutex);
 	nv_rs_semsurf_drain_pending(ctx_gem);
 	mutex_unlock(&ctx_gem->fence_signal_mutex);
@@ -1746,7 +1779,7 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 	bool queued;
 
 	(void)fence;
-	/* Never call nv_kms.semsurf_signal or drm_gem_object_put inside a
+	/* Never call nv_rs_kms_semsurf_advance or drm_gem_object_put inside a
 	 * dma_fence callback (runs with fence->lock held / IRQ context).
 	 * Keep wcb tracked under nv_rs_pending_waits_lock across removing
 	 * pending_link, checking fence_ctx_closing/gen, enqueuing onto the
@@ -2740,6 +2773,8 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	bool closing_early;
 	int idx, ret = 0;
 
+	if (p->pre_wait_value >= p->post_wait_value)
+		return -EINVAL;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
@@ -2793,13 +2828,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	wcb->ctx_gem = ctx_gem;
 	wcb->ctx_gen = ctx_gen;
 	wcb->index = ctx_gem->fence_sem_index;
+	wcb->pre_wait_value = p->pre_wait_value;
 	wcb->post_wait_value = p->post_wait_value;
 
 	drm_gem_object_get(ctx_obj);
 	ret = dma_fence_add_callback(in_fence, &wcb->cb, nv_rs_semsurf_wait_cb_fn);
 	if (ret == -ENOENT) {
-		int sig_err;
-
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */
 		mutex_lock(&ctx_gem->fence_signal_mutex);
@@ -2811,10 +2845,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		} else {
 			ret = nv_rs_semsurf_signal_retry(ctx_gem, ctx_gem->semsurf,
 							 ctx_gem->fence_sem_index,
-							 p->post_wait_value);
-			sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
-			if (ret == 0 && sig_err < 0)
-				ret = sig_err;
+							 p->pre_wait_value, p->post_wait_value);
 		}
 		mutex_unlock(&ctx_gem->fence_signal_mutex);
 		nv_rs_semsurf_put_wcb(wcb); /* Drop unused callback ref. */
@@ -3538,11 +3569,53 @@ static void nv_rs_drm_clear_master(struct nv_rs_drm_device *nv_dev)
 	mutex_unlock(&nv_dev->master_lock);
 }
 
+/* A published boot state can precede hardware programming by a nonblocking
+ * worker. Hold its CRTC lock to stabilize the prerequisite until state swap.
+ * Wait before entering KMS (and its commit_lock), without adding a boot flip.
+ */
+static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *nv_dev,
+				  nv_rs_drm_atomic_state_t *state, bool nonblock)
+{
+	u32 boot, dpy, sides, i;
+	struct drm_crtc_state *cs;
+	long ret;
+
+	if (!nv_dev->kms_dev)
+		return 0;
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (!dpy || boot >= nv_dev->num_heads ||
+	    drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[boot].base))
+		return 0;
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		cs = drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base);
+		if ((sides & BIT(i)) && cs && cs->active && drm_atomic_crtc_needs_modeset(cs))
+			break;
+	}
+	if (i == nv_dev->num_heads)
+		return 0;
+	ret = drm_modeset_lock(&nv_dev->crtcs[boot].base.mutex, state->acquire_ctx);
+	if (ret)
+		return (int)ret;
+	cs = nv_dev->crtcs[boot].base.state;
+	if (!cs || !cs->commit)
+		return 0;
+	if (nonblock)
+		return completion_done(&cs->commit->hw_done) ? 0 : -EBUSY;
+	ret = wait_for_completion_interruptible_timeout(&cs->commit->hw_done, 10 * HZ);
+	if (!ret)
+		return -ETIMEDOUT;
+	return ret < 0 ? (int)ret : 0;
+}
+
 static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 				   nv_rs_drm_atomic_state_t *state,
 				   bool nonblock)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	int ret = nv_rs_wait_boot_commit(nv_dev, state, nonblock);
+
+	if (ret)
+		return ret;
 
 	/* DRM core enforces drm_is_current_master(file_priv) before invoking
 	 * .atomic_commit from userspace (current->mm != NULL), which allows both
@@ -3592,9 +3665,75 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 
+/* With the firmware DP connected every active secondary requires the
+ * boot connector on its own active CRTC. Turning all heads off is legal.
+ */
+static bool nv_rs_boot_topology_valid(u32 active, u32 boot, u32 sides,
+				      u32 boot_connector)
+{
+	return !active || (boot_connector == boot && (active & boot) &&
+			   !(active & ~(sides | boot)));
+}
+
+static int nv_rs_drm_atomic_check(struct drm_device *dev,
+				  nv_rs_drm_atomic_state_t *state)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	u32 i, boot, dpy, sides, active = 0, assigned = 0;
+	int ret = drm_atomic_helper_check(dev, state);
+
+	if (ret || !nv_dev->kms_dev)
+		return ret;
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		struct drm_crtc_state *cs =
+			drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base);
+
+		if (cs && drm_atomic_crtc_needs_modeset(cs))
+			break;
+	}
+	if (i == nv_dev->num_heads)
+		return 0;
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (!dpy)
+		return 0;
+
+	/* Inspect unchanged state under its locks without adding extra CRTCs
+	 * to the transaction or generating additional flips. */
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex, state->acquire_ctx);
+	if (ret)
+		return ret;
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		struct drm_crtc *crtc = &nv_dev->crtcs[i].base;
+		struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(state, crtc);
+
+		if (!cs) {
+			ret = drm_modeset_lock(&crtc->mutex, state->acquire_ctx);
+			if (ret)
+				return ret;
+			cs = crtc->state;
+		}
+		if (cs && cs->active)
+			active |= BIT(i);
+	}
+	for (i = 0; i < nv_dev->num_connectors; i++) {
+		struct nv_rs_drm_connector *conn = &nv_dev->connectors[i];
+		struct drm_connector_state *cs;
+
+		if (conn->info.dpy_id != dpy)
+			continue;
+		cs = drm_atomic_get_new_connector_state(state, &conn->base);
+		if (!cs)
+			cs = conn->base.state;
+		if (cs && cs->crtc)
+			assigned = BIT(to_nv_crtc(cs->crtc)->head);
+		break;
+	}
+	return nv_rs_boot_topology_valid(active, BIT(boot), sides, assigned) ? 0 : -EINVAL;
+}
+
 static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.fb_create     = nv_rs_fb_create,
-	.atomic_check  = drm_atomic_helper_check,
+	.atomic_check  = nv_rs_drm_atomic_check,
 	.atomic_commit = nv_rs_drm_atomic_commit,
 };
 
@@ -3810,7 +3949,11 @@ static const struct drm_plane_funcs nv_rs_plane_funcs = {
 	.update_plane           = drm_atomic_helper_update_plane,
 	.disable_plane          = drm_atomic_helper_disable_plane,
 	.destroy                = drm_plane_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_plane_create_state,
+#else
 	.reset                  = drm_atomic_helper_plane_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_plane_destroy_state,
 	.format_mod_supported   = nv_rs_plane_format_mod_supported,
@@ -5134,7 +5277,11 @@ static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_crtc_create_state,
+#else
 	.reset                  = drm_atomic_helper_crtc_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
 #ifdef NV_RS_HAVE_DRM_ATOMIC_HELPER_LEGACY_GAMMA_SET
@@ -5320,7 +5467,10 @@ static bool nv_rs_conn_hw_supports_vrr(struct nv_rs_drm_device *nv_dev,
 
 	if (!nv_dev || !nv_dev->kms_dev || !nv_kms.get_head_features)
 		return false;
-	mask = nv_conn->encoder.possible_crtcs;
+	/* possible_crtcs is indexed by DRM CRTC order (boot head first), not by
+	 * hardware head; test the head mask the encoder was built from. */
+	mask = nv_conn->info.possible_heads ? nv_conn->info.possible_heads
+					    : ((1U << nv_dev->num_heads) - 1U);
 	for (head = 0; head < nv_dev->num_heads; head++) {
 		if ((mask & (1U << head)) != 0U &&
 		    (nv_kms.get_head_features(nv_dev->kms_dev, head) &
@@ -5599,7 +5749,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
 	struct nv_rs_kms_connector_info *conns;
-	u32 i, conn_count = 0;
+	u32 i, conn_count = 0, order, boot, dpy, sides;
 	int ret;
 
 	drm_mode_config_init(dev);
@@ -5624,8 +5774,15 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (nv_dev->num_heads == 0 || nv_dev->num_heads > NV_RS_KMS_MAX_HEADS)
 		nv_dev->num_heads = 1;
 
-	for (i = 0; i < nv_dev->num_heads; i++) {
-		u32 crtc_mask = 1U << i;
+	/* The atomic helpers flush CRTCs in DRM index order. Register the
+	 * firmware head first, keeping the hardware arrays indexed by head. */
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (boot >= nv_dev->num_heads)
+		boot = 0;
+	for (order = 0; order < nv_dev->num_heads; order++) {
+		u32 crtc_mask = BIT(order);
+
+		i = !order ? boot : (order <= boot ? order - 1U : order);
 
 		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
 					       crtc_mask, &nv_rs_plane_funcs,
@@ -5749,9 +5906,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		nv_conn->dp_msa_last_read_unknown =
 			(conns[i].dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
 		spin_lock_init(&nv_conn->vrr_lock);
-		nv_conn->encoder.possible_crtcs = conns[i].possible_heads
-							  ? conns[i].possible_heads
-							  : ((1U << nv_dev->num_heads) - 1U);
+		nv_conn->encoder.possible_crtcs = 0;
+		for (order = 0; order < nv_dev->num_heads; order++)
+			if (!conns[i].possible_heads || (conns[i].possible_heads & BIT(order)))
+				nv_conn->encoder.possible_crtcs |=
+					drm_crtc_mask(&nv_dev->crtcs[order].base);
 		ret = drm_encoder_init(dev, &nv_conn->encoder,
 				       &nv_rs_encoder_funcs, enc_type, NULL);
 		if (ret) {
@@ -5787,6 +5946,34 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 
 	INIT_DELAYED_WORK(&nv_dev->vrr_reconcile_work, nv_rs_drm_vrr_reconcile_work_fn);
 	drm_mode_config_reset(dev);
+	/* drm_mode_config_reset() drops a failed state allocation (.reset and, from 7.4, .atomic_create_state), and
+	 * an object without state oopses at its first atomic check (a connector's at its first duplicate). Stock
+	 * nvidia-drm allocates the initial plane and CRTC state when it creates them and fails the init on -ENOMEM
+	 * (nvidia-drm-crtc.c); fail it here instead, for the connectors too, before they are probed. */
+	{
+		struct drm_plane *plane;
+		struct drm_crtc *crtc;
+
+		for (i = 0; i < nv_dev->num_connectors; i++) {
+			if (!nv_dev->connectors[i].base.state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+
+		drm_for_each_plane(plane, dev) {
+			if (!plane->state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+		drm_for_each_crtc(crtc, dev) {
+			if (!crtc->state) {
+				ret = -ENOMEM;
+				goto err_cleanup;
+			}
+		}
+	}
 	mutex_lock(&dev->mode_config.mutex);
 	for (i = 0; i < nv_dev->num_connectors; i++) {
 		(void)drm_helper_probe_single_connector_modes(

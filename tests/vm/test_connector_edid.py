@@ -52,7 +52,7 @@ struct drm_encoder { u32 possible_crtcs; };
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct drm_encoder encoder;
-    struct { u32 dpy_id; u32 type; u8 dp_msa_timing_par_ignored; } info;
+    struct { u32 dpy_id; u32 type; u32 possible_heads; u8 dp_msa_timing_par_ignored; } info;
     spinlock_t vrr_lock;
     bool vrr_prop_attached;
     bool vrr_capable;
@@ -164,6 +164,7 @@ int main(void)
     struct nv_rs_drm_device dev = { .kms_dev = (void *)1, .num_heads = 1 };
     struct nv_rs_drm_connector out = {
         .base.dev = &dev,
+        .info.possible_heads = 1U,
         .encoder.possible_crtcs = 1U,
         .vrr_prop_attached = true,
     };
