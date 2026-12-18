@@ -6742,6 +6742,7 @@ int main(void) {
             /* Clean head 0 and arm a synthetic CA7D firmware DP route on head 0 / SOR 2 / dpy 0x100. */
             c.enable = 0; c.head = 0; c.vrr_enabled = 0; c.vrr_min_hz = 0; c.color = NULL;
             assert(kms_commit_head(&dev, &c) == 0);
+            free(dev.heads[0].lut_shadow);
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
             dev.heads[0].head = 0U;
             dev.caps.core_channel_class = 0xca7dU;
@@ -6770,6 +6771,17 @@ int main(void) {
             assert(log_has(core_log, core_log_n, sor2_off, 0U));
             assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_boot_route_restored &&
                    dev.heads[0].hw_dpy_id == 0x100U);
+
+            /* N1a-busy: While the submitted detach is still busy (pb_wait_idle_ok=false),
+             * retrying for display 0x200U must return -EBUSY on the idle check without
+             * submitting a duplicate detach kickoff. */
+            core_log_n = 0U;
+            ko_before = core_kickoff_calls;
+            c.dpy_id = 0x200U; c.sor_index = 1U;
+            assert(kms_commit_head(&dev, &c) == -EBUSY);
+            assert(c.out_applied == 0U && c.out_scanout_applied == 0U);
+            assert(core_kickoff_calls == ko_before);
+            assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_boot_route_restored);
 
             /* N1b (PRRT_kwDOV-kH5s7GW0vD idle-only preservation): When Core reaches idle after
              * that actually submitted detach, switching to display 0x200U keeps the idle-only

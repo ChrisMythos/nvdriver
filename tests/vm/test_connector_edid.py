@@ -81,6 +81,7 @@ enum {
     CTA_BASIC_AUDIO = 1 << 6,
 };
 static bool audio_edid = true;
+static u8 edid_unit_serial = 0x01;
 static u32 length = 2 * EDID_BLOCK_BYTES;
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
 #define kfree free
@@ -113,6 +114,7 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
         if (!corrupt_edid_header)
             memcpy(buf, hdr, sizeof(hdr));
         buf[8] = edid_serial_marker;
+        buf[12] = edid_unit_serial;
         buf[18] = (u8)marker;
         buf[EDID_EXTENSION_COUNT] = 1;
         for (i = 0; i < EDID_BLOCK_BYTES - 1; i++)
@@ -308,7 +310,15 @@ int main(void)
     check(c, 3, 43, 0, 1, true);
     assert(last_dp_msa_arg == 1U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
 
-    /* Valid EDID from Sink B (serial 70) with UNKNOWN AUX still trips the sink-swap reset! */
+    /* Valid EDID from a replacement unit of the SAME model (bytes 8..11 unchanged, only
+     * serial bytes 12..15 changed) with UNKNOWN AUX must ALSO trip the sink-swap reset! */
+    edid_unit_serial = 0x02;
+    check(c, 3, 43, 0, 0, true);
+    assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+    assert(out.edid_identity_valid && out.edid_identity[0] == 60 && out.edid_identity[4] == 0x02);
+
+    /* Restore confirmed MSA on this unit, then verify Sink B (byte 8 changed) still resets too. */
+    out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
     edid_serial_marker = 70;
     check(c, 3, 43, 0, 0, true);
     assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
