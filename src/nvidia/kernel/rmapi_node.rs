@@ -656,6 +656,11 @@ fn bar1_allows_static_modeset_prefix(gpu_id: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_static_prefix_end(gpu_id: u32) -> u64 {
+    crate::ga10x::static_bar1_prefix_end(gpu_id)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32) {
     // SAFETY: Caller holds `nv_rs_rmapi_node_lock` after dynamic BAR1 init succeeded for `gpu_id`.
     unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };

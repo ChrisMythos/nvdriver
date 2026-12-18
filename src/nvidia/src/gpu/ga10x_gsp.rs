@@ -765,6 +765,132 @@ pub const fn bar1_dyn_probe_phys(
     None
 }
 
+/// Chooses a 4 KiB-aligned VRAM address inside the restored upper static BAR1 range
+/// `[max(client_base, static_end), min(client_last + 1, vram))` to roundtrip-verify
+/// static 1:1 restoration after a dynamic BAR1 boot fallback.
+pub const fn bar1_static_fallback_probe_va(
+    client_base: u64,
+    client_last: u64,
+    static_end: u64,
+    vram: u64,
+) -> Option<u64> {
+    let Some(client_end) = client_last.checked_add(1) else {
+        return None;
+    };
+    let floor = if client_base > static_end {
+        client_base
+    } else {
+        static_end
+    };
+    let limit = if client_end < vram { client_end } else { vram };
+    if let Some(va) = checked_align_up(floor, 0x1000)
+        && let Some(end) = va.checked_add(0x1000)
+        && end <= limit
+    {
+        Some(va)
+    } else {
+        None
+    }
+}
+
+/// One piece of a writable user VRAM mapping split across a hybrid BAR1 GPU's
+/// permanently 1:1 static prefix `[0, static_end)` and its dynamic BAR1 arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HybridBar1Piece {
+    Static { base: u64, len: u64 },
+    Dynamic { phys: u64, len: u64 },
+}
+
+/// Splits a contiguous VRAM span `(phys, len)` at `static_end` so writable user mappings
+/// reuse the static 1:1 prefix `[0, static_end)` and only consume dynamic BAR1 VA for
+/// bytes at or above `static_end`.
+pub const fn split_hybrid_bar1_segment(
+    phys: u64,
+    len: u64,
+    static_end: u64,
+) -> ([Option<HybridBar1Piece>; 2], usize) {
+    if len == 0 {
+        return ([None, None], 0);
+    }
+    if static_end == 0 || phys >= static_end {
+        return ([Some(HybridBar1Piece::Dynamic { phys, len }), None], 1);
+    }
+    if let Some(end) = phys.checked_add(len)
+        && end <= static_end
+    {
+        return ([Some(HybridBar1Piece::Static { base: phys, len }), None], 1);
+    }
+    let static_len = static_end - phys;
+    let dyn_len = len - static_len;
+    (
+        [
+            Some(HybridBar1Piece::Static {
+                base: phys,
+                len: static_len,
+            }),
+            Some(HybridBar1Piece::Dynamic {
+                phys: static_end,
+                len: dyn_len,
+            }),
+        ],
+        2,
+    )
+}
+
+/// Reassembles ordered BAR1 `(base, last)` inclusive extents by interleaving static-prefix
+/// pieces with dynamic BAR1 chunks (`(base, last)` inclusive) returned by `DynamicBar1Hw::map`.
+/// Returns `false` if `dyn_chunks` do not match the exact dynamic byte length or if `emit` fails.
+pub fn merge_hybrid_bar1_extents(
+    pieces: &[HybridBar1Piece],
+    dyn_chunks: &[(u64, u64)],
+    mut emit: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    let mut chunk_idx = 0usize;
+    let mut chunk_off = 0u64;
+    for &piece in pieces {
+        match piece {
+            HybridBar1Piece::Static { base, len } => {
+                let Some(last) = len.checked_sub(1).and_then(|d| base.checked_add(d)) else {
+                    return false;
+                };
+                if !emit(base, last) {
+                    return false;
+                }
+            }
+            HybridBar1Piece::Dynamic { mut len, .. } => {
+                while len > 0 {
+                    let Some(&(c_base, c_last)) = dyn_chunks.get(chunk_idx) else {
+                        return false;
+                    };
+                    if c_last < c_base {
+                        return false;
+                    }
+                    let Some(c_total) = (c_last - c_base).checked_add(1) else {
+                        return false;
+                    };
+                    if chunk_off >= c_total {
+                        return false;
+                    }
+                    let avail = c_total - chunk_off;
+                    let take = if len < avail { len } else { avail };
+                    let seg_base = c_base + chunk_off;
+                    let seg_last = seg_base + (take - 1);
+                    if !emit(seg_base, seg_last) {
+                        return false;
+                    }
+                    len -= take;
+                    chunk_off += take;
+                    if chunk_off == c_total {
+                        chunk_idx += 1;
+                        chunk_off = 0;
+                    }
+                }
+            }
+        }
+    }
+    chunk_idx == dyn_chunks.len() && chunk_off == 0
+}
+
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
@@ -8167,12 +8293,12 @@ mod tests {
                 "mark_suspend_teardown_skipped(gpu_id);",
                 "release_bar1_mappings_locked(gpu_id)",
             ],
-            1,
+            2,
         );
         assert_glue_order(
             live_arm,
             ["release_bar1_mappings_locked(gpu_id)", "end(gpu_id, false)"],
-            1,
+            0,
         );
         let cleanup = glue_fn(
             include_str!("../../kernel/gsp_bringup.rs"),
@@ -8198,7 +8324,84 @@ mod tests {
                 "ga10x::mark_suspend_teardown_skipped(gpu_id);",
                 "release_bar1_mappings_locked(gpu_id)",
             ],
-            1,
+            2,
+        );
+    }
+
+    #[test]
+    fn bar1_static_fallback_probe_targets_restored_upper_window() {
+        const MIB: u64 = 1 << 20;
+        // TU106 8 GiB / 256 MiB BAR1: client_base 98 MiB, static_end 106 MiB, vram 256 MiB.
+        assert_eq!(
+            bar1_static_fallback_probe_va(98 * MIB, 8 * 1024 * MIB - 1, 106 * MIB, 256 * MIB),
+            Some(106 * MIB)
+        );
+        // When static_end == vram, no upper restored window exists.
+        assert_eq!(
+            bar1_static_fallback_probe_va(98 * MIB, 8 * 1024 * MIB - 1, 256 * MIB, 256 * MIB),
+            None
+        );
+    }
+
+    #[test]
+    fn hybrid_bar1_split_and_merge_preserves_straddling_152mib_mapping() {
+        const MIB: u64 = 1 << 20;
+        let static_end = 106 * MIB;
+
+        // 1. Contiguous [98 MiB, 250 MiB) straddling 106 MiB splits into 8 MiB static + 144 MiB dynamic
+        //    (fitting cleanly inside TU106's ~149.9 MiB dynamic arena where an all-dynamic 152 MiB map OOMs).
+        let (parts, n) = split_hybrid_bar1_segment(98 * MIB, 152 * MIB, static_end);
+        assert_eq!(n, 2);
+        let pieces = [parts[0].unwrap(), parts[1].unwrap()];
+        assert_eq!(
+            pieces,
+            [
+                HybridBar1Piece::Static {
+                    base: 98 * MIB,
+                    len: 8 * MIB,
+                },
+                HybridBar1Piece::Dynamic {
+                    phys: 106 * MIB,
+                    len: 144 * MIB,
+                },
+            ]
+        );
+        // Suppose dynamic BAR1 split the 144 MiB remainder into two discontiguous BAR1 VA chunks.
+        let dyn_chunks = [(106 * MIB, 170 * MIB - 1), (180 * MIB, 260 * MIB - 1)];
+        let mut out = Vec::new();
+        assert!(merge_hybrid_bar1_extents(&pieces, &dyn_chunks, |b, l| {
+            out.push((b, l));
+            true
+        }));
+        assert_eq!(
+            out,
+            vec![
+                (98 * MIB, 106 * MIB - 1),
+                (106 * MIB, 170 * MIB - 1),
+                (180 * MIB, 260 * MIB - 1),
+            ]
+        );
+
+        // 2. Wholly inside static prefix -> single Static piece (0 dynamic VA).
+        let (s_parts, s_n) = split_hybrid_bar1_segment(98 * MIB, 4 * MIB, static_end);
+        assert_eq!(s_n, 1);
+        assert_eq!(
+            s_parts[0],
+            Some(HybridBar1Piece::Static {
+                base: 98 * MIB,
+                len: 4 * MIB,
+            })
+        );
+
+        // 3. Wholly above static prefix -> single Dynamic piece.
+        let (d_parts, d_n) = split_hybrid_bar1_segment(200 * MIB, 16 * MIB, static_end);
+        assert_eq!(d_n, 1);
+        assert_eq!(
+            d_parts[0],
+            Some(HybridBar1Piece::Dynamic {
+                phys: 200 * MIB,
+                len: 16 * MIB,
+            })
         );
     }
 

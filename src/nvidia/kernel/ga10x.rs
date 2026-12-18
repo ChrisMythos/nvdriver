@@ -2639,6 +2639,15 @@ pub(crate) fn has_static_bar1_client_prefix(gpu_id: u32) -> bool {
     get(gpu_id).is_some_and(|g| g.mem.bar1_phys != 0 && g.mem.bar1_mapped > g.mem.client_base)
 }
 
+/// End offset of the permanent 1:1 static BAR1 prefix `[0, static_end)` on a hybrid
+/// dynamic BAR1 GSP-RM GPU (`0` when hybrid dynamic BAR1 is not active).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn static_bar1_prefix_end(gpu_id: u32) -> u64 {
+    get(gpu_id)
+        .filter(|g| g.dyn_bar1.is_active() && g.mem.bar1_phys != 0)
+        .map_or(0, |g| g.mem.bar1_mapped)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
     get(gpu_id)?.dyn_bar1.stats()

@@ -892,28 +892,54 @@ impl DynamicBar1Hw {
         Ok(())
     }
 
+    /// Frees every dynamic BAR1 `PT4K`, `PT64K` slab, and owned `PDE0` page tracked in `self`
+    /// and clears host-side vectors.
+    ///
+    /// Caller must ensure every GPU BAR1 PDE0 entry referencing these pages has already been
+    /// replaced or re-sparsified, flushed, and BAR1-TLB-invalidated.
+    #[inline(never)]
+    pub(crate) fn free_tracked_pt_pages_and_clear(&mut self, io: &mut impl DynBar1Io) {
+        for s in self.slots.as_slice() {
+            if s.pt4k_phys != 0 {
+                io.free_pt_page(s.pt4k_phys);
+            }
+        }
+        for &page in self.pt64k_slab_pages.as_slice() {
+            if page != 0 {
+                io.free_pt_page(page);
+            }
+        }
+        for d in self.dirs.as_slice() {
+            if d.owned_pde0 && d.pde0_phys != 0 {
+                io.free_pt_page(d.pde0_phys);
+            }
+        }
+        self.clear_and_free();
+    }
+
+    /// Attempts hardware restore + BAR1 TLB invalidation; on success frees all tracked PT
+    /// pages and clears host state, returning `true`. On failure retains tracked PT page
+    /// addresses so a caller that subsequently replaces and invalidates the dynamic aperture
+    /// (such as boot static-BAR1 fallback) can still reclaim them via
+    /// [`Self::free_tracked_pt_pages_and_clear`].
+    #[inline(never)]
+    pub(crate) fn teardown_if_restored(&mut self, io: &mut impl DynBar1Io) -> bool {
+        if self.pde3 != 0 && self.restore_hw_tables(io).is_ok() {
+            self.free_tracked_pt_pages_and_clear(io);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Tears down dynamic BAR1 at GPU unload or setup rollback: when `hw_live` is true and
     /// hardware restore + BAR1 TLB invalidation succeed, frees all dynamic BAR1 `PT4K`,
     /// `PT64K` slab, and owned `PDE0` pages back through `io.free_pt_page`; always releases
     /// host-side vectors.
     #[inline(never)]
     pub(crate) fn teardown_and_free(&mut self, io: &mut impl DynBar1Io, hw_live: bool) {
-        if hw_live && self.pde3 != 0 && self.restore_hw_tables(io).is_ok() {
-            for s in self.slots.as_slice() {
-                if s.pt4k_phys != 0 {
-                    io.free_pt_page(s.pt4k_phys);
-                }
-            }
-            for &page in self.pt64k_slab_pages.as_slice() {
-                if page != 0 {
-                    io.free_pt_page(page);
-                }
-            }
-            for d in self.dirs.as_slice() {
-                if d.owned_pde0 && d.pde0_phys != 0 {
-                    io.free_pt_page(d.pde0_phys);
-                }
-            }
+        if hw_live && self.teardown_if_restored(io) {
+            return;
         }
         self.clear_and_free();
     }
@@ -1096,6 +1122,48 @@ mod tests {
         let mut got_freed = io.freed_pages.clone();
         got_freed.sort();
         assert_eq!(got_freed, want_freed);
+        ext.clear_and_free();
+    }
+
+    #[test]
+    fn teardown_if_restored_retains_pt_pages_on_failure_until_fallback_reclaims() {
+        const PDE3: u64 = 0x0100_0000;
+        const PDE1: u64 = 0x0100_2000;
+        const PDE0: u64 = 0x0100_4000;
+        const STATIC_END: u64 = 106 << 20;
+        const DYN_END: u64 = 256 << 20;
+
+        let mut io = CellMockBar1Io::new(PDE1, PDE0, STATIC_END >> 21);
+        let mut hw = DynamicBar1Hw::new();
+        hw.init_range(PDE3, PDE1, STATIC_END, DYN_END, true)
+            .expect("init_range");
+
+        let mut ext = KernelVec::new();
+        let c = hw
+            .map(
+                &mut io,
+                &[(0x1000_0000, BAR1_PAGE_64K)],
+                false,
+                false,
+                &mut ext,
+            )
+            .expect("map");
+        hw.unmap(&io, c);
+        assert!(!io.allocated_pages.is_empty());
+
+        // Hardware restore fails -> PT pages stay tracked (not freed prematurely and not leaked).
+        io.fail_inv = true;
+        assert!(!hw.teardown_if_restored(&mut io));
+        assert!(io.freed_pages.is_empty());
+
+        // Caller replaces dynamic PDE0 entries with static 1:1 + invalidates -> now reclaims PTs.
+        hw.free_tracked_pt_pages_and_clear(&mut io);
+        assert!(!hw.is_active());
+        let mut want = io.allocated_pages.clone();
+        want.sort();
+        let mut got = io.freed_pages.clone();
+        got.sort();
+        assert_eq!(got, want);
         ext.clear_and_free();
     }
 }

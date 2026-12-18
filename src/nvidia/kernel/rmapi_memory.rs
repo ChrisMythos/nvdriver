@@ -468,6 +468,109 @@ fn map_video_dynamic_user(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn map_video_user_hybrid(
+    gpu: u32,
+    pairs: &[(u64, u64)],
+    read_only: bool,
+    descriptor: i32,
+) -> Result<(u64, u64, u64), NvStatus> {
+    let static_end = if read_only {
+        0
+    } else {
+        super::bar1_static_prefix_end(gpu)
+    };
+    if static_end == 0 {
+        return map_video_dynamic_user(gpu, pairs, read_only, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
+    let mut pieces = AutoKernelVec::new();
+    let mut dyn_pairs = AutoKernelVec::new();
+    let mut has_static = false;
+    for &(phys, len) in pairs {
+        if phys.checked_add(len).is_none() {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let (parts, count) =
+            nv_rs_core::gpu::ga10x_gsp::split_hybrid_bar1_segment(phys, len, static_end);
+        for part in parts.into_iter().take(count).flatten() {
+            match part {
+                nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece::Static { .. } => has_static = true,
+                nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece::Dynamic { phys, len } => {
+                    if dyn_pairs.0.push((phys, len)).is_none() {
+                        return Err(status::NO_MEMORY);
+                    }
+                }
+            }
+            if pieces.0.push(part).is_none() {
+                return Err(status::NO_MEMORY);
+            }
+        }
+    }
+    if !has_static {
+        return map_video_dynamic_user(gpu, pairs, false, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
+    if dyn_pairs.0.is_empty() {
+        if pairs.len() == 1 {
+            return map_video_owned(gpu, pairs[0].0, pairs[0].1, descriptor)
+                .map(|(address, owner)| (address, 0, owner));
+        }
+        let mut static_extents = AutoKernelVec::new();
+        for &(phys, len) in pairs {
+            let last = len
+                .checked_sub(1)
+                .and_then(|d| phys.checked_add(d))
+                .ok_or(status::INVALID_ARGUMENT)?;
+            if static_extents.0.push(Extent { base: phys, last }).is_none() {
+                return Err(status::NO_MEMORY);
+            }
+        }
+        return map_video_scatter_owned(gpu, static_extents.0.as_slice(), descriptor)
+            .map(|(address, owner)| (address, 0, owner));
+    }
+    let mut dyn_chunks = AutoKernelVec::new();
+    let cookie =
+        super::bar1_dynamic_map(gpu, dyn_pairs.0.as_slice(), false, true, &mut dyn_chunks.0)?;
+    let mut dyn_tuples = AutoKernelVec::new();
+    for ext in dyn_chunks.0.as_slice() {
+        if dyn_tuples.0.push((ext.base, ext.last)).is_none() {
+            super::bar1_dynamic_unmap(gpu, cookie);
+            return Err(status::NO_MEMORY);
+        }
+    }
+    let mut bar1_extents = AutoKernelVec::new();
+    let merged = nv_rs_core::gpu::ga10x_gsp::merge_hybrid_bar1_extents(
+        pieces.0.as_slice(),
+        dyn_tuples.0.as_slice(),
+        |base, last| bar1_extents.0.push(Extent { base, last }).is_some(),
+    );
+    if !merged {
+        super::bar1_dynamic_unmap(gpu, cookie);
+        return Err(status::NO_MEMORY);
+    }
+    let mut address = 0u64;
+    // SAFETY: `bar1_extents` is live for the call duration; caller holds the RM API node mutex.
+    let rc = unsafe {
+        nv_rs_rmapi_os_map_video_dyn(
+            gpu,
+            bar1_extents.0.as_slice().as_ptr(),
+            bar1_extents.0.len(),
+            false,
+            cookie,
+            descriptor,
+            &mut address,
+        )
+    };
+    if rc == 0 {
+        Ok((address, cookie, 0))
+    } else {
+        super::bar1_dynamic_unmap(gpu, cookie);
+        Err(NvStatus(rc))
+    }
+}
+
 impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
@@ -667,8 +770,7 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor)
-                .map(|(address, cookie)| (address, cookie, 0));
+            return map_video_user_hybrid(gpu, &[(offset, length)], read_only, descriptor);
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
@@ -695,6 +797,13 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
+            if !read_only
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= super::bar1_static_prefix_end(gpu))
+            {
+                return self.kernel_map_video(gpu, offset, length).map(|addr| (addr, 0));
+            }
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut address = 0u64;
@@ -729,24 +838,19 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            let mut pairs = KernelVec::new();
+            let mut pairs = AutoKernelVec::new();
             for ext in extents {
                 if ext.last < ext.base {
-                    pairs.clear_and_free();
                     return Err(status::INVALID_ARGUMENT);
                 }
                 let Some(seg_len) = (ext.last - ext.base).checked_add(1) else {
-                    pairs.clear_and_free();
                     return Err(status::INVALID_ARGUMENT);
                 };
-                if pairs.push((ext.base, seg_len)).is_none() {
-                    pairs.clear_and_free();
+                if pairs.0.push((ext.base, seg_len)).is_none() {
                     return Err(status::NO_MEMORY);
                 }
             }
-            let res = map_video_dynamic_user(gpu, pairs.as_slice(), read_only, descriptor);
-            pairs.clear_and_free();
-            return res.map(|(address, cookie)| (address, cookie, 0));
+            return map_video_user_hybrid(gpu, pairs.0.as_slice(), read_only, descriptor);
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
@@ -959,6 +1063,13 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
+            if !read_only
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= super::bar1_static_prefix_end(gpu))
+            {
+                return self.kernel_video_phys(gpu, offset, length).map(|phys| (phys, 0));
+            }
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut phys = 0u64;

@@ -6422,9 +6422,6 @@ impl LiveEngine {
     /// before `bar1_bringup` tears down `bar1_setup::Space`.
     #[inline(never)]
     fn restore_dynamic_bar1(&mut self) -> Result<(), NvStatus> {
-        if self.active && !self.pci.is_null() {
-            self.retry_bar1_pending_unmaps();
-        }
         let io = Gv100Bar1Io {
             pci: self.pci,
             live: !self.pci.is_null(),

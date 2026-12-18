@@ -988,26 +988,69 @@ impl Ga10xMem {
         }
         if let Some(plan) = dyn_plan {
             if let Err(e) = self.activate_dynamic_bar1(dyn_bar1, root, pd1, vram, plan) {
-                dyn_bar1.teardown_and_free(self, true);
+                let mut pt_freed = dyn_bar1.teardown_if_restored(self);
+                let mut writes_ok = true;
                 let mut fb = static_end;
                 while fb < vram {
-                    self.wr64(pd0 + (fb >> 21) * 16, self.pte(fb, false, 0, false, false));
-                    self.wr64(pd0 + (fb >> 21) * 16 + 8, 0);
+                    let pte = self.pte(fb, false, 0, false, false);
+                    if self.try_wr64(pd0 + (fb >> 21) * 16, pte).is_err()
+                        || self.try_wr64(pd0 + (fb >> 21) * 16 + 8, 0).is_err()
+                    {
+                        writes_ok = false;
+                        break;
+                    }
                     fb += 2 << 20;
                 }
-                let _ = self.fb_flush();
-                let inv_ok = kind.issue(self, root).is_ok();
-                if inv_ok {
-                    self.bar1_mapped = vram;
+                let restored_hw =
+                    writes_ok && self.fb_flush().is_ok() && kind.issue(self, root).is_ok();
+                if restored_hw {
+                    if !pt_freed {
+                        dyn_bar1.free_tracked_pt_pages_and_clear(self);
+                        pt_freed = true;
+                    }
+                    let upper_probe_ok = fw::bar1_static_fallback_probe_va(
+                        self.client_base,
+                        self.client_last,
+                        static_end,
+                        vram,
+                    )
+                    .is_some_and(|va| {
+                        self.bar1_roundtrip_probe(va, va)
+                            .is_ok_and(|(got, back)| got == 0x6a10_2b1a && back == 0x51de_0ba1)
+                    });
+                    if upper_probe_ok {
+                        self.bar1_mapped = vram;
+                        crate::ga10x_gsp::error(
+                            self.regs.0,
+                            b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
+                            e as u64,
+                            self.bar1_mapped,
+                            0,
+                            0,
+                        );
+                    } else {
+                        crate::ga10x_gsp::error(
+                            self.regs.0,
+                            b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, static_mapped)\0",
+                            e as u64,
+                            self.bar1_mapped,
+                            0,
+                            0,
+                        );
+                    }
+                } else {
+                    if !pt_freed {
+                        dyn_bar1.clear_and_free();
+                    }
+                    crate::ga10x_gsp::error(
+                        self.regs.0,
+                        b"BAR1 dynamic init failed; static restore failed, keeping verified prefix (err, static_mapped)\0",
+                        e as u64,
+                        self.bar1_mapped,
+                        0,
+                        0,
+                    );
                 }
-                crate::ga10x_gsp::error(
-                    self.regs.0,
-                    b"BAR1 dynamic init failed; falling back to static 1:1 (err, static_mapped)\0",
-                    e as u64,
-                    self.bar1_mapped,
-                    0,
-                    0,
-                );
             }
         }
         crate::ga10x_gsp::note(
