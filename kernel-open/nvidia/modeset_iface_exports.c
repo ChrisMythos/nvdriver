@@ -853,8 +853,6 @@ void nv_rs_modeset_vrr_park_rec(struct nv_rs_modeset_parked_vrr *rec)
 			existing->dsc_fec_mask |= rec->dsc_fec_mask;
 			existing->dsc_fec_ready_mask |= rec->dsc_fec_ready_mask;
 			existing->dsc_power_off_mask |= rec->dsc_power_off_mask;
-			if (existing->unload_cookie != rec->unload_cookie)
-				existing->unload_cookie = 0ULL;
 			if (rec->vrr_pending) {
 				existing->sor_proto = rec->sor_proto;
 				existing->mode = rec->mode;

@@ -68,6 +68,8 @@ struct nv_rs_drm_connector {
 
 static int marker = 42, mode_count = 3, read_error, alloc_fails, preferred_fallback, mock_vrr = 1;
 static u8 edid_serial_marker = 1;
+static bool corrupt_edid_checksum = false;
+static bool corrupt_edid_header = false;
 static u8 last_dp_msa_arg = 0xffU;
 static bool require_dp_msa_arg = false;
 static u32 mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
@@ -101,13 +103,28 @@ static u8 nv_rs_drm_parse_edid_vrr(u32 conn_type, const u8 *edid, u32 edid_len,
 #define drm_connector_set_vrr_capable_property(c, cap) ((c)->vrr_prop = (cap) ? 1 : 0)
 static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
 {
+    static const u8 hdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+    u32 i, sum = 0;
+
+    (void)dev;
+    (void)id;
     *len = length;
-    buf[0] = marker;
-    if (capacity >= 18)
+    if (capacity >= EDID_BLOCK_BYTES) {
+        if (!corrupt_edid_header)
+            memcpy(buf, hdr, sizeof(hdr));
         buf[8] = edid_serial_marker;
-    buf[EDID_EXTENSION_COUNT] = 1;
-    buf[EDID_BLOCK_BYTES] = CTA_TAG;
-    buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+        buf[18] = (u8)marker;
+        buf[EDID_EXTENSION_COUNT] = 1;
+        for (i = 0; i < EDID_BLOCK_BYTES - 1; i++)
+            sum += buf[i];
+        buf[EDID_BLOCK_BYTES - 1] = (u8)((0x100U - (sum & 0xffU)) & 0xffU);
+        if (corrupt_edid_checksum)
+            buf[EDID_BLOCK_BYTES - 1] ^= 0x01U;
+    }
+    if (capacity >= 2 * EDID_BLOCK_BYTES) {
+        buf[EDID_BLOCK_BYTES] = CTA_TAG;
+        buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+    }
     return read_error;
 }
 static u32 get_head_features(void *dev, u32 head)
@@ -137,11 +154,11 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
     static struct drm_edid edid;
     return read_block(ctx, edid.bytes, 0, sizeof(edid.bytes)) ? NULL : &edid;
 }
-#define drm_edid_connector_update(c, e) ((c)->blob = (e) ? ((const struct drm_edid *)(e))->bytes[0] : 0)
+#define drm_edid_connector_update(c, e) ((c)->blob = (e) ? ((const struct drm_edid *)(e))->bytes[18] : 0)
 #define drm_edid_connector_add_modes(c) mode_count
 #define drm_edid_free(e) ((void)(e))
 #else
-#define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[0] : 0)
+#define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[18] : 0)
 #define drm_add_edid_modes(c, e) mode_count
 #endif
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
@@ -254,6 +271,49 @@ int main(void)
     edid_serial_marker = 40;
     check(c, 3, 43, 0, 0, true);
     assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+    /* PRRT_kwDOV-kH5s7GW0u3: A corrupt EDID base block (bad checksum or bad/zero header)
+     * must NOT overwrite stored edid_identity or falsely trigger the sink-swap MSA reset,
+     * while a subsequent valid EDID from the same sink keeps confirmed MSA=1 and a valid
+     * EDID from a different sink still trips the sink-swap reset. */
+    out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
+    out.dp_msa_last_read_unknown = false;
+    edid_serial_marker = 60;
+    check(c, 3, 43, 0, 1, true);
+    assert(out.edid_identity_valid && out.edid_identity[0] == 60);
+
+    /* Corrupt checksum with different identity byte while DPCD is known: must NOT replace identity! */
+    corrupt_edid_checksum = true;
+    edid_serial_marker = 99;
+    check(c, 3, 43, 0, 0, true);
+    assert(out.edid_identity_valid && out.edid_identity[0] == 60);
+    assert(out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+
+    /* Corrupt checksum while DPCD is UNKNOWN: must NOT reset dp_msa_timing_par_ignored or clobber identity! */
+    out.dp_msa_last_read_unknown = true;
+    check(c, 3, 43, 0, 0, true);
+    assert(out.edid_identity_valid && out.edid_identity[0] == 60);
+    assert(out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+    corrupt_edid_checksum = false;
+
+    /* Bad/zero EDID header (even with valid mod-256 sum) also must NOT clobber identity or reset MSA! */
+    corrupt_edid_header = true;
+    edid_serial_marker = 88;
+    check(c, 3, 43, 0, 0, true);
+    assert(out.edid_identity_valid && out.edid_identity[0] == 60);
+    assert(out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+    corrupt_edid_header = false;
+
+    /* Next intact EDID from the SAME sink (serial 60) with UNKNOWN AUX preserves confirmed MSA=1 & VRR! */
+    edid_serial_marker = 60;
+    check(c, 3, 43, 0, 1, true);
+    assert(last_dp_msa_arg == 1U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+
+    /* Valid EDID from Sink B (serial 70) with UNKNOWN AUX still trips the sink-swap reset! */
+    edid_serial_marker = 70;
+    check(c, 3, 43, 0, 0, true);
+    assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+    assert(out.edid_identity_valid && out.edid_identity[0] == 70);
+
     /* Prime a VRR-capable probe before clearing dev.kms_dev so the no-KMS fallback
      * proves it actively clears vrr_prop rather than inheriting 0 from the prior swap. */
     out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;

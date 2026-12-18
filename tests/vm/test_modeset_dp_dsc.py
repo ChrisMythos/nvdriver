@@ -1812,6 +1812,7 @@ struct nv_rs_kms_head_state {
     bool hw_detach_pending;
     bool hw_detach_power_off_pending;
     bool hw_switch_pending;
+    bool hw_boot_route_restored;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
@@ -2152,7 +2153,7 @@ fn main() {{
         )
         drain_fn = extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         quiesce_enable_fn = extract_function(
-            source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
+            source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id,\n\t\t\t\t\t    bool *out_submitted)\n{"
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         disable_block = extract_block(commit_fn, "\tif (!commit->enable) {", "\t\t\treturn 0;\n\t\t}\n\t}")
@@ -2283,10 +2284,18 @@ int main(void) {{
     dev.dsc_teardown_fec_mask = 0U;
     dev.dsc_teardown_fec_ready_mask = 0U;
     mock_idle_ok = false;
-    assert(!kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U));
+    {{
+        bool sub = false;
+        assert(!kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U, &sub));
+        assert(sub);
+    }}
     assert(kickoff_calls == 5U && dev.heads[0].hw_detach_pending && dev.heads[0].hw_dsc_enabled);
     mock_idle_ok = true;
-    assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U));
+    {{
+        bool sub = false;
+        assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U, &sub));
+        assert(sub);
+    }}
     assert(kickoff_calls == 6U && !dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending);
     assert(!dev.heads[0].hw_dsc_enabled && (kms_dp_pending_dsc_mask(&dev) & 0x2000U) == 0x2000U);
 
@@ -2299,12 +2308,51 @@ int main(void) {{
     dev.dsc_teardown_fec_mask = 0U;
     dev.dsc_teardown_fec_ready_mask = 0U;
     mock_idle_ok = false;
-    assert(!kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U));
+    {{
+        bool sub = false;
+        assert(!kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, &sub));
+        assert(sub);
+    }}
     assert(kickoff_calls == 7U && dev.heads[0].hw_detach_pending && dev.heads[0].hw_dsc_enabled);
     mock_idle_ok = true;
-    assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U));
+    {{
+        bool sub = false;
+        assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, &sub));
+        assert(sub);
+    }}
     assert(kickoff_calls == 8U && !dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending);
     assert(!dev.heads[0].hw_dsc_enabled && (kms_dp_pending_dsc_mask(&dev) & 0x2000U) == 0x2000U);
+
+    /* PRRT_kwDOV-kH5s7GW0vA: pre-submit Core room failure leaves out_submitted=false and
+     * preserves hw_boot_route_restored, whereas a submitted detach that times out waiting for
+     * idle reports out_submitted=true and converts hw_boot_route_restored -> hw_detach_pending. */
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_dpy_id = 0x2000U;
+    dev.heads[0].hw_dsc_enabled = false;
+    dev.heads[0].hw_detach_pending = false;
+    dev.heads[0].hw_boot_route_restored = true;
+    mock_make_room_ok = false;
+    mock_idle_ok = false;
+    {{
+        bool sub = false;
+        assert(!kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, &sub));
+        assert(!sub && kickoff_calls == 8U && dev.heads[0].hw_boot_route_restored &&
+               !dev.heads[0].hw_detach_pending);
+    }}
+    mock_make_room_ok = true;
+    {{
+        bool sub = false;
+        assert(!kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, &sub));
+        assert(sub && kickoff_calls == 9U && !dev.heads[0].hw_boot_route_restored &&
+               dev.heads[0].hw_detach_pending);
+    }}
+    mock_idle_ok = true;
+    {{
+        bool sub = false;
+        assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, &sub));
+        assert(sub && kickoff_calls == 10U && !dev.heads[0].hw_detach_pending &&
+               !dev.heads[0].hw_boot_route_restored);
+    }}
 
     /* Another head still holding hw_detach_pending on commit->dpy_id is also quiesced before enable,
      * while retaining hw_dpy_id + hw_disable_cleanup_pending until the enabling head completes
@@ -2313,8 +2361,8 @@ int main(void) {{
     dev.heads[1].hw_dpy_id = 0x2000U;
     dev.heads[1].hw_dsc_enabled = true;
     dev.heads[1].hw_detach_pending = true;
-    assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U));
-    assert(kickoff_calls == 9U && !dev.heads[1].hw_active && !dev.heads[1].hw_detach_pending);
+    assert(kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, NULL));
+    assert(kickoff_calls == 11U && !dev.heads[1].hw_active && !dev.heads[1].hw_detach_pending);
     assert(!dev.heads[1].hw_dsc_enabled && dev.heads[1].hw_dpy_id == 0x2000U &&
            dev.heads[1].hw_disable_cleanup_pending);
     /* If head 0 fails before cleanup or taking ownership, head 1's disable STILL retries cleanup-only! */
@@ -2591,6 +2639,7 @@ struct nv_rs_kms_head_state {{
     bool hw_detach_pending;
     bool hw_detach_power_off_pending;
     bool hw_switch_pending;
+    bool hw_boot_route_restored;
     bool hw_disable_cleanup_pending;
     bool hw_vrr_enabled;
     bool hw_vrr_dirty;
@@ -3504,7 +3553,7 @@ struct nv_rs_kms_head_state {{
     mutex_t vblank_deliver_lock;
     int vblank_work;
     struct list_head vblank_waiters;
-    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_boot_route_restored, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     bool hw_vrr_enabled, hw_vrr_dirty;
     u32 hw_sor_proto;
     struct nv_rs_kms_mode_timings hw_mode;
@@ -3656,7 +3705,7 @@ static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
-static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
+static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending || h->hw_boot_route_restored; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
@@ -4047,7 +4096,7 @@ int main(void) {{
         drain_fn = extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         rollback_fn = extract_function(source, "static void kms_dp_record_rollback_cleanup(")
         quiesce_enable_fn = extract_function(
-            source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
+            source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id,\n\t\t\t\t\t    bool *out_submitted)\n{"
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         harness = f"""
@@ -4144,7 +4193,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_color_state;
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_boot_route_restored, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, last_commit_color_applied;
     u16 hw_vrr_min_hz;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;

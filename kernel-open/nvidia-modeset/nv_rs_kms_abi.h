@@ -213,7 +213,6 @@ struct nv_rs_modeset_parked_vrr {
 	u32 dsc_fec_mask;
 	u32 dsc_fec_ready_mask;
 	u32 dsc_power_off_mask;
-	u64 unload_cookie;
 	struct nv_rs_kms_mode_timings mode;
 	struct list_head link;
 };

@@ -5480,16 +5480,29 @@ static bool nv_rs_conn_hw_supports_vrr(struct nv_rs_drm_device *nv_dev,
 	return false;
 }
 
+static bool nv_rs_edid_base_block_ok(const u8 *edid)
+{
+	static const u8 hdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+	u32 i, sum = 0;
+
+	if (memcmp(edid, hdr, sizeof(hdr)) != 0)
+		return false;
+	for (i = 0; i < 128; i++)
+		sum += edid[i];
+	return (sum & 0xffU) == 0U;
+}
+
 static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
 					  const u8 *edid_buf, u32 edid_len)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(nv_conn->base.dev);
 	unsigned long vflags;
 	u16 min_hz = 0, max_hz = 0;
+	bool edid_ok = edid_buf && edid_len >= 128 && nv_rs_edid_base_block_ok(edid_buf);
 	bool capable = false;
 	bool was_capable;
 
-	if (edid_buf && edid_len >= 128) {
+	if (edid_ok) {
 		if (nv_conn->edid_identity_valid &&
 		    memcmp(nv_conn->edid_identity, edid_buf + 8,
 			   sizeof(nv_conn->edid_identity)) != 0) {
@@ -5503,10 +5516,11 @@ static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
 		       sizeof(nv_conn->edid_identity));
 		nv_conn->edid_identity_valid = true;
 	}
-	/* Keep edid_identity_valid across transient EDID read failures while still
-	 * connected so a silent swap to sink B with UNKNOWN AUX still trips the
-	 * identity mismatch check above; disconnect/type-change resets it in detect. */
-	if (edid_buf && edid_len >= 128 && nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn))
+	/* Keep edid_identity_valid across transient EDID read failures or corrupt
+	 * base blocks while still connected so a silent swap to sink B with UNKNOWN
+	 * AUX still trips the identity mismatch check above; disconnect/type-change
+	 * resets it in detect. */
+	if (edid_ok && nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn))
 		capable = nv_rs_drm_parse_edid_vrr(
 			nv_conn->info.type, edid_buf, edid_len,
 			nv_conn->info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE ? 1U : 0U,

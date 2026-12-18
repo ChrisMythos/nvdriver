@@ -912,6 +912,7 @@ struct nv_rs_kms_head_state {
 	bool hw_detach_pending;
 	bool hw_detach_power_off_pending;
 	bool hw_switch_pending;
+	bool hw_boot_route_restored;
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
@@ -1623,7 +1624,8 @@ static bool ca_can_switch_sst(struct nv_rs_kms_device *dev)
 	if (dev->dp_uhbr_capable || !dev->disp_bar0 || count > 4U)
 		return false;
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-		if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending)
+		if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending ||
+		    dev->heads[i].hw_boot_route_restored)
 			return false;
 	for (i = 0; i < count; i++)
 		if (readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + i * 0x20U) & 0xffU)
@@ -2620,70 +2622,50 @@ static void kms_free_vrr_park_slots(struct nv_rs_kms_device *dev)
  * cleanups directly onto the target device before publishing/draining it so full
  * cross-GPU local retention slots never strand this GPU's display protection in core.
  *
- * Across a module unload/reload boundary (`same_unload_cookie == 0` or mismatch),
- * monitor continuity cannot be established (a replacement sink may have been attached
- * to the same displayId bit while unloaded). Reconcile by retiring sink-side DP AUX /
- * DPMS power-off obligations while preserving GPU/RM-side teardown (`KMS_VRR_STEP_RM`
- * and source-side `dsc_fec_mask`). Records parked earlier in the same unload pass
- * (`same_unload_cookie != 0 && rec->unload_cookie == same_unload_cookie`) retain full
- * sink continuity so the exit drain can finish them immediately once reclaim confirms
- * root teardown. */
-static void kms_vrr_reclaim_parked_impl(struct nv_rs_kms_device *dev, u32 gpu_id,
-					u64 same_unload_cookie)
+ * Without separate sink-continuity evidence (a monitor can be swapped on the same
+ * port while root teardown is pending or across module unload/reload), reclaim
+ * always retires sink-side DP AUX / DSC-sink / DPMS power-off obligations while
+ * preserving GPU/RM-side teardown (`KMS_VRR_STEP_RM` and source-side `dsc_fec_mask`). */
+static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_id)
 {
 	for (;;) {
 		struct nv_rs_modeset_parked_vrr *rec = NULL;
 		struct nv_rs_kms_vrr_cleanup slot;
-		bool same_life;
-		u32 dsc_sink, dsc_fec, dsc_fec_ready, dsc_pwr, dsc_any;
+		u32 dsc_fec;
 		u8 vrr_steps;
-		bool power_off;
 		bool placed;
 
 		if (!nv_rs_modeset_vrr_take_one_ready(gpu_id, &rec))
 			break;
-		same_life = (same_unload_cookie != 0ULL &&
-			     rec->unload_cookie == same_unload_cookie);
-		rec->unload_cookie = 0ULL;
 		dsc_fec = rec->dsc_fec_mask;
-		dsc_sink = same_life ? rec->dsc_sink_mask : 0U;
-		dsc_fec_ready = same_life ? rec->dsc_fec_ready_mask : 0U;
-		dsc_pwr = same_life ? rec->dsc_power_off_mask : 0U;
-		dsc_any = dsc_sink | dsc_fec | dsc_fec_ready | dsc_pwr;
 		vrr_steps = rec->vrr_pending ?
 			    (rec->vrr_steps ? rec->vrr_steps : KMS_VRR_STEP_ALL) : 0U;
-		if (!same_life)
-			vrr_steps &= ~KMS_VRR_STEP_AUX;
-		power_off = same_life && (rec->power_off_pending != 0U);
-		if (vrr_steps == 0U && !power_off && dsc_any == 0U) {
-			/* Only sink-side AUX / monitor power-off remained across reload:
-			 * retire without replaying against a potentially replaced sink. */
+		vrr_steps &= ~KMS_VRR_STEP_AUX;
+		if (vrr_steps == 0U && dsc_fec == 0U) {
+			/* Only sink-side AUX / monitor power-off remained: retire without
+			 * replaying against a potentially replaced sink. */
 			kfree(rec);
 			continue;
 		}
-		if (dsc_any != 0U && vrr_steps == 0U && !power_off) {
+		if (dsc_fec != 0U && vrr_steps == 0U) {
 			if (dev != NULL) {
-				dev->dsc_teardown_sink_mask |= dsc_sink;
 				dev->dsc_teardown_fec_mask |= dsc_fec;
-				dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
-				dev->dsc_pending_power_off_mask |= dsc_pwr;
 				if (!dev->dsc_park) {
 					dev->dsc_park = rec;
 					rec = NULL;
 				}
 				dev->dsc_teardown_gen++;
 			} else {
-				kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
-							   dsc_fec_ready, dsc_pwr,
-							   &rec);
+				kms_dp_retain_masks_locked(gpu_id, 0U, dsc_fec,
+							   0U, 0U, &rec);
 			}
 			kfree(rec);
 			continue;
 		}
 		memset(&slot, 0, sizeof(slot));
-		slot.vrr_pending = vrr_steps != 0U;
+		slot.vrr_pending = true;
 		slot.vrr_steps = vrr_steps;
-		slot.power_off_pending = power_off;
+		slot.power_off_pending = false;
 		slot.has_vrr_head = rec->has_vrr_head != 0U;
 		slot.vrr_head = rec->vrr_head;
 		slot.head = rec->head;
@@ -2703,38 +2685,27 @@ static void kms_vrr_reclaim_parked_impl(struct nv_rs_kms_device *dev, u32 gpu_id
 				 * already-allocated core record without allocating;
 				 * kms_vrr_drain_dpy_vrr_only() still checks core parking
 				 * before allowing reuse of this display. */
-				rec->vrr_pending = slot.vrr_pending ? 1U : 0U;
+				rec->vrr_pending = 1U;
 				rec->vrr_steps = vrr_steps;
-				rec->power_off_pending = power_off ? 1U : 0U;
-				rec->dsc_sink_mask = dsc_sink;
+				rec->power_off_pending = 0U;
+				rec->dsc_sink_mask = 0U;
 				rec->dsc_fec_mask = dsc_fec;
-				rec->dsc_fec_ready_mask = dsc_fec_ready;
-				rec->dsc_power_off_mask = dsc_pwr;
-				if (same_life)
-					rec->unload_cookie = same_unload_cookie;
+				rec->dsc_fec_ready_mask = 0U;
+				rec->dsc_power_off_mask = 0U;
 				nv_rs_modeset_vrr_park_rec(rec);
 				break;
 			}
-			if (dsc_any != 0U) {
+			if (dsc_fec != 0U) {
 				if (adopted_on_dev) {
-					dev->dsc_teardown_sink_mask |= dsc_sink;
 					dev->dsc_teardown_fec_mask |= dsc_fec;
-					dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
-					dev->dsc_pending_power_off_mask |= dsc_pwr;
 					dev->dsc_teardown_gen++;
 				} else {
-					kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
-								   dsc_fec_ready, dsc_pwr,
-								   NULL);
+					kms_dp_retain_masks_locked(gpu_id, 0U, dsc_fec,
+								   0U, 0U, NULL);
 				}
 			}
 		}
 	}
-}
-
-static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_id)
-{
-	kms_vrr_reclaim_parked_impl(dev, gpu_id, 0ULL);
 }
 
 static bool kms_gpu_close_in_progress(u32 gpu_id)
@@ -3739,6 +3710,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						dev->heads[i].hw_detach_pending = false;
 						dev->heads[i].hw_detach_power_off_pending = keep_power_off;
 						dev->heads[i].hw_switch_pending = false;
+						dev->heads[i].hw_boot_route_restored = false;
 					} else {
 						core_idle = false;
 						if (dev->heads[i].hw_dsc_enabled &&
@@ -3758,6 +3730,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					has_active_head = true;
 				if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending ||
 				    dev->heads[i].hw_switch_pending ||
+				    dev->heads[i].hw_boot_route_restored ||
 				    dev->heads[i].hw_vrr_enabled || dev->heads[i].hw_vrr_dirty)
 					has_vrr_or_active = true;
 			}
@@ -3857,12 +3830,13 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						     (!hs->hw_active &&
 						      !hs->hw_vrr_dirty &&
 						      !hs->hw_switch_pending &&
+						      !hs->hw_boot_route_restored &&
 						      (!hs->hw_detach_pending || core_idle));
 
 				if (hs->hw_dpy_id == 0U ||
 				    (!hs->hw_active && !hs->hw_detach_pending &&
-				     !hs->hw_switch_pending && !head_vrr &&
-				     !hs->hw_detach_power_off_pending))
+				     !hs->hw_switch_pending && !hs->hw_boot_route_restored &&
+				     !head_vrr && !hs->hw_detach_power_off_pending))
 					continue;
 				if (!head_quiesced) {
 					has_unquiesced_vrr = true;
@@ -3896,6 +3870,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				hs->hw_detach_pending = false;
 				hs->hw_detach_power_off_pending = false;
 				hs->hw_switch_pending = false;
+				hs->hw_boot_route_restored = false;
 				hs->hw_vrr_enabled = false;
 				hs->hw_vrr_dirty = false;
 				hs->hw_dpy_id = 0U;
@@ -7247,6 +7222,7 @@ rm_sst:
 		if (dev->ca_boot_dpy && (ca_multi || dev->ca_boot_dpy == dpy_id) &&
 		    sor < 4U && !dev->heads[head].hw_active &&
 		    !dev->heads[head].hw_detach_pending &&
+		    !dev->heads[head].hw_boot_route_restored &&
 		    !(readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) & 0xffU))
 			attached = false;
 #endif
@@ -7488,7 +7464,8 @@ static void kms_hw_push_dsc_core(struct nv_rs_kms_device *dev, u32 hbase,
 
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 {
-	return hs->hw_dsc_enabled || hs->hw_detach_pending;
+	return hs->hw_dsc_enabled || hs->hw_detach_pending ||
+	       hs->hw_boot_route_restored;
 }
 
 /* The GOP can leave a core-to-window interlock set. Our independent
@@ -7623,7 +7600,8 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 					owned_elsewhere = true;
 					break;
 				}
-				if (oh->hw_detach_pending || oh->hw_switch_pending)
+				if (oh->hw_detach_pending || oh->hw_switch_pending ||
+				    oh->hw_boot_route_restored)
 					switch_pending_elsewhere = true;
 			}
 		}
@@ -7691,9 +7669,12 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 
 /* Quiesces any active compressed scanout or unconfirmed prior detach on `head`
  * (or another head still referencing `new_dpy_id`) before SOR/DP link controls
- * or sink DSC/FEC state are mutated. Returns true once safe to proceed. */
+ * or sink DSC/FEC state are mutated. Reports whether any Core detach was
+ * submitted via `out_submitted` independently of whether Core reached idle.
+ * Returns true once safe to proceed. */
 static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
-					    u32 head, u32 new_dpy_id)
+					    u32 head, u32 new_dpy_id,
+					    bool *out_submitted)
 {
 	u32 h;
 
@@ -7706,11 +7687,16 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 		    (h != head && (oh->hw_switch_pending ||
 				   (!oh->hw_active && (oh->hw_vrr_enabled || oh->hw_vrr_dirty))))) {
 			u32 put_before = dev->core_put;
+			bool detached = kms_hw_detach_head_core(dev, h);
+			bool submitted_detach = (dev->core_put != put_before);
 
-			if (!kms_hw_detach_head_core(dev, h)) {
-				if (dev->core_put != put_before) {
+			if (out_submitted && submitted_detach)
+				*out_submitted = true;
+			if (!detached) {
+				if (submitted_detach) {
 					oh->hw_detach_pending = true;
 					oh->hw_switch_pending = false;
+					oh->hw_boot_route_restored = false;
 				}
 				if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0)
 					kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
@@ -7728,6 +7714,7 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 			oh->hw_detach_pending = false;
 			oh->hw_detach_power_off_pending = false;
 			oh->hw_switch_pending = false;
+			oh->hw_boot_route_restored = false;
 			if (had_detach_power_off && oh->hw_dpy_id != 0U) {
 				/* Keep deferred monitor power-off retryable until either
 				 * power-off succeeds, DPMS-on cancels it, or the incoming
@@ -8297,7 +8284,8 @@ static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *dev,
 		if (dev->heads[h].hw_active && !dev->heads[h].hw_detach_pending)
 			return 2;
 		if (dev->heads[h].hw_detach_pending ||
-		    dev->heads[h].hw_switch_pending)
+		    dev->heads[h].hw_switch_pending ||
+		    dev->heads[h].hw_boot_route_restored)
 			state = 1;
 	}
 	return state;
@@ -8523,6 +8511,7 @@ static void kms_vrr_cancel_pending_power_off(struct nv_rs_kms_device *dev,
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
 		if ((dev->heads[h].hw_detach_pending ||
 		     dev->heads[h].hw_switch_pending ||
+		     dev->heads[h].hw_boot_route_restored ||
 		     dev->heads[h].hw_disable_cleanup_pending) &&
 		    dev->heads[h].hw_dpy_id == dpy_id)
 			dev->heads[h].hw_detach_power_off_pending = false;
@@ -8847,6 +8836,7 @@ static int ca_check_route(const struct nv_rs_kms_device *dev, u32 dpy, u32 head)
 	if (dpy == dev->ca_boot_dpy)
 		return 0;
 	if (!dev->heads[primary].hw_active || dev->heads[primary].hw_detach_pending ||
+	    dev->heads[primary].hw_boot_route_restored ||
 	    dev->heads[primary].hw_dpy_id != dev->ca_boot_dpy)
 		return -EINVAL;
 	return 0;
@@ -8876,7 +8866,9 @@ struct ca_boot_state {
 };
 
 /* Best effort only. Restoring the old Core bindings cannot undo a lost
- * physical link. Keep the binding pending for detach on the next attempt.
+ * physical link. Track the restored firmware route separately from a submitted
+ * detach so the next modeset or disable submits and confirms a detach before
+ * clearing the old route.
  */
 static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 			    const struct ca_boot_state *boot)
@@ -8884,7 +8876,7 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 	u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
 	u32 sor = NVDISP_CORE_SOR_SET_CTRL_BASE + dev->ca_boot_sor * 0x20U;
 
-	dev->heads[head].hw_detach_pending = true;
+	dev->heads[head].hw_detach_pending = false;
 	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
 		return;
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, sor, boot->sor);
@@ -8897,6 +8889,7 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 	ca_independent_core_update(dev, head);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0U);
 	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+	dev->heads[head].hw_boot_route_restored = true;
 	if (!nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put))
 		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u restore timed out\n", head);
 }
@@ -9641,21 +9634,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		bool prev_dsc = hs->hw_dsc_enabled;
 		bool was_detach_retry = hs->hw_detach_pending;
 		bool was_switch_pending = hs->hw_switch_pending;
+		bool was_boot_restored = hs->hw_boot_route_restored;
 		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
 		bool inherited_disable = was_cleanup_only || was_detach_retry ||
-					 was_switch_pending;
+					 was_switch_pending || was_boot_restored;
 		bool power_off_blocked = kms_dp_is_disconnected(dev, prev_dpy) ||
 			(inherited_disable && kms_vrr_is_power_off_retired(dev, prev_dpy));
 		bool want_power_off =
 			(prev_dpy != 0U && !power_off_blocked) &&
 			(was_cleanup_only
 				 ? kms_dp_has_pending_power_off(dev, prev_dpy)
-				 : ((was_detach_retry || was_switch_pending)
+				 : ((was_detach_retry || was_switch_pending ||
+				     was_boot_restored)
 					    ? hs->hw_detach_power_off_pending
 					    : true));
 
 		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_switch_pending &&
-		    prev_dpy == 0U && !prev_vrr) {
+		    !hs->hw_boot_route_restored && prev_dpy == 0U && !prev_vrr) {
 			bool dp_ok = true;
 			bool vrr_ok;
 
@@ -9699,6 +9694,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					hs->hw_active = false;
 				hs->hw_detach_pending = true;
 				hs->hw_switch_pending = false;
+				hs->hw_boot_route_restored = false;
 				hs->hw_detach_power_off_pending = want_power_off;
 				if (prev_vrr)
 					hs->hw_vrr_dirty = true;
@@ -9717,6 +9713,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending = false;
 			hs->hw_detach_power_off_pending = false;
 			hs->hw_switch_pending = false;
+			hs->hw_boot_route_restored = false;
 			hs->hw_disable_cleanup_pending = true;
 		} else {
 			/* Retry unresolved audio cleanup independently of Core detach. */
@@ -9753,6 +9750,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending = false;
 			hs->hw_detach_power_off_pending = false;
 			hs->hw_switch_pending = false;
+			hs->hw_boot_route_restored = false;
 			hs->hw_disable_cleanup_pending = false;
 			hs->hw_dpy_id = 0;
 			hs->hw_sor = 0;
@@ -9857,6 +9855,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
 			hs->hw_switch_pending ||
+			hs->hw_boot_route_restored ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
@@ -9874,7 +9873,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 	{
 		bool need_out_slot = (hs->hw_vrr_enabled || hs->hw_vrr_dirty ||
-				      hs->hw_detach_pending || hs->hw_switch_pending) &&
+				      hs->hw_detach_pending || hs->hw_switch_pending ||
+				      hs->hw_boot_route_restored) &&
 				     hs->hw_dpy_id != 0U;
 		bool switching_dpy = (hs->hw_dpy_id != 0U && commit->dpy_id != 0U &&
 				      hs->hw_dpy_id != commit->dpy_id);
@@ -10018,13 +10018,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
 		/* Before starting a modeset to a different display while an earlier
-		 * detach or submitted Core switch is unconfirmed, wait for Core idle
-		 * (detaching any abandoned switch), finish outgoing VRR teardown, and
-		 * retry/defer outgoing power-off; preserve same-display reattach untouched. */
+		 * detach, submitted Core switch, or restored firmware route is pending,
+		 * wait for Core idle (submitting and confirming a detach for an
+		 * abandoned switch or restored firmware route, while keeping an
+		 * idle-only check for an already submitted detach), finish outgoing
+		 * VRR teardown, and retry/defer outgoing power-off; preserve
+		 * same-display reattach untouched. */
 		if (((hs->hw_detach_pending && !hs->hw_dsc_enabled) ||
-		     hs->hw_switch_pending) &&
+		     hs->hw_switch_pending || hs->hw_boot_route_restored) &&
 		    prev_dpy != 0U && prev_dpy != commit->dpy_id) {
 			bool was_switch_pending = hs->hw_switch_pending;
+			bool need_detach = was_switch_pending || hs->hw_boot_route_restored;
 			bool want_power_off = (hs->hw_detach_pending ||
 					       was_switch_pending) &&
 					      hs->hw_detach_power_off_pending &&
@@ -10034,7 +10038,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 			if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
 				return -EBUSY;
-			if (was_switch_pending) {
+			if (need_detach) {
 				u32 put_before = dev->core_put;
 				bool detached = kms_hw_detach_head_core(dev, head);
 				bool submitted_detach = (dev->core_put != put_before);
@@ -10045,6 +10049,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					if (submitted_detach) {
 						hs->hw_active = false;
 						hs->hw_switch_pending = false;
+						hs->hw_boot_route_restored = false;
 						hs->hw_detach_pending = true;
 						hs->hw_detach_power_off_pending = want_power_off;
 					}
@@ -10055,6 +10060,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending = false;
 			hs->hw_detach_power_off_pending = false;
 			hs->hw_switch_pending = false;
+			hs->hw_boot_route_restored = false;
 			if (hs->hw_dsc_enabled) {
 				kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
 				if (!kms_dp_teardown_dsc_gsp(dev, prev_dpy))
@@ -10105,16 +10111,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			prev_vrr = false;
 			prev_dpy = 0U;
 			same_dpy_vrr = false;
-		} else if (hs->hw_switch_pending) {
-			/* Reconciling the same display after an unconfirmed Core switch:
-			 * require prior Core work to reach idle before proceeding. */
+		} else if (hs->hw_switch_pending || hs->hw_boot_route_restored) {
+			/* Reconciling the same display after an unconfirmed Core switch
+			 * or restored firmware route: require prior Core work to reach
+			 * idle before proceeding. */
 			if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
 				return -EBUSY;
 		}
 		if (dev->ca_boot_dpy && commit->connector_type == NV_RS_KMS_CONN_DP &&
 		    commit->dpy_id == dev->ca_boot_dpy && head == dev->ca_boot_head &&
 		    !dev->dp_manual_enabled && !hs->hw_active && !hs->hw_dpy_id &&
-		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
+		    !hs->hw_detach_pending && !hs->hw_boot_route_restored &&
+		    dev->ca_boot_sor < max_sors) {
 			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
 			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
 					 dev->ca_boot_sor * 0x20U);
@@ -10132,7 +10140,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
 				hs->hw_sor = dev->ca_boot_sor;
 				hs->hw_dpy_id = commit->dpy_id;
-				hs->hw_detach_pending = true;
+				hs->hw_boot_route_restored = true;
 				adopted = true;
 			}
 		}
@@ -10141,7 +10149,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (secondary_tile < 0)
 				return secondary_tile;
 		}
-		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
+		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id,
+						     out_submitted))
 			return -EBUSY;
 		/* GET catching PUT only confirms consumption of the boot detach. */
 		if (adopted)
@@ -10454,6 +10463,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hs->hw_detach_pending = false;
 				hs->hw_detach_power_off_pending = true;
 				hs->hw_switch_pending = true;
+				hs->hw_boot_route_restored = false;
 				hs->hw_dsc_enabled = (hs->pending_dsc_plan.dsc_enabled != 0U);
 				hs->hw_dsc_plan = hs->pending_dsc_plan;
 				return -EBUSY;
@@ -10479,6 +10489,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		hs->hw_detach_power_off_pending = false;
 		hs->hw_switch_pending = false;
+		hs->hw_boot_route_restored = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
@@ -10495,6 +10506,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						oh->hw_disable_cleanup_pending = false;
 						oh->hw_detach_power_off_pending = false;
 						oh->hw_switch_pending = false;
+						oh->hw_boot_route_restored = false;
 						oh->hw_dpy_id = 0;
 					}
 				}
@@ -16077,10 +16089,6 @@ static int __init nv_rs_modeset_init(void)
 	return 0;
 }
 
-static u64 nv_rs_exit_cookie_seq;
-static u64 nv_rs_active_exit_cookie;
-static u64 nv_rs_exit_drain_cookie;
-
 static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 			      struct nv_rs_kms_vrr_cleanup *slot)
 {
@@ -16112,7 +16120,6 @@ static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 			 (slot->vrr_steps ? slot->vrr_steps : KMS_VRR_STEP_ALL) : 0U;
 	rec->power_off_pending = slot->power_off_pending ? 1U : 0U;
 	rec->has_vrr_head = slot->has_vrr_head ? 1U : 0U;
-	rec->unload_cookie = nv_rs_active_exit_cookie;
 	rec->mode = slot->mode;
 	nv_rs_modeset_vrr_park_rec(rec);
 	return true;
@@ -16146,7 +16153,6 @@ static void kms_park_dsc_power_off_masks(u32 gpu_id, u32 h_client,
 	rec->dsc_fec_mask = fec_mask;
 	rec->dsc_fec_ready_mask = fec_ready_mask;
 	rec->dsc_power_off_mask = power_off_mask;
-	rec->unload_cookie = nv_rs_active_exit_cookie;
 	nv_rs_modeset_vrr_park_rec(rec);
 	if (parked_out)
 		(*parked_out)++;
@@ -16333,13 +16339,12 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 	tmp_dev->rm_disp_ready = true;
 
 	/* Adopt retained DSC/FEC teardown prerequisites and any core records that
-	 * nv_rs_modeset_dma_reclaim() just made ready during this unload pass
-	 * BEFORE draining VRR slots (retaining full sink continuity for records
-	 * parked in this unload while applying the reload sink-continuity rule to
-	 * any records carried over from an earlier module lifetime). */
+	 * nv_rs_modeset_dma_reclaim() just made ready BEFORE draining VRR slots.
+	 * Without separate sink-continuity evidence, core-reclaimed records retire
+	 * sink-side AUX/DSC-sink/power-off while retaining GPU/RM-side cleanup. */
 	mutex_lock(&nv_rs_kms_lock);
 	kms_dp_adopt_retained_cleanups_locked(tmp_dev);
-	kms_vrr_reclaim_parked_impl(tmp_dev, gpu_id, nv_rs_exit_drain_cookie);
+	kms_vrr_reclaim_parked_locked(tmp_dev, gpu_id);
 	mutex_unlock(&nv_rs_kms_lock);
 
 	/* Attempt ready DSC/FEC teardown before the VRR drain so a successful
@@ -16562,7 +16567,6 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	u32 drain_gpus[NV_RS_KMS_MAX_GPUS];
 	u32 n_gpus = 0U;
 	u32 parked_vrr = 0U, dropped_vrr = 0U;
-	u64 exit_cookie;
 	u32 j, g;
 
 	/* 0. Transfer all still-unquiesced modeset-local records (LUTs and
@@ -16570,14 +16574,6 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	 *    runs nv_rs_modeset_dma_reclaim(), so any GPU stop verdict or root
 	 *    FREE confirmation settles both core-owned and modeset-local records
 	 *    for the same root atomically instead of stranding stale handles. */
-	exit_cookie = ((u64)(uintptr_t)&nv_rs_kms_lock << 16) ^
-		      (++nv_rs_exit_cookie_seq);
-#ifdef __KERNEL__
-	exit_cookie ^= (u64)jiffies << 8;
-#endif
-	if (exit_cookie == 0ULL)
-		exit_cookie = 1ULL;
-	nv_rs_active_exit_cookie = exit_cookie;
 	kms_park_retained_luts_at_exit();
 	for (;;) {
 		struct nv_rs_kms_retained_session *s = NULL, *cur;
@@ -16600,7 +16596,6 @@ static void kms_vrr_drain_and_park_at_exit(void)
 			kms_add_drain_gpu(drain_gpus, &n_gpus, s->gpu_id);
 		kms_park_retained_session(s, &parked_vrr, &dropped_vrr);
 	}
-	nv_rs_active_exit_cookie = 0ULL;
 
 	/* 1. Collect all GPUs with already-quiesced VRR cleanups ready to drain. */
 	mutex_lock(&nv_rs_kms_lock);
@@ -16635,10 +16630,8 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	mutex_unlock(&nv_rs_kms_lock);
 
 	/* 2. Deterministically attempt monitor-side VRR/DP/power-off teardown per GPU. */
-	nv_rs_exit_drain_cookie = exit_cookie;
 	for (g = 0; g < n_gpus; g++)
 		kms_vrr_exit_drain_gpu(drain_gpus[g], &parked_vrr, &dropped_vrr);
-	nv_rs_exit_drain_cookie = 0ULL;
 
 	/* 3. Park remaining quiesced overflow sessions (e.g. GPU open failed during
 	 *    exit drain) in nvidia_rs.ko so a modeset reload adopts and retries them. */
