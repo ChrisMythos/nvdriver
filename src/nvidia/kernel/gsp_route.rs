@@ -1642,6 +1642,8 @@ fn pass_through_gmc(
                     cmd,
                     params,
                     g.primary_hwmon_volt_rail(),
+                    !g.has_discovered_temp_max(),
+                    !g.has_discovered_temp_crit(),
                     &mut sample,
                 ) {
                     #[cfg(not(test))]
@@ -12754,13 +12756,16 @@ pub(crate) fn rusd_link(
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;
-    let _ = node.classes.rusd.link(gpu, |_, req| {
+    let link_st = node.classes.rusd.link(gpu, |_, req| {
         let with_interval = core::mem::take(&mut first) || !shadow;
         rusd_send_on(g, req, with_interval)
     });
     if hwmon_rusd && g.transport_running() {
         g.init_hwmon_gmc();
-        if g.transport_running() {
+        if g.transport_running()
+            && link_st == nv_rs_core::rmapi::status::OK
+            && node.classes.rusd.kernel_mask_confirmed(gpu, rusd::POLL_HWMON)
+        {
             rusd_attach_hwmon_kaddr(gpu, b.pages);
         }
     }
@@ -12813,13 +12818,25 @@ pub(crate) fn rusd_arm_hwmon(
     let Some(b) = node.classes.rusd.buffer(gpu).filter(|b| !b.shadow) else {
         return -19; // -ENODEV
     };
-    if (b.kernel_mask & rusd::POLL_HWMON) != rusd::POLL_HWMON {
-        let _ = node
+    if !node
+        .classes
+        .rusd
+        .kernel_mask_confirmed(gpu, rusd::POLL_HWMON)
+    {
+        let st = node
             .classes
             .rusd
             .set_kernel_mask(gpu, b.kernel_mask | rusd::POLL_HWMON, |_, req| {
                 rusd_send_on(g, req, true)
             });
+        if st != nv_rs_core::rmapi::status::OK
+            || !node
+                .classes
+                .rusd
+                .kernel_mask_confirmed(gpu, rusd::POLL_HWMON)
+        {
+            return if g.transport_running() { -61 } else { -19 };
+        }
     }
     if !g.transport_running() {
         return -19;
@@ -12836,6 +12853,7 @@ pub(crate) fn rusd_arm_hwmon(
         kaddr as *const core::ffi::c_void,
         rusd::SHARED_DATA_BYTES_620 as u32,
         out,
+        core::ptr::null_mut(),
     );
     if rc == 0 {
         // SAFETY: `out` was validated non-null by `nv_rs_hwmon_read_rusd_620`.

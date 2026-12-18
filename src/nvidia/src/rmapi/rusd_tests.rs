@@ -675,11 +675,40 @@ fn kernel_mask_persists_across_link_and_object_free_reconcile() {
     });
     assert_eq!(st_fail, REFUSED);
     assert!(t.needs_reconcile());
+    assert!(
+        !t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN),
+        "refused poll mask update must not report confirmed"
+    );
     assert_eq!(
         sent,
         vec![PollRequest {
             mask: POLL_HWMON | POLL_FAN,
             interval_ms: d
         }]
+    );
+
+    // UNCONFIRMED (transport timeout) also leaves kernel_mask_confirmed false until retried.
+    assert_eq!(
+        t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, _| UNCONFIRMED),
+        UNCONFIRMED
+    );
+    assert!(!t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+
+    // A subsequent confirmed RPC flips kernel_mask_confirmed to true.
+    assert_eq!(
+        t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, _| status::OK),
+        status::OK
+    );
+    assert!(t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+}
+
+#[test]
+fn read_block_words_ts_returns_producer_timestamp_with_payload() {
+    let mut words = [0u64; 4];
+    words[0] = 0x1234_5678_0000_0002;
+    words[1] = 0xdead_beef_cafe_babe;
+    assert_eq!(
+        read_block_words_ts::<1>(&|off| words[off / 8], 0),
+        Some((0x1234_5678_0000_0002, [0xdead_beef_cafe_babe]))
     );
 }

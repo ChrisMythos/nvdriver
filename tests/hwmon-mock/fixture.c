@@ -34,10 +34,17 @@ static int mock_rmapi_trylock_fail;
 static int mock_rusd_read_calls;
 static int mock_rusd_read_rc;
 static struct nv_rs_hwmon_sample mock_rusd_sample;
+static u64 mock_rusd_ts;
+static int mock_rusd_ts_auto_bump;
 static void (*mock_on_rusd_read)(void);
 static int mock_volt_poll_calls;
 static int mock_volt_poll_rc;
 static u32 mock_volt_mv;
+static void (*mock_on_volt_poll)(void);
+static int mock_limits_retry_calls;
+static int mock_limits_retry_rc;
+static u32 mock_limits_retry_temp_max_c;
+static u32 mock_limits_retry_temp_crit_c;
 
 void nv_rs_rmapi_node_lock(void) { mock_rmapi_lock_calls++; mock_rmapi_lock_depth++; }
 int nv_rs_rmapi_node_trylock(void)
@@ -50,16 +57,32 @@ int nv_rs_rmapi_node_trylock(void)
 }
 void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rmapi_lock_depth--; }
 
-int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len, struct nv_rs_hwmon_sample *out)
+int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len,
+                              struct nv_rs_hwmon_sample *out,
+                              u64 *stamps_out)
 {
+    int i;
+
     assert(kaddr != NULL && len >= 3184u && out != NULL);
     /* Lock-free fast path invariant: must NEVER hold nv_rs_rmapi_node_lock. */
     assert(mock_rmapi_lock_depth == 0);
     mock_rusd_read_calls++;
     if (mock_on_rusd_read)
         mock_on_rusd_read();
-    if (mock_rusd_read_rc == 0)
+    if (mock_rusd_read_rc == 0) {
         *out = mock_rusd_sample;
+        if (stamps_out) {
+            if (mock_rusd_ts_auto_bump)
+                mock_rusd_ts += 2;
+            for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
+                if (i != NV_RS_HWMON_LIVE_VOLT &&
+                    (mock_rusd_sample.valid_mask & nv_rs_hwmon_live_bits[i]))
+                    stamps_out[i] = mock_rusd_ts;
+                else
+                    stamps_out[i] = 0;
+            }
+        }
+    }
     return mock_rusd_read_rc;
 }
 
@@ -69,9 +92,21 @@ int nv_rs_ga10x_hwmon_poll_volt(u32 gpu_id, u32 *volt_mv_out)
     assert(mock_rmapi_lock_depth > 0);
     assert(volt_mv_out != NULL);
     mock_volt_poll_calls++;
+    if (mock_on_volt_poll)
+        mock_on_volt_poll();
     if (mock_volt_poll_rc == 0)
         *volt_mv_out = mock_volt_mv;
     return mock_volt_poll_rc;
+}
+
+int nv_rs_ga10x_hwmon_retry_limits(u32 gpu_id)
+{
+    assert(mock_rmapi_lock_depth > 0);
+    mock_limits_retry_calls++;
+    if (mock_limits_retry_temp_max_c || mock_limits_retry_temp_crit_c)
+        nv_rs_hwmon_set_limits(gpu_id, 0, mock_limits_retry_temp_max_c,
+                               mock_limits_retry_temp_crit_c);
+    return mock_limits_retry_rc;
 }
 
 int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
@@ -203,10 +238,17 @@ static void reset_slot(void)
     mock_rusd_read_calls = 0;
     mock_rusd_read_rc = 0;
     memset(&mock_rusd_sample, 0, sizeof(mock_rusd_sample));
+    mock_rusd_ts = 100;
+    mock_rusd_ts_auto_bump = 1;
     mock_on_rusd_read = NULL;
     mock_volt_poll_calls = 0;
     mock_volt_poll_rc = 0;
     mock_volt_mv = 0;
+    mock_on_volt_poll = NULL;
+    mock_limits_retry_calls = 0;
+    mock_limits_retry_rc = 0;
+    mock_limits_retry_temp_max_c = 0;
+    mock_limits_retry_temp_crit_c = 0;
     mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
@@ -925,6 +967,78 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u);
     CHECK(read_temp() == 46250, "re-attach recovers immediately without waiting poll_ms");
 
+    /* Producer timestamp freshness: equal values stay valid while producer timestamp
+     * advances, but a frozen RUSD timestamp must expire after 2 s and recover once bumped. */
+    mock_jiffies += 1500;
+    CHECK(read_temp() == 46250, "equal temp stays fresh when RUSD producer ts advances");
+    mock_rusd_ts_auto_bump = 0; /* freeze GSP producer timestamp */
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 46250, "frozen RUSD ts still valid within 2 s bound");
+    mock_jiffies += 1500;
+    CHECK(read_temp() == -ENODATA, "frozen RUSD ts expires to -ENODATA past 2 s bound");
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "frozen RUSD ts stays -ENODATA until producer advances");
+    mock_rusd_ts += 2; /* GSP publishes a fresh snapshot */
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "advancing RUSD producer ts recovers immediately");
+    mock_rusd_ts_auto_bump = 1;
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static long concurrent_rusd_temp_result;
+static void read_temp_during_volt_rpc(void)
+{
+    /* Temporarily drop rmapi lock depth to simulate another thread calling read_temp()
+     * concurrently while volt_lock is held by the in-flight voltage RPC: if poll_lock
+     * were shared with volt_lock, mutex_lock(&slot->poll_lock) would assert-abort. */
+    int saved_depth = mock_rmapi_lock_depth;
+    mock_rmapi_lock_depth = 0;
+    mock_jiffies += 600;
+    concurrent_rusd_temp_result = read_temp();
+    mock_rmapi_lock_depth = saved_depth;
+}
+
+static void test_rusd_volt_lock_isolation_and_limit_retry(void)
+{
+    static const u64 fake_rusd_buf[400];
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 41) == 0, "register rusd isolation slot");
+    nv_rs_hwmon_attach_rusd(41, fake_rusd_buf, 3184u);
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 51000;
+    mock_jiffies += 1000;
+    CHECK(read_temp() == 51000, "initial RUSD temp before volt RPC");
+
+    /* Reading temp1_input while volt_lock is held must not contend on poll_lock. */
+    mock_volt_mv = 910;
+    concurrent_rusd_temp_result = -1;
+    mock_on_volt_poll = read_temp_during_volt_rpc;
+    CHECK(read_volt() == 910, "volt RPC completes");
+    CHECK(concurrent_rusd_temp_result == 51000,
+          "non-voltage RUSD read runs independently of volt_lock");
+    mock_on_volt_poll = NULL;
+
+    /* Pending thermal limit retry: transient failure (rc=1) keeps retrying on temp1_max
+     * read, then publishes discovered limits and stops retrying once settled (rc=0). */
+    mock_limits_retry_rc = 1;
+    CHECK(read_temp_max() == -ENODATA, "pending temp1_max returns -ENODATA on transient failure");
+    CHECK(mock_limits_retry_calls == 1, "temp1_max read invoked thermal limit retry once");
+
+    mock_limits_retry_rc = 0;
+    mock_limits_retry_temp_max_c = 86;
+    mock_limits_retry_temp_crit_c = 95;
+    mock_jiffies += 600;
+    CHECK(read_temp_max() == 86000, "retried temp1_max discovered and published");
+    CHECK(read_temp_crit() == 95000, "retried temp1_crit discovered and published");
+    CHECK(mock_limits_retry_calls == 2, "second retry settled pending limits");
+
+    /* Once settled, further reads never invoke retry_limits again. */
+    mock_jiffies += 600;
+    CHECK(read_temp_max() == 86000, "settled temp1_max stays cached");
+    CHECK(mock_limits_retry_calls == 2, "settled limits trigger zero additional retries");
+
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -996,6 +1110,7 @@ int main(void)
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
     test_rusd_lock_free_fast_path_and_volt_trylock();
+    test_rusd_volt_lock_isolation_and_limit_retry();
 #else
     test_disabled_hwmon_stubs();
 #endif

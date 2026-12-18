@@ -576,6 +576,7 @@ pub fn encode_volt_rails_status_req_gmc(buf: &mut [u8], rail_mask: u32) -> bool 
     if buf.len() < LEN_VOLT_RAILS_GET_STATUS_GMC || rail_mask == 0 {
         return false;
     }
+    wr32(buf, 0x00, 0);
     wr32(buf, 0x04, rail_mask);
     true
 }
@@ -647,43 +648,47 @@ fn decode_rusd_clk_mhz(target_mhz: u32, actual_khz: u32) -> Option<u32> {
     None
 }
 
-/// Lock-free decoder for 615/620/621 `NV00DE_SHARED_DATA` (`3184` B) into an [`HwmonSample`].
-///
-/// Each telemetry block is read independently under its `lastModifiedTimestamp` seqlock
-/// ([`crate::rmapi::rusd::read_block_words`]), so concurrent GSP-RM DMA writes never produce
-/// torn readings. Uninitialized (`TIMESTAMP_INVALID`), in-progress, or out-of-range blocks
-/// keep their `valid_mask` bits cleared so `/sys/class/hwmon` returns `-ENODATA`.
-///
-/// Covers all 8 RUSD-resident channels: `temp1_input`, `power1_average`, `power1_cap`,
-/// `gpc_clock_mhz`, `mem_clock_mhz`, `gpu_util_pct`, `mem_util_pct`, and `pstate`.
+/// Number of live hwmon channels matching `NV_RS_HWMON_LIVE_COUNT` in `hwmon_adapter.c`:
+/// `[TEMP, POWER, VOLT, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE]`.
+pub const RUSD_LIVE_STAMP_COUNT: usize = 8;
+
+/// Lock-free decoder for 615/620/621 `NV00DE_SHARED_DATA` (`3184` B) into an [`HwmonSample`]
+/// plus per-channel producer `lastModifiedTimestamp` values (`[TEMP, POWER, 0 /*VOLT*/,
+/// GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE]`) so callers renew freshness only when
+/// GSP-RM actually published a newer snapshot.
 #[inline(never)]
-pub fn decode_rusd_620_hwmon_sample(load: impl Fn(usize) -> u64) -> HwmonSample {
+pub fn decode_rusd_620_hwmon_sample_with_stamps(
+    load: impl Fn(usize) -> u64,
+) -> (HwmonSample, [u64; RUSD_LIVE_STAMP_COUNT]) {
     use crate::rmapi::rusd;
     let mut s = HwmonSample::default();
+    let mut stamps = [0u64; RUSD_LIVE_STAMP_COUNT];
 
     // temperatures[RUSD_TEMPERATURE_TYPE_GPU]: +8 = NvTemp (S24.8 C) -> millidegrees C.
-    if let Some([w0]) = rusd::read_block_words::<1>(&load, rusd::OFF_620_TEMP_GPU) {
+    if let Some((ts, [w0])) = rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_TEMP_GPU) {
         if let Some(mc) = valid_temp_mc(w0 as u32 as i32) {
             s.temp_mc = mc;
             s.valid_mask |= VALID_TEMP;
+            stamps[0] = ts;
         }
     }
 
     // Power draw (mW -> uW): avgPowerUsage -> instPowerUsage -> powerPolicyStatus (matching
     // libnvidia-ml.so.620.85.02 0xf7970 priority and 0xfffeffff sentinel rejection).
-    let power_uw = rusd::read_block_words::<1>(&load, rusd::OFF_620_AVG_POWER_USAGE)
-        .and_then(|[w0]| valid_power_mw_to_uw(w0 as u32))
+    let power_entry = rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_AVG_POWER_USAGE)
+        .and_then(|(ts, [w0])| valid_power_mw_to_uw(w0 as u32).map(|uw| (ts, uw)))
         .or_else(|| {
-            rusd::read_block_words::<1>(&load, rusd::OFF_620_INST_POWER_USAGE)
-                .and_then(|[w0]| valid_power_mw_to_uw(w0 as u32))
+            rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_INST_POWER_USAGE)
+                .and_then(|(ts, [w0])| valid_power_mw_to_uw(w0 as u32).map(|uw| (ts, uw)))
         })
         .or_else(|| {
-            rusd::read_block_words::<1>(&load, rusd::OFF_620_POWER_POLICY_STATUS)
-                .and_then(|[w0]| valid_power_mw_to_uw(w0 as u32))
+            rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_POWER_POLICY_STATUS)
+                .and_then(|(ts, [w0])| valid_power_mw_to_uw(w0 as u32).map(|uw| (ts, uw)))
         });
-    if let Some(uw) = power_uw {
+    if let Some((ts, uw)) = power_entry {
         s.power_uw = uw;
         s.valid_mask |= VALID_POWER;
+        stamps[1] = ts;
     }
 
     // powerLimitGpu: +8 = requestedmW, +12 = enforcedmW. Prefer enforced active TGP limit.
@@ -699,51 +704,75 @@ pub fn decode_rusd_620_hwmon_sample(load: impl Fn(usize) -> u64) -> HwmonSample 
     }
 
     // clkPublicDomainInfos: info[0] = GRAPHICS (GPCCLK), info[1] = MEMORY (MCLK).
-    if let Some([w_gpc, w_mem]) =
-        rusd::read_block_words::<2>(&load, rusd::OFF_620_CLK_PUBLIC_DOMAIN_INFOS)
+    if let Some((ts, [w_gpc, w_mem])) =
+        rusd::read_block_words_ts::<2>(&load, rusd::OFF_620_CLK_PUBLIC_DOMAIN_INFOS)
     {
         if let Some(mhz) = decode_rusd_clk_mhz(w_gpc as u32, (w_gpc >> 32) as u32) {
             s.gpc_mhz = mhz;
             s.valid_mask |= VALID_GPC_CLK;
+            stamps[3] = ts;
         }
         if let Some(mhz) = decode_rusd_clk_mhz(w_mem as u32, (w_mem >> 32) as u32) {
             s.mem_mhz = mhz;
             s.valid_mask |= VALID_MEM_CLK;
+            stamps[4] = ts;
         }
     }
 
     // perfDevUtil: +8 = gpuPercentBusy, +12 = memoryPercentBusy (0..=100; 0 is valid).
-    if let Some([w0]) = rusd::read_block_words::<1>(&load, rusd::OFF_620_PERF_DEV_UTIL) {
+    if let Some((ts, [w0])) = rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_PERF_DEV_UTIL) {
         let gpu_pct = w0 as u32;
         let mem_pct = (w0 >> 32) as u32;
         if gpu_pct <= 100 {
             s.gpu_util_pct = gpu_pct;
             s.valid_mask |= VALID_GPU_UTIL;
+            stamps[5] = ts;
         }
         if mem_pct <= 100 {
             s.mem_util_pct = mem_pct;
             s.valid_mask |= VALID_MEM_UTIL;
+            stamps[6] = ts;
         }
     }
 
     // perfCurrentPstate: +8 = NV2080_CTRL_PERF_PSTATES_P* bitmask (1 << n).
-    if let Some([w0]) = rusd::read_block_words::<1>(&load, rusd::OFF_620_PERF_CURRENT_PSTATE) {
+    if let Some((ts, [w0])) =
+        rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_PERF_CURRENT_PSTATE)
+    {
         if let Some(ps) = decode_current_pstate_mask(w0 as u32) {
             s.pstate = ps;
             s.valid_mask |= VALID_PSTATE;
+            stamps[7] = ts;
         }
     }
 
-    s
+    (s, stamps)
+}
+
+/// Lock-free decoder for 615/620/621 `NV00DE_SHARED_DATA` (`3184` B) into an [`HwmonSample`].
+///
+/// Each telemetry block is read independently under its `lastModifiedTimestamp` seqlock
+/// ([`crate::rmapi::rusd::read_block_words_ts`]), so concurrent GSP-RM DMA writes never produce
+/// torn readings. Uninitialized (`TIMESTAMP_INVALID`), in-progress, or out-of-range blocks
+/// keep their `valid_mask` bits cleared so `/sys/class/hwmon` returns `-ENODATA`.
+///
+/// Covers all 8 RUSD-resident channels: `temp1_input`, `power1_average`, `power1_cap`,
+/// `gpc_clock_mhz`, `mem_clock_mhz`, `gpu_util_pct`, `mem_util_pct`, and `pstate`.
+#[inline]
+pub fn decode_rusd_620_hwmon_sample(load: impl Fn(usize) -> u64) -> HwmonSample {
+    decode_rusd_620_hwmon_sample_with_stamps(load).0
 }
 
 /// Zero-extra-RPC reply sniffer for verified 615/620 GMC pass-through `RM_CONTROL` replies
-/// (voltage status, power cap, and thermal slowdown/shutdown limits).
+/// (voltage status, power cap, and fallback thermal slowdown/shutdown limits when not yet
+/// established by authoritative multi-event/policy discovery).
 #[inline(never)]
 pub fn mirror_gmc_control_reply(
     cmd: u32,
     params: &[u8],
     primary_volt_rail: Option<u8>,
+    allow_temp_max_fallback: bool,
+    allow_temp_crit_fallback: bool,
     out: &mut HwmonSample,
 ) -> bool {
     match cmd {
@@ -764,12 +793,12 @@ pub fn mirror_gmc_control_reply(
         CMD_THERMAL_EVENT_TEMP => {
             if let Some(mc) = decode_thermal_event_temp(params) {
                 match params.first().copied() {
-                    Some(THERMAL_EVENT_SLOWDOWN) => {
+                    Some(THERMAL_EVENT_SLOWDOWN) if allow_temp_max_fallback => {
                         out.temp_max_mc = mc;
                         out.valid_mask |= VALID_TEMP_MAX;
                         return true;
                     }
-                    Some(THERMAL_EVENT_SHUTDOWN) => {
+                    Some(THERMAL_EVENT_SHUTDOWN) if allow_temp_crit_fallback => {
                         out.temp_crit_mc = mc;
                         out.valid_mask |= VALID_TEMP_CRIT;
                         return true;
@@ -1680,7 +1709,8 @@ mod tests {
             None
         );
 
-        let mut st = vec![0u8; LEN_VOLT_RAILS_GET_STATUS_GMC];
+        // Prefilled non-zero buffer must have +0x00 explicitly zeroed by GMC encoder.
+        let mut st = vec![0xffu8; LEN_VOLT_RAILS_GET_STATUS_GMC];
         assert!(encode_volt_rails_status_req_gmc(&mut st, 0b101));
         assert_eq!(rd32(&st, 0x00), Some(0));
         assert_eq!(rd32(&st, 0x04), Some(0b101));
@@ -1692,6 +1722,8 @@ mod tests {
             CMD_VOLT_RAILS_GET_STATUS,
             &st,
             Some(2),
+            true,
+            true,
             &mut sample,
         ));
         assert_eq!(sample.valid_mask, VALID_VOLT);
@@ -1703,17 +1735,34 @@ mod tests {
             CMD_PMGR_PWR_POLICY_LIMIT_GET,
             &cap,
             Some(2),
+            true,
+            true,
             &mut sample,
         ));
         assert_eq!(sample.power_cap_uw, 450_000_000);
 
+        // Passive 0x2080_8546 replies populate limits only when authoritative discovery has not settled them.
         let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
         ev[0] = THERMAL_EVENT_SLOWDOWN;
+        wr32(&mut ev, 0x04, 92 << 8);
+        let mut suppressed = HwmonSample::default();
+        assert!(!mirror_gmc_control_reply(
+            CMD_THERMAL_EVENT_TEMP,
+            &ev,
+            Some(2),
+            false,
+            false,
+            &mut suppressed,
+        ));
+        assert_eq!(suppressed.valid_mask, 0);
+
         wr32(&mut ev, 0x04, 84 << 8);
         assert!(mirror_gmc_control_reply(
             CMD_THERMAL_EVENT_TEMP,
             &ev,
             Some(2),
+            true,
+            true,
             &mut sample,
         ));
         assert_eq!(sample.temp_max_mc, 84_000);
@@ -1723,6 +1772,8 @@ mod tests {
             CMD_THERMAL_EVENT_TEMP,
             &ev,
             Some(2),
+            true,
+            true,
             &mut sample,
         ));
         assert_eq!(sample.temp_crit_mc, 92_000);
