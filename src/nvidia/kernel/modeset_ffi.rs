@@ -398,6 +398,8 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
 }
 
 /// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// OR `DISP_IRQ_FLAG_PASSIVE` (`1 << 31`) with `1` (Hotplug) to subscribe passively
+/// without arming or mutating hardware IRQ state (`readonly_probe=1`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -407,8 +409,11 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     callback_fn: usize,
     user_data: usize,
 ) -> i32 {
+    // SAFETY: Caller passes a valid C callback pointer/user_data; DISP_IRQS is
+    // serialized by nv_rs_rm_api_lock (`_guard`) and ga10x access obeys the
+    // strict lock order nv_rs_rm_api_lock -> nv_rs_rmapi_lock (`_node_guard`).
     unsafe {
-        let Some(ev) = DispIrqEventKind::from_u32(kind) else {
+        let Some((ev, passive)) = DispIrqEventKind::decode_register_kind(kind) else {
             return -22;
         };
         let _guard = LockGuard::acquire();
@@ -424,7 +429,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             Err(_) => return -22,
         };
         #[cfg(not(nv_rs_edu_guest))]
-        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+        if !passive && matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
             if let Some(g) = crate::ga10x::get(gpu_id) {

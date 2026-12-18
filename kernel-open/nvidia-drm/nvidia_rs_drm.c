@@ -6027,12 +6027,16 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 
 static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 {
+	struct drm_crtc *deliver_crtcs[NV_RS_KMS_MAX_HEADS];
+	struct drm_pending_vblank_event *deliver_evs[NV_RS_KMS_MAX_HEADS];
+	bool deliver_vblank_refs[NV_RS_KMS_MAX_HEADS];
 	struct drm_crtc *cancel_crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_pending_vblank_event *cancel_evs[NV_RS_KMS_MAX_HEADS];
 	int cancel_errs[NV_RS_KMS_MAX_HEADS];
 	struct drm_crtc *vblank_put_crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_framebuffer *old_fbs[NV_RS_KMS_MAX_HEADS * 2];
 	struct nv_rs_retiring_fb *old_nodes[NV_RS_KMS_MAX_HEADS * 2];
+	u32 deliver_ev_count = 0;
 	u32 cancel_ev_count = 0;
 	u32 vblank_put_count = 0;
 	u32 old_fb_count = 0;
@@ -6099,10 +6103,12 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 	if (event_progress || disable_progress || !list_empty(&retired_to_put) || !list_empty(&to_put))
 		made_progress = true;
 	if (!made_progress && nv_dev->active_retry_attempts >= NV_RS_DRM_MAX_ACTIVE_RETRIES) {
-		/* Bounded no-progress budget exhausted: terminate any remaining
-		 * clientless fence-only pending_event with a terminal error through
-		 * its fence while leaving attached scanout FB pins intact so module
-		 * unload (rmmod nvidia_rs_drm) is never wedged. */
+		/* Bounded no-progress budget exhausted: recheck the hardware latch
+		 * under teardown_retained_lock in case an accepted async flip
+		 * latched during the retained-PRIME drain above, completing its
+		 * OUT_FENCE normally if latched and terminating still-pending
+		 * clientless fence-only events with a terminal error while leaving
+		 * attached scanout FB pins intact so rmmod is never wedged. */
 		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 
@@ -6113,12 +6119,25 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 				struct drm_framebuffer *p_fb = NULL, *c_fb = NULL;
 				struct nv_rs_retiring_fb *np = NULL, *nc = NULL;
 				bool put_vb = false;
+				bool latched = false;
 				int ev_err = -ETIMEDOUT;
 
+				if (nv_crtc->pending_event->base.fence)
+					latched = nv_rs_crtc_pending_latched_locked(
+						nv_dev, nv_crtc);
 				nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &ev_err,
 							       &p_fb, &c_fb, &np, &nc,
 							       &put_vb);
-				if (ev && cancel_ev_count < NV_RS_KMS_MAX_HEADS) {
+				if (latched && nv_rs_crtc_has_retiring_fbs(nv_crtc))
+					(void)nv_rs_crtc_try_retire_latched_ex(
+						nv_dev, nv_crtc, &retired_to_put, true);
+				if (ev && latched && deliver_ev_count < NV_RS_KMS_MAX_HEADS) {
+					deliver_crtcs[deliver_ev_count] = &nv_crtc->base;
+					deliver_evs[deliver_ev_count] = ev;
+					deliver_vblank_refs[deliver_ev_count] = put_vb;
+					deliver_ev_count++;
+					put_vb = false;
+				} else if (ev && cancel_ev_count < NV_RS_KMS_MAX_HEADS) {
 					cancel_crtcs[cancel_ev_count] = &nv_crtc->base;
 					cancel_evs[cancel_ev_count] = ev;
 					cancel_errs[cancel_ev_count] =
@@ -6155,6 +6174,9 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 	}
 	mutex_unlock(&nv_dev->teardown_retained_lock);
 
+	for (i = 0; i < deliver_ev_count; i++)
+		nv_rs_crtc_deliver_event_with_vblank_ref(
+			deliver_crtcs[i], deliver_evs[i], deliver_vblank_refs[i]);
 	for (i = 0; i < cancel_ev_count; i++)
 		nv_rs_crtc_cancel_failed_event(cancel_crtcs[i], cancel_evs[i], cancel_errs[i]);
 	for (i = 0; i < vblank_put_count; i++)

@@ -1948,8 +1948,14 @@ static struct {{
     .poll_head_latched = mock_poll_head_latched,
     .free_memory = mock_free_memory,
 }};
+static bool drain_primes_set_poll = false;
+static int drain_primes_flip_poll_rc = 0;
 static bool nv_rs_drain_retained_primes_locked(struct nv_rs_drm_device *d, struct list_head *to_put) {{
     (void)d; (void)to_put;
+    if (drain_primes_set_poll) {{
+        poll_latch_rc = drain_primes_flip_poll_rc;
+        drain_primes_set_poll = false;
+    }}
     return true;
 }}
 static void nv_rs_put_drained_primes(struct list_head *to_put) {{
@@ -2734,6 +2740,94 @@ int run_pin_test(void) {{
                             active_retry_schedule_calls != 0 ||
                             dev3.crtcs[0].pinned_primary_fb != &fb_e.base)
                             return 76;
+
+                        /* PRRT_kwDOV-kH5s7GW-qW: with retry budget exhausted, if an
+                         * accepted async flip latches DURING the retained-PRIME drain
+                         * (poll_head_latched was -EAGAIN before drain, 0 after drain),
+                         * rechecking under teardown_retained_lock at the timeout decision
+                         * must complete the parked OUT_FENCE normally (err == 0) instead
+                         * of signaling -ETIMEDOUT. */
+                        {{
+                            struct dma_fence latch_fence_d = {{ .refs = 1, .signaled = 0, .err = 0 }};
+                            struct completion latch_comp_d = {{ 0 }};
+                            struct drm_pending_vblank_event latch_ev_d = {{
+                                .base = {{
+                                    .completion = &latch_comp_d,
+                                    .completion_release = mock_comp_release,
+                                    .fence = &latch_fence_d,
+                                    .file_priv = NULL,
+                                }},
+                            }};
+                            struct dma_fence latch_fence_e = {{ .refs = 1, .signaled = 0, .err = 0 }};
+                            struct completion latch_comp_e = {{ 0 }};
+                            struct drm_pending_vblank_event latch_ev_e = {{
+                                .base = {{
+                                    .completion = &latch_comp_e,
+                                    .completion_release = mock_comp_release,
+                                    .fence = &latch_fence_e,
+                                    .file_priv = NULL,
+                                }},
+                            }};
+
+                            poll_latch_rc = -EAGAIN;
+                            event_send_calls = 0;
+                            event_arm_calls = 0;
+                            event_cancel_calls = 0;
+                            delivered_event_count = 0;
+                            ev_cs.base.event = &latch_ev_d;
+                            if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                                return 77;
+                            nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                            if (dev3.crtcs[0].pending_event != &latch_ev_d ||
+                                !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                                vblank_refcount != 1)
+                                return 78;
+                            dev3.active_retry_attempts = NV_RS_DRM_MAX_ACTIVE_RETRIES;
+                            active_retry_schedule_calls = 0;
+                            drain_primes_set_poll = true;
+                            drain_primes_flip_poll_rc = 0;
+                            nv_rs_drm_retry_active_retained(&dev3);
+                            if (dev3.crtcs[0].pending_event != NULL ||
+                                event_cancel_calls != 0 ||
+                                event_send_calls != 1 ||
+                                delivered_event_count != 1 ||
+                                delivered_events[0] != &latch_ev_d ||
+                                delivered_event_fences[0] != &latch_fence_d ||
+                                latch_fence_d.signaled != 1 ||
+                                latch_fence_d.err != 0 ||
+                                latch_fence_d.refs != 0 ||
+                                vblank_refcount != 0 ||
+                                active_retry_schedule_calls != 0)
+                                return 79;
+
+                            /* Also verify -ENOLCK contention at timeout recheck falls back to
+                             * wait_head_latched() and completes normally when latched (0). */
+                            poll_latch_rc = -EAGAIN;
+                            wait_latch_rc = 0;
+                            wait_latch_calls = 0;
+                            event_send_calls = 0;
+                            event_cancel_calls = 0;
+                            delivered_event_count = 0;
+                            ev_cs.base.event = &latch_ev_e;
+                            if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                                return 80;
+                            nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                            dev3.active_retry_attempts = NV_RS_DRM_MAX_ACTIVE_RETRIES;
+                            active_retry_schedule_calls = 0;
+                            drain_primes_set_poll = true;
+                            drain_primes_flip_poll_rc = -ENOLCK;
+                            nv_rs_drm_retry_active_retained(&dev3);
+                            if (dev3.crtcs[0].pending_event != NULL ||
+                                wait_latch_calls != 1 ||
+                                event_cancel_calls != 0 ||
+                                event_send_calls != 1 ||
+                                latch_fence_e.signaled != 1 ||
+                                latch_fence_e.err != 0 ||
+                                latch_fence_e.refs != 0 ||
+                                vblank_refcount != 0 ||
+                                active_retry_schedule_calls != 0)
+                                return 81;
+                        }}
                     }}
                     ev_cs.base.async_flip = false;
                 }}
@@ -4643,7 +4737,7 @@ struct nv_rs_kms_device {{
     u32 gpu_id, h_client;
     u32 unquiesced_dpy_mask, unconfirmed_scanout_mask;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_pending_power_off_mask;
-    bool rm_open;
+    bool rm_open, pci_removed;
     void *disp_bar0; void *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
@@ -5102,7 +5196,9 @@ static inline void mutex_lock(int *m) {{ (void)m; }}
 static inline void mutex_unlock(int *m) {{ (void)m; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 static inline void spin_unlock_irqrestore(int *l, unsigned long f) {{ (void)l; (void)f; }}
-static inline void wake_up_all(int *w) {{ (void)w; }}
+static int wake_up_calls = 0;
+static inline void wake_up_all(int *w) {{ (void)w; wake_up_calls++; }}
+#define NV_RS_MODESET_IRQ_FLAG_PASSIVE (1U << 31)
 #define wait_event(wq, cond) do {{ (void)(wq); (void)(cond); }} while (0)
 #define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
 #define kms_vblank_work_fn NULL
@@ -5146,8 +5242,15 @@ static int lut_freed_calls = 0;
 static int vram_freed_cnt = 0;
 static int irq_reg_calls = 0;
 static int irq_reg_hotplug_calls = 0;
+static int irq_reg_hotplug_passive_calls = 0;
+static int irq_reg_hotplug_active_calls = 0;
 static int irq_reg_vblank_calls = 0;
 static int close_gpu_calls = 0;
+static int closing_visible_at_mem_free = 0;
+static int closing_visible_at_close_gpu = 0;
+static int wake_calls_at_close_gpu = -1;
+static u32 sim_pci_remove_on_mem_free_gpu = 0U;
+static int sim_pci_remove_found = 0;
 static int dma_free_calls = 0;
 static int rm_free_calls = 0;
 static int deferred_retry_calls = 0;
@@ -5252,6 +5355,7 @@ struct nv_rs_kms_device {{
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
+    u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask, unquiesced_dpy_mask, unconfirmed_scanout_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
@@ -5315,15 +5419,27 @@ static void kms_init_default_lut(struct nv_rs_kms_device *d) {{ (void)d; }}
 static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
     memset(c, 0, sizeof(*c)); c->gpu_id = g; c->display_present = 1; c->max_heads = 2; return 0;
 }}
+static bool kms_has_closing_device(u32 gpu_id);
 static int nv_rs_modeset_open_gpu(u32 g, void *sp) {{ (void)g;(void)sp; return 0; }}
-static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{ (void)g;(void)sp; close_gpu_calls++; }}
-static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
+static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{
+    (void)sp;
+    close_gpu_calls++;
+    if (kms_has_closing_device(g))
+        closing_visible_at_close_gpu++;
+    wake_calls_at_close_gpu = wake_up_calls;
+}}
+static int nv_rs_modeset_register_irq_callback(u32 t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
     (void)g;(void)h;(void)z;(void)f;(void)a;
     irq_reg_calls++;
-    if (t == 1)
+    if (t == (1U | NV_RS_MODESET_IRQ_FLAG_PASSIVE)) {{
         irq_reg_hotplug_calls++;
-    else if (t == 2)
+        irq_reg_hotplug_passive_calls++;
+    }} else if (t == 1U) {{
+        irq_reg_hotplug_calls++;
+        irq_reg_hotplug_active_calls++;
+    }} else if (t == 2U) {{
         irq_reg_vblank_calls++;
+    }}
     return irq_reg_calls;
 }}
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
@@ -5335,6 +5451,32 @@ static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) {{ (void)g;(void)c; }}
 static void kms_free_mem_entry_shell(struct nv_rs_kms_mem_entry *e) {{ free(e->park); free(e); }}
 static void kms_dma_release(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c, bool f) {{ (void)g;(void)c;(void)f; memset(b, 0, sizeof(*b)); }}
 static int kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    if (d && kms_has_closing_device(d->gpu_id))
+        closing_visible_at_mem_free++;
+    if (d && sim_pci_remove_on_mem_free_gpu != 0U && d->gpu_id == sim_pci_remove_on_mem_free_gpu) {{
+        /* Simulate nv_rs_ms_cb_remove() scanning all 3 device lists concurrently while
+         * kms_finish_retired_device() is between list_del_init(&target->link) and close_gpu(). */
+        struct nv_rs_kms_device *scan;
+        list_for_each_entry(scan, &nv_rs_kms_devices, link) {{
+            if (scan->gpu_id == sim_pci_remove_on_mem_free_gpu) {{
+                scan->pci_removed = true;
+                sim_pci_remove_found++;
+            }}
+        }}
+        list_for_each_entry(scan, &nv_rs_kms_closing_devices, closing_link) {{
+            if (scan->gpu_id == sim_pci_remove_on_mem_free_gpu) {{
+                scan->pci_removed = true;
+                sim_pci_remove_found++;
+            }}
+        }}
+        list_for_each_entry(scan, &nv_rs_kms_retained_devices, link) {{
+            if (scan->gpu_id == sim_pci_remove_on_mem_free_gpu) {{
+                scan->pci_removed = true;
+                sim_pci_remove_found++;
+            }}
+        }}
+        sim_pci_remove_on_mem_free_gpu = 0U;
+    }}
     if (d && d->h_client != 0U && e->mem.tag == 0x200U)
         return -EBUSY;
     if (e->mem.tag == 0x107U)
@@ -5587,17 +5729,21 @@ int run_tests(void) {{
     kms_close_device(reopened);
     reopened = NULL;
 
-    /* 1g. readonly_probe=1 registers the hotplug callback (kind=1 does not
-     * call set_vblank_intr() or touch Display FE BAR0) so NVKMS DPY_CHANGED
-     * subscribers still wake, while keeping vblank IRQ registration disabled;
-     * normal !readonly_probe opens register hotplug + per-head vblank callbacks. */
+    /* 1g. PRRT_kwDOV-kH5s7GW-qa: readonly_probe=1 registers hotplug passively
+     * (1U | NV_RS_MODESET_IRQ_FLAG_PASSIVE) so software NVKMS DPY_CHANGED
+     * listeners wake without calling ga10x_events::arm() or touching HW IRQ
+     * registers, while keeping vblank IRQ registration disabled; writable
+     * !readonly_probe opens keep active hotplug (1U) + per-head vblank (2U). */
     mock_rm_free_st = 0U;
     irq_reg_calls = 0;
     irq_reg_hotplug_calls = 0;
+    irq_reg_hotplug_passive_calls = 0;
+    irq_reg_hotplug_active_calls = 0;
     irq_reg_vblank_calls = 0;
     readonly_probe = true;
     if (kms_open_device(0x17U, &reopened) != 0 || reopened == NULL) return 33;
     if (!reopened->rm_open || irq_reg_calls != 1 || irq_reg_hotplug_calls != 1 ||
+        irq_reg_hotplug_passive_calls != 1 || irq_reg_hotplug_active_calls != 0 ||
         irq_reg_vblank_calls != 0 || reopened->hotplug_irq_slot < 0 ||
         reopened->heads[0].vblank_irq_slot != -1 || reopened->heads[1].vblank_irq_slot != -1)
         return 34;
@@ -5607,20 +5753,26 @@ int run_tests(void) {{
     readonly_probe = false;
     irq_reg_calls = 0;
     irq_reg_hotplug_calls = 0;
+    irq_reg_hotplug_passive_calls = 0;
+    irq_reg_hotplug_active_calls = 0;
     irq_reg_vblank_calls = 0;
     if (kms_open_device(0x18U, &reopened) != 0 || reopened == NULL) return 35;
-    if (!reopened->rm_open || irq_reg_hotplug_calls != 1 || irq_reg_vblank_calls != 2 ||
+    if (!reopened->rm_open || irq_reg_hotplug_calls != 1 ||
+        irq_reg_hotplug_active_calls != 1 || irq_reg_hotplug_passive_calls != 0 ||
+        irq_reg_vblank_calls != 2 ||
         reopened->hotplug_irq_slot < 0 || reopened->heads[0].vblank_irq_slot < 0 ||
         reopened->heads[1].vblank_irq_slot < 0)
         return 36;
     kms_close_device(reopened);
     reopened = NULL;
 
-    /* 1h. PRRT_kwDOV-kH5s7GWOLY: a stopped PCI generation with a live KMS device still
-     * held open by an old unplugged DRM file must not block same-GPU re-probe once PCI
-     * teardown confirms firmware stop.  Preserve d's refcount and mem_list ownership,
-     * migrate DSC cleanup to Gen 2, clear rm_open so late close of d never closes Gen 2,
-     * and keep refusing re-probe while stop is unconfirmed or d->pci_removed is false. */
+    /* 1h. PRRT_kwDOV-kH5s7GWOLY + PRRT_kwDOV-kH5s7GW-qd: a stopped PCI generation with a
+     * live KMS device still held open by an old unplugged DRM file must not block same-GPU
+     * re-probe once PCI teardown confirms firmware stop.  Preserve d's refcount and mem_list
+     * ownership, migrate DSC cleanup to Gen 2 while filtering sink/FEC_READY/power_off by
+     * dsc_disconnected_mask (keeping source-side GPU FEC cleanup unfiltered), clear rm_open
+     * so late close of d never closes Gen 2, and keep refusing re-probe while stop is
+     * unconfirmed or d->pci_removed is false. */
     {{
         static int dummy_core_h = 0, dummy_win_h = 0;
         struct nv_rs_kms_mem_entry *def_e;
@@ -5639,6 +5791,10 @@ int run_tests(void) {{
         d->win_pb[0].os_handle = &dummy_win_h;
         d->heads[0].hw_dsc_enabled = true;
         d->heads[0].hw_dpy_id = 0x2000U;
+        d->heads[1].hw_dsc_enabled = true;
+        d->heads[1].hw_dpy_id = 0x4000U;
+        d->dsc_disconnected_mask = 0x4000U;
+        d->dsc_pending_power_off_mask = 0x6000U;
         def_e = (struct nv_rs_kms_mem_entry *)calloc(1, sizeof(*def_e));
         INIT_LIST_HEAD(&def_e->link);
         def_e->mem.tag = 0x300U;
@@ -5678,10 +5834,16 @@ int run_tests(void) {{
         if (d->hw_teardown_unconfirmed || d->h_client != 0U || !d->hw_retired || d->rm_open ||
             d->disp_bar0 != NULL || d->core_pb.os_handle != NULL || d->win_pb[0].os_handle != NULL ||
             d->heads[0].hw_dpy_id != 0U || d->heads[0].hw_dsc_enabled ||
+            d->heads[1].hw_dpy_id != 0U || d->heads[1].hw_dsc_enabled ||
             !list_empty(&d->deferred_free_list) || dma_free_calls != 2 || deferred_retry_calls < 1)
             return 44;
-        /* Gen 2 adopted the DSC/FEC cleanup mask migrated from the stopped Gen 1 live device. */
-        if ((reopened->dsc_teardown_sink_mask & 0x2000U) == 0U)
+        /* PRRT_kwDOV-kH5s7GW-qd: Gen 2 adopts connected 0x2000 sink/FEC_READY/power_off,
+         * filters disconnected 0x4000 out of sink/FEC_READY/power_off, and preserves
+         * source-side GPU FEC cleanup for both 0x2000 and 0x4000. */
+        if (reopened->dsc_teardown_sink_mask != 0x2000U ||
+            reopened->dsc_teardown_fec_ready_mask != 0x2000U ||
+            reopened->dsc_pending_power_off_mask != 0x2000U ||
+            reopened->dsc_teardown_fec_mask != 0x6000U)
             return 45;
 
         /* Delayed close of the old unplugged DRM file while Gen 2 is open must neither send
@@ -5701,6 +5863,109 @@ int run_tests(void) {{
             return 47;
     }}
 
+    /* 1i. PRRT_kwDOV-kH5s7GW-qY: a standalone NVKMS session (no DRM device, so neither
+     * hw_retired, hw_quiescing, nor hw_teardown_unconfirmed is set on removal) holding a
+     * live device handle with pci_removed=true and h_client!=0 MUST block re-probe with
+     * -EBUSY while firmware stop is unconfirmed, and settle cleanly BEFORE the gate once
+     * firmware stop is confirmed without dropping its refcount or mem_list. */
+    {{
+        mock_rm_free_st = 0x65U;
+        init_session_calls = 0;
+        close_gpu_calls = 0;
+        reopened = NULL;
+
+        d = make_active_non_dsc_dev(0x1aU, 0xc1e0001aU, false, 0x200U);
+        d->rm_open = true;
+        d->pci_removed = true;
+        d->hw_retired = false;
+        d->hw_quiescing = false;
+        d->hw_teardown_unconfirmed = false;
+        list_add_tail(&d->link, &nv_rs_kms_devices);
+
+        /* Unconfirmed stop: standalone removed live client blocks re-probe with -EBUSY! */
+        nv_rs_modeset_dma_note_gpu_quiescence(0x1aU, false);
+        if (kms_open_device(0x1aU, &reopened) != -EBUSY || reopened != NULL || init_session_calls != 0)
+            return 48;
+        if (d->h_client != 0xc1e0001aU || !d->rm_open || d->refcount != 1U || list_empty(&d->mem_list))
+            return 49;
+
+        /* Confirmed stop: kms_settle_stopped_live_devices() runs BEFORE the gate, clears
+         * h_client & rm_open while preserving refcount/mem_list, allowing re-probe! */
+        nv_rs_modeset_dma_note_gpu_quiescence(0x1aU, true);
+        if (kms_open_device(0x1aU, &reopened) != 0 || reopened == NULL || reopened == d ||
+            init_session_calls != 1)
+            return 50;
+        if (d->h_client != 0U || d->rm_open || !d->hw_retired || d->refcount != 1U ||
+            list_empty(&d->mem_list))
+            return 51;
+
+        rm_free_calls = 0;
+        close_gpu_calls = 0;
+        kms_close_device(d);
+        if (rm_free_calls != 0 || close_gpu_calls != 0)
+            return 52;
+        mock_rm_free_st = 0U;
+        kms_close_device(reopened);
+        reopened = NULL;
+        if (close_gpu_calls != 1)
+            return 53;
+    }}
+
+    /* 1j. PRRT_kwDOV-kH5s7GW-qb (Major): kms_finish_retired_device() must keep closing_link
+     * published on nv_rs_kms_closing_devices through kms_free_memory_entry() and
+     * nv_rs_modeset_close_gpu(), waking nv_rs_kms_close_wq only AFTER close_gpu() finishes.
+     * If PCI removal runs after list_del_init(&target->link) and before close_gpu(), it
+     * discovers target via closing_link, marks pci_removed=true, and prevents close_gpu()
+     * from decrementing a replacement GPU's open count. */
+    {{
+        /* Case A: normal retained-device retirement keeps closing_link visible during
+         * memory free and close_gpu(), and only wakes waiters afterwards. */
+        mock_rm_free_st = 0U;
+        close_gpu_calls = 0;
+        closing_visible_at_mem_free = 0;
+        closing_visible_at_close_gpu = 0;
+        wake_up_calls = 0;
+        wake_calls_at_close_gpu = -1;
+        sim_pci_remove_on_mem_free_gpu = 0U;
+
+        d = make_active_non_dsc_dev(0x1bU, 0xc1e0001bU, false, 0x200U);
+        d->rm_open = true;
+        d->pci_removed = false;
+        d->hw_teardown_unconfirmed = true;
+        list_add_tail(&d->link, &nv_rs_kms_retained_devices);
+
+        kms_retire_retained_devices(0x1bU, true);
+        if (close_gpu_calls != 1 || closing_visible_at_mem_free != 1 ||
+            closing_visible_at_close_gpu != 1 || wake_calls_at_close_gpu != 0 ||
+            wake_up_calls != 1 || kms_has_closing_device(0x1bU) ||
+            !list_empty(&nv_rs_kms_retained_devices))
+            return 54;
+
+        /* Case B: concurrent PCI removal during kms_finish_retired_device() after
+         * list_del_init(&target->link) discovers target on closing_link, sets
+         * pci_removed=true, and prevents close_gpu() from running against a successor. */
+        mock_rm_free_st = 0U;
+        close_gpu_calls = 0;
+        closing_visible_at_mem_free = 0;
+        closing_visible_at_close_gpu = 0;
+        wake_up_calls = 0;
+        wake_calls_at_close_gpu = -1;
+        sim_pci_remove_on_mem_free_gpu = 0x1cU;
+        sim_pci_remove_found = 0;
+
+        d = make_active_non_dsc_dev(0x1cU, 0xc1e0001cU, false, 0x200U);
+        d->rm_open = true;
+        d->pci_removed = false;
+        d->hw_teardown_unconfirmed = true;
+        list_add_tail(&d->link, &nv_rs_kms_retained_devices);
+
+        kms_retire_retained_devices(0x1cU, true);
+        if (sim_pci_remove_found != 1 || closing_visible_at_mem_free != 1 ||
+            close_gpu_calls != 0 || wake_up_calls != 1 ||
+            kms_has_closing_device(0x1cU) || !list_empty(&nv_rs_kms_retained_devices))
+            return 55;
+    }}
+
     return 0;
 }}
 """
@@ -5715,6 +5980,15 @@ int run_tests(void) {{
             lib = ctypes.CDLL(str(so_path))
             lib.run_tests.restype = ctypes.c_int
             self.assertEqual(lib.run_tests(), 0)
+
+        # PRRT_kwDOV-kH5s7GW-qa: verify the Rust FFI side honors DISP_IRQ_FLAG_PASSIVE
+        # and skips hardware IRQ arming/programming when passive is set.
+        ffi_src = (ROOT / "src/nvidia/kernel/modeset_ffi.rs").read_text(encoding="utf-8")
+        reg_idx = ffi_src.index("pub unsafe extern \"C\" fn nv_rs_modeset_register_irq_callback(")
+        reg_end = ffi_src.index("pub unsafe extern \"C\" fn nv_rs_modeset_unregister_irq_callback(", reg_idx)
+        reg_fn = ffi_src[reg_idx:reg_end]
+        self.assertIn("DispIrqEventKind::decode_register_kind(kind)", reg_fn)
+        self.assertIn("if !passive && matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank)", reg_fn)
 
     def test_pr1241_r3_finding2_readonly_probe_skips_core_detach_compiled_c(self):
         """PR #1241 R3 Finding 2: Final close gates Core pushbuf detach on core_ch_ready so

@@ -59,6 +59,9 @@ extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
+/* Flag bit OR'd into nv_rs_modeset_register_irq_callback() kind for passive
+ * hotplug subscription (matches DISP_IRQ_FLAG_PASSIVE in display_channels.rs). */
+#define NV_RS_MODESET_IRQ_FLAG_PASSIVE (1U << 31)
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
@@ -2401,17 +2404,18 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 		      d->dsc_teardown_fec_ready_mask | d->dsc_pending_power_off_mask) != 0U))
 			return true;
 	}
-	/* A live device still referenced by DRM keeps the same-GPU reopen gate
-	 * armed while teardown is unconfirmed (or while retiring/quiescing with
-	 * a live RM client).  When PCI teardown confirms firmware stop,
-	 * kms_settle_stopped_live_devices() applies that evidence to any
-	 * pci_removed live device without dropping its outstanding references,
-	 * clearing hw_teardown_unconfirmed and h_client so re-probe is not
-	 * blocked. */
+	/* A live device still referenced by DRM or a standalone NVKMS file keeps
+	 * the same-GPU reopen gate armed while teardown is unconfirmed (or while
+	 * retiring/quiescing/pci_removed with a live RM client).  When PCI
+	 * teardown confirms firmware stop, kms_settle_stopped_live_devices()
+	 * runs before this gate and applies that evidence to any pci_removed
+	 * live device without dropping its outstanding references, clearing
+	 * hw_teardown_unconfirmed and h_client so re-probe is not blocked. */
 	list_for_each_entry(d, &nv_rs_kms_devices, link) {
 		if (d->gpu_id == gpu_id &&
 		    (d->hw_teardown_unconfirmed ||
-		     ((d->hw_retired || d->hw_quiescing) && d->h_client != 0U)))
+		     ((d->hw_retired || d->hw_quiescing || d->pci_removed) &&
+		      d->h_client != 0U)))
 			return true;
 	}
 	return false;
@@ -2705,20 +2709,23 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	    dev->caps.core_channel_class < 0xc97dU)
 		kms_init_default_lut(dev);
 
-	/* Register hotplug callback even in readonly_probe=1 mode (kind=1 only
-	 * subscribes to GSP hotplug notifications and never calls set_vblank_intr()
-	 * or writes Display FE BAR0 interrupt regs), so NVKMS DPY_CHANGED
-	 * subscribers still wake on hotplug/unplug. Keep vblank IRQ registration
-	 * disabled in readonly_probe=1 mode. */
+	/* Register hotplug callback in both modes: in readonly_probe=1 mode pass
+	 * NV_RS_MODESET_IRQ_FLAG_PASSIVE so the software subscription wakes NVKMS
+	 * DPY_CHANGED listeners without calling ga10x_events::arm() or touching
+	 * hardware interrupt registers. Keep vblank IRQ registration disabled in
+	 * readonly_probe=1 mode; writable sessions keep active hotplug + vblank
+	 * IRQ setup. */
 	if (dev->rm_open) {
+		u32 hotplug_kind = 1U | (readonly_probe ? NV_RS_MODESET_IRQ_FLAG_PASSIVE : 0U);
+
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
-			1, gpu_id, 0xffffffffU, 0,
+			hotplug_kind, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
 			(unsigned long)dev);
 		if (!readonly_probe) {
 			for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 				dev->heads[i].vblank_irq_slot = nv_rs_modeset_register_irq_callback(
-					2, gpu_id, (u32)i, 0,
+					2U, gpu_id, (u32)i, 0,
 					(unsigned long)kms_vblank_irq_trampoline,
 					(unsigned long)dev);
 			}
@@ -3217,9 +3224,6 @@ static void kms_finish_retired_device(struct nv_rs_kms_device *target)
 	unsigned long flags;
 
 	mutex_lock(&nv_rs_kms_lock);
-	spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-	list_del_init(&target->closing_link);
-	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	list_del_init(&target->link);
 	kms_dp_retain_masks_locked(target->gpu_id,
 				   target->dsc_teardown_sink_mask,
@@ -3245,10 +3249,18 @@ static void kms_finish_retired_device(struct nv_rs_kms_device *target)
 	kfree(target->exit_park);
 	target->exit_park = NULL;
 	mutex_unlock(&target->teardown_lock);
-	if (target->rm_open && !target->pci_removed) {
+	if (target->rm_open && !READ_ONCE(target->pci_removed)) {
 		nv_rs_modeset_close_gpu(target->gpu_id, NULL);
 		target->rm_open = false;
 	}
+	/* Keep closing_link published until the final generation-dependent
+	 * close_gpu() completes so nv_rs_ms_cb_remove() always discovers this
+	 * retiring device, marks pci_removed, and waits before PCI removal
+	 * finishes and a successor generation can reuse gpu_id. */
+	spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+	list_del_init(&target->closing_link);
+	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+	wake_up_all(&nv_rs_kms_close_wq);
 	kfree(target);
 }
 
@@ -3301,7 +3313,6 @@ static bool kms_release_stopped_retained_devices(u32 gpu_id)
 		if (h_client != 0U)
 			nv_rs_modeset_dma_release_client(victim->gpu_id, h_client);
 		kms_finish_retired_device(victim);
-		wake_up_all(&nv_rs_kms_close_wq);
 	}
 }
 
@@ -3322,7 +3333,7 @@ static void kms_settle_stopped_live_devices(u32 gpu_id)
 		return;
 
 	list_for_each_entry(d, &nv_rs_kms_devices, link) {
-		u32 h_client, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
+		u32 h_client, disconn, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
 		bool needs_settle;
 		int i;
 
@@ -3332,18 +3343,21 @@ static void kms_settle_stopped_live_devices(u32 gpu_id)
 		mutex_lock(&d->teardown_lock);
 		mutex_lock(&d->commit_lock);
 		mutex_lock(&nv_rs_kms_lock);
+		disconn = d->dsc_disconnected_mask;
 		h_client = d->h_client;
-		sink_mask = d->dsc_teardown_sink_mask;
+		sink_mask = d->dsc_teardown_sink_mask & ~disconn;
 		fec_mask = d->dsc_teardown_fec_mask;
-		fec_ready_mask = d->dsc_teardown_fec_ready_mask;
-		power_off_mask = d->dsc_pending_power_off_mask;
+		fec_ready_mask = d->dsc_teardown_fec_ready_mask & ~disconn;
+		power_off_mask = d->dsc_pending_power_off_mask & ~disconn;
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 			if (d->heads[i].hw_dsc_enabled && d->heads[i].hw_dpy_id != 0U) {
 				u32 dpy = d->heads[i].hw_dpy_id;
 
-				sink_mask |= dpy;
+				/* Never re-arm absent-sink AUX writes once disconnect was
+				 * confirmed; keep source-side GPU FEC cleanup active. */
+				sink_mask |= dpy & ~disconn;
 				fec_mask |= dpy;
-				fec_ready_mask |= dpy;
+				fec_ready_mask |= dpy & ~disconn;
 				d->heads[i].hw_dsc_enabled = false;
 			}
 			d->heads[i].hw_dpy_id = 0U;
@@ -3439,8 +3453,8 @@ static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu)
 			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 			target->retiring = false;
 			mutex_unlock(&nv_rs_kms_lock);
+			wake_up_all(&nv_rs_kms_close_wq);
 		}
-		wake_up_all(&nv_rs_kms_close_wq);
 	}
 }
 
@@ -4006,7 +4020,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	kfree(dev->exit_park);
 	dev->exit_park = NULL;
 	mutex_unlock(&dev->teardown_lock);
-	if (dev->rm_open) {
+	if (dev->rm_open && !dev->pci_removed) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		dev->rm_open = false;
 	}
@@ -14828,7 +14842,7 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 	dev->session_retention = NULL;
 	kfree(dev->exit_park);
 	dev->exit_park = NULL;
-	if (dev->rm_open) {
+	if (dev->rm_open && !dev->pci_removed) {
 		nv_rs_modeset_close_gpu(gpu_id, NULL);
 		dev->rm_open = false;
 	}
