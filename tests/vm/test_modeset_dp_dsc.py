@@ -2358,6 +2358,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
     if (!on) pwr_off_calls++;
     return 0;
 }
+static inline bool kms_monitor_power_off_settled(int rc) {
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
+}
 static int nv_rs_kms_lock;
 static void mutex_lock(int *m) { (void)m; }
 static void mutex_unlock(int *m) { (void)m; }
@@ -2646,6 +2649,7 @@ fn main() {{
         )
         blank_win_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         rem_sor_fn = extract_function(source, "static u32 kms_hw_remaining_sor_mask_proto(")
+        has_olut_fn = extract_function(source, "static inline bool kms_head_has_olut(")
         detach_hw_fn = extract_function(source, "static void kms_hw_push_detach_hw_head_core(")
         detach_sors_fn = extract_function(source, "static void kms_hw_push_detach_sors_core(")
         wait_detach_fn = extract_function(source, "static bool kms_hw_wait_detach_core_armed(")
@@ -2674,6 +2678,7 @@ fn main() {{
 {win_upd_fn}
 {blank_win_fn}
 {rem_sor_fn}
+{has_olut_fn}
 {detach_hw_fn}
 {detach_sors_fn}
 {wait_detach_fn}
@@ -2934,6 +2939,7 @@ int main(void) {{
         )
         blank_win_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         rem_sor_fn = extract_function(source, "static u32 kms_hw_remaining_sor_mask_proto(")
+        has_olut_fn = extract_function(source, "static inline bool kms_head_has_olut(")
         detach_hw_fn = extract_function(source, "static void kms_hw_push_detach_hw_head_core(")
         detach_sors_fn = extract_function(source, "static void kms_hw_push_detach_sors_core(")
         core_upd_fn = extract_function(source, "static void kms_hw_push_core_update(")
@@ -2968,6 +2974,7 @@ int main(void) {{
         close_fn = extract_function(source, "static void kms_close_device(")
         harness = f"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3198,6 +3205,7 @@ struct nv_rs_kms_head_state {{
     u8   hw_dp_link_bw;
     u8   hw_dp_lanes;
     bool crc_notifier_ready;
+    bool hw_crc_disarm_pending;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
     struct nv_rs_kms_memory *lut_mem;
@@ -3413,6 +3421,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
     pwr_off_last_on = on;
     return mock_power_off_rc;
 }}
+static inline bool kms_monitor_power_off_settled(int rc) {{
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
+}}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)pb; (void)put; (void)n; return true;
 }}
@@ -3465,6 +3476,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {win_upd_fn}
 {blank_win_fn}
 {rem_sor_fn}
+{has_olut_fn}
 {detach_hw_fn}
 {detach_sors_fn}
 {core_upd_fn}
@@ -4501,6 +4513,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
     pwr_set_last_on = on;
     return mock_pwr_set_rc;
 }}
+static inline bool kms_monitor_power_off_settled(int rc) {{
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
+}}
 static mutex_t nv_rs_modeset_owner_lock = PTHREAD_MUTEX_INITIALIZER;
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; }};
 struct nv_rs_nvkms_attr_valid_values {{ u32 flags; s64 min_or_mask; s64 max_val; }};
@@ -4978,6 +4993,7 @@ int main(void) {{
                 extract_function(source, "static u32 kms_hw_remaining_sor_mask(const struct nv_rs_kms_device *dev,\n\t\t\t\t     u32 exclude_api_head, u32 sor_idx)\n{"),
             ]
         )
+        has_olut_fn = extract_function(source, "static inline bool kms_head_has_olut(")
         detach_hw_fn = extract_function(source, "static void kms_hw_push_detach_hw_head_core(")
         detach_sors_fn = extract_function(source, "static void kms_hw_push_detach_sors_core(")
         wait_detach_fn = extract_function(source, "static bool kms_hw_wait_detach_core_armed(")
@@ -5188,7 +5204,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #endif
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_2heads1or, hw_vrr_lockout4, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_2heads1or, hw_vrr_lockout4, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active, hw_audio_failed;
     u8 hw_primary, hw_secondary, hw_dp_link_bw, hw_dp_lanes;
     u32 hw_secondary_sor;
     bool hw_modeset_retry, hw_disable_pending, hw_crc_disarm_pending, hw_win_owned;
@@ -5413,6 +5429,7 @@ static bool nvdisp_fourcc_is_fp16(u32 f) {{ (void)f; return false; }}
 {present_ctrl_fn}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{ (void)d; (void)hs; (void)pre_modeset; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
+static void kms_audio_sync_live_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d;
     if (on) {{
@@ -5424,6 +5441,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
             pwr_off_dpy_log[pwr_off_log_n++] = dpy;
     }}
     return 0;
+}}
+static inline bool kms_monitor_power_off_settled(int rc) {{
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
 }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     teardown_calls++;
@@ -5476,6 +5496,7 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
 {poll_armed_fn}
 {blank_win_fn}
 {rem_sor_fn}
+{has_olut_fn}
 {detach_hw_fn}
 {detach_sors_fn}
 {wait_detach_fn}
@@ -5697,6 +5718,24 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == 0);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
     assert(pwr_off_log_n == 2U && pwr_off_dpy_log[0] == 0x0800U && pwr_off_dpy_log[1] == 0x2000U);
+
+    /* 6b. TU106 C57D/DP++ TMDS regression: deterministic RM monitor-power rejections
+     * (-EOPNOTSUPP / -EINVAL) settle cleanly on Try 0 without arming pending masks or -EBUSY! */
+    for (int rej_i = 0; rej_i < 2; rej_i++) {{
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.dsc_teardown_sink_mask = 0U;
+        dev.dsc_pending_power_off_mask = 0U;
+        dev.heads[0].hw_active = true;
+        dev.heads[0].hw_dpy_id = 0x1000U;
+        dev.heads[0].hw_sor_proto = 1U; /* SINGLE_TMDS_A (passive DP++ -> HDMI) */
+        mock_power_off_rc = (rej_i == 0) ? -EOPNOTSUPP : -EINVAL;
+        c.head = 0U; c.enable = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(!dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0U);
+        assert(dev.dsc_pending_power_off_mask == 0U &&
+               dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
+    }}
+    mock_power_off_rc = 0;
     mock_sor_proto = NVDISP_SOR_PROTO_DP_A;
     c.connector_type = NV_RS_KMS_CONN_DP;
 
@@ -6840,6 +6879,7 @@ int main(void) {{
         )
         blank_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         rem_sor_fn = extract_function(source, "static u32 kms_hw_remaining_sor_mask_proto(")
+        has_olut_fn = extract_function(source, "static inline bool kms_head_has_olut(")
         detach_hw_fn = extract_function(source, "static void kms_hw_push_detach_hw_head_core(")
         detach_sors_fn = extract_function(source, "static void kms_hw_push_detach_sors_core(")
         core_upd_fn = extract_function(source, "static void kms_hw_push_core_update(")
@@ -6883,6 +6923,7 @@ struct nv_rs_kms_head_state {{
     bool hw_vrr_dirty;
     bool lut_ready;
     bool crc_notifier_ready;
+    bool hw_crc_disarm_pending;
     u32 hw_dpy_id;
     u32 hw_sor;
     u32 hw_secondary_sor;
@@ -7028,6 +7069,7 @@ static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, u1
 {win_upd_fn}
 {blank_fn}
 {rem_sor_fn}
+{has_olut_fn}
 {detach_hw_fn}
 {detach_sors_fn}
 {core_upd_fn}
@@ -7059,6 +7101,8 @@ int main(void) {{
     dev.win_pb[0].cpu_va = &win_tag;
     dev.win_ready[0] = true;
     dev.heads[0].hw_active = true;
+    dev.heads[0].crc_notifier_ready = true;
+    dev.heads[0].hw_crc_disarm_pending = false;
     dev.heads[0].hw_sor = 2U;
     dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
     dev.heads[0].hw_sor_claimed = true;
@@ -7133,9 +7177,40 @@ int main(void) {{
     assert(core_first_idx > win_armed_idx && core_upd_idx >= core_first_idx &&
            core_kick_idx > core_upd_idx && core_idle_idx > core_kick_idx);
     assert(saw_cur_disabled && saw_sor_clear && saw_dpy_clear && !saw_owner_none);
+    /* Normal detach with crc_notifier_ready=true and hw_crc_disarm_pending=false MUST NOT
+     * emit HEAD_SET_CRC_CONTROL or HEAD_SET_CONTEXT_DMA_CRC (stock BlankHeadEvo). */
+    for (i = 0; i < op_n; i++) {{
+        if (ops[i].kind == OP_CORE_PUSH) {{
+            assert(ops[i].off != NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CRC_CONTROL);
+            assert(ops[i].off != NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CONTEXT_DMA_CRC);
+        }}
+    }}
+    /* When hw_crc_disarm_pending=true, detach clears CONTEXT_DMA_CRC=0 BEFORE CRC_CONTROL=0
+     * (stock EvoStopHeadCRC32CaptureC3) and clears hw_crc_disarm_pending on success. */
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_crc_disarm_pending = true;
+    op_n = 0U;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!dev.heads[0].hw_crc_disarm_pending);
+    {{
+        int crc_dma_idx = -1, crc_ctrl_idx = -1;
+        for (i = 0; i < op_n; i++) {{
+            if (ops[i].kind == OP_CORE_PUSH &&
+                ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CONTEXT_DMA_CRC &&
+                ops[i].val == 0U)
+                crc_dma_idx = (int)i;
+            if (ops[i].kind == OP_CORE_PUSH &&
+                ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CRC_CONTROL &&
+                ops[i].val == 0U)
+                crc_ctrl_idx = (int)i;
+        }}
+        assert(crc_dma_idx >= 0 && crc_ctrl_idx > crc_dma_idx);
+    }}
 
     /* Case 2: Shared SOR keeps other active head bit AND surviving head's protocol when detaching head 0. */
     dev.heads[0].hw_active = true;
+    dev.heads[0].crc_notifier_ready = true;
+    dev.heads[0].hw_crc_disarm_pending = false;
     dev.heads[0].hw_sor = 2U;
     dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_SINGLE_TMDS_A;
     dev.heads[0].hw_sor_claimed = true;
@@ -7171,6 +7246,8 @@ int main(void) {{
     dev.heads[1].hw_active = false;
     dev.heads[1].hw_sor_claimed = false;
     dev.heads[0].hw_active = true;
+    dev.heads[0].crc_notifier_ready = true;
+    dev.heads[0].hw_crc_disarm_pending = false;
     dev.heads[0].hw_sor = 2U;
     dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
     dev.heads[0].hw_sor_claimed = true;
@@ -7495,6 +7572,7 @@ int main(void) {{
 
         harness = f"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

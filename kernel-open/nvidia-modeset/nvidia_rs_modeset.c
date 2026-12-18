@@ -1124,6 +1124,7 @@ struct nv_rs_kms_head_state {
 	s32  color_ctm_csc[3][4];
 	/* Per-head HDMI/DP HDA audio ELD state (nvkms-hdmi.c). */
 	bool hw_audio_active;
+	bool hw_audio_failed;
 	u32  hw_audio_dpy_id;
 	u32  hw_audio_conn_type;
 	u8   hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
@@ -1374,6 +1375,10 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev);
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev);
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on);
+static inline bool kms_monitor_power_off_settled(int rc)
+{
+	return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
+}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
 static u32 kms_hw_remaining_sor_mask(const struct nv_rs_kms_device *dev,
@@ -5019,7 +5024,8 @@ static void kms_close_device_locked(struct nv_rs_kms_device *dev)
 				u32 dpy_bit = 1U << i;
 
 				if (pwr_off_mask & dpy_bit) {
-					if (kms_set_monitor_power_gsp(dev, dpy_bit, false) == 0)
+					if (kms_monitor_power_off_settled(
+						    kms_set_monitor_power_gsp(dev, dpy_bit, false)))
 						dev->dsc_pending_power_off_mask &= ~dpy_bit;
 					pwr_off_mask &= ~dpy_bit;
 				}
@@ -7129,8 +7135,8 @@ static void kms_init_head_luts(struct nv_rs_kms_device *dev)
 	u32 h;
 
 	if (!dev || !dev->rm_disp_ready || !dev->hw_channels_ready ||
-	    dev->caps.core_channel_class < 0xc67dU ||
-	    dev->caps.window_channel_class < 0xc67eU)
+	    dev->caps.core_channel_class < 0xc57dU ||
+	    dev->caps.window_channel_class < 0xc57eU)
 		return;
 
 	for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
@@ -7666,6 +7672,72 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return st;
 }
 
+static inline u32 kms_audio_norm_max_freq(u8 raw)
+{
+	return (raw >= 1U && raw <= 7U) ? (u32)raw : 3U;
+}
+
+static inline u8 kms_audio_norm_eld_len(u8 raw)
+{
+	return min_t(u8, raw, (u8)NV_RS_KMS_ELD_MAX_BYTES);
+}
+
+/* Effective audio transport matching stock nvkms-hdmi.c:nvHdmiDpEnableDisableAudio
+ * (nvConnectorUsesDPLib vs isAudioOverHdmi). A physical DP++ receptacle driving a
+ * passive TMDS/HDMI sink has connector_type == DP but a non-DP SOR protocol, so it
+ * must use HDMI audio controls instead of DP-only controls (which return 0x1f). */
+static inline u32 kms_audio_eff_conn_type(const struct nv_rs_kms_head_state *hs,
+					  u32 conn_type)
+{
+	if (conn_type == NV_RS_KMS_CONN_HDMI)
+		return NV_RS_KMS_CONN_HDMI;
+	if (conn_type == NV_RS_KMS_CONN_DP) {
+		if (hs && hs->hw_sor_proto != 0U &&
+		    hs->hw_sor_proto != NVDISP_SOR_PROTO_DP_A &&
+		    hs->hw_sor_proto != NVDISP_SOR_PROTO_DP_B)
+			return NV_RS_KMS_CONN_HDMI;
+		return NV_RS_KMS_CONN_DP;
+	}
+	return NV_RS_KMS_CONN_UNKNOWN;
+}
+
+static inline void kms_audio_clear_sig(struct nv_rs_kms_head_state *hs)
+{
+	hs->hw_audio_active = false;
+	hs->hw_audio_failed = false;
+	hs->hw_audio_dpy_id = 0U;
+	hs->hw_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
+	hs->hw_audio_eld_len = 0U;
+	hs->hw_audio_max_freq = 0U;
+}
+
+static inline void kms_audio_save_sig(struct nv_rs_kms_head_state *hs,
+				      u32 dpy_id, u32 eff_conn,
+				      const u8 *eld, u8 eld_len, u32 max_freq)
+{
+	hs->hw_audio_dpy_id = dpy_id;
+	hs->hw_audio_conn_type = eff_conn;
+	hs->hw_audio_eld_len = eld_len;
+	if (eld_len > 0U)
+		memcpy(hs->hw_audio_eld, eld, eld_len);
+	hs->hw_audio_max_freq = (u8)max_freq;
+}
+
+static bool kms_audio_sig_matches(const struct nv_rs_kms_head_state *hs,
+				  const struct nv_rs_kms_head_commit *commit)
+{
+	u32 eff_conn = kms_audio_eff_conn_type(hs, commit->connector_type);
+	u8 eld_len = kms_audio_norm_eld_len(commit->audio_eld_len);
+	u8 max_freq = (u8)kms_audio_norm_max_freq(commit->audio_max_freq);
+
+	return hs->hw_audio_dpy_id == commit->dpy_id &&
+	       hs->hw_audio_conn_type == eff_conn &&
+	       hs->hw_audio_eld_len == eld_len &&
+	       hs->hw_audio_max_freq == max_freq &&
+	       (eld_len == 0U ||
+		memcmp(hs->hw_audio_eld, commit->audio_eld, eld_len) == 0);
+}
+
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 				   struct nv_rs_kms_head_state *hs,
 				   bool pre_modeset)
@@ -7681,11 +7753,9 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 					     NV_KMS_AUDIO_CLEANUP_MUTE;
 		if (hs->hw_audio_conn_type == NV_RS_KMS_CONN_DP)
 			hs->hw_audio_cleanup_mask |= NV_KMS_AUDIO_CLEANUP_DP_DISABLE;
-		hs->hw_audio_active = false;
-		hs->hw_audio_dpy_id = 0U;
-		hs->hw_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
-		hs->hw_audio_eld_len = 0U;
-		hs->hw_audio_max_freq = 0U;
+		kms_audio_clear_sig(hs);
+	} else if (hs->hw_audio_failed) {
+		kms_audio_clear_sig(hs);
 	}
 
 	mask = hs->hw_audio_cleanup_mask;
@@ -7735,13 +7805,16 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 				  const struct nv_rs_kms_head_commit *commit)
 {
 	u32 st_stream = 0U, st_eld = 0U, progressed_mask = 0U;
-	u32 max_freq, i;
+	u32 eff_conn, max_freq, i;
+	u8 eld_len;
 
 	if (!dev || !hs || !commit || commit->dpy_id == 0U)
 		return;
-	if (commit->audio_eld_len == 0U ||
-	    (commit->connector_type != NV_RS_KMS_CONN_HDMI &&
-	     commit->connector_type != NV_RS_KMS_CONN_DP)) {
+	eff_conn = kms_audio_eff_conn_type(hs, commit->connector_type);
+	eld_len = kms_audio_norm_eld_len(commit->audio_eld_len);
+	if (eld_len == 0U || eff_conn == NV_RS_KMS_CONN_UNKNOWN) {
+		if (!hs->hw_audio_active && hs->hw_audio_failed)
+			kms_audio_clear_sig(hs);
 		/* Incoming commit owns commit->dpy_id without audio: drain or adopt
 		 * any leftover display-scoped audio obligations from other heads so
 		 * later disables on this head do not leave them orphaned. */
@@ -7750,6 +7823,9 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 
 			if (other == hs)
 				continue;
+			if (!other->hw_audio_active && other->hw_audio_failed &&
+			    other->hw_audio_dpy_id == commit->dpy_id)
+				kms_audio_clear_sig(other);
 			if ((other->hw_audio_active &&
 			     other->hw_audio_dpy_id == commit->dpy_id) ||
 			    (other->hw_audio_cleanup_mask != 0U &&
@@ -7795,11 +7871,9 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 			progressed_mask |= NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE;
 			if (other->hw_audio_conn_type == NV_RS_KMS_CONN_DP)
 				progressed_mask |= NV_KMS_AUDIO_CLEANUP_DP_DISABLE;
-			other->hw_audio_active = false;
-			other->hw_audio_dpy_id = 0U;
-			other->hw_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
-			other->hw_audio_eld_len = 0U;
-			other->hw_audio_max_freq = 0U;
+			kms_audio_clear_sig(other);
+		} else if (other->hw_audio_failed && other->hw_audio_dpy_id == commit->dpy_id) {
+			kms_audio_clear_sig(other);
 		}
 		if (other->hw_audio_cleanup_mask != 0U &&
 		    other->hw_audio_cleanup_dpy_id == commit->dpy_id) {
@@ -7818,14 +7892,13 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 			progressed_mask |= NV_KMS_AUDIO_CLEANUP_DP_DISABLE;
 	}
 
-	max_freq = (commit->audio_max_freq >= 1U && commit->audio_max_freq <= 7U) ?
-		   (u32)commit->audio_max_freq : 3U;
+	max_freq = kms_audio_norm_max_freq(commit->audio_max_freq);
 
 	/* Stock nvkms-hdmi.c:nvHdmiDpEnableDisableAudio(TRUE): unmute/enable
 	 * audio stream, then push ELD with PD=1 | ELDV=1 (0x3). Mark audio
 	 * active only after every required control succeeds; record any
 	 * partial progress in hw_audio_cleanup_mask so teardown/retries undo it. */
-	if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
+	if (eff_conn == NV_RS_KMS_CONN_HDMI) {
 		st_stream = kms_set_hdmi_audio_mute_gsp(dev, commit->dpy_id, false);
 		if (st_stream == 0U)
 			progressed_mask |= NV_KMS_AUDIO_CLEANUP_MUTE;
@@ -7845,7 +7918,7 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 	if (st_stream == 0U) {
 		st_eld = kms_set_eld_audio_caps_gsp(dev, commit->dpy_id,
 						    commit->audio_eld,
-						    commit->audio_eld_len,
+						    eld_len,
 						    max_freq, 0x3U, 0U);
 		if (st_eld == 0U)
 			progressed_mask |= NV_KMS_AUDIO_CLEANUP_ELD;
@@ -7853,12 +7926,9 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 
 	if (st_stream == 0U && st_eld == 0U) {
 		hs->hw_audio_active = true;
-		hs->hw_audio_dpy_id = commit->dpy_id;
-		hs->hw_audio_conn_type = commit->connector_type;
-		hs->hw_audio_eld_len = min_t(u8, commit->audio_eld_len,
-					     (u8)NV_RS_KMS_ELD_MAX_BYTES);
-		memcpy(hs->hw_audio_eld, commit->audio_eld, hs->hw_audio_eld_len);
-		hs->hw_audio_max_freq = (u8)max_freq;
+		hs->hw_audio_failed = false;
+		kms_audio_save_sig(hs, commit->dpy_id, eff_conn,
+				   commit->audio_eld, eld_len, max_freq);
 		if (hs->hw_audio_cleanup_dpy_id == commit->dpy_id) {
 			hs->hw_audio_cleanup_mask = 0U;
 			hs->hw_audio_cleanup_dpy_id = 0U;
@@ -7866,23 +7936,43 @@ static void kms_audio_enable_head(struct nv_rs_kms_device *dev, u32 head,
 		}
 		pr_info("nvidia_rs_modeset: head %u %s audio ELD programmed (dpy=0x%x max_freq=%u)\n",
 			head,
-			commit->connector_type == NV_RS_KMS_CONN_DP ? "DP" : "HDMI",
+			eff_conn == NV_RS_KMS_CONN_DP ? "DP" : "HDMI",
 			commit->dpy_id, max_freq);
 	} else {
 		hs->hw_audio_active = false;
-		hs->hw_audio_dpy_id = 0U;
-		hs->hw_audio_conn_type = NV_RS_KMS_CONN_UNKNOWN;
-		hs->hw_audio_eld_len = 0U;
-		hs->hw_audio_max_freq = 0U;
+		hs->hw_audio_failed = true;
+		kms_audio_save_sig(hs, commit->dpy_id, eff_conn,
+				   commit->audio_eld, eld_len, max_freq);
 		if (progressed_mask != 0U) {
 			hs->hw_audio_cleanup_dpy_id = commit->dpy_id;
-			hs->hw_audio_cleanup_conn_type = commit->connector_type;
+			hs->hw_audio_cleanup_conn_type = eff_conn;
 			hs->hw_audio_cleanup_mask |= progressed_mask;
 		}
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u %s audio enable failed (dpy=0x%x stream_rc=0x%x eld_rc=0x%x)\n",
 				    head,
-				    commit->connector_type == NV_RS_KMS_CONN_DP ? "DP" : "HDMI",
+				    eff_conn == NV_RS_KMS_CONN_DP ? "DP" : "HDMI",
 				    commit->dpy_id, st_stream, st_eld);
+	}
+}
+
+/* Synchronizes live-head audio on non-modeset commits (flips/cursor updates) only
+ * when audio eligibility or the normalized ELD/protocol signature changes; a failed
+ * attempt is latched in hw_audio_failed until modeset, disable, or ELD change. */
+static void kms_audio_sync_live_head(struct nv_rs_kms_device *dev, u32 head,
+				     struct nv_rs_kms_head_state *hs,
+				     const struct nv_rs_kms_head_commit *commit)
+{
+	u32 eff_conn = kms_audio_eff_conn_type(hs, commit->connector_type);
+	bool want_audio = (commit->audio_eld_len > 0U &&
+			   eff_conn != NV_RS_KMS_CONN_UNKNOWN);
+
+	if (!want_audio) {
+		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U ||
+		    hs->hw_audio_failed)
+			kms_audio_disable_head(dev, hs, false);
+	} else if (!(hs->hw_audio_active || hs->hw_audio_failed) ||
+		   !kms_audio_sig_matches(hs, commit)) {
+		kms_audio_enable_head(dev, head, hs, commit);
 	}
 }
 
@@ -9678,7 +9768,10 @@ static bool kms_wait_rg_scan_locked_gsp(struct nv_rs_kms_device *dev,
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
- * nvRmSetDpmsEvo) to turn monitor power on/off cleanly on modeset/DPMS transitions. */
+ * nvRmSetDpmsEvo) to turn monitor power on/off cleanly on modeset/DPMS transitions.
+ * Map deterministic RM rejection codes (-EOPNOTSUPP / -EINVAL) distinctly from
+ * transient/other RM errors (-EIO) so head-disable cleanup settles unsupported
+ * external TMDS/DP++ monitor-power requests without looping on -EBUSY. */
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)
 {
 	u8 params[20];
@@ -9697,7 +9790,18 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_SPECIFIC_SET_MONITOR_POWER, params, sizeof(params));
 	kms_warn_if_slow("SET_MONITOR_POWER", t0, dpy_id, pwr);
-	return st == 0 ? 0 : -EIO;
+	if (st == 0U)
+		return 0;
+	if (st == 0x00000056U || /* NV_ERR_NOT_SUPPORTED */
+	    st == 0x00000024U)   /* NV_ERR_INVALID_COMMAND */
+		return -EOPNOTSUPP;
+	if (st == 0x0000001fU || /* NV_ERR_INVALID_ARGUMENT */
+	    st == 0x0000003aU || /* NV_ERR_INVALID_PARAM_STRUCT */
+	    st == 0x00000057U)   /* NV_ERR_OBJECT_NOT_FOUND */
+		return -EINVAL;
+	pr_warn_ratelimited("nvidia_rs_modeset: SET_MONITOR_POWER(dpy=0x%x pwr=%u) failed st=0x%x\n",
+			    dpy_id, pwr, st);
+	return -EIO;
 }
 
 static u32 nvdisp_cursor_size_code(u32 w)
@@ -10148,17 +10252,26 @@ static void kms_hw_push_detach_sors_core(struct nv_rs_kms_device *dev,
 	}
 }
 
+static inline bool kms_head_has_olut(const struct nv_rs_kms_device *dev,
+				     const struct nv_rs_kms_head_state *hs)
+{
+	return (dev->caps.core_channel_class >= 0xc57dU &&
+		dev->caps.core_channel_class < 0xc97dU) ||
+	       (hs->lut_ready && dev->caps.core_channel_class >= 0xc97dU);
+}
+
 static void kms_hw_push_detach_hw_head_core(
 	struct nv_rs_kms_device *dev, u32 hbase, bool has_vrr, bool has_olut,
-	bool is_2h1or, bool crc_ready,
+	bool is_2h1or, bool crc_disarm_pending,
 	const struct nv_rs_kms_head_commit *empty_commit)
 {
 	kms_hw_push_cursor_core(dev, hbase, empty_commit);
-	if (crc_ready) {
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
+	if (crc_disarm_pending) {
+		/* Stock nvkms-evo3.c:EvoStopHeadCRC32CaptureC3: clear DMA before control. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
 	}
 	if (has_vrr)
 		kms_hw_push_vrr_core(dev, hbase, false, 0U);
@@ -10268,7 +10381,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	prev_sor_proto = hs->hw_sor_proto;
 	max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
 	has_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
-	has_olut = hs->lut_ready && dev->caps.core_channel_class >= 0xc67dU;
+	has_olut = kms_head_has_olut(dev, hs);
 	has_scanout = hs->hw_active || hs->hw_scanout_armed;
 
 	if (has_scanout && !hs->hw_win_blanked) {
@@ -10323,10 +10436,11 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	if (was_2h1or) {
 		kms_hw_push_detach_hw_head_core(
 			dev, NVDISP_CORE_HEAD_BASE + hw_s * head_stride,
-			has_vrr, has_olut, true, hs->crc_notifier_ready, &empty_commit);
+			has_vrr, has_olut, true, false, &empty_commit);
 	}
 	kms_hw_push_detach_hw_head_core(dev, hbase_p, has_vrr, has_olut,
-					was_2h1or, hs->crc_notifier_ready, &empty_commit);
+					was_2h1or, hs->hw_crc_disarm_pending,
+					&empty_commit);
 
 	/* Only reprogram SOR_SET_CTRL if this head still owns prev_sor (not superseded
 	 * by a successor head), and preserve any surviving owner's protocol. */
@@ -10348,6 +10462,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 			   (hw_s != head && dev->heads[hw_s].hw_active &&
 			    dev->heads[hw_s].hw_primary != hw_s) ? (s8)-1 : (s8)hw_s);
 	hs->hw_win_blanked = false;
+	hs->hw_crc_disarm_pending = false;
 	hs->hw_scanout_armed = false;
 	hs->hw_sor_claimed = false;
 	hs->hw_2heads1or = false;
@@ -10425,7 +10540,8 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 
 				if (owner == 0) {
 					if (kms_dp_is_disconnected(dev, dpy) ||
-					    kms_set_monitor_power_gsp(dev, dpy, false) == 0) {
+					    kms_monitor_power_off_settled(
+						    kms_set_monitor_power_gsp(dev, dpy, false))) {
 						kms_dp_clear_pending_power_off(dev, dpy);
 						hs->hw_pending_cleanup_dpy_mask &= ~dpy;
 					} else {
@@ -10775,7 +10891,7 @@ static noinline void kms_hw_push_olut_core(struct nv_rs_kms_device *dev, u32 hba
 	 * armed rather than writing 0 (ogkm-620.73.04 nvSetupOutputLUT5). */
 	bool enable = backed && (hs->color_gamma_en || dev->caps.core_channel_class < 0xc97dU);
 
-	if (dev->caps.core_channel_class < 0xc67dU)
+	if (dev->caps.core_channel_class < 0xc57dU)
 		return;
 	if (enable) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -10828,7 +10944,7 @@ static noinline void kms_hw_push_win_color(struct nv_rs_kms_device *dev, u32 hea
 	bool csc_en = hs->color_ctm_en &&
 		      (nv_rs_drm_csc_is_identity(&hs->color_ctm_csc[0][0]) == 0);
 
-	if (dev->caps.window_channel_class < 0xc67eU)
+	if (dev->caps.window_channel_class < 0xc57eU)
 		return;
 	if (ilut_en) {
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
@@ -11260,7 +11376,8 @@ static bool kms_vrr_drain_slot(struct nv_rs_kms_device *dev,
 		}
 		if (dpy_id != 0U && owner == 0 &&
 		    !kms_vrr_is_power_off_retired(dev, dpy_id)) {
-			if (kms_set_monitor_power_gsp(dev, dpy_id, false) != 0)
+			if (!kms_monitor_power_off_settled(
+				    kms_set_monitor_power_gsp(dev, dpy_id, false)))
 				return false;
 		}
 		slot->power_off_pending = false;
@@ -12164,7 +12281,8 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *dev, u32 head,
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 		} else if (!disconnected &&
-			   kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0) {
+			   !kms_monitor_power_off_settled(
+				   kms_set_monitor_power_gsp(dev, prev_dpy, false))) {
 			/* Keep confirmed scanout stop separate so DRM releases the FB safely,
 			 * while recording failed monitor power-off for later close/retry. */
 			kms_dp_set_pending_power_off(dev, prev_dpy, true);
@@ -12525,6 +12643,8 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 							   hw_s * NV_UDISP_CHANNEL_STRIDE;
 
 				if (!kms_hw_blank_window_sync(dev, hw_s, win_ctrl_s, false)) {
+					pr_warn_ratelimited("nvidia_rs_modeset: disable_head step=win_blank_s head=%u hw_s=%u\n",
+							    head, hw_s);
 					hs->hw_disable_pending = true;
 					hs->hw_detach_pending = true;
 					hs->hw_detach_power_off_pending = want_power_off;
@@ -12538,6 +12658,8 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 					(dev->disp_bar0 + 0x10000U + hw_p * NV_UDISP_CHANNEL_STRIDE);
 
 				if (!kms_hw_blank_window_sync(dev, hw_p, win_ctrl_p, false)) {
+					pr_warn_ratelimited("nvidia_rs_modeset: disable_head step=win_blank_p head=%u hw_p=%u\n",
+							    head, hw_p);
 					hs->hw_disable_pending = true;
 					hs->hw_detach_pending = true;
 					hs->hw_detach_power_off_pending = want_power_off;
@@ -12565,13 +12687,13 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 			u32 prev_sec_sor = hs->hw_secondary_sor;
 			u32 prev_sor_proto = hs->hw_sor_proto;
 			u32 max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
-			bool has_olut = (dev->caps.core_channel_class >= 0xc57dU &&
-					 dev->caps.core_channel_class < 0xc97dU) ||
-					(hs->lut_ready && dev->caps.core_channel_class >= 0xc97dU);
+			bool has_olut = kms_head_has_olut(dev, hs);
 
 			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb,
 						 &dev->core_put,
 						 was_2h1or ? 448U : 224U)) {
+				pr_warn_ratelimited("nvidia_rs_modeset: disable_head step=core_room head=%u hw_p=%u core_put=0x%x\n",
+						    head, hw_p, dev->core_put);
 				detached = false;
 			} else {
 				if (prev_vrr && prev_dpy != 0U)
@@ -12581,11 +12703,11 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 					kms_hw_push_detach_hw_head_core(
 						dev, NVDISP_CORE_HEAD_BASE + hw_s * head_stride,
 						prev_vrr, has_olut, true,
-						hs->crc_notifier_ready, &empty_commit);
+						false, &empty_commit);
 				}
 				kms_hw_push_detach_hw_head_core(
 					dev, hbase_p, prev_vrr, has_olut,
-					was_2h1or, hs->crc_notifier_ready, &empty_commit);
+					was_2h1or, false, &empty_commit);
 				if ((hs->hw_active || hs->hw_scanout_armed) && hs->hw_sor_claimed)
 					kms_hw_push_detach_sors_core(
 						dev, head, prev_sor, prev_sec_sor,
@@ -12617,7 +12739,8 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 				if ((kms_dp_pending_dsc_mask(dev) & prev_dpy) != 0U)
 					kms_dp_teardown_dsc_gsp(dev, prev_dpy);
 				if (want_power_off &&
-				    kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0)
+				    kms_monitor_power_off_settled(
+					    kms_set_monitor_power_gsp(dev, prev_dpy, false)))
 					kms_dp_clear_pending_power_off(dev, prev_dpy);
 			}
 			return -EBUSY;
@@ -12774,7 +12897,8 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 						hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
 					}
 				} else if (owner == 0) {
-					if (kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0) {
+					if (kms_monitor_power_off_settled(
+						    kms_set_monitor_power_gsp(dev, prev_dpy, false))) {
 						kms_dp_clear_pending_power_off(dev, prev_dpy);
 					} else {
 						kms_dp_set_pending_power_off(dev, prev_dpy, true);
@@ -13367,7 +13491,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 					if (owner == 1 ||
 					    (owner == 0 &&
-					     kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0)) {
+					     !kms_monitor_power_off_settled(
+						     kms_set_monitor_power_gsp(dev, prev_dpy, false)))) {
 						(void)kms_vrr_record_pending_power_off(
 							dev, prev_dpy, head);
 					}
@@ -13436,7 +13561,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* Tear down prior audio only after mode validation, Core quiesce, and
 		 * Core ring space checks succeed so a rejected/busy modeset never mutes
 		 * currently running audio. */
-		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U) {
+		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U ||
+		    hs->hw_audio_failed) {
 			u32 cur_dpy = hs->hw_audio_active ?
 				      hs->hw_audio_dpy_id :
 				      hs->hw_audio_cleanup_dpy_id;
@@ -13536,6 +13662,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					is_10bpc, prev_dsc, want_2h1or,
 					&hs->pending_dp_prep,
 					&hs->pending_dsc_plan);
+			} else if (commit->connector_type == NV_RS_KMS_CONN_DP &&
+				   commit->audio_eld_len > 0U) {
+				/* Passive DP++ -> HDMI adapter (TMDS OR protocol with HDMI ELD):
+				 * enable HDMI framing before HDMI audio unmute/ELD programming. */
+				kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
 			}
 		}
 		if (!link_ok) {
@@ -13830,10 +13961,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						memset(&empty_commit, 0, sizeof(empty_commit));
 						kms_hw_push_detach_hw_head_core(
 							dev, hb_s, want_vrr, use_fp16_pipe, true,
-							hs->crc_notifier_ready, &empty_commit);
+							false, &empty_commit);
 						kms_hw_push_detach_hw_head_core(
 							dev, hb_p, want_vrr, use_fp16_pipe, true,
-							hs->crc_notifier_ready, &empty_commit);
+							false, &empty_commit);
 						kms_hw_push_detach_sors_core(
 							dev, head, sor, secondary_sor,
 							sor_proto, true, max_sors);
@@ -14085,24 +14216,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				kms_apply_head_color_and_hdr_gsp(dev, hs, false);
 			}
 		}
-		if (hs->hw_active) {
-			bool want_audio = (commit->audio_eld_len > 0U &&
-					   (commit->connector_type == NV_RS_KMS_CONN_HDMI ||
-					    commit->connector_type == NV_RS_KMS_CONN_DP));
-			if (!want_audio &&
-			    (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U)) {
-				kms_audio_disable_head(dev, hs, false);
-			} else if (want_audio &&
-				   (!hs->hw_audio_active ||
-				    hs->hw_audio_dpy_id != commit->dpy_id ||
-				    hs->hw_audio_eld_len != commit->audio_eld_len ||
-				    hs->hw_audio_max_freq != commit->audio_max_freq ||
-				    memcmp(hs->hw_audio_eld, commit->audio_eld,
-					   min_t(u32, commit->audio_eld_len,
-						 NV_RS_KMS_ELD_MAX_BYTES)) != 0)) {
-				kms_audio_enable_head(dev, head, hs, commit);
-			}
-		}
+		if (hs->hw_active)
+			kms_audio_sync_live_head(dev, head, hs, commit);
 	}
 
 	/* 2. Program Window channel(s) surface geometry, format, storage & address. */
@@ -15668,8 +15783,8 @@ static u32 kms_get_head_features_locked(const struct nv_rs_kms_device *dev, u32 
 
 			if (dev->caps.core_channel_class >= 0xc37dU)
 				feats |= NV_RS_KMS_HEAD_FEAT_VRR;
-			if (dev->caps.core_channel_class >= 0xc67dU &&
-			    dev->caps.window_channel_class >= 0xc67eU &&
+			if (dev->caps.core_channel_class >= 0xc57dU &&
+			    dev->caps.window_channel_class >= 0xc57eU &&
 			    kms_head_lut_backed(&dev->heads[head]) &&
 			    dev->win_ready[hw_p] &&
 			    dev->win_pb[hw_p].cpu_va)
@@ -21178,7 +21293,8 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 
 				if ((pwr_off_mask & dpy_bit) == 0U)
 					continue;
-				if (kms_set_monitor_power_gsp(tmp_dev, dpy_bit, false) == 0)
+				if (kms_monitor_power_off_settled(
+					    kms_set_monitor_power_gsp(tmp_dev, dpy_bit, false)))
 					tmp_dev->dsc_pending_power_off_mask &= ~dpy_bit;
 				pwr_off_mask &= ~dpy_bit;
 			}

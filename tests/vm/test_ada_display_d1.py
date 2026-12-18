@@ -1083,6 +1083,7 @@ int run_lut_init_tests(u16 *out_base_rgb, u16 *out_olut_rgb, u32 out_cap) {{
         disable_fn = extract_function(ms, "static int kms_hw_disable_head(")
 
         harness = f"""
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1094,7 +1095,6 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define __iomem
 #define WRITE_ONCE(x, v) ((x) = (v))
-#define EBUSY 16
 #define NV_RS_KMS_MAX_HEADS 4U
 
 {defines}
@@ -1225,6 +1225,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy, bool
     (void)dev; (void)dpy;
     if (!on) mon_power_off_calls++;
     return 0;
+}}
+static inline bool kms_monitor_power_off_settled(int rc) {{
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
 }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 a, u32 b, u32 c) {{
     (void)dev; (void)a; (void)b; (void)c;
@@ -3895,6 +3898,7 @@ int run_tests(void) {{
         needs_q_fn = extract_function(ms, "static bool kms_head_needs_quiesce(")
         rem_sor_proto_fn = extract_function(ms, "static u32 kms_hw_remaining_sor_mask_proto(")
         det_sors_fn = extract_function(ms, "static void kms_hw_push_detach_sors_core(")
+        has_olut_fn = extract_function(ms, "static inline bool kms_head_has_olut(")
         det_hw_fn = extract_function(ms, "static void kms_hw_push_detach_hw_head_core(")
         wait_det_fn = extract_function(ms, "static bool kms_hw_wait_detach_core_armed(")
         detach_fn = extract_function(ms, "static bool kms_hw_detach_head_core(")
@@ -3908,6 +3912,7 @@ int run_tests(void) {{
         )
 
         harness = f"""
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -4027,7 +4032,7 @@ struct nv_rs_kms_head_state {{
     void *lut_mem, *lut_bar1_va, *lut_vram_park, *lut_shadow;
     struct nv_rs_modeset_dma_buf lut_buf;
     struct nv_rs_kms_mode_timings hw_mode;
-    bool crc_notifier_ready; u32 crc_notifier_ctxdma;
+    bool crc_notifier_ready, hw_crc_disarm_pending; u32 crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
     int hdr_sdr_work;
 }};
@@ -4137,6 +4142,7 @@ static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u3
 }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 bit) {{ (void)d; (void)bit; return true; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 bit, bool on) {{ (void)d;(void)bit;(void)on; return 0; }}
+static inline bool kms_monitor_power_off_settled(int rc) {{ return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL; }}
 static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {{ (void)d; (void)m; }}
 static void kms_retire_retained_sessions(u32 g, bool f) {{ (void)g; (void)f; }}
 static void kms_retire_retained_devices(u32 g, bool f) {{ (void)g; (void)f; }}
@@ -4169,6 +4175,7 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_me
 {needs_q_fn}
 {rem_sor_proto_fn}
 {det_sors_fn}
+{has_olut_fn}
 {det_hw_fn}
 {wait_det_fn}
 {detach_fn}
@@ -4289,6 +4296,7 @@ int run_tests(void) {{
         rem_sor_proto_fn = extract_function(ms, "static u32 kms_hw_remaining_sor_mask_proto(")
         rem_sor_fn = extract_function(ms, "static u32 kms_hw_remaining_sor_mask(const struct nv_rs_kms_device *dev,\n\t\t\t\t     u32 exclude_api_head, u32 sor_idx)\n{")
         det_sors_fn = extract_function(ms, "static void kms_hw_push_detach_sors_core(")
+        has_olut_fn = extract_function(ms, "static inline bool kms_head_has_olut(")
         det_hw_fn = extract_function(ms, "static void kms_hw_push_detach_hw_head_core(")
         wait_det_fn = extract_function(ms, "static bool kms_hw_wait_detach_core_armed(")
         detach_fn = extract_function(ms, "static bool kms_hw_detach_head_core(")
@@ -4372,7 +4380,7 @@ struct nv_rs_kms_head_commit {{
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_2heads1or, hw_scanout_armed, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending, hw_sor_claimed;
     bool hw_ilut_armed, hw_ilut_dirty, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
-    bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active, hw_audio_failed;
     bool hw_vrr_enabled, hw_vrr_dirty, hw_vrr_lockout4, hw_switch_pending, hw_detach_power_off_pending;
     bool lut_ready, hw_win_color_dirty, color_programmed, color_degamma_en, hdr_sdr_transitioning;
     u8 hw_primary, hw_secondary, hw_bpc, hw_colorspace, hw_dp_link_bw, hw_dp_lanes;
@@ -4394,6 +4402,9 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_
     (void)d; (void)hs; (void)pre;
 }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)head; (void)hs; (void)c;
+}}
+static void kms_audio_sync_live_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{
     (void)d; (void)head; (void)hs; (void)c;
 }}
 struct nv_rs_kms_vrr_cleanup {{
@@ -4548,6 +4559,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 bit) {{ d->d
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{ (void)d;(void)hs;(void)skip; return true; }}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d;(void)hs;(void)dpy; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d;(void)dpy;(void)on; return 0; }}
+static inline bool kms_monitor_power_off_settled(int rc) {{ return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL; }}
 static inline bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor,
     const struct nv_rs_kms_mode_timings *m, u64 pclk, bool is10, bool w2h,
     void *prep, struct nv_rs_dp_dsc_plan *out) {{
@@ -4600,6 +4612,7 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 cls, u32 f) {{ (void)cls;(void)f; return 
 {rem_sor_proto_fn}
 {rem_sor_fn}
 {det_sors_fn}
+{has_olut_fn}
 {det_hw_fn}
 {wait_det_fn}
 {detach_fn}
@@ -4850,6 +4863,7 @@ int run_tests(void) {{
         scanout_park_defs = abi[prime_pin_start:abi.index("struct nv_rs_kms_head_commit {", prime_pin_start)]
 
         harness = f"""
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -5944,6 +5958,7 @@ static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u3
 }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 bit) {{ (void)d; (void)bit; return true; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 bit, bool on) {{ (void)d;(void)bit;(void)on; return 0; }}
+static inline bool kms_monitor_power_off_settled(int rc) {{ return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d;(void)h; return false; }}
 static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *d, u32 h, void *w, bool cb) {{
     (void)d;(void)h;(void)w;(void)cb; return mock_blank_ok;
@@ -6290,6 +6305,7 @@ int run_tests(void) {{
         )
 
         harness = f"""
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -6404,7 +6420,7 @@ struct nv_rs_kms_head_state {{
     void *lut_mem, *lut_bar1_va, *lut_vram_park, *lut_shadow;
     struct nv_rs_modeset_dma_buf lut_buf;
     struct nv_rs_kms_mode_timings hw_mode;
-    bool crc_notifier_ready; u32 crc_notifier_ctxdma;
+    bool crc_notifier_ready, hw_crc_disarm_pending; u32 crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
     int hdr_sdr_work;
 }};
@@ -6529,6 +6545,7 @@ static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d;
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {{ (void)d;(void)a;(void)b;(void)c; }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 bit) {{ (void)d;(void)bit; return true; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 bit, bool on) {{ (void)d;(void)bit;(void)on; return 0; }}
+static inline bool kms_monitor_power_off_settled(int rc) {{ return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL; }}
 static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {{ (void)d;(void)m; }}
 static void kms_retire_retained_sessions(u32 g, bool f) {{ (void)g;(void)f; }}
 static void kms_retire_retained_devices(u32 g, bool f) {{ (void)g;(void)f; }}
@@ -6621,6 +6638,7 @@ int run_tests(void) {{
             ]
         )
         teardown_dsc_fn = extract_function(ms, "static bool kms_dp_teardown_dsc_gsp(")
+        pwr_settled_fn = extract_function(ms, "static inline bool kms_monitor_power_off_settled(")
         set_pwr_fn = extract_function(ms, "static int kms_set_monitor_power_gsp(")
         close_locked_fn = extract_function(ms, "static void kms_close_device_locked(")
         close_fn = extract_function(ms, "static void kms_close_device(")
@@ -6767,7 +6785,7 @@ struct nv_rs_kms_head_state {{
     void *lut_mem, *lut_bar1_va, *lut_vram_park, *lut_shadow;
     struct nv_rs_modeset_dma_buf lut_buf;
     struct nv_rs_kms_mode_timings hw_mode;
-    bool crc_notifier_ready; u32 crc_notifier_ctxdma;
+    bool crc_notifier_ready, hw_crc_disarm_pending; u32 crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
     int hdr_sdr_work;
 }};
@@ -6873,6 +6891,7 @@ static bool detach_pushbuf = true;
 static bool readonly_probe = false;
 
 static int sink_dsc_calls, fec_cfg_calls, fec_ready_calls, dpms_rm_calls;
+static u32 mock_dpms_rm_st;
 
 static bool kms_dp_set_sink_dsc_enable_gsp(struct nv_rs_kms_device *d, u32 dpy, bool en) {{
     (void)d; (void)dpy; (void)en; sink_dsc_calls++; return true;
@@ -6888,7 +6907,10 @@ static bool kms_dp_is_dpy_connected_gsp(struct nv_rs_kms_device *d, u32 dpy) {{
 }}
 static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {{
     (void)hc; (void)ho; (void)p; (void)sz;
-    if (cmd == NV0073_CMD_SPECIFIC_SET_MONITOR_POWER) dpms_rm_calls++;
+    if (cmd == NV0073_CMD_SPECIFIC_SET_MONITOR_POWER) {{
+        dpms_rm_calls++;
+        return mock_dpms_rm_st;
+    }}
     return 0U;
 }}
 static void kms_stop_vblanks_and_irqs(struct nv_rs_kms_device *d) {{ (void)d; }}
@@ -6914,6 +6936,7 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_me
 {adopt_fn}
 {pending_dsc_fn}
 {teardown_dsc_fn}
+{pwr_settled_fn}
 {set_pwr_fn}
 {close_locked_fn}
 {close_fn}
@@ -6996,6 +7019,35 @@ int run_tests(void) {{
     kms_close_device(d);
     if (sink_dsc_calls != 2 || fec_cfg_calls != 2 || fec_ready_calls != 2 || dpms_rm_calls != 2)
         return 11;
+
+    /* 3d. TU106 C57D monitor power-off RM status classification: deterministic rejections
+     * (0x56/0x24 -> -EOPNOTSUPP, 0x1f/0x3a/0x57 -> -EINVAL) settle cleanly without
+     * retrying, whereas transient/transport RM errors (0x40 INVALID_STATE, 0x65 timeout)
+     * return -EIO and stay pending. */
+    d = make_dev(0x52U);
+    mock_dpms_rm_st = 0x56U;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EOPNOTSUPP) return 12;
+    mock_dpms_rm_st = 0x24U;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EOPNOTSUPP) return 13;
+    mock_dpms_rm_st = 0x40U;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EIO) return 14;
+    mock_dpms_rm_st = 0x1fU;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EINVAL) return 15;
+    mock_dpms_rm_st = 0x3aU;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EINVAL) return 16;
+    mock_dpms_rm_st = 0x57U;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EINVAL) return 17;
+    mock_dpms_rm_st = 0x65U;
+    if (kms_set_monitor_power_gsp(d, 0x1000U, false) != -EIO) return 18;
+    if (!kms_monitor_power_off_settled(0) || !kms_monitor_power_off_settled(-EOPNOTSUPP) ||
+        !kms_monitor_power_off_settled(-EINVAL) || kms_monitor_power_off_settled(-EIO) ||
+        kms_monitor_power_off_settled(-EPERM))
+        return 19;
+    mock_dpms_rm_st = 0x1fU;
+    d->dsc_pending_power_off_mask = 0x1000U;
+    kms_close_device(d);
+    if (nv_rs_retained_dsc_cleanups[0].active) return 20;
+    mock_dpms_rm_st = 0U;
 
     return 0;
 }}

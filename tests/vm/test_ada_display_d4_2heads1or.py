@@ -455,7 +455,7 @@ struct nv_rs_kms_head_state {
     bool hw_win_owned, hw_ilut_armed, hw_ilut_dirty;
     bool hw_scanout_armed, hw_win_blanked, hw_disable_pending, hw_crc_disarm_pending;
     bool hw_win_latch_pending, hw_cur_latch_pending, hw_switch_pending, hw_detach_power_off_pending;
-    bool hw_modeset_retry, hw_sor_claimed, hw_audio_active;
+    bool hw_modeset_retry, hw_sor_claimed, hw_audio_active, hw_audio_failed;
     u32 hw_latch_win_hi, hw_latch_win_lo, hw_latch_win_ctx, hw_latch_win_off;
     u32 hw_latch_cur_hi, hw_latch_cur_lo, hw_latch_cur_ctx;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
@@ -719,6 +719,7 @@ static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *d, u32 h, u32 s) {
 static bool kms_hw_disarm_crc_sync(struct nv_rs_kms_device *d, u32 h, u32 hb, void *cc) { (void)d; (void)h; (void)hb; (void)cc; return true; }
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *h, bool p) { (void)d; (void)h; (void)p; }
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) { (void)d; (void)h; (void)hs; (void)c; }
+static void kms_audio_sync_live_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) { (void)d; (void)h; (void)hs; (void)c; }
 static bool kms_head_lut_backed(const struct nv_rs_kms_head_state *h) { return h && h->lut_ready; }
 static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) { (void)d; (void)hs; (void)c; }
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) { (void)d; }
@@ -753,6 +754,9 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {
 }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {
     (void)d; (void)dpy; (void)on; power_calls++; return 0;
+}
+static inline bool kms_monitor_power_off_settled(int rc) {
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
 }
 static int kms_hw_disable_head(struct nv_rs_kms_device *d, u32 h, u32 hb, void *cc, void *wc) { (void)d; (void)h; (void)hb; (void)cc; (void)wc; return 0; }
 static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
@@ -1070,6 +1074,7 @@ int main(void) {
             extract_function(ms, "static noinline void kms_hw_push_win_color("),
             extract_function(ms, "static noinline int kms_hw_apply_vrr_transition("),
             extract_function(ms, "static void kms_hw_push_detach_sors_core("),
+            extract_function(ms, "static inline bool kms_head_has_olut("),
             extract_function(ms, "static void kms_hw_push_detach_hw_head_core("),
             extract_function(ms, "static bool kms_hw_wait_detach_core_armed("),
             extract_function(ms, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"),
@@ -1376,6 +1381,7 @@ int main(void) {
             extract_function(ms, "static noinline void kms_hw_push_win_color("),
             extract_function(ms, "static noinline int kms_hw_apply_vrr_transition("),
             extract_function(ms, "static void kms_hw_push_detach_sors_core("),
+            extract_function(ms, "static inline bool kms_head_has_olut("),
             extract_function(ms, "static void kms_hw_push_detach_hw_head_core("),
             extract_function(ms, "static bool kms_hw_wait_detach_core_armed("),
             extract_function(ms, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"),

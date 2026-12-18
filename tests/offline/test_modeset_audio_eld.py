@@ -36,8 +36,15 @@ class ModesetAudioEldTests(unittest.TestCase):
                 "static u32 kms_set_dp_audio_mute_gsp(",
                 "static u32 kms_set_dfp_audio_enable_gsp(",
                 "static u32 kms_set_eld_audio_caps_gsp(",
+                "static inline u32 kms_audio_norm_max_freq(",
+                "static inline u8 kms_audio_norm_eld_len(",
+                "static inline u32 kms_audio_eff_conn_type(",
+                "static inline void kms_audio_clear_sig(",
+                "static inline void kms_audio_save_sig(",
+                "static bool kms_audio_sig_matches(",
                 "static void kms_audio_disable_head(",
                 "static void kms_audio_enable_head(",
+                "static void kms_audio_sync_live_head(",
             )
         )
 
@@ -58,9 +65,14 @@ typedef uint32_t u32;
 #define NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS             0x00731144U
 #define NV0073_CMD_DFP_SET_AUDIO_ENABLE               0x00731150U
 #define NV0073_CMD_DP_SET_AUDIO_MUTESTREAM            0x00731359U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_A                1U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_B                2U
+#define NVDISP_SOR_PROTO_DP_A                         8U
+#define NVDISP_SOR_PROTO_DP_B                         9U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+static int warn_count;
 #define pr_info(...) do {} while (0)
-#define pr_warn_ratelimited(...) do {} while (0)
+#define pr_warn_ratelimited(...) do { warn_count++; } while (0)
 
 enum nv_rs_kms_connector_type {
     NV_RS_KMS_CONN_UNKNOWN = 0,
@@ -79,7 +91,9 @@ struct pci_dev { struct device dev; };
 #define NV_KMS_AUDIO_CLEANUP_DP_DISABLE (1U << 2)
 
 struct nv_rs_kms_head_state {
+    u32  hw_sor_proto;
     bool hw_audio_active;
+    bool hw_audio_failed;
     u32  hw_audio_dpy_id;
     u32  hw_audio_conn_type;
     u8   hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
@@ -393,6 +407,82 @@ int main(void)
     assert(call_count == 1 && calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS &&
            rd32(calls[0].payload + 0x70) == 0U);
     assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
+
+    /* 10. Failed DP audio enable (0x1f) latches hw_audio_failed and MUST NOT retry or
+     *     spam warnings on unchanged flips/cursor commits, but DOES retry on ELD change
+     *     or after disable/modeset. */
+    memset(&hs, 0, sizeof(hs));
+    hs.hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    commit.dpy_id = 0x00001000U;
+    commit.connector_type = NV_RS_KMS_CONN_DP;
+    memcpy(commit.audio_eld, eld, sizeof(eld));
+    commit.audio_eld_len = 32U;
+    commit.audio_max_freq = 0U; /* raw 0 normalizes to 3U */
+    fail_cmd = NV0073_CMD_DFP_SET_AUDIO_ENABLE;
+    call_count = 0;
+    warn_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(!hs.hw_audio_active && hs.hw_audio_failed);
+    assert(call_count == 1 && warn_count == 1);
+    /* Subsequent unchanged flips/cursor commits must make 0 RM calls and 0 warnings. */
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    assert(call_count == 1 && warn_count == 1);
+    /* Normalized equivalent max_freq=3U also matches without spurious retry. */
+    commit.audio_max_freq = 3U;
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    assert(call_count == 1 && warn_count == 1);
+    /* ELD content change retries cleanly once RM recovers. */
+    fail_cmd = 0U;
+    commit.audio_eld[20] ^= 0x01U;
+    call_count = 0;
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    assert(hs.hw_audio_active && !hs.hw_audio_failed && call_count == 3);
+    /* Active head with raw audio_max_freq=0 (normalized 3U) must not re-program on flips. */
+    commit.audio_max_freq = 0U;
+    call_count = 0;
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    assert(call_count == 0);
+    /* Disable clears active/failed state cleanly. */
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(!hs.hw_audio_active && !hs.hw_audio_failed);
+
+    /* 11. Passive DP++ -> HDMI adapter (connector_type == DP, hw_sor_proto == SINGLE_TMDS_A)
+     *     uses HDMI audio mute (0x730275) instead of DP-only controls (0x731150/0x731359)
+     *     and tears down with HDMI mute. */
+    memset(&hs, 0, sizeof(hs));
+    hs.hw_sor_proto = NVDISP_SOR_PROTO_SINGLE_TMDS_A;
+    commit.dpy_id = 0x00001000U;
+    commit.connector_type = NV_RS_KMS_CONN_DP;
+    commit.audio_eld_len = 32U;
+    commit.audio_max_freq = 5U;
+    fail_cmd = NV0073_CMD_DFP_SET_AUDIO_ENABLE; /* DP-only control would fail if mistakenly called */
+    call_count = 0;
+    warn_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(hs.hw_audio_active && !hs.hw_audio_failed && warn_count == 0);
+    assert(call_count == 2);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[0].payload[8] == 0U);
+    assert(calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS && rd32(calls[1].payload + 0x70) == 3U);
+    /* Unchanged live flip makes 0 RM calls. */
+    call_count = 0;
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    assert(call_count == 0);
+    /* Disable sends ELD clear + HDMI mute (never DP mute/disable). */
+    call_count = 0;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(!hs.hw_audio_active && call_count == 2);
+    assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS && rd32(calls[0].payload + 0x70) == 0U);
+    assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[1].payload[8] == 1U);
+    /* Empty ELD on failed head clears hw_audio_failed cleanly without RM calls. */
+    fail_cmd = NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(!hs.hw_audio_active && hs.hw_audio_failed);
+    fail_cmd = 0U;
+    commit.audio_eld_len = 0U;
+    call_count = 0;
+    kms_audio_sync_live_head(&dev, 0, &hs, &commit);
+    assert(!hs.hw_audio_active && !hs.hw_audio_failed && call_count == 0);
 
     return 0;
 }

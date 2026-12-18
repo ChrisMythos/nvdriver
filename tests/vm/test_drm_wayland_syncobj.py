@@ -3422,6 +3422,20 @@ int main(void) {
     kms_release_lut_vidmem_entry(&dev, &dev.heads[0], dev.heads[0].lut_mem, false);
     free(dev.heads[0].lut_shadow); free(dev.lut_retention);
 
+    /* 1a. Discrete Turing (C57D/C57E, bar1_phys != 0): allocates VIDMEM LUT just like Ada! */
+    memset(&dev, 0, sizeof(dev));
+    INIT_LIST_HEAD(&dev.mem_list);
+    memset(mock_vram_bar1, 0, sizeof(mock_vram_bar1));
+    dev.gpu_id = 0x100; dev.h_client = 0xc1d00001U; dev.num_heads = 1;
+    dev.rm_open = true; dev.rm_disp_ready = true; dev.hw_channels_ready = true;
+    dev.win_ready[0] = true; dev.caps.core_channel_class = 0xc57dU; dev.caps.window_channel_class = 0xc57eU; dev.caps.bar1_phys = 0xe0000000ULL;
+    mock_vidmem_ok = true; mock_ioremap_ok = true; mock_vram_token_val = 0ULL; mock_dma_alloc_calls = 0; mock_bar1_reads = 0;
+    kms_init_head_luts(&dev);
+    assert(dev.heads[0].lut_ready && dev.heads[0].lut_mem != NULL && dev.heads[0].lut_bar1_va == mock_vram_bar1);
+    assert(dev.lut_retention != NULL && dev.heads[0].lut_ctxdma == 0x000a0042U && mock_dma_alloc_calls == 0);
+    kms_release_lut_vidmem_entry(&dev, &dev.heads[0], dev.heads[0].lut_mem, false);
+    free(dev.heads[0].lut_shadow); free(dev.lut_retention);
+
     /* 1b. Allocator-backed VIDMEM LUT (vram_token != 0) whose ioremap fails AND child RM free fails:
      * MUST NOT return vram_token to allocator yet; retains it on hs->lut_vram_token for close/root-free! */
     memset(&dev, 0, sizeof(dev));
@@ -3516,6 +3530,7 @@ int main(void) {
                 extract_function(source, "static u32 kms_hw_remaining_sor_mask_proto("),
                 extract_function(source, "static u32 kms_hw_remaining_sor_mask(const struct nv_rs_kms_device *dev,\n\t\t\t\t     u32 exclude_api_head, u32 sor_idx)\n{"),
                 extract_function(source, "static void kms_hw_push_detach_sors_core("),
+                extract_function(source, "static inline bool kms_head_has_olut("),
                 extract_function(source, "static void kms_hw_push_detach_hw_head_core("),
                 extract_function(source, "static bool kms_hw_wait_detach_core_armed("),
                 extract_function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"),
@@ -3890,6 +3905,7 @@ struct nv_rs_kms_head_state {
     bool color_degamma_en, color_gamma_en, color_ctm_en;
     s32 color_ctm_csc[3][4];
     bool hw_audio_active;
+    bool hw_audio_failed;
     u32 hw_audio_dpy_id, hw_audio_conn_type, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id, hw_audio_cleanup_conn_type;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
     u8 hw_audio_eld_len, hw_audio_max_freq;
@@ -3977,6 +3993,9 @@ static inline void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_
     (void)d; (void)hs; (void)p;
 }
 static inline void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {
+    (void)d; (void)h; (void)hs; (void)c;
+}
+static inline void kms_audio_sync_live_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {
     (void)d; (void)h; (void)hs; (void)c;
 }
 static inline int kms_hw_disable_head(struct nv_rs_kms_device *d, u32 h, u32 hb, void *c, void *w) {
@@ -4386,6 +4405,9 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) {
     return true;
 }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on);
+static inline bool kms_monitor_power_off_settled(int rc) {
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
+}
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip);
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 id) {
     (void)d; (void)hs; (void)id;
@@ -5048,10 +5070,30 @@ int main(void) {
                prime_no_ctx.out_scanout_applied == 0U);
     }
 
-    /* C147k: C57D/C57E must NOT advertise COLOR_MGMT until C57D usage bounds allow OLUT/ILUT. */
+    /* Volta (C37D/C37E) must NOT advertise COLOR_MGMT; Turing (C57D/C57E) and Ampere+
+     * (C67D/C67E+) MUST advertise COLOR_MGMT and emit OLUT/ILUT/CSC11 pushbuffer methods! */
+    dev.caps.core_channel_class = 0xc37dU;
+    dev.caps.window_channel_class = 0xc37eU;
+    assert((kms_get_head_features_locked(&dev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) == 0U);
     dev.caps.core_channel_class = 0xc57dU;
     dev.caps.window_channel_class = 0xc57eU;
-    assert((kms_get_head_features_locked(&dev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) == 0U);
+    assert((kms_get_head_features_locked(&dev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) != 0U);
+    {
+        core_log_n = 0; win_log_n = 0;
+        dev.heads[0].color_gamma_en = true;
+        dev.heads[0].color_degamma_en = true;
+        dev.heads[0].color_ctm_en = true;
+        dev.heads[0].color_ctm_csc[0][0] = 0x00008000; /* non-identity */
+        kms_hw_push_olut_core(&dev, 0x2000U, &dev.heads[0]);
+        kms_hw_push_win_color(&dev, 0U, &dev.heads[0]);
+        assert(log_has(core_log, core_log_n, 0x2288U, dev.heads[0].lut_ctxdma));
+        assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CTX_DMA_ILUT, dev.heads[0].lut_ctxdma));
+        assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CSC11_CONTROL, 1U));
+        dev.heads[0].color_gamma_en = false;
+        dev.heads[0].color_degamma_en = false;
+        dev.heads[0].color_ctm_en = false;
+        dev.heads[0].color_ctm_csc[0][0] = 0x00010000;
+    }
     dev.caps.core_channel_class = 0xc67dU;
     dev.caps.window_channel_class = 0xc67eU;
     assert((kms_get_head_features_locked(&dev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) != 0U);
@@ -6557,6 +6599,7 @@ static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 id) {
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) { (void)d; (void)a; (void)b; (void)c; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return true; }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on) { (void)d; (void)id; (void)on; return 0; }
+static inline bool kms_monitor_power_off_settled(int rc) { return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL; }
 static int close_detach_calls = 0;
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {
     (void)d; (void)h;
@@ -8334,6 +8377,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
     mock_exit_ev_record(EXIT_EV_PWR, dpy_id);
     mock_pwr_off_calls++;
     return mock_fail_power_off ? -EIO : 0;
+}
+static inline bool kms_monitor_power_off_settled(int rc) {
+    return rc == 0 || rc == -EOPNOTSUPP || rc == -EINVAL;
 }
 """
         cases = r"""

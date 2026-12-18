@@ -40,32 +40,40 @@ int main(void) {
         const u32 wire[] = {1, 2, 5, 8, 9}; /* single/dual TMDS, then DP A and B */
         for (u32 i = 0; i < 5; i++) {
             protocol = wire[i]; dp_prep_calls = dp_calls = hdmi_calls = frl_calls = 0;
-            assert(setup_link(port, 148500000));
+            assert(setup_link(port, 148500000, 0));
             assert(dp_prep_calls == (i >= 3) && dp_calls == (i >= 3) && hdmi_calls == 0 && frl_calls == 0);
         }
     }
+    /* Passive DP++ -> HDMI adapter (DP receptacle + TMDS OR protocol + HDMI ELD) enables HDMI framing. */
+    protocol = 1; dp_prep_calls = dp_calls = hdmi_calls = frl_calls = 0;
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000, 32));
+    assert(dp_prep_calls == 0 && dp_calls == 0 && hdmi_calls == 1 && frl_calls == 0);
+    /* Native DP with ELD keeps DP link training and does NOT enable HDMI framing. */
+    protocol = 8; dp_prep_calls = dp_calls = hdmi_calls = frl_calls = 0;
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000, 32));
+    assert(dp_prep_calls == 1 && dp_calls == 1 && hdmi_calls == 0 && frl_calls == 0);
     const struct { u64 tmds_hz; u32 frl; } hdmi[] = {
         {148500000, 0}, {600000000, 0}, {600000001, 1}, {800000000, 1},
     };
     protocol = 1;
     for (u32 i = 0; i < sizeof(hdmi) / sizeof(hdmi[0]); i++) {
         dp_prep_calls = dp_calls = hdmi_calls = frl_calls = 0;
-        assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz));
+        assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz, 0));
         assert(hdmi_calls == 1 && frl_calls == hdmi[i].frl && dp_prep_calls == 0 && dp_calls == 0);
     }
     dp_prep_calls = dp_calls = 0;
-    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000) && dp_prep_calls == 0 && dp_calls == 0);
+    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000, 0) && dp_prep_calls == 0 && dp_calls == 0);
     dp_ok = false;
     protocol = 8;
     dp_prep_calls = dp_calls = 0;
-    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_prep_calls == 1 && dp_calls == 1);
+    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000, 0) && dp_prep_calls == 1 && dp_calls == 1);
     protocol = 1;
     dp_prep_calls = dp_calls = 0;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_prep_calls == 0 && dp_calls == 0);
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000, 0) && dp_prep_calls == 0 && dp_calls == 0);
     dp_ok = true;
     dp_prep_calls = dp_calls = 0;
     query_rc = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_prep_calls == 1 && dp_calls == 1);
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000, 0) && dp_prep_calls == 1 && dp_calls == 1);
 }
 '''
 
@@ -82,9 +90,9 @@ class OutputProtocolTests(unittest.TestCase):
         start = commit.index("sor_proto = kms_query_or_protocol_gsp(")
         end = commit.index("if (!link_ok)", start)
         dispatch = r'''
-static bool setup_link(u32 port, u64 tmds_hz) {
+static bool setup_link(u32 port, u64 tmds_hz, u8 audio_eld_len) {
     struct nv_rs_kms_device device = {1}, *dev = &device;
-    struct { u32 connector_type, dpy_id; } params = {port, 4}, *commit = &params;
+    struct { u32 connector_type, dpy_id; u8 audio_eld_len; } params = {port, 4, audio_eld_len}, *commit = &params;
     struct { int pending_dp_prep, pending_dsc_plan; bool hw_dsc_enabled; } hs_val = {0}, *hs = &hs_val;
     u32 sor = 0, head = 0, sor_proto;
     const void *m = NULL;
