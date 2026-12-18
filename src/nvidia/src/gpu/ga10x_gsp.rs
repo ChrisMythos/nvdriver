@@ -860,6 +860,7 @@ const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 /// then polls for up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. When `deadline_ns` is
 /// `Some(deadline)`, bounds both the fast-read loop and the timed poll by `now_ns() >= deadline`
 /// (with a final register check on timeout) so bounded callers never overrun their pass budget.
+/// Exits immediately with `false` on PCI bus-loss (`u32::MAX`) so a removed GPU never spins.
 pub fn fb_flush_wait_until(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
@@ -867,13 +868,18 @@ pub fn fb_flush_wait_until(
     deadline_ns: Option<u64>,
 ) -> bool {
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
+        let raw = read();
+        if raw == u32::MAX {
+            return false;
+        }
+        if raw & FB_FLUSH_BUSY == 0 {
             return true;
         }
         if let Some(deadline) = deadline_ns
             && now_ns() >= deadline
         {
-            return read() & FB_FLUSH_BUSY == 0;
+            let last = read();
+            return last != u32::MAX && last & FB_FLUSH_BUSY == 0;
         }
     }
     let end = match deadline_ns {
@@ -881,7 +887,11 @@ pub fn fb_flush_wait_until(
         None => now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000),
     };
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
+        let raw = read();
+        if raw == u32::MAX {
+            return false;
+        }
+        if raw & FB_FLUSH_BUSY == 0 {
             return true;
         }
         let expired = if deadline_ns.is_some() {
@@ -890,7 +900,8 @@ pub fn fb_flush_wait_until(
             now_ns() > end
         };
         if expired {
-            return read() & FB_FLUSH_BUSY == 0;
+            let last = read();
+            return last != u32::MAX && last & FB_FLUSH_BUSY == 0;
         }
         pause();
     }
@@ -4148,6 +4159,11 @@ mod tests {
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
         assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_exits_immediately_on_bus_loss() {
+        assert_eq!(run_fb_flush_wait(u64::MAX, u32::MAX), (false, 1, 0));
     }
 
     #[test]

@@ -334,10 +334,10 @@ struct Driver {
 }
 
 impl NrIo for Driver {
-    fn va_space_attached(&mut self, _pdb: u64) -> bool {
+    fn va_space_attached(&mut self, _pdb: u64, _pdb_vid: bool) -> bool {
         !matches!(self.block, Block::Gone)
     }
-    fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
+    fn service_fault(&mut self, pdb: u64, _pdb_vid: bool, f: &Fault) -> Serviced {
         self.log.push(Ev::Service(pdb, f.fault_address));
         if self.fail {
             return Serviced::Failed(-110);
@@ -377,6 +377,7 @@ fn entry(inst: u64, runlist: u32, chid: u32) -> InstanceEntry {
         tsg_max_subctx: 64,
         smc_ve_id_offset: 0,
         va_space: PDB,
+        va_space_vid: false,
         chid,
     }
 }

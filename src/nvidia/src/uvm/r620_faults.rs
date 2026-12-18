@@ -1347,6 +1347,10 @@ pub struct InstanceEntry {
     pub smc_ve_id_offset: u32,
     /// The caller's name for the channel's GPU VA space (what the lookup returns).
     pub va_space: u64,
+    /// True when the VA space's root page directory (`va_space`) lives in video memory (`VID_MEM`);
+    /// false when it lives in coherent system memory (`SYS_MEM_COHERENT`). Matches stock
+    /// `uvm_page_tree_pdb_address` (`uvm_mmu.h:474-480`) for `cancel_faults_va` (`uvm_turing_host.c:624-629`).
+    pub va_space_vid: bool,
     /// `hw_channel_id` (uvm_user_channel.c:160): the non-replayable path's CHRAM register and doorbell token (managed
     /// plan S4a).
     pub chid: u32,
@@ -1364,6 +1368,38 @@ pub enum Lookup {
     NoSubcontextVaSpace,
 }
 
+/// Like [`lookup`], returning the matching [`InstanceEntry`] (including its per-tree PDB aperture
+/// `va_space_vid`) so callers like `cancel_faults_va` encode the exact `VID_MEM` vs `SYS_MEM_COHERENT`
+/// aperture of the faulting VA space.
+pub fn lookup_entry<'a>(
+    entries: &'a [InstanceEntry],
+    f: &Fault,
+) -> Result<&'a InstanceEntry, Lookup> {
+    let Some(ch) = entries
+        .iter()
+        .find(|e| e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr)
+    else {
+        return Err(Lookup::UnknownInstance);
+    };
+    if !ch.in_subctx || f.client_type == ClientType::Hub {
+        return Ok(ch);
+    }
+    let ve = u32::from(f.ve_id);
+    if ve < ch.smc_ve_id_offset {
+        return Err(Lookup::NoSubcontextVaSpace);
+    }
+    let local = ve - ch.smc_ve_id_offset;
+    if local >= ch.tsg_max_subctx {
+        return Err(Lookup::NoSubcontextVaSpace);
+    }
+    match entries.iter().find(|e| {
+        e.in_subctx && e.runlist == ch.runlist && e.tsg_id == ch.tsg_id && e.subctx_id == local
+    }) {
+        Some(e) => Ok(e),
+        None => Err(Lookup::NoSubcontextVaSpace),
+    }
+}
+
 /// `uvm_parent_gpu_fault_entry_to_va_space` (uvm_gpu.c:3838-3895) over `entries` (one GPU's retained channels): the
 /// channel with the fault's instance pointer (`instance_ptr_to_user_channel`, :3779-3794); a channel not in a
 /// subcontext, or a HUB fault (always VEID 0), gives its own VA space; otherwise the SMC-local VEID (`ve_id -
@@ -1371,27 +1407,8 @@ pub enum Lookup {
 /// (`user_channel_and_subctx_to_gpu_va_space`, :3796-3836), the TSG's table being shared by every channel of the TSG
 /// and keyed by `hw_runlist_id << 32 | tsg.id` (`parent_gpu_add_user_channel_subctx_info`, :3518-3631).
 pub fn lookup(entries: &[InstanceEntry], f: &Fault) -> Lookup {
-    let Some(ch) = entries
-        .iter()
-        .find(|e| e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr)
-    else {
-        return Lookup::UnknownInstance;
-    };
-    if !ch.in_subctx || f.client_type == ClientType::Hub {
-        return Lookup::VaSpace(ch.va_space);
-    }
-    let ve = u32::from(f.ve_id);
-    if ve < ch.smc_ve_id_offset {
-        return Lookup::NoSubcontextVaSpace;
-    }
-    let local = ve - ch.smc_ve_id_offset;
-    if local >= ch.tsg_max_subctx {
-        return Lookup::NoSubcontextVaSpace;
-    }
-    match entries.iter().find(|e| {
-        e.in_subctx && e.runlist == ch.runlist && e.tsg_id == ch.tsg_id && e.subctx_id == local
-    }) {
-        Some(e) => Lookup::VaSpace(e.va_space),
-        None => Lookup::NoSubcontextVaSpace,
+    match lookup_entry(entries, f) {
+        Ok(e) => Lookup::VaSpace(e.va_space),
+        Err(err) => err,
     }
 }

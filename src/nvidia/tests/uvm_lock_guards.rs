@@ -368,4 +368,31 @@ fn r620_managed_and_fault_servicer_hooks_are_wired() {
             "kernel/ga10x_objects.rs missing `{needle}`"
         );
     }
+
+    // Regression guard (Run 109 Kink #4 VIDMEM PDB blocker): pushed UVM TLB invalidates and VA
+    // cancels must carry per-tree PDB aperture (never hardcode SYSMEM) and flush posted BAR1 WC
+    // VIDMEM page-table writes to FB before submitting `tlb_invalidate_all`.
+    let uvmch = source("kernel/ga10x_uvmch.rs");
+    let svc = source("src/uvm/r620_service.rs");
+    let uch = source("src/gpu/uvm_channel.rs");
+    assert!(
+        !svc.contains("PDB_APERTURE: PhysAperture = PhysAperture::Sys"),
+        "r620_service.rs must not hardcode PDB_APERTURE = PhysAperture::Sys"
+    );
+    assert!(
+        !uch.contains("aperture: uvm_push::Aperture::Sys"),
+        "uvm_channel.rs invalidate_pdb must not hardcode Aperture::Sys"
+    );
+    assert!(
+        !uvmch.contains("aperture: Aperture::Sys"),
+        "ga10x_uvmch.rs must not hardcode Aperture::Sys for PDB invalidation"
+    );
+    assert!(
+        uvmch.contains("push_after_vid_fb_flush(") && uvmch.contains("flush_vid_pt("),
+        "ga10x_uvmch.rs must flush posted BAR1 WC VIDMEM page tables to FB before pushed invalidates"
+    );
+    assert!(
+        uvmch.contains("if !g.mem.bar1_hw_live()"),
+        "ga10x_uvmch.rs flush_vid_pt must fail closed on removed / null-regs / suspend-DMA-revoked GPUs"
+    );
 }

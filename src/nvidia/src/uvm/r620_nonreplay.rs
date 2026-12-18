@@ -35,8 +35,8 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    decode, lookup, zero_bytes_u64, Access, Aperture, DecodeCtx, EngineType, Fault, FaultType,
-    Lookup,
+    decode, lookup_entry, zero_bytes_u64, Access, Aperture, DecodeCtx, EngineType, Fault,
+    FaultType, Lookup,
 };
 use super::r620_service::{InstanceTable, Serviced, INSTANCE_TABLE_ENTRIES};
 use crate::le;
@@ -340,11 +340,11 @@ pub trait NrIo {
     /// Whether the GPU VA space rooted at `pdb` is still attached under the provider's synchronization, without
     /// attempting to map any fault. Used on the unserviceable/fatal early-kill path so a detached VA space being
     /// torn down is ignored (`Lookup::VaSpace(pdb)`) instead of queuing a kill.
-    fn va_space_attached(&mut self, _pdb: u64) -> bool {
+    fn va_space_attached(&mut self, _pdb: u64, _pdb_vid: bool) -> bool {
         true
     }
     /// The block service of the replayable servicer (`r620_service::ServiceIo::service_fault`).
-    fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced;
+    fn service_fault(&mut self, pdb: u64, pdb_vid: bool, f: &Fault) -> Serviced;
     /// `clear_faulted_register_on_gpu`: the CHRAM clear and the doorbell of `ch` for a fault of `engine` (every push
     /// of the service was waited for). Err: the FAULTED bit never showed (bounded), or a register access failed.
     fn clear_faulted(&mut self, ch: &NrChannel, engine: EngineType) -> Result<(), ClearError>;
@@ -438,12 +438,15 @@ pub fn service_one(
     w: &[u32; 8],
 ) -> (Fault, NrOutcome) {
     let f = decode(w, ctx);
-    let pdb = match lookup(table.entries(), &f) {
-        Lookup::VaSpace(pdb) => pdb,
-        how => return (f, NrOutcome::Ignored(how)),
+    let (pdb, pdb_vid) = match lookup_entry(table.entries(), &f) {
+        Ok(entry) => (entry.va_space, entry.va_space_vid),
+        Err(how) => return (f, NrOutcome::Ignored(how)),
     };
     let Some(i) = table.entries().iter().position(|e| {
-        e.va_space == pdb && e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr
+        e.va_space == pdb
+            && e.va_space_vid == pdb_vid
+            && e.aperture == f.inst_aperture
+            && e.inst_ptr == f.inst_ptr
     }) else {
         return (f, NrOutcome::Ignored(Lookup::UnknownInstance));
     };
@@ -458,13 +461,13 @@ pub fn service_one(
         generation: table.generation_at(i).unwrap_or(0),
     };
     if !fault_serviceable(&f) {
-        if !io.va_space_attached(pdb) {
+        if !io.va_space_attached(pdb, pdb_vid) {
             return (f, NrOutcome::Ignored(Lookup::VaSpace(pdb)));
         }
         let ks = schedule_kill(io, table, i, &ch, w);
         return (f, kill_outcome(ch, ks));
     }
-    match io.service_fault(pdb, &f) {
+    match io.service_fault(pdb, pdb_vid, &f) {
         Serviced::Mapped => match io.clear_faulted(&ch, f.engine_type) {
             Ok(()) => (f, NrOutcome::Serviced(ch)),
             Err(e) => {

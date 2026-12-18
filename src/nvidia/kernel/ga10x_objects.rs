@@ -4411,6 +4411,9 @@ pub(crate) fn set_page_directory(
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;
     fw::wr32(&mut p, 0x1c, u32::MAX).map_err(e)?;
+    if !sysmem {
+        g.fb_flush().map_err(|errno| (errno, false))?;
+    }
     g.rm_page_directory_control(client, device, 0x0080_1813, &mut p)
 }
 

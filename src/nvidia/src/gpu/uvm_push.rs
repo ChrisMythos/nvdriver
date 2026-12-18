@@ -233,10 +233,12 @@ pub enum Membar {
 
 /// The apertures these methods use on a GPU without peers: `UVM_APERTURE_VID` (local video memory) and
 /// `UVM_APERTURE_SYS` (system memory, encoded COHERENT; uvm_hal_types.h:53-61).
+/// `#[repr(u8)]` with `Vid = 0` so all-zero heap structs (`FaultBatchState`) hold a valid [`Phys`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Aperture {
-    Vid,
-    Sys,
+    Vid = 0,
+    Sys = 1,
 }
 
 /// `uvm_gpu_address_t` (uvm_hal_types.h:184-200) without the peer and CC fields: a virtual address, or a physical one
@@ -260,6 +262,14 @@ impl Address {
 pub struct Phys {
     pub address: u64,
     pub aperture: Aperture,
+}
+
+impl Phys {
+    /// All-zero sentinel (`address = 0`, `Aperture::Vid`): invalid as a PDB (`invalidate_pdb` rejects 0).
+    pub const ZERO: Self = Self {
+        address: 0,
+        aperture: Aperture::Vid,
+    };
 }
 
 /// `uvm_fault_replay_type_t` (uvm_hal_types.h:535-545).

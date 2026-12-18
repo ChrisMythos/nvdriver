@@ -558,56 +558,79 @@ fn the_membar_follows_stocks_map_and_revoke() {
 }
 
 #[test]
-fn the_pdb_is_the_trees_root_in_coherent_system_memory() {
-    use uvm_push::{Aperture, Phys};
-    assert_eq!(invalidate_pdb(0), None);
-    assert_eq!(invalidate_pdb(0x1001), None);
-    assert_eq!(invalidate_pdb(0x1800), None);
-    assert_eq!(invalidate_pdb(1 << 59), None);
-    assert_eq!(invalidate_pdb(!0xfff), None);
-    for root in [
-        0x1000u64,
-        0x1234_5000,
-        (1 << 40) - 0x1000,
-        (1 << 59) - 0x1000,
+fn the_pdb_names_vid_and_sys_roots_with_exact_aperture_bits() {
+    use uvm_push::{host, Aperture, Phys};
+    for ap in [Aperture::Vid, Aperture::Sys] {
+        assert_eq!(invalidate_pdb(0, ap), None);
+        assert_eq!(invalidate_pdb(0x1001, ap), None);
+        assert_eq!(invalidate_pdb(0x1800, ap), None);
+        assert_eq!(invalidate_pdb(1 << 59, ap), None);
+        assert_eq!(invalidate_pdb(!0xfff, ap), None);
+    }
+    assert_eq!(pdb_aperture(true), Aperture::Vid);
+    assert_eq!(pdb_aperture(false), Aperture::Sys);
+    for (root_vid, expected_ap, expected_bits) in [
+        (true, Aperture::Vid, 0u32),
+        (
+            false,
+            Aperture::Sys,
+            host::MEM_OP_C_PDB_APERTURE_SYS_MEM_COHERENT,
+        ),
     ] {
-        assert_eq!(
-            invalidate_pdb(root),
-            Some(Phys {
-                address: root,
-                aperture: Aperture::Sys
-            }),
-            "{root:#x}"
-        );
-        // every PDB it names, the stock encoder takes
-        let mut words = [0u32; 16];
-        let mut p = uvm_push::Push::new(&mut words[..], 16);
-        p.tlb_invalidate_all(
-            invalidate_pdb(root).unwrap(),
-            INVALIDATE_DEPTH,
-            uvm_push::Membar::Sys,
-        )
-        .unwrap();
-        assert_eq!(p.dwords(), 5);
+        for root in [
+            0x1000u64,
+            0x1234_5000,
+            0x5_e9dc_9000,
+            (1 << 40) - 0x1000,
+            (1 << 59) - 0x1000,
+        ] {
+            let ap = pdb_aperture(root_vid);
+            assert_eq!(ap, expected_ap);
+            assert_eq!(
+                invalidate_pdb(root, ap),
+                Some(Phys {
+                    address: root,
+                    aperture: expected_ap,
+                }),
+                "{root:#x} vid={root_vid}"
+            );
+            // every PDB it names, the stock encoder takes, with exact MEM_OP_C PDB_APERTURE bits (11:10)
+            let mut words = [0u32; 16];
+            let mut p = uvm_push::Push::new(&mut words[..], 16);
+            p.tlb_invalidate_all(
+                invalidate_pdb(root, ap).unwrap(),
+                INVALIDATE_DEPTH,
+                uvm_push::Membar::Sys,
+            )
+            .unwrap();
+            assert_eq!(p.dwords(), 5);
+            assert_eq!(
+                words[3] & (0x3 << 10),
+                expected_bits,
+                "MEM_OP_C PDB_APERTURE bits mismatch for root={root:#x} vid={root_vid}"
+            );
+        }
     }
 }
 
-/// The pushed invalidate, dword for dword the stock HAL's `tlb_invalidate_all` with the PDB in system memory, depth 0
-/// and the membar of a map (NONE) or a revocation (SYS); the push's end then fits its reserve.
+/// The pushed invalidate, dword for dword the stock HAL's `tlb_invalidate_all` for BOTH video-memory
+/// (`ap == 1`, `VID_MEM`) and system-memory (`ap == 2`, `SYS_MEM_COHERENT`) PDBs, depth 0 and the
+/// membar of a map (NONE) or a revocation (SYS); the push's end then fits its reserve.
 #[test]
 fn the_pushed_invalidate_is_stocks_tlb_invalidate_all() {
-    let mut matched = [0usize; 2];
+    let mut matched = [[0usize; 2]; 2];
     for &(pdb, ap, depth, m, words) in stock::TLB_INVALIDATE_ALL {
-        // ap 2: UVM_APERTURE_SYS; m 0 NONE, 2 SYS
-        if ap != 2 || depth != INVALIDATE_DEPTH || m == 1 {
+        // ap 1: UVM_APERTURE_VID, ap 2: UVM_APERTURE_SYS; m 0 NONE, 2 SYS
+        if (ap != 1 && ap != 2) || depth != INVALIDATE_DEPTH || m == 1 {
             continue;
         }
+        let root_vid = ap == 1;
         let update = if m == 0 {
             PteUpdate::Upgrade
         } else {
             PteUpdate::Downgrade
         };
-        let Some(phys) = invalidate_pdb(pdb) else {
+        let Some(phys) = invalidate_pdb(pdb, pdb_aperture(root_vid)) else {
             continue;
         };
         let mut buf = [0u32; 64];
@@ -619,18 +642,109 @@ fn the_pushed_invalidate_is_stocks_tlb_invalidate_all() {
         p.end_semaphore_release(PB_VA + u64::from(SEMAPHORE_OFFSET), 1)
             .unwrap();
         assert_eq!(p.dwords() as usize, n + END_DWORDS as usize);
-        assert_eq!(&buf[..n], words, "{pdb:#x} {m}");
-        // MEM_OP_A SYSMEMBAR (bit 11) and MEM_OP_C ACK_TYPE GLOBALLY (bit 5) only for a downgrade, as the worker's
-        // VF invalidate sets SYS_MEMBAR and ACK GLOBALLY only for one (`gsp_client::vf_tlb_invalidate`)
+        assert_eq!(&buf[..n], words, "{pdb:#x} ap={ap} m={m}");
+        // MEM_OP_A SYSMEMBAR (bit 11) and MEM_OP_C ACK_TYPE GLOBALLY (bit 5) only for a downgrade,
+        // and MEM_OP_C PDB_APERTURE (11:10) = 0 for VID_MEM vs 2 for SYS_MEM_COHERENT.
         let down = update == PteUpdate::Downgrade;
         assert_eq!(buf[1] & (1 << 11) != 0, down);
         assert_eq!(buf[3] & (1 << 5) != 0, down);
-        matched[usize::from(down)] += 1;
+        assert_eq!(
+            (buf[3] >> 10) & 0x3,
+            if root_vid { 0 } else { 2 },
+            "MEM_OP_C PDB_APERTURE for {pdb:#x} ap={ap}"
+        );
+        matched[usize::from(root_vid)][usize::from(down)] += 1;
     }
-    assert!(
-        matched[0] > 0 && matched[1] > 0,
-        "the vectors hold system-memory PDBs at depth 0 for both membars: {matched:?}"
+    for (root_vid, counts) in matched.iter().enumerate() {
+        assert!(
+            counts[0] > 0 && counts[1] > 0,
+            "the vectors hold PDBs (root_vid={root_vid}) at depth 0 for both membars: {matched:?}"
+        );
+    }
+}
+
+#[test]
+fn vidmem_pdb_flushes_bar1_wc_to_fb_strictly_before_pushed_invalidate() {
+    use uvm_push::{Aperture, Phys};
+    let vid_pdb = invalidate_pdb(0x5_e9dc_9000, pdb_aperture(true)).unwrap();
+    let sys_pdb = invalidate_pdb(0x1_2345_0000, pdb_aperture(false)).unwrap();
+    assert!(needs_vid_pt_fb_flush(&[vid_pdb]));
+    assert!(needs_vid_pt_fb_flush(&[sys_pdb, vid_pdb]));
+    assert!(!needs_vid_pt_fb_flush(&[sys_pdb]));
+    assert!(!needs_vid_pt_fb_flush(&[]));
+
+    // 1. VIDMEM PDB (`root_vid == true`): BAR1 FB flush runs strictly BEFORE push.
+    let mut seq = std::vec::Vec::new();
+    let res: Result<u32, i32> = push_after_vid_fb_flush(
+        &mut seq,
+        &[vid_pdb],
+        false,
+        |s| {
+            s.push("fb_flush");
+            Ok(())
+        },
+        |s| {
+            s.push("push_inval");
+            Ok(42)
+        },
     );
+    assert_eq!(res, Ok(42));
+    assert_eq!(seq, ["fb_flush", "push_inval"]);
+
+    // 2. Pure SYSMEM PDB without forced WC pool flush: skips FB flush and pushes directly.
+    seq.clear();
+    let res: Result<u32, i32> = push_after_vid_fb_flush(
+        &mut seq,
+        &[sys_pdb],
+        false,
+        |s| {
+            s.push("fb_flush");
+            Ok(())
+        },
+        |s| {
+            s.push("push_inval");
+            Ok(7)
+        },
+    );
+    assert_eq!(res, Ok(7));
+    assert_eq!(seq, ["push_inval"]);
+
+    // 3. SYSMEM root with active BAR1 WC PT pool (`force_fb_flush == true`): still flushes first.
+    seq.clear();
+    let res: Result<u32, i32> = push_after_vid_fb_flush(
+        &mut seq,
+        &[sys_pdb],
+        true,
+        |s| {
+            s.push("fb_flush");
+            Ok(())
+        },
+        |s| {
+            s.push("push_inval");
+            Ok(9)
+        },
+    );
+    assert_eq!(res, Ok(9));
+    assert_eq!(seq, ["fb_flush", "push_inval"]);
+
+    // 4. Failed BAR1 FB flush aborts before pushing TLB invalidate.
+    seq.clear();
+    let res: Result<u32, i32> = push_after_vid_fb_flush(
+        &mut seq,
+        &[vid_pdb],
+        false,
+        |s| {
+            s.push("fb_flush_fail");
+            Err(-110)
+        },
+        |s| {
+            s.push("push_inval");
+            Ok(1)
+        },
+    );
+    assert_eq!(res, Err(-110));
+    assert_eq!(seq, ["fb_flush_fail"]);
+    assert_eq!(Phys::ZERO.aperture, Aperture::Vid);
 }
 
 /// The injected hang's acquire: stock's encoding (the encoder is checked against the HAL's vectors in

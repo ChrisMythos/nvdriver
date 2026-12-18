@@ -31,7 +31,7 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    lookup, zero_bytes_u64, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd,
+    lookup_entry, zero_bytes_u64, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd,
     FetchMode, Geometry, InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES,
     GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
     GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH, MAX_BATCHES_PER_SERVICE, PAGE_SIZE,
@@ -513,13 +513,11 @@ impl InstanceTable {
         Some(out)
     }
 
-    /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
-    /// entered); how many.
-    pub fn remove_pdb(&mut self, pdb: u64) -> u32 {
+    fn remove_matching(&mut self, pred: impl Fn(&InstanceEntry) -> bool) -> u32 {
         let mut n = 0;
         let mut i = 0;
         while i < self.len as usize {
-            if self.entries[i].va_space == pdb {
+            if pred(&self.entries[i]) {
                 self.swap_remove(i);
                 n += 1;
             } else {
@@ -527,6 +525,17 @@ impl InstanceTable {
             }
         }
         n
+    }
+
+    /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
+    /// entered); how many.
+    pub fn remove_pdb(&mut self, pdb: u64) -> u32 {
+        self.remove_matching(|e| e.va_space == pdb)
+    }
+
+    /// Every entry of the GPU VA space whose page tree is rooted at `(pdb, va_space_vid)` leaves; how many.
+    pub fn remove_pdb_aperture(&mut self, pdb: u64, va_space_vid: bool) -> u32 {
+        self.remove_matching(|e| e.va_space == pdb && e.va_space_vid == va_space_vid)
     }
 
     /// Every channel of the RM client `client` leaves (tokens are `client << 32 | object`): RM freed the client, and with
@@ -624,9 +633,16 @@ pub const REENABLE_PREFETCH_FAULTS_LAPSE_MS: u64 = 1000;
 /// failure continues without counting a batch, uvm_gpu_replayable_faults.c:3026-3027). Deviation (bounded): stock's
 /// bottom half loops while such flushes keep finding entries; here the pass ends and the next one continues.
 pub const MAX_FETCHES_PER_PASS: u32 = 4 * MAX_BATCHES_PER_SERVICE;
-/// The aperture of UVM's page directories on the R620 GPU: its page trees are in coherent system memory
-/// (`uvm_channel::invalidate_pdb`), as the cancel's PDB needs it (uvm_turing_host.c:623-628).
-pub const PDB_APERTURE: PhysAperture = PhysAperture::Sys;
+
+/// Per-tree PDB aperture for `cancel_faults_va` (`uvm_turing_host.c:624-629`): `PhysAperture::Vid`
+/// when `va_space_vid` is true, `PhysAperture::Sys` otherwise.
+pub const fn pdb_phys_aperture(va_space_vid: bool) -> PhysAperture {
+    if va_space_vid {
+        PhysAperture::Vid
+    } else {
+        PhysAperture::Sys
+    }
+}
 
 /// A push the servicer asks of the UVM kernel channel, for the kernel side's notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -731,16 +747,17 @@ pub trait ServiceIo: FaultHw {
     /// `block_pte_op_membar`, uvm_va_block.c:6549-6559) and waited for, before the replay this pass pushes. The
     /// implementation takes `managed_sem` for reading, the block's mutex and the page-tree lock, in that order, and
     /// never an RPC ([`ServiceIo::TAKES`]). The default (modes 2 and below) services nothing.
-    fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
-        let _ = (pdb, f);
+    fn service_fault(&mut self, pdb: u64, pdb_vid: bool, f: &Fault) -> Serviced {
+        let _ = (pdb, pdb_vid, f);
         Serviced::NotManaged
     }
     /// Mode 3 block-coalesced service (`service_fault_batch_block_locked`, `uvm_gpu_replayable_faults.c:1428-1582`):
-    /// handles all non-fatal faults in the current ordered batch belonging to `(pdb, window)` in one lock/prefetch/CE/
-    /// PTE/invalidate pass. Default falls back to per-fault [`Self::service_fault`].
+    /// handles all non-fatal faults in the current ordered batch belonging to `(pdb, pdb_vid, window)` in one
+    /// lock/prefetch/CE/PTE/invalidate pass. Default falls back to per-fault [`Self::service_fault`].
     fn service_fault_block(
         &mut self,
         _pdb: u64,
+        _pdb_vid: bool,
         _window: u64,
         _faulted: &BlockPageMask,
         _access_mask: u32,
@@ -886,6 +903,9 @@ pub struct Work {
     pub num_ordered: u32,
     /// Each cached fault's VA space after the translation: the PDB of its tree.
     pub pdb: [u64; MAX_BATCH],
+    /// Per-fault PDB aperture (`true` -> `PhysAperture::Vid`, `false` -> `PhysAperture::Sys`),
+    /// taken from the matching [`InstanceEntry::va_space_vid`]. Valid all-zero.
+    pub pdb_vid: [bool; MAX_BATCH],
     /// Each cached fault's `is_invalid_prefetch` ([`INVALID_PREFETCH`]) and marked `is_fatal` ([`MARKED_FATAL`]).
     pub flags: [u8; MAX_BATCH],
     pub num_invalid_prefetch_faults: u32,
@@ -894,6 +914,8 @@ pub struct Work {
     pub has_fatal: bool,
     /// `fatal_va_space`, when `has_fatal`.
     pub fatal_va_space: u64,
+    /// Aperture of `fatal_va_space` (`true` -> `PhysAperture::Vid`), when `has_fatal`.
+    pub fatal_va_space_vid: bool,
 }
 
 pub const INVALID_PREFETCH: u8 = 1;
@@ -908,12 +930,14 @@ impl Default for Work {
             order: [0; MAX_BATCH],
             num_ordered: 0,
             pdb: [0; MAX_BATCH],
+            pdb_vid: [false; MAX_BATCH],
             flags: [0; MAX_BATCH],
             num_invalid_prefetch_faults: 0,
             num_duplicate_faults: 0,
             num_replays: 0,
             has_fatal: false,
             fatal_va_space: 0,
+            fatal_va_space_vid: false,
         }
     }
 }
@@ -926,6 +950,7 @@ impl Work {
         self.num_replays = 0;
         self.has_fatal = false;
         self.fatal_va_space = 0;
+        self.fatal_va_space_vid = false;
     }
 
     /// The cached fault at ordered position `k`.
@@ -954,6 +979,7 @@ impl Work {
         if !self.has_fatal {
             self.has_fatal = true;
             self.fatal_va_space = self.pdb[idx];
+            self.fatal_va_space_vid = self.pdb_vid[idx];
         }
     }
 
@@ -965,6 +991,7 @@ impl Work {
         }
         let (a, b) = (self.at(k), self.at(k - 1));
         self.pdb[a] == self.pdb[b]
+            && self.pdb_vid[a] == self.pdb_vid[b]
             && self.batch.faults[a].fault_address == self.batch.faults[b].fault_address
     }
 
@@ -1092,7 +1119,7 @@ fn cancel_va(
     let f = &w.batch.faults[idx];
     let pdb = Phys {
         address: w.pdb[idx],
-        aperture: PDB_APERTURE,
+        aperture: pdb_phys_aperture(w.pdb_vid[idx]),
     };
     let mut offset = 0;
     while offset < super::r620_faults::PAGE_SIZE {
@@ -1145,6 +1172,7 @@ fn preprocess(
             n += 1;
         }
         w.pdb[i] = 0;
+        w.pdb_vid[i] = false;
         w.flags[i] = 0;
     }
     w.num_ordered = n as u32;
@@ -1172,12 +1200,16 @@ fn preprocess(
                 && cur_f.client_type == prev_f.client_type
             {
                 w.pdb[idx] = w.pdb[prev];
+                w.pdb_vid[idx] = w.pdb_vid[prev];
                 continue;
             }
         }
-        match lookup(table, &w.batch.faults[idx]) {
-            Lookup::VaSpace(pdb) => w.pdb[idx] = pdb,
-            how => {
+        match lookup_entry(table, &w.batch.faults[idx]) {
+            Ok(e) => {
+                w.pdb[idx] = e.va_space;
+                w.pdb_vid[idx] = e.va_space_vid;
+            }
+            Err(how) => {
                 // prefetch faults are never cancelled (plan S3): an instance whose faults in this batch are all
                 // prefetches is only flushed (they are not replayed, so they do not come back)
                 let f = w.batch.faults[idx];
@@ -1195,14 +1227,17 @@ fn preprocess(
     }
     let faults = &w.batch.faults;
     let pdb = &w.pdb;
+    let pdb_vid = &w.pdb_vid;
     insertion_sort(&mut w.order[..n], |a, b| {
         let (fa, fb) = (&faults[a as usize], &faults[b as usize]);
         (
             pdb[a as usize],
+            pdb_vid[a as usize],
             fa.fault_address,
             core::cmp::Reverse(fa.access),
         ) < (
             pdb[b as usize],
+            pdb_vid[b as usize],
             fb.fault_address,
             core::cmp::Reverse(fb.access),
         )
@@ -1247,15 +1282,20 @@ fn service_batch(
             continue;
         }
 
-        // Group contiguous non-fatal ordered faults sharing `(pdb, 2 MiB window)` and offer them as one block batch
-        // (`service_fault_batch_block_locked`, uvm_gpu_replayable_faults.c:1428-1582).
+        // Group contiguous non-fatal ordered faults sharing `(pdb, pdb_vid, 2 MiB window)` and offer them as one block
+        // batch (`service_fault_batch_block_locked`, uvm_gpu_replayable_faults.c:1428-1582).
         let pdb = w.pdb[idx];
+        let pdb_vid = w.pdb_vid[idx];
         let window = block_align_down(w.batch.faults[idx].fault_address);
         let mut end = k + 1;
         while end < n {
             let eidx = w.at(end);
             let ef = &w.batch.faults[eidx];
-            if w.pdb[eidx] != pdb || ef.is_fatal || block_align_down(ef.fault_address) != window {
+            if w.pdb[eidx] != pdb
+                || w.pdb_vid[eidx] != pdb_vid
+                || ef.is_fatal
+                || block_align_down(ef.fault_address) != window
+            {
                 break;
             }
             end += 1;
@@ -1270,7 +1310,7 @@ fn service_batch(
             access_mask |= fault_access_mask(f.access);
         }
 
-        match io.service_fault_block(pdb, window, &faulted, access_mask) {
+        match io.service_fault_block(pdb, pdb_vid, window, &faulted, access_mask) {
             BlockServiced::AllMapped => {
                 for j in k..end {
                     let jidx = w.at(j);
@@ -1332,7 +1372,7 @@ fn try_service(
         return Ok(true);
     }
     let f = w.batch.faults[idx];
-    match io.service_fault(w.pdb[idx], &f) {
+    match io.service_fault(w.pdb[idx], w.pdb_vid[idx], &f) {
         Serviced::Mapped => {
             w.flags[idx] |= SERVICED;
             w.count_duplicates(k, dup);
@@ -1442,8 +1482,9 @@ fn cancel_precise(
     w: &mut Work,
     table: &[InstanceEntry],
     va: u64,
+    va_vid: bool,
 ) -> Result<(), ServiceError> {
-    let r = cancel_precise_body(io, st, w, table, va);
+    let r = cancel_precise_body(io, st, w, table, va, va_vid);
     if r.is_ok() {
         flush(io, st, w, FlushMode::UpdatePut, Replay::Start)?;
     }
@@ -1456,9 +1497,13 @@ fn cancel_precise_body(
     w: &mut Work,
     table: &[InstanceEntry],
     va: u64,
+    va_vid: bool,
 ) -> Result<(), ServiceError> {
     flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start)?;
-    if !table.iter().any(|e| e.va_space == va) {
+    if !table
+        .iter()
+        .any(|e| e.va_space == va && e.va_space_vid == va_vid)
+    {
         return Ok(());
     }
     w.reset_counters();
@@ -1479,8 +1524,10 @@ fn cancel_precise_body(
         return Ok(());
     }
     let n = w.num_ordered as usize;
-    let mut k = (0..n).find(|&k| w.pdb[w.at(k)] == va).unwrap_or(n);
-    while k < n && w.pdb[w.at(k)] == va {
+    let mut k = (0..n)
+        .find(|&k| w.pdb[w.at(k)] == va && w.pdb_vid[w.at(k)] == va_vid)
+        .unwrap_or(n);
+    while k < n && w.pdb[w.at(k)] == va && w.pdb_vid[w.at(k)] == va_vid {
         let idx = w.at(k);
         if w.batch.faults[idx].is_fatal {
             cancel_va(io, st, w, idx)?;
@@ -1568,7 +1615,8 @@ pub fn service_pass(
             .saturating_add(u64::from(w.num_invalid_prefetch_faults));
         if w.has_fatal {
             let va = w.fatal_va_space;
-            match cancel_precise(io, st, w, table, va) {
+            let va_vid = w.fatal_va_space_vid;
+            match cancel_precise(io, st, w, table, va, va_vid) {
                 Ok(()) => {
                     pass.batches += 1;
                     continue;
@@ -1789,13 +1837,14 @@ mod r13_tests {
     impl ServiceIo for PipelineIo {
         const TAKES: &'static [Lock] = &[Lock::Producer];
 
-        fn service_fault(&mut self, _pdb: u64, _f: &Fault) -> Serviced {
+        fn service_fault(&mut self, _pdb: u64, _pdb_vid: bool, _f: &Fault) -> Serviced {
             Serviced::NotManaged
         }
 
         fn service_fault_block(
             &mut self,
             _pdb: u64,
+            _pdb_vid: bool,
             window: u64,
             _faulted: &BlockPageMask,
             _access_mask: u32,
@@ -1865,6 +1914,7 @@ mod r13_tests {
             tsg_max_subctx: 0,
             smc_ve_id_offset: 0,
             va_space: pdb,
+            va_space_vid: false,
             chid: 1,
         }];
         let ctx = DecodeCtx {

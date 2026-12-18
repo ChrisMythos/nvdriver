@@ -11,6 +11,7 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gsp_client::PteUpdate;
 use nv_rs_core::gpu::uvm_channel::{self, InvalidateRoute, Pushed};
+use nv_rs_core::gpu::uvm_push;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
@@ -826,6 +827,13 @@ impl SysmemPageTree {
 
     fn root_vid(&self) -> bool {
         self.pages.as_slice().first().is_some_and(PtPage::vid)
+    }
+
+    fn pdb(&self) -> uvm_push::Phys {
+        uvm_push::Phys {
+            address: self.root_phys,
+            aperture: uvm_channel::pdb_aperture(self.root_vid()),
+        }
     }
 
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64, gpu_minor: u8) -> bool {
@@ -3443,9 +3451,9 @@ fn find_tree_by_client_and_gpu_mut(
     trees.iter_mut().find(|t| matches_client(t))
 }
 
-fn tree_target(token: u64) -> Option<(u32, u64)> {
+fn tree_target(token: u64) -> Option<(u32, uvm_push::Phys)> {
     let mut g = PtGuard::lock();
-    find_tree_mut(&mut g, token).map(|t| (t.gpu_id, t.root_phys))
+    find_tree_mut(&mut g, token).map(|t| (t.gpu_id, t.pdb()))
 }
 
 /// Fetches DMA addresses for `out.len()` pages starting at `start_page`, adaptively halving
@@ -4324,9 +4332,9 @@ fn managed_map_gpu(
         return Ok(status::OK);
     }
     let r = ManagedRead::lock();
-    let Some((owner, gpu_id, root)) = ({
+    let Some((owner, gpu_id, pdb)) = ({
         let mut g = PtGuard::lock();
-        find_tree_mut(&mut g, gpu_va_space).map(|t| (t.owner, t.gpu_id, t.root_phys))
+        find_tree_mut(&mut g, gpu_va_space).map(|t| (t.owner, t.gpu_id, t.pdb()))
     }) else {
         return Ok(status::INVALID_STATE);
     };
@@ -4359,7 +4367,7 @@ fn managed_map_gpu(
                 Ok(c) => changed |= c,
                 Err(st) => {
                     if uvm_managed::mode() >= 2 {
-                        let _ = flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Upgrade);
+                        let _ = flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade);
                     }
                     return Ok(st);
                 }
@@ -4408,7 +4416,7 @@ fn managed_map_gpu(
     }
     drop(g);
     if changed {
-        if !flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Upgrade) {
+        if !flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade) {
             let mut g = PtGuard::lock();
             if let Some(tree) = find_tree_mut(&mut g, gpu_va_space) {
                 tree.tlb_rollback_pending = true;
@@ -4589,16 +4597,16 @@ impl Backend for KernelUvmBackend {
                 !tree.root_vid(),
             )
         };
-        let (gpu_id, root) = (tree.gpu_id, tree.root_phys);
+        let (gpu_id, pdb) = (tree.gpu_id, tree.pdb());
         if st == status::OK {
             tree.pdb_detached = false;
             tree.quarantine_unset_pending = false;
             drop(g);
             #[cfg(not(nv_rs_edu_guest))]
-            crate::ga10x_uvmch::vaspace_registered(gpu_id, root);
+            crate::ga10x_uvmch::vaspace_registered(gpu_id, pdb);
         }
         #[cfg(nv_rs_edu_guest)]
-        let _ = (gpu_id, root);
+        let _ = (gpu_id, pdb);
         Ok(st)
     }
 
@@ -4608,14 +4616,14 @@ impl Backend for KernelUvmBackend {
         let info = {
             let _w = ManagedWrite::lock();
             let mut g = PtGuard::lock();
-            find_tree_mut(&mut g, gpu_va_space).map(|tree| (tree.gsp_backed, tree.root_phys))
+            find_tree_mut(&mut g, gpu_va_space).map(|tree| (tree.gsp_backed, tree.pdb()))
         };
         let gsp_backed = info.is_some_and(|(gb, _)| gb);
         #[cfg(not(nv_rs_edu_guest))]
         if crate::uvm_r620::registers()
-            && let Some((_, root)) = info
+            && let Some((_, pdb)) = info
         {
-            crate::uvm_r620::tree_destroyed(root);
+            crate::uvm_r620::tree_destroyed(pdb);
         }
         let st =
             unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
@@ -5154,9 +5162,9 @@ impl Backend for KernelUvmBackend {
             // `uvm_r620_faults` 2 or 3: enter the channel into the fault handler's instance table
             // with its GPU VA space's PDB (`uvm_parent_gpu_add_user_channel`).
             if crate::uvm_r620::registers()
-                && let Some((_, root)) = tree_target(_gpu_va_space)
+                && let Some((_, pdb)) = tree_target(_gpu_va_space)
             {
-                crate::uvm_r620::channel_entered(root, out);
+                crate::uvm_r620::channel_entered(pdb, out);
             }
             return Ok(status::OK);
         }
@@ -5868,11 +5876,11 @@ impl Backend for KernelUvmBackend {
                     }
                     ok
                 };
-                let (gpu_id, root_phys) = (tree.gpu_id, tree.root_phys);
+                let (gpu_id, pdb) = (tree.gpu_id, tree.pdb());
                 let res = uvm_channel::route_invalidate(
                     invalidate_route(gpu_id),
                     Ok(()),
-                    || pushed_invalidate(gpu_id, root_phys, PteUpdate::Downgrade),
+                    || pushed_invalidate(gpu_id, pdb, PteUpdate::Downgrade),
                     |_| tree.flush_tlb_checked(),
                 );
                 if let Err(st) = res {
@@ -6099,21 +6107,21 @@ fn invalidate_route(_gpu_id: u32) -> InvalidateRoute {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn pushed_invalidate(gpu_id: u32, root_phys: u64, update: PteUpdate) -> Pushed {
-    crate::ga10x_uvmch::tlb_invalidate(gpu_id, root_phys, update)
+fn pushed_invalidate(gpu_id: u32, pdb: uvm_push::Phys, update: PteUpdate) -> Pushed {
+    crate::ga10x_uvmch::tlb_invalidate(gpu_id, pdb, update)
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn pushed_invalidate(_gpu_id: u32, _root_phys: u64, _update: PteUpdate) -> Pushed {
+fn pushed_invalidate(_gpu_id: u32, _pdb: uvm_push::Phys, _update: PteUpdate) -> Pushed {
     Pushed::NotSubmitted
 }
 
-fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> TlbFlush {
+fn flush_tree_tlb_nonblocking(gpu_id: u32, pdb: uvm_push::Phys, update: PteUpdate) -> TlbFlush {
     uvm_channel::route_invalidate(
         invalidate_route(gpu_id),
         TlbFlush::Done,
-        || pushed_invalidate(gpu_id, root_phys, update),
-        |_| match unsafe { flush_sysmem_tlb_trylock_after(gpu_id, root_phys, update) } {
+        || pushed_invalidate(gpu_id, pdb, update),
+        |_| match unsafe { flush_sysmem_tlb_trylock_after(gpu_id, pdb.address, update) } {
             Some(true) => TlbFlush::Done,
             Some(false) => TlbFlush::Failed,
             None => {
@@ -6124,12 +6132,12 @@ fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) ->
     )
 }
 
-fn flush_tree_tlb_blocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> bool {
+fn flush_tree_tlb_blocking(gpu_id: u32, pdb: uvm_push::Phys, update: PteUpdate) -> bool {
     uvm_channel::route_invalidate(
         invalidate_route(gpu_id),
         true,
-        || pushed_invalidate(gpu_id, root_phys, update),
-        |_| unsafe { flush_sysmem_tlb_after(gpu_id, root_phys, update) },
+        || pushed_invalidate(gpu_id, pdb, update),
+        |_| unsafe { flush_sysmem_tlb_after(gpu_id, pdb.address, update) },
     )
 }
 
@@ -6171,14 +6179,14 @@ fn run_deferred_tlb_flush_held(w: &mut ManagedWrite, blocking: bool) {
                 .as_slice()
                 .get(i)
                 .filter(|t| t.active)
-                .map(|t| (t.gpu_id, t.root_phys))
+                .map(|t| (t.gpu_id, t.pdb()))
         };
-        let Some((gpu_id, root)) = target else {
+        let Some((gpu_id, pdb)) = target else {
             continue;
         };
         flush = flush.max(if !blocking {
-            flush_tree_tlb_nonblocking(gpu_id, root, PteUpdate::Downgrade)
-        } else if flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Downgrade) {
+            flush_tree_tlb_nonblocking(gpu_id, pdb, PteUpdate::Downgrade)
+        } else if flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Downgrade) {
             TlbFlush::Done
         } else {
             TlbFlush::Failed
@@ -6204,10 +6212,10 @@ fn flush_owner_trees(owner: usize, update: PteUpdate) -> TlbFlush {
                 .as_slice()
                 .get(i)
                 .filter(|t| t.active && t.owner == owner)
-                .map(|t| (t.gpu_id, t.root_phys))
+                .map(|t| (t.gpu_id, t.pdb()))
         };
-        if let Some((gpu_id, root)) = target {
-            flush = flush.max(flush_tree_tlb_nonblocking(gpu_id, root, update));
+        if let Some((gpu_id, pdb)) = target {
+            flush = flush.max(flush_tree_tlb_nonblocking(gpu_id, pdb, update));
         }
     }
     flush
@@ -7278,11 +7286,12 @@ pub(crate) fn r620_s5_refill_stop_unlocked() {
 pub(crate) fn r620_service_fault(
     gpu_id: u32,
     pdb: u64,
+    pdb_vid: bool,
     va: u64,
     access_mask: u32,
     op: nv_rs_core::uvm::managed::ServiceOperation,
 ) -> nv_rs_core::uvm::r620_service::Serviced {
-    uvm_managed::service_fault(gpu_id, pdb, va, access_mask, op)
+    uvm_managed::service_fault(gpu_id, pdb, pdb_vid, va, access_mask, op)
 }
 
 /// Stage O8a: heap-allocated fault batch CE pipeline & PDB invalidate coalescing state, for `uvm_r620`.
@@ -7293,6 +7302,7 @@ pub(crate) use uvm_managed::{FaultBatchState, FAULT_BATCH_MAX_INVAL_PDBS};
 pub(crate) fn r620_service_fault_block(
     gpu_id: u32,
     pdb: u64,
+    pdb_vid: bool,
     window: u64,
     faulted: &nv_rs_core::uvm::managed::PageMask,
     access_mask: u32,
@@ -7300,7 +7310,16 @@ pub(crate) fn r620_service_fault_block(
     batch: *mut FaultBatchState,
 ) -> nv_rs_core::uvm::r620_service::BlockServiced {
     let batch_ref = unsafe { batch.as_mut() };
-    uvm_managed::service_fault_block(gpu_id, pdb, window, faulted, access_mask, op, batch_ref)
+    uvm_managed::service_fault_block(
+        gpu_id,
+        pdb,
+        pdb_vid,
+        window,
+        faulted,
+        access_mask,
+        op,
+        batch_ref,
+    )
 }
 
 #[cfg(not(nv_rs_edu_guest))]

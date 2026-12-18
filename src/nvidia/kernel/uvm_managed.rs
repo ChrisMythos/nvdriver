@@ -1222,7 +1222,7 @@ fn map_range_into(range: &ManagedRange, ti: usize) -> Result<(), NvStatus> {
             }
         }
         let detached_epoch = detached_any.then(|| tree.begin_detached_downgrade_flush());
-        (merging, tree.gpu_id, tree.root_phys, detached_epoch)
+        (merging, tree.gpu_id, tree.pdb(), detached_epoch)
     };
     if !merging {
         return Ok(());
@@ -1265,7 +1265,7 @@ fn map_block_merging(b: &BlockBacking, token: u64, block: &Block) -> Result<(), 
         mm::merge_prepare(tree, block.window());
         let detached_epoch = (was_table && tree.slot(block.window()) == mm::SlotState::Empty)
             .then(|| tree.begin_detached_downgrade_flush());
-        (tree.gpu_id, tree.root_phys, detached_epoch)
+        (tree.gpu_id, tree.pdb(), detached_epoch)
     };
     let invalidated = flush_tree_tlb_nonblocking(gpu_id, root, PteUpdate::Downgrade) == TlbFlush::Done;
     let mut g = PtGuard::lock();
@@ -1327,10 +1327,10 @@ fn flush_trees(idx: &[usize], update: PteUpdate) -> TlbFlush {
     for &ti in idx {
         let target = {
             let mut g = PtGuard::lock();
-            tree_at(&mut g, ti).map(|t| (t.gpu_id, t.root_phys))
+            tree_at(&mut g, ti).map(|t| (t.gpu_id, t.pdb()))
         };
-        if let Some((gpu_id, root)) = target {
-            flush = flush.max(flush_tree_tlb_nonblocking(gpu_id, root, update));
+        if let Some((gpu_id, pdb)) = target {
+            flush = flush.max(flush_tree_tlb_nonblocking(gpu_id, pdb, update));
         }
     }
     flush
@@ -2146,21 +2146,23 @@ pub(crate) fn s4a_counters() -> (u64, u64, u64) {
 
 // ---- stage S4a: the fault servicer's block service and the test revoke ----
 
-/// The pushed TLB invalidate of the tree rooted at `pdb` on the UVM kernel channel (`ga10x_uvmch::push_live`: the
-/// producer only, never the runtime worker): stock's `tlb_invalidate_all` of the PDB (uvm_ampere_host.c:209-267) with
-/// the membar of `update` (`block_pte_op_membar`, uvm_va_block.c:6549-6559: none for a MAP, SYS for a revoke of system
-/// memory). Err: the errno of a push that did not complete.
+/// The pushed TLB invalidate of the tree rooted at `pdb` (with its true `Aperture::Vid` or
+/// `Aperture::Sys`) on the UVM kernel channel (`ga10x_uvmch::push_live_for_inval`: flushes posted
+/// BAR1 WC VIDMEM page-table writes to FB under `Producer` before submitting `tlb_invalidate_all`,
+/// never through the runtime worker). Err: the errno of a push that did not complete.
 #[cfg(not(nv_rs_edu_guest))]
-fn pushed_only_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> Result<(), i32> {
-    let Some(phys) = uvm_channel::invalidate_pdb(pdb) else {
+fn pushed_only_invalidate(gpu_id: u32, pdb: uvm_push::Phys, update: PteUpdate) -> Result<(), i32> {
+    let Some(phys) = uvm_channel::invalidate_pdb(pdb.address, pdb.aperture) else {
         return Err(-22);
     };
     let membar = uvm_channel::invalidate_membar(update);
-    crate::ga10x_uvmch::push_live(gpu_id, |p| p.tlb_invalidate_all(phys, uvm_channel::INVALIDATE_DEPTH, membar))
+    crate::ga10x_uvmch::push_live_for_inval(gpu_id, &[phys], |p| {
+        p.tlb_invalidate_all(phys, uvm_channel::INVALIDATE_DEPTH, membar)
+    })
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn pushed_only_invalidate(_gpu_id: u32, _pdb: u64, _update: PteUpdate) -> Result<(), i32> {
+fn pushed_only_invalidate(_gpu_id: u32, _pdb: uvm_push::Phys, _update: PteUpdate) -> Result<(), i32> {
     Err(-5)
 }
 
@@ -2185,19 +2187,24 @@ fn pushed_only_invalidate(_gpu_id: u32, _pdb: u64, _update: PteUpdate) -> Result
 pub(crate) fn service_fault(
     gpu_id: u32,
     pdb: u64,
+    pdb_vid: bool,
     va: u64,
     access_mask: u32,
     op: mm::ServiceOperation,
 ) -> nv_rs_core::uvm::r620_service::Serviced {
     use nv_rs_core::uvm::r620_service::Serviced;
+    let exp_pdb = uvm_push::Phys {
+        address: pdb,
+        aperture: uvm_channel::pdb_aperture(pdb_vid),
+    };
     let r = ManagedRead::lock();
-    // no active tree that is not detached has the PDB: its VA space is being destroyed (`uvm_gpu_va_space_get` fails)
-    let Some((owner, token, gpu_minor)) = ({
+    // no active tree that is not detached has the (PDB, aperture): its VA space is being destroyed (`uvm_gpu_va_space_get` fails)
+    let Some((owner, token, gpu_minor, tree_pdb)) = ({
         let mut g = PtGuard::lock();
         trees(&mut g)
             .iter()
-            .find(|t| t.active && !t.is_detached() && t.gpu_id == gpu_id && t.root_phys == pdb)
-            .map(|t| (t.owner, t.token, t.gpu_minor))
+            .find(|t| t.active && !t.is_detached() && t.gpu_id == gpu_id && t.pdb() == exp_pdb)
+            .map(|t| (t.owner, t.token, t.gpu_minor, t.pdb()))
     }) else {
         return Serviced::Gone;
     };
@@ -2230,7 +2237,7 @@ pub(crate) fn service_fault(
             token,
             gpu_id,
             gpu_minor,
-            pdb,
+            tree_pdb,
             access_mask,
             op,
             block_guard,
@@ -2244,7 +2251,7 @@ pub(crate) fn service_fault(
         let Some(tree) = find_tree_mut(&mut g, token) else {
             return Serviced::Gone;
         };
-        if tree.is_detached() || tree.root_phys != pdb {
+        if tree.is_detached() || tree.pdb() != exp_pdb {
             return Serviced::Gone;
         }
         populated && block_complete(b, tree, &block)
@@ -2265,7 +2272,7 @@ pub(crate) fn service_fault(
         let Some(tree) = find_tree_mut(&mut g, token) else {
             return Serviced::Gone;
         };
-        if tree.is_detached() || tree.root_phys != pdb {
+        if tree.is_detached() || tree.pdb() != exp_pdb {
             return Serviced::Gone;
         }
         match map_block(b, tree, &block, true) {
@@ -2278,7 +2285,7 @@ pub(crate) fn service_fault(
             Err(_) => return Serviced::NotManaged,
         }
     }
-    match pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade) {
+    match pushed_only_invalidate(gpu_id, tree_pdb, PteUpdate::Upgrade) {
         Ok(()) => {
             SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
             Serviced::Mapped
@@ -2300,7 +2307,7 @@ pub(crate) const FAULT_BATCH_MAX_INVAL_PDBS: usize = 16;
 #[derive(Clone, Copy)]
 pub(crate) struct PendingBlockMap {
     pub token: u64,
-    pub pdb: u64,
+    pub pdb: uvm_push::Phys,
     pub owner: usize,
     pub window: u64,
     pub vram_phys: u64,
@@ -2317,7 +2324,7 @@ pub(crate) struct FaultBatchState {
     /// Index of the oldest unwaited entry in `maps[..n_maps]` (O8a R13.1 oldest-first `-EBUSY`
     /// ring-full drain; entries `0..next_wait_idx` were already confirmed complete by `wait_ce_ticket`).
     pub next_wait_idx: usize,
-    pub inval_pdbs: [u64; FAULT_BATCH_MAX_INVAL_PDBS],
+    pub inval_pdbs: [uvm_push::Phys; FAULT_BATCH_MAX_INVAL_PDBS],
     pub n_inval_pdbs: usize,
 }
 
@@ -2344,8 +2351,8 @@ impl FaultBatchState {
 
     /// Deduplicates `pdb` into `inval_pdbs` so all Upgrade mappings for the same GPU VA space
     /// coalesce into ONE `tlb_invalidate_all` fused with the batch `replay_faults` push.
-    pub(crate) fn record_inval_pdb(&mut self, gpu_id: u32, pdb: u64) -> Result<(), i32> {
-        if pdb == 0 {
+    pub(crate) fn record_inval_pdb(&mut self, gpu_id: u32, pdb: uvm_push::Phys) -> Result<(), i32> {
+        if pdb.address == 0 {
             return Ok(());
         }
         let n = self.n_inval_pdbs.min(FAULT_BATCH_MAX_INVAL_PDBS);
@@ -2467,7 +2474,7 @@ pub(crate) fn finish_fault_batch_maps(
             first_err.get_or_insert(err.errno);
             continue;
         }
-        let mut mapped_pdb: Option<u64> = None;
+        let mut mapped_pdb: Option<uvm_push::Phys> = None;
         {
             let r = ManagedRead::lock();
             let table = ranges(&r);
@@ -2538,9 +2545,11 @@ pub(crate) fn finish_fault_batch_maps(
 /// one `ManagedRead` + `BlockGuard` + prefetch/CE/PTE/invalidate pass. When `batch` is `Some`, pipelines async CE
 /// copies across blocks and coalesces per-PDB Upgrade TLB invalidates into the batch's replay push (O8a).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn service_fault_block(
     gpu_id: u32,
     pdb: u64,
+    pdb_vid: bool,
     window: u64,
     faulted: &PageMask,
     access_mask: u32,
@@ -2551,6 +2560,10 @@ pub(crate) fn service_fault_block(
     let Some(first_page) = faulted.first_set() else {
         return BlockServiced::FallbackPerFault;
     };
+    let exp_pdb = uvm_push::Phys {
+        address: pdb,
+        aperture: uvm_channel::pdb_aperture(pdb_vid),
+    };
     // Drain Stage 2 before taking ManagedRead/BlockGuard if the 64-block pipeline buffer is full.
     if let Some(bs) = batch.as_deref_mut()
         && bs.n_maps >= FAULT_BATCH_MAX_MAPS
@@ -2559,12 +2572,12 @@ pub(crate) fn service_fault_block(
         return BlockServiced::Failed(e);
     }
     let r = ManagedRead::lock();
-    let Some((owner, token, gpu_minor)) = ({
+    let Some((owner, token, gpu_minor, tree_pdb)) = ({
         let mut g = PtGuard::lock();
         trees(&mut g)
             .iter()
-            .find(|t| t.active && !t.is_detached() && t.gpu_id == gpu_id && t.root_phys == pdb)
-            .map(|t| (t.owner, t.token, t.gpu_minor))
+            .find(|t| t.active && !t.is_detached() && t.gpu_id == gpu_id && t.pdb() == exp_pdb)
+            .map(|t| (t.owner, t.token, t.gpu_minor, t.pdb()))
     }) else {
         return BlockServiced::Gone;
     };
@@ -2620,7 +2633,7 @@ pub(crate) fn service_fault_block(
             token,
             gpu_id,
             gpu_minor,
-            pdb,
+            tree_pdb,
             access_mask,
             op,
             block_guard,
@@ -2639,7 +2652,7 @@ pub(crate) fn service_fault_block(
         let Some(tree) = find_tree_mut(&mut g, token) else {
             return BlockServiced::Gone;
         };
-        if tree.is_detached() || tree.root_phys != pdb {
+        if tree.is_detached() || tree.pdb() != exp_pdb {
             return BlockServiced::Gone;
         }
         populated && block_complete(b, tree, &block)
@@ -2660,7 +2673,7 @@ pub(crate) fn service_fault_block(
         let Some(tree) = find_tree_mut(&mut g, token) else {
             return BlockServiced::Gone;
         };
-        if tree.is_detached() || tree.root_phys != pdb {
+        if tree.is_detached() || tree.pdb() != exp_pdb {
             return BlockServiced::Gone;
         }
         match map_block(b, tree, &block, true) {
@@ -2674,7 +2687,7 @@ pub(crate) fn service_fault_block(
         }
     }
     if let Some(bs) = batch {
-        match bs.record_inval_pdb(gpu_id, pdb) {
+        match bs.record_inval_pdb(gpu_id, tree_pdb) {
             Ok(()) => {
                 SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
                 BlockServiced::AllMapped
@@ -2682,7 +2695,7 @@ pub(crate) fn service_fault_block(
             Err(e) => BlockServiced::Failed(e),
         }
     } else {
-        match pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade) {
+        match pushed_only_invalidate(gpu_id, tree_pdb, PteUpdate::Upgrade) {
             Ok(()) => {
                 SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
                 BlockServiced::AllMapped
@@ -2702,7 +2715,7 @@ pub(crate) fn service_fault_block(
 pub(super) fn revoke(r: &ManagedRead, token: u64, base: u64, length: u64) -> u32 {
     let Some((owner, gpu_id, pdb)) = ({
         let mut g = PtGuard::lock();
-        find_tree_mut(&mut g, token).map(|t| (t.owner, t.gpu_id, t.root_phys))
+        find_tree_mut(&mut g, token).map(|t| (t.owner, t.gpu_id, t.pdb()))
     }) else {
         return 0;
     };
@@ -3902,7 +3915,7 @@ fn wait_ce_ticket(_gpu_id: u32, build: u64, payload: u64) -> Result<(u64, u64), 
 #[allow(clippy::too_many_arguments)]
 fn ce_revoke_and_copy_to_cpu(
     gpu_id: u32,
-    revoke_pdbs: &[u64],
+    revoke_pdbs: &[uvm_push::Phys],
     vram_phys: u64,
     copy_pages: &PageMask,
     chunk2m: bool,
@@ -3916,11 +3929,11 @@ fn ce_revoke_and_copy_to_cpu(
     } else {
         crate::ga10x_gsp::precise_ns()
     };
-    let res = crate::ga10x_uvmch::push_live_tracked(gpu_id, |p| {
+    let res = crate::ga10x_uvmch::push_live_tracked_for_inval(gpu_id, revoke_pdbs, |p| {
         let mut first_after_revoke = false;
         if !revoke_pdbs.is_empty() {
             for &pdb in revoke_pdbs {
-                let phys = uc::invalidate_pdb(pdb).ok_or(PushError::Invalid)?;
+                let phys = uc::invalidate_pdb(pdb.address, pdb.aperture).ok_or(PushError::Invalid)?;
                 p.tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, Membar::Sys)?;
             }
             p.wait_for_idle()?;
@@ -3987,7 +4000,7 @@ fn ce_revoke_and_copy_to_cpu(
 #[allow(clippy::too_many_arguments)]
 fn ce_revoke_and_copy_to_cpu(
     _gpu_id: u32,
-    _revoke_pdbs: &[u64],
+    _revoke_pdbs: &[uvm_push::Phys],
     _vram_phys: u64,
     _copy_pages: &PageMask,
     _chunk2m: bool,
@@ -4052,9 +4065,9 @@ fn revoke_gpu_trees_for_fuse(
     window: u64,
     revoke_mask: &PageMask,
     fuse_gpu_id: Option<u32>,
-    deferred_pdbs: &mut [u64; 16],
+    deferred_pdbs: &mut [uvm_push::Phys; 16],
 ) -> Result<(usize, bool), i32> {
-    let mut immediate = [(0u32, 0u64); 16];
+    let mut immediate = [(0u32, uvm_push::Phys::ZERO); 16];
     let mut n_immediate = 0usize;
     let mut n_deferred = 0usize;
     let mut over_unmapped = false;
@@ -4069,11 +4082,12 @@ fn revoke_gpu_trees_for_fuse(
                 over_unmapped = true;
             }
             if !t.is_detached() {
+                let pdb = t.pdb();
                 if fuse_gpu_id == Some(t.gpu_id) && n_deferred < deferred_pdbs.len() {
-                    deferred_pdbs[n_deferred] = t.root_phys;
+                    deferred_pdbs[n_deferred] = pdb;
                     n_deferred += 1;
                 } else if n_immediate < immediate.len() {
-                    immediate[n_immediate] = (t.gpu_id, t.root_phys);
+                    immediate[n_immediate] = (t.gpu_id, pdb);
                     n_immediate += 1;
                 }
             }
@@ -4093,7 +4107,7 @@ fn revoke_gpu_trees_pushed(
     window: u64,
     revoke_mask: &PageMask,
 ) -> Result<bool, i32> {
-    let mut unused = [0u64; 16];
+    let mut unused = [uvm_push::Phys::ZERO; 16];
     revoke_gpu_trees_for_fuse(owner, window, revoke_mask, None, &mut unused).map(|(_, over)| over)
 }
 
@@ -4167,7 +4181,7 @@ fn ensure_cpu_chunk_s5(
 #[inline(never)]
 fn merge_prepare_2m_pushed(
     token: u64,
-    expected_pdb: Option<u64>,
+    expected_pdb: Option<uvm_push::Phys>,
     window: u64,
 ) -> Result<bool, i32> {
     let target = {
@@ -4176,14 +4190,14 @@ fn merge_prepare_2m_pushed(
             return Err(-19);
         };
         if let Some(pdb) = expected_pdb
-            && (tree.is_detached() || tree.root_phys != pdb)
+            && (tree.is_detached() || tree.pdb() != pdb)
         {
             return Err(-19);
         }
         if tree.slot(window) == mm::SlotState::Table {
             tree.clear_slot(window);
             let detached_epoch = tree.begin_detached_downgrade_flush();
-            Some((tree.gpu_id, tree.root_phys, detached_epoch))
+            Some((tree.gpu_id, tree.pdb(), detached_epoch))
         } else {
             None
         }
@@ -4201,7 +4215,7 @@ fn merge_prepare_2m_pushed(
 #[inline(never)]
 fn map_vid_into_tree(
     token: u64,
-    expected_pdb: Option<u64>,
+    expected_pdb: Option<uvm_push::Phys>,
     window: u64,
     mask: &PageMask,
     vram_phys: u64,
@@ -4216,7 +4230,7 @@ fn map_vid_into_tree(
         return Err(-19);
     };
     if let Some(pdb) = expected_pdb
-        && (tree.is_detached() || tree.root_phys != pdb)
+        && (tree.is_detached() || tree.pdb() != pdb)
     {
         return Err(-19);
     }
@@ -4248,7 +4262,7 @@ fn map_sys_into_tree(
     b: &BlockBacking,
     token: u64,
     gpu_id: u32,
-    expected_pdb: Option<u64>,
+    expected_pdb: Option<uvm_push::Phys>,
     window: u64,
     mask: &PageMask,
     pte_size: mm::PteSize,
@@ -4275,7 +4289,7 @@ fn map_sys_into_tree(
         return Err(-19);
     };
     if let Some(pdb) = expected_pdb
-        && (tree.is_detached() || tree.root_phys != pdb)
+        && (tree.is_detached() || tree.pdb() != pdb)
     {
         return Err(-19);
     }
@@ -4371,7 +4385,7 @@ fn execute_evict_victim_block(
     let has_ce_copy = scratch.plan.steps()[..n_steps]
         .iter()
         .any(|s| matches!(s, mm::PlanStep::CeCopyToCpuAndWait { .. }));
-    let mut deferred_revoke_pdbs = [0u64; 16];
+    let mut deferred_revoke_pdbs = [uvm_push::Phys::ZERO; 16];
     let mut n_deferred_revoke = 0usize;
     let mut deferred_over = false;
     let mut did_ce_copy = false;
@@ -4791,7 +4805,7 @@ fn execute_make_resident_gpu(
     token: u64,
     gpu_id: u32,
     gpu_minor: u8,
-    expected_pdb: Option<u64>,
+    expected_pdb: Option<uvm_push::Phys>,
     is_fault_service: bool,
     allow_evict: bool,
     pre_pinned: bool,
@@ -4852,7 +4866,7 @@ fn execute_make_resident_gpu_inner(
     token: u64,
     gpu_id: u32,
     gpu_minor: u8,
-    expected_pdb: Option<u64>,
+    expected_pdb: Option<uvm_push::Phys>,
     is_fault_service: bool,
     allow_evict: bool,
     evict_mode: bool,
@@ -4899,13 +4913,13 @@ fn execute_make_resident_gpu_inner(
             let mut g = PtGuard::lock();
             find_tree_mut(&mut g, token).and_then(|t| {
                 if let Some(exp) = expected_pdb
-                    && (t.is_detached() || t.root_phys != exp)
+                    && (t.is_detached() || t.pdb() != exp)
                 {
                     return None;
                 }
                 let slot = t.slot(block.window());
                 let mapped = mm::window_mask_mapped(t, block.window(), &target_live);
-                Some((slot, mapped, t.root_phys))
+                Some((slot, mapped, t.pdb()))
             })
         }) else {
             return S5ExecOutcome::Gone;
@@ -5352,7 +5366,7 @@ fn execute_make_resident_cpu(
     } else {
         None
     };
-    let mut deferred_revoke_pdbs = [0u64; 16];
+    let mut deferred_revoke_pdbs = [uvm_push::Phys::ZERO; 16];
     let mut n_deferred_revoke = 0usize;
     let mut deferred_over = false;
     let mut did_ce_copy = false;
@@ -5633,7 +5647,7 @@ fn execute_policy_sysmem_fault(
     block: &Block,
     token: u64,
     gpu_id: u32,
-    pdb: u64,
+    pdb: uvm_push::Phys,
     faulted: &PageMask,
     evict_all_gpu: bool,
     scratch: &mut S5Scratch,
@@ -5735,7 +5749,7 @@ fn execute_policy_sysmem_fault(
         let Some(tree) = find_tree_mut(&mut g, token) else {
             return S5ExecOutcome::Gone;
         };
-        if tree.is_detached() || tree.root_phys != pdb {
+        if tree.is_detached() || tree.pdb() != pdb {
             return S5ExecOutcome::Gone;
         }
         tree.slot(block.window())
@@ -5805,7 +5819,7 @@ fn s5_service_fault_mask(
     token: u64,
     gpu_id: u32,
     gpu_minor: u8,
-    pdb: u64,
+    pdb: uvm_push::Phys,
     access_mask: u32,
     op: mm::ServiceOperation,
     mut block_guard: BlockGuard,
@@ -6041,7 +6055,7 @@ fn s5_service_fault(
     token: u64,
     gpu_id: u32,
     gpu_minor: u8,
-    pdb: u64,
+    pdb: uvm_push::Phys,
     access_mask: u32,
     op: mm::ServiceOperation,
     block_guard: BlockGuard,
@@ -6244,7 +6258,7 @@ fn execute_set_accessed_by(
     block: &Block,
     token: u64,
     gpu_id: u32,
-    pdb: u64,
+    pdb: uvm_push::Phys,
     scratch: &mut S5Scratch,
 ) -> Result<bool, NvStatus> {
     let target_slot = {
@@ -6379,7 +6393,7 @@ fn s5_prefetch(
     };
     let Some((gpu_id, gpu_minor, pdb)) = ({
         let mut g = PtGuard::lock();
-        find_tree_mut(&mut g, token).map(|t| (t.gpu_id, t.gpu_minor, t.root_phys))
+        find_tree_mut(&mut g, token).map(|t| (t.gpu_id, t.gpu_minor, t.pdb()))
     }) else {
         return Err(status::INVALID_STATE);
     };
@@ -7067,7 +7081,10 @@ mod r13_tests {
         s5.residency.last_ce_payload = 100;
         let pending = PendingBlockMap {
             token: 1,
-            pdb: 0x2000_0000,
+            pdb: uvm_push::Phys {
+                address: 0x2000_0000,
+                aperture: uvm_push::Aperture::Vid,
+            },
             owner: 0x1000,
             window: 0x4000_0000,
             vram_phys: chunk.phys_base,
@@ -7384,7 +7401,7 @@ mod r13_tests {
             maps: [base_m; FAULT_BATCH_MAX_MAPS],
             n_maps: 0,
             next_wait_idx: 0,
-            inval_pdbs: [0; FAULT_BATCH_MAX_INVAL_PDBS],
+            inval_pdbs: [uvm_push::Phys::ZERO; FAULT_BATCH_MAX_INVAL_PDBS],
             n_inval_pdbs: 0,
         };
         for payload in [10u64, 20, 30, 40] {

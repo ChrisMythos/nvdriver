@@ -358,7 +358,7 @@ impl Ga10xMem {
 
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback).
     pub fn drain_bar1_wc(&self) {
-        if self.pt_wc {
+        if self.pt_wc && self.bar1_hw_live() {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
@@ -369,8 +369,13 @@ impl Ga10xMem {
     /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
     /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
     /// must call [`crate::ga10x::Ga10xGpu::fb_flush_until`] and fail closed here with `EOPNOTSUPP`.
+    /// Fails closed immediately with `Err(EIO)` when `!self.bar1_hw_live()` (removed, null regs,
+    /// or suspend-DMA-revoked) so callers never touch dead MMIO or spin 100 ms under `Producer`.
     /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() >= d`.
     pub fn fb_flush_until(&self, deadline_ns: Option<u64>) -> Result<(), i32> {
+        if !self.bar1_hw_live() {
+            return Err(crate::ga10x_gsp::EIO);
+        }
         if let Some(deadline) = deadline_ns
             && crate::ga10x_gsp::now_ns() >= deadline
         {

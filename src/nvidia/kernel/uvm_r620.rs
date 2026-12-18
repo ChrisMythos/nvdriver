@@ -977,10 +977,11 @@ impl ServiceIo for Hw {
         Lock::VramPool,
     ];
 
-    fn service_fault(&mut self, pdb: u64, f: &Fault) -> rs::Serviced {
+    fn service_fault(&mut self, pdb: u64, pdb_vid: bool, f: &Fault) -> rs::Serviced {
         crate::uvm_node::r620_service_fault(
             self.gpu_id,
             pdb,
+            pdb_vid,
             f.fault_address,
             rs::fault_access_mask(f.access),
             nv_rs_core::uvm::managed::ServiceOperation::ReplayableFaults,
@@ -990,6 +991,7 @@ impl ServiceIo for Hw {
     fn service_fault_block(
         &mut self,
         pdb: u64,
+        pdb_vid: bool,
         window: u64,
         faulted: &BlockPageMask,
         access_mask: u32,
@@ -1000,6 +1002,7 @@ impl ServiceIo for Hw {
         crate::uvm_node::r620_service_fault_block(
             self.gpu_id,
             pdb,
+            pdb_vid,
             window,
             &mask,
             access_mask,
@@ -1565,10 +1568,11 @@ impl nr::QueueMem for NrHw<'_> {
 }
 
 impl nr::NrIo for NrHw<'_> {
-    fn service_fault(&mut self, pdb: u64, f: &Fault) -> rs::Serviced {
+    fn service_fault(&mut self, pdb: u64, pdb_vid: bool, f: &Fault) -> rs::Serviced {
         crate::uvm_node::r620_service_fault(
             self.gpu_id,
             pdb,
+            pdb_vid,
             f.fault_address,
             rs::fault_access_mask(f.access),
             nv_rs_core::uvm::managed::ServiceOperation::NonReplayableFaults,
@@ -2530,8 +2534,8 @@ fn register_failed(g: &mut Ga10xGpu, e: RegisterFail, kept: u64) {
 /// (`KernelUvmBackend::retain_channel_into`; the RM API node's lock and the UVM lock held, neither `managed_sem` nor a
 /// block mutex): with the buffer registered, it enters the instance table (`uvm_parent_gpu_add_user_channel`,
 /// uvm_user_channel.c:684), after the flush an RM free left owed ([`rm_freed`]); kills of an entry it replaces go.
-pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
-    if !registers() || !info.instance.valid || pdb == 0 {
+pub(crate) fn channel_entered(pdb: nv_rs_core::gpu::uvm_push::Phys, info: &ChannelInfo) {
+    if !registers() || !info.instance.valid || pdb.address == 0 {
         return;
     }
     let svc = Svc::lock();
@@ -2553,7 +2557,8 @@ pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
         subctx_id: i.subctx_id,
         tsg_max_subctx: i.tsg_max_subctx,
         smc_ve_id_offset: i.smc_ve_id_offset,
-        va_space: pdb,
+        va_space: pdb.address,
+        va_space_vid: pdb.aperture == nv_rs_core::gpu::uvm_push::Aperture::Vid,
         chid: i.chid,
     };
     // channels RM freed before UVM released them left the table without the flush stock does at a channel's deferred
@@ -2610,8 +2615,8 @@ pub(crate) fn channel_released(token: u64) {
 /// their queued kills, and the buffers are flushed before the tree can go (the non-replayable queue drained, then the
 /// replayable buffer, as at a channel's release, uvm_va_space.c:2049-2061), as stock flushes a VA space's channels'
 /// faults before its UNSET.
-pub(crate) fn tree_destroyed(pdb: u64) {
-    if !registers() || pdb == 0 {
+pub(crate) fn tree_destroyed(pdb: nv_rs_core::gpu::uvm_push::Phys) {
+    if !registers() || pdb.address == 0 {
         return;
     }
     let svc = Svc::lock();
@@ -2619,7 +2624,12 @@ pub(crate) fn tree_destroyed(pdb: u64) {
     if f.table.is_null() {
         return;
     }
-    let n = unsafe { (*f.table).remove_pdb(pdb) };
+    let n = unsafe {
+        (*f.table).remove_pdb_aperture(
+            pdb.address,
+            pdb.aperture == nv_rs_core::gpu::uvm_push::Aperture::Vid,
+        )
+    };
     purge_kills_locked(f);
     if n == 0 || !f.registered || f.owed || f.lost {
         return;
@@ -2627,7 +2637,7 @@ pub(crate) fn tree_destroyed(pdb: u64) {
     ga10x_gsp::note(
         f.pci,
         b"R620 faults: channels still entered when their VA space's tree goes, the buffers are flushed first (PDB, channels, 0, 0)\0",
-        pdb,
+        pdb.address,
         u64::from(n),
         0,
         0,

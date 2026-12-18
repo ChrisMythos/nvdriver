@@ -1314,6 +1314,7 @@ fn faults_find_their_va_space_as_stock_looks_them_up() {
         tsg_max_subctx: 64,
         smc_ve_id_offset: 0,
         va_space: vas,
+        va_space_vid: false,
         chid: 0,
     };
     let table = [

@@ -333,6 +333,7 @@ fn entry(inst: u64, pdb: u64) -> InstanceEntry {
         tsg_max_subctx: 2,
         smc_ve_id_offset: 0,
         va_space: pdb,
+        va_space_vid: false,
         chid: 8,
     }
 }
@@ -503,6 +504,10 @@ struct Gpu {
     block_live_masks: Vec<(u64, u64, BlockPageMask)>,
     /// Recorded calls to `service_fault_block`: `(pdb, window, faulted, access_mask)`.
     block_calls: Vec<(u64, u64, BlockPageMask, u32)>,
+    /// Recorded `(pdb, pdb_vid)` pairs dispatched to `service_fault_block`.
+    block_pdbs: Vec<(u64, bool)>,
+    /// Recorded `(pdb, pdb_vid)` pairs dispatched to per-fault `service_fault`.
+    service_pdbs: Vec<(u64, bool)>,
     /// Recorded `Event::Serviced` emissions: `(pdb, fault_address)`.
     serviced_events: Vec<(u64, u64)>,
     /// Number of hardware `read_put` register reads (distinguishes `FlushMode::UpdatePut` vs `CachedPut`).
@@ -554,6 +559,8 @@ impl Gpu {
             block_coalesce: false,
             block_live_masks: Vec::new(),
             block_calls: Vec::new(),
+            block_pdbs: Vec::new(),
+            service_pdbs: Vec::new(),
             serviced_events: Vec::new(),
             read_put_calls: 0,
         }
@@ -712,9 +719,10 @@ impl ServiceIo for Gpu {
     /// The driver's block service (`uvm_managed::service_fault`): `managed_sem` for reading, the tree found by its
     /// PDB under the page-tree lock, the owner's live block holding the address, the block's mutex, the mapping under
     /// the page-tree lock, then the MAP invalidate pushed under the block (the producer) and waited for.
-    fn service_fault(&mut self, pdb: u64, f: &rf::Fault) -> Serviced {
+    fn service_fault(&mut self, pdb: u64, pdb_vid: bool, f: &rf::Fault) -> Serviced {
         self.check_service();
         self.service_calls += 1;
+        self.service_pdbs.push((pdb, pdb_vid));
         if let Some((n, gone)) = self.destroy_at
             && n == self.service_calls
         {
@@ -773,6 +781,7 @@ impl ServiceIo for Gpu {
     fn service_fault_block(
         &mut self,
         pdb: u64,
+        pdb_vid: bool,
         window: u64,
         faulted: &BlockPageMask,
         access_mask: u32,
@@ -782,6 +791,7 @@ impl ServiceIo for Gpu {
             return BlockServiced::FallbackPerFault;
         }
         self.block_calls.push((pdb, window, *faulted, access_mask));
+        self.block_pdbs.push((pdb, pdb_vid));
         if faulted.is_empty() {
             return BlockServiced::FallbackPerFault;
         }
@@ -866,18 +876,27 @@ impl ServiceIo for Gpu {
             if g.fail_pushes {
                 return Err(-110);
             }
-            assert_eq!(pdb.aperture, PhysAperture::Sys);
             let table = g.table.clone();
             let pdb_of = |inst: u64| {
                 table
                     .iter()
                     .find(|e| e.inst_ptr == inst)
-                    .map(|e| e.va_space)
+                    .map(|e| (e.va_space, pdb_phys_aperture(e.va_space_vid)))
             };
-            let (gone, keep): (Vec<Pending>, Vec<Pending>) = g
-                .pending
+            let expected_ap = table
                 .iter()
-                .partition(|p| pdb_of(p.inst) == Some(pdb.address) && p.addr == fault_address);
+                .find(|e| {
+                    e.va_space == pdb.address && pdb_phys_aperture(e.va_space_vid) == pdb.aperture
+                })
+                .map(|e| pdb_phys_aperture(e.va_space_vid));
+            assert_eq!(
+                Some(pdb.aperture),
+                expected_ap,
+                "cancel_va used wrong PDB aperture {pdb:?}"
+            );
+            let (gone, keep): (Vec<Pending>, Vec<Pending>) = g.pending.iter().partition(|p| {
+                pdb_of(p.inst) == Some((pdb.address, pdb.aperture)) && p.addr == fault_address
+            });
             for p in gone {
                 g.cancelled.push((p, Cancel::Va(pdb.address)));
             }
@@ -1045,6 +1064,103 @@ fn a_known_instance_is_cancelled_by_va_with_its_pdb() {
     );
     assert!(h.gpu.pending.is_empty());
     assert_eq!(h.gpu.cancelled.len(), 1);
+}
+
+/// A VA space whose page directory lives in video memory (`va_space_vid == true`) cancels with
+/// `PhysAperture::Vid` (`MEM_OP_C_TLB_INVALIDATE_PDB_APERTURE_VID_MEM`), never hardcoded `Sys`.
+#[test]
+fn a_vidmem_pdb_is_cancelled_by_va_with_vid_aperture() {
+    let mut e = entry(KNOWN, 0x5_e9dc_9000);
+    e.va_space_vid = true;
+    let mut h = Harness::new(64, vec![e]);
+    h.gpu.fault(pending(1, KNOWN, 0x7fe1_3c00_3000, WRITE), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    let pdb = Phys {
+        address: 0x5_e9dc_9000,
+        aperture: PhysAperture::Vid,
+    };
+    assert_eq!(
+        h.gpu.pushes,
+        [
+            Push::Replay(Replay::Start),
+            Push::Va(pdb, 0x7fe1_3c00_3000, 64, CancelVaMode::All),
+            Push::Replay(Replay::Start),
+            Push::Replay(Replay::Start),
+        ]
+    );
+    assert!(h.gpu.pending.is_empty());
+    assert_eq!(h.gpu.cancelled.len(), 1);
+}
+
+/// Two VA spaces on the same GPU — one VIDMEM (`va_space_vid == true`) and one SYSMEM
+/// (`va_space_vid == false`) — each issue `cancel_faults_va` with their own PDB aperture.
+#[test]
+fn mixed_vidmem_and_sysmem_pdbs_cancel_with_their_own_apertures() {
+    let mut e_vid = entry(KNOWN, 0x5_e9dc_9000);
+    e_vid.va_space_vid = true;
+    let inst_sys = KNOWN + 0x1_0000;
+    let e_sys = entry(inst_sys, PDB);
+    let mut h = Harness::new(64, vec![e_vid, e_sys]);
+    h.gpu.fault(pending(1, KNOWN, 0x7f00_0000_1000, WRITE), 0);
+    h.gpu
+        .fault(pending(2, inst_sys, 0x7f00_0000_2000, WRITE), 1);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    let va_pushes: Vec<Phys> = h
+        .gpu
+        .pushes
+        .iter()
+        .filter_map(|push| match *push {
+            Push::Va(pdb, _, _, _) => Some(pdb),
+            _ => None,
+        })
+        .collect();
+    assert!(va_pushes.contains(&Phys {
+        address: 0x5_e9dc_9000,
+        aperture: PhysAperture::Vid,
+    }));
+    assert!(va_pushes.contains(&Phys {
+        address: PDB,
+        aperture: PhysAperture::Sys,
+    }));
+    assert!(h.gpu.pending.is_empty());
+}
+
+/// Two VA spaces on the same GPU that share the exact same numeric PDB address — one in VIDMEM
+/// (`va_space_vid == true`) and one in SYSMEM (`va_space_vid == false`) — must dispatch distinct
+/// `(pdb, pdb_vid)` tuples into both `service_fault_block` and per-fault `service_fault` without
+/// coalescing or aliasing into the wrong tree.
+#[test]
+fn same_numeric_pdb_in_vidmem_and_sysmem_dispatches_distinct_apertures() {
+    let mut e_vid = entry(KNOWN, PDB);
+    e_vid.va_space_vid = true;
+    let inst_sys = KNOWN + 0x1_0000;
+    let e_sys = entry(inst_sys, PDB);
+    let win = 0x7f00_0000_0000u64;
+
+    // Coalesced block path (`service_fault_block`): same numeric PDB + same window in the SAME batch
+    // must NOT merge across VIDMEM vs SYSMEM apertures.
+    let mut h_blk = harness3(64, vec![e_vid, e_sys], vec![(PDB, blocks(&[win]))]);
+    h_blk.gpu.block_coalesce = true;
+    h_blk.gpu.fault(pending(1, KNOWN, win + 0x1000, WRITE), 0);
+    h_blk
+        .gpu
+        .fault(pending(2, inst_sys, win + 0x2000, WRITE), 0);
+    assert!(h_blk.pass().result.is_ok());
+    assert_eq!(h_blk.gpu.block_pdbs.len(), 2);
+    assert!(h_blk.gpu.block_pdbs.contains(&(PDB, true)));
+    assert!(h_blk.gpu.block_pdbs.contains(&(PDB, false)));
+
+    // Per-fault fallback path (`service_fault`): carries each entry's own `pdb_vid`.
+    let mut h_pf = harness3(64, vec![e_vid, e_sys], vec![(PDB, blocks(&[win]))]);
+    h_pf.gpu.block_coalesce = false;
+    h_pf.gpu.fault(pending(1, KNOWN, win + 0x1000, WRITE), 0);
+    h_pf.gpu.fault(pending(2, inst_sys, win + 0x2000, WRITE), 0);
+    assert!(h_pf.pass().result.is_ok());
+    assert_eq!(h_pf.gpu.service_pdbs.len(), 2);
+    assert!(h_pf.gpu.service_pdbs.contains(&(PDB, true)));
+    assert!(h_pf.gpu.service_pdbs.contains(&(PDB, false)));
 }
 
 /// A fault whose PTE became valid before the cancel (a stale one) is replayed, not cancelled: only what comes back

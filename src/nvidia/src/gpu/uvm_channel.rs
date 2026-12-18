@@ -844,19 +844,57 @@ pub const fn invalidate_membar(update: super::gsp_client::PteUpdate) -> uvm_push
 /// new directories), so the widest is invalidated, as the worker's VF invalidate does (no level field).
 pub const INVALIDATE_DEPTH: u32 = 0;
 
-/// The PDB a managed-path invalidate names: the page tree's root page in coherent system memory, the aperture its
-/// page directory was registered with (`gsp_rpc::set_page_directory_params_620`: APERTURE SYSMEM_COH, as
-/// `uvm_page_tree_pdb_address` gives a system-memory root, uvm_mmu.c). `None`: no root, or one the MEM_OP cannot name
-/// (not 4 KiB-aligned or past its 59 address bits, `uvm_push::Push::tlb_invalidate_all`): such a tree keeps the
-/// worker's invalidate.
-pub const fn invalidate_pdb(root: u64) -> Option<uvm_push::Phys> {
+/// The PDB aperture of a UVM page tree matching `SET_PAGE_DIRECTORY` (`!root_vid` = sysmem):
+/// [`uvm_push::Aperture::Vid`] (`MEM_OP_C_TLB_INVALIDATE_PDB_APERTURE_VID_MEM = 0`) when the root page
+/// lives in video memory, and [`uvm_push::Aperture::Sys`] (`SYS_MEM_COHERENT = 2 << 10`) when it lives
+/// in coherent system memory (`uvm_page_tree_pdb_address`, uvm_mmu.h:474-480;
+/// `uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:221-226).
+pub const fn pdb_aperture(root_vid: bool) -> uvm_push::Aperture {
+    if root_vid {
+        uvm_push::Aperture::Vid
+    } else {
+        uvm_push::Aperture::Sys
+    }
+}
+
+/// The PDB a managed-path invalidate names: the page tree's root page and its true aperture
+/// (`uvm_push::Aperture::Vid` when `root_vid == true`, `uvm_push::Aperture::Sys` when `root_vid == false`,
+/// matching `SET_PAGE_DIRECTORY` and stock `uvm_page_tree_pdb_address`, uvm_mmu.h:474-480). `None`: no root,
+/// or one the MEM_OP cannot name (not 4 KiB-aligned or past its 59 address bits,
+/// `uvm_push::Push::tlb_invalidate_all`): such a tree keeps the worker's invalidate.
+pub const fn invalidate_pdb(root: u64, aperture: uvm_push::Aperture) -> Option<uvm_push::Phys> {
     if root == 0 || root & 0xfff != 0 || (root >> 32) > (1 << 27) - 1 {
         return None;
     }
     Some(uvm_push::Phys {
         address: root,
-        aperture: uvm_push::Aperture::Sys,
+        aperture,
     })
+}
+
+/// Whether a pushed TLB invalidate targeting `pdbs` touches any video-memory page directory whose CPU
+/// page-table writes go through the BAR1 write-combining window (`PtWindow::wr64`) and must therefore
+/// be flushed to FB (`drain_bar1_wc` + `NV_UFLUSH_FB_FLUSH` / `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH`) before
+/// submitting `MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE`.
+pub fn needs_vid_pt_fb_flush(pdbs: &[uvm_push::Phys]) -> bool {
+    pdbs.iter().any(|p| p.aperture == uvm_push::Aperture::Vid)
+}
+
+/// Orders a BAR1 WC -> FB flush strictly before submitting a pushed TLB invalidate whenever any
+/// target PDB lives in video memory ([`needs_vid_pt_fb_flush`]) or `force_fb_flush` is set (a GPU
+/// with an active BAR1 WC page-table pool where even a sysmem-rooted tree may hold VIDMEM child
+/// tables). If `fb_flush` fails, `push` is not invoked and its error propagates.
+pub fn push_after_vid_fb_flush<C, T, E>(
+    ctx: &mut C,
+    pdbs: &[uvm_push::Phys],
+    force_fb_flush: bool,
+    fb_flush: impl FnOnce(&mut C) -> Result<(), E>,
+    push: impl FnOnce(&mut C) -> Result<T, E>,
+) -> Result<T, E> {
+    if force_fb_flush || needs_vid_pt_fb_flush(pdbs) {
+        fb_flush(ctx)?;
+    }
+    push(ctx)
 }
 
 /// What a pushed invalidate came to (`ga10x_uvmch::tlb_invalidate`).

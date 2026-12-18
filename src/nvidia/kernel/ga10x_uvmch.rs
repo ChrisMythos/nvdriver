@@ -1677,18 +1677,39 @@ fn scatter_test(g: &mut Ga10xGpu, vram: u64) -> Result<(u32, u64, u64, u64), Fai
     Ok((n, nruns, h2d, d2h))
 }
 
+/// Flushes posted BAR1 write-combining page-table writes down to FB before pushing a TLB
+/// invalidate (`MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE`) on the UVM channel.
+///
+/// Uses only lock-free BAR1 WC readback + direct-MMIO `NV_UFLUSH_FB_FLUSH` /
+/// `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` (`Ga10xMem::fb_flush_until`), safe while holding `Producer`
+/// without `RmapiNode` (`session_end` withdraws `LIVE` under `Producer` before `Ga10xMem::fini`
+/// unmaps `bar1_wc`). On `SysmembarFlush::GspControl` chips (where an RPC is forbidden under
+/// `Producer`), drains posted BAR1 WC writes via the BAR1 readback (`kbusFlushSingle_GV100`).
+fn flush_vid_pt(g: &Ga10xGpu) -> Result<(), i32> {
+    if !g.mem.bar1_hw_live() {
+        return Err(EIO);
+    }
+    if g.mem.flush_mode == nv_rs_core::gpu::ga10x_gsp::SysmembarFlush::GspControl {
+        g.mem.drain_bar1_wc();
+        return Ok(());
+    }
+    g.mem.fb_flush_until(None)
+}
+
 /// A GPU VA space of the R620 GPU got its page directory (`KernelUvmBackend::set_page_directory`, UVM_REGISTER_GPU_VASPACE;
 /// the RM API node's lock and the UVM lock held): the first one after a build gets one pushed MEM_OP TLB invalidate of
-/// its PDB (`uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:209-267: all levels, the depth 0 that
-/// uvm_mmu.c:1225 passes, which itself passes no membar; here a SYS membar, a stock HAL input as a revocation's,
-/// uvm_hal.c:780-795, the PDB in coherent system memory), waited for, its round trip noted (unknown U7: a C7B5
-/// channel's MEM_OP on a page directory it does not own). A failure makes the channel Invalid; with
-/// `uvm_r620_kchan=2` the managed path's invalidates then go to the runtime worker again (plan step C).
+/// its PDB (`uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:209-267: all levels, depth 0, SYS membar,
+/// with the tree's true PDB aperture `Aperture::Vid` or `Aperture::Sys`), waited for, its round trip noted.
+/// A failure makes the channel Invalid; with `uvm_r620_kchan=2` the managed path's invalidates then go to the runtime
+/// worker again (plan step C).
 #[inline(never)]
-pub(crate) fn vaspace_registered(gpu_id: u32, pdb: u64) {
-    if mode() == 0 || pdb == 0 {
+pub(crate) fn vaspace_registered(gpu_id: u32, pdb: Phys) {
+    if mode() == 0 {
         return;
     }
+    let Some(phys) = uc::invalidate_pdb(pdb.address, pdb.aperture) else {
+        return;
+    };
     let Some(g) = crate::ga10x::get(gpu_id).filter(|g| g.gmc()) else {
         return;
     };
@@ -1696,18 +1717,26 @@ pub(crate) fn vaspace_registered(gpu_id: u32, pdb: u64) {
         return;
     }
     g.uvmch.inval_probed = true;
-    let phys = Phys {
-        address: pdb,
-        aperture: Aperture::Sys,
-    };
-    match push_wait(g, |p| p.tlb_invalidate_all(phys, 0, Membar::Sys)) {
+    let force_fb = g.mem.pt_window().is_some();
+    let res = uc::push_after_vid_fb_flush(
+        g,
+        &[phys],
+        force_fb,
+        |gpu| flush_vid_pt(gpu),
+        |gpu| push_wait(gpu, |p| p.tlb_invalidate_all(phys, 0, Membar::Sys)),
+    );
+    match res {
         Ok(ns) => {
             if mode() == KCHAN_MODE_SELF_TEST {
+                let ap = match phys.aperture {
+                    Aperture::Vid => 0u64,
+                    Aperture::Sys => 2u64,
+                };
                 ga10x_gsp::note(
                     g.pci,
-                    b"R620 UVM channel: pushed TLB invalidate of a UVM page directory (PDB, aperture SYS_COH, round trip ns, payload)\0",
-                    pdb,
-                    2,
+                    b"R620 UVM channel: pushed TLB invalidate of a UVM page directory (PDB, aperture 0 VID | 2 SYS_COH, round trip ns, payload)\0",
+                    phys.address,
+                    ap,
                     ns,
                     g.uvmch.ring.completed,
                 );
@@ -1717,7 +1746,7 @@ pub(crate) fn vaspace_registered(gpu_id: u32, pdb: u64) {
             ga10x_gsp::error(
                 g.pci,
                 b"R620 UVM channel: pushed TLB invalidate failed (PDB, errno, 0, 0)\0",
-                pdb,
+                phys.address,
                 errno_note(Some(e)),
                 0,
                 0,
@@ -1765,7 +1794,7 @@ static INVAL_NOTED_BUILD: AtomicU64 = AtomicU64::new(0);
 /// producer what this caller holds, and no cycle can close through it. A failure makes the channel Invalid only (no
 /// RPC here: its client and pages go at the GPU's last UVM release, [`destroy`], or with the session).
 #[inline(never)]
-pub(crate) fn tlb_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
+pub(crate) fn tlb_invalidate(gpu_id: u32, pdb: Phys, update: PteUpdate) -> uc::Pushed {
     let r = push_invalidate(gpu_id, pdb, update);
     if r != uc::Pushed::Completed {
         INVAL_FELL_BACK.fetch_add(1, Ordering::Relaxed);
@@ -1773,40 +1802,45 @@ pub(crate) fn tlb_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pu
     r
 }
 
-fn push_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
-    let Some(phys) = uc::invalidate_pdb(pdb) else {
+fn push_invalidate(gpu_id: u32, pdb: Phys, update: PteUpdate) -> uc::Pushed {
+    let Some(phys) = uc::invalidate_pdb(pdb.address, pdb.aperture) else {
         return uc::Pushed::NotSubmitted;
     };
     let membar = uc::invalidate_membar(update);
     let down = u64::from(update == PteUpdate::Downgrade);
     let start = ga10x_gsp::precise_ns();
-    // the channel found, the push begun, encoded, ended and rung under one hold of the producer
+    // the channel found, BAR1 WC VIDMEM page tables flushed to FB, and the push begun, encoded,
+    // ended and rung under one hold of the producer
     let (pci, build, payload) = {
         let producer = Producer::lock();
         let Some(g) = live(gpu_id, None) else {
             return uc::Pushed::NotSubmitted;
         };
         let (pci, build) = (g.pci, LIVE_BUILD.load(Ordering::Acquire));
-        let Ok(mut pushing) = begin_push_held(g, producer) else {
-            return uc::Pushed::NotSubmitted;
-        };
-        if pushing
-            .push
-            .tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, membar)
-            .is_err()
-        {
-            // nothing committed: the reservation goes with `pushing`
-            return uc::Pushed::NotSubmitted;
-        }
-        match end_push_with(g, pushing, Token::Built) {
+        let force_fb = g.mem.pt_window().is_some();
+        let res = uc::push_after_vid_fb_flush(
+            g,
+            &[phys],
+            force_fb,
+            |gpu| flush_vid_pt(gpu),
+            |gpu| {
+                let mut pushing = begin_push_held(gpu, producer).map_err(|_| EINVAL)?;
+                pushing
+                    .push
+                    .tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, membar)
+                    .map_err(|_| EINVAL)?;
+                end_push_with(gpu, pushing, Token::Built)
+            },
+        );
+        match res {
             Ok(payload) => (pci, build, payload),
             Err(EINVAL) => return uc::Pushed::NotSubmitted,
             Err(e) => {
-                // committed, the channel Invalid (`write_gpu_put` logged the access)
+                // committed (or FB flush failed before commit): fall back to worker invalidate
                 ga10x_gsp::error(
                     pci,
                     b"R620 UVM channel: pushed managed invalidate not submitted, the runtime worker's invalidate follows (PDB, downgrade, errno, 0)\0",
-                    pdb,
+                    phys.address,
                     down,
                     errno_note(Some(e)),
                     0,
@@ -1827,7 +1861,7 @@ fn push_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
                 ga10x_gsp::note(
                     pci,
                     b"R620 UVM channel: managed invalidates are pushed (first: PDB, downgrade, round trip ns, payload)\0",
-                    pdb,
+                    phys.address,
                     down,
                     ns,
                     payload,
@@ -1839,7 +1873,7 @@ fn push_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
             ga10x_gsp::error(
                 pci,
                 b"R620 UVM channel: pushed managed invalidate did not complete, the runtime worker's invalidate follows (PDB, downgrade, errno, payload)\0",
-                pdb,
+                phys.address,
                 down,
                 errno_note(Some(e)),
                 payload,
@@ -1859,11 +1893,12 @@ pub(crate) fn record_fused_invalidates(count: u64, ns: u64) {
 }
 
 /// Pushes coalesced per-PDB Upgrade TLB invalidates (depth 0, `Membar::None`) and an optional
-/// `replay_faults(replay)` in ONE `UvmCh` push, waiting once for completion (O8a).
+/// `replay_faults(replay)` in ONE `UvmCh` push, flushing any posted BAR1 WC VIDMEM page-table
+/// writes to FB first and waiting once for completion (O8a).
 #[inline(never)]
 pub(crate) fn push_inval_and_replay(
     gpu_id: u32,
-    pdbs: &[u64],
+    pdbs: &[Phys],
     replay: Option<uvm_push::Replay>,
 ) -> Result<(), i32> {
     if pdbs.is_empty() {
@@ -1873,9 +1908,9 @@ pub(crate) fn push_inval_and_replay(
         };
     }
     let start = ga10x_gsp::precise_ns();
-    push_live(gpu_id, |p| {
+    push_live_for_inval(gpu_id, pdbs, |p| {
         for &pdb in pdbs {
-            let phys = uc::invalidate_pdb(pdb).ok_or(PushError::Invalid)?;
+            let phys = uc::invalidate_pdb(pdb.address, pdb.aperture).ok_or(PushError::Invalid)?;
             p.tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, Membar::None)?;
         }
         if let Some(r) = replay {
@@ -1907,11 +1942,23 @@ pub(crate) fn push_live(
         .map_err(|e| e.errno)
 }
 
-/// Submits `body` on `gpu_id`'s live UVM kernel channel and rings its doorbell, returning `(build, payload)`
-/// immediately without waiting for completion (caller MUST wait via [`wait_live_tracked`] or [`wait_tracker`]).
+/// Like [`push_live`], flushing posted BAR1 WC VIDMEM page-table writes to FB strictly before
+/// submitting `body` when `inval_pdbs` targets any VIDMEM tree (or the GPU's BAR1 WC PT pool is
+/// active).
 #[inline(never)]
-pub(crate) fn push_live_async(
+pub(crate) fn push_live_for_inval(
     gpu_id: u32,
+    inval_pdbs: &[Phys],
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<(), i32> {
+    push_live_tracked_for_inval(gpu_id, inval_pdbs, body)
+        .map(|_| ())
+        .map_err(|e| e.errno)
+}
+
+fn push_live_async_inner(
+    gpu_id: u32,
+    inval_pdbs: &[Phys],
     body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
 ) -> Result<(u64, u64), TrackedPushErr> {
     let not_submitted = |errno: i32| TrackedPushErr {
@@ -1922,20 +1969,39 @@ pub(crate) fn push_live_async(
     let Some(g) = live(gpu_id, None) else {
         return Err(not_submitted(EIO));
     };
-    let build = LIVE_BUILD.load(Ordering::Acquire);
-    let mut pushing = begin_push_held(g, producer).map_err(not_submitted)?;
-    // a refusal drops `pushing`: its reservation and the producer go with it, nothing is committed
-    body(&mut pushing.push).map_err(|e| not_submitted(push_errno(e)))?;
-    let pending_payload = uvm_push::next_payload(g.uvmch.ring.queued);
-    match end_push_with(g, pushing, Token::Built) {
-        Ok(payload) => Ok((build, payload)),
-        // EINVAL from end_push_with happens before ring.commit (nothing committed); EIO happens after commit
-        Err(EINVAL) => Err(not_submitted(EINVAL)),
-        Err(errno) => Err(TrackedPushErr {
-            errno,
-            submitted: Some((build, pending_payload)),
-        }),
-    }
+    let force_fb = !inval_pdbs.is_empty() && g.mem.pt_window().is_some();
+    uc::push_after_vid_fb_flush(
+        g,
+        inval_pdbs,
+        force_fb,
+        |gpu| flush_vid_pt(gpu).map_err(not_submitted),
+        |gpu| {
+            let build = LIVE_BUILD.load(Ordering::Acquire);
+            let mut pushing = begin_push_held(gpu, producer).map_err(not_submitted)?;
+            // a refusal drops `pushing`: its reservation and the producer go with it, nothing is committed
+            body(&mut pushing.push).map_err(|e| not_submitted(push_errno(e)))?;
+            let pending_payload = uvm_push::next_payload(gpu.uvmch.ring.queued);
+            match end_push_with(gpu, pushing, Token::Built) {
+                Ok(payload) => Ok((build, payload)),
+                // EINVAL from end_push_with happens before ring.commit (nothing committed); EIO happens after commit
+                Err(EINVAL) => Err(not_submitted(EINVAL)),
+                Err(errno) => Err(TrackedPushErr {
+                    errno,
+                    submitted: Some((build, pending_payload)),
+                }),
+            }
+        },
+    )
+}
+
+/// Submits `body` on `gpu_id`'s live UVM kernel channel and rings its doorbell, returning `(build, payload)`
+/// immediately without waiting for completion (caller MUST wait via [`wait_live_tracked`] or [`wait_tracker`]).
+#[inline(never)]
+pub(crate) fn push_live_async(
+    gpu_id: u32,
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<(u64, u64), TrackedPushErr> {
+    push_live_async_inner(gpu_id, &[], body)
 }
 
 /// Waits for a previously submitted `(build, payload)` ticket from [`push_live_async`].
@@ -1963,6 +2029,19 @@ pub(crate) fn push_live_tracked(
     body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
 ) -> Result<(u64, u64), TrackedPushErr> {
     let (build, payload) = push_live_async(gpu_id, body)?;
+    wait_live_tracked(gpu_id, build, payload)
+}
+
+/// Like [`push_live_tracked`], flushing posted BAR1 WC VIDMEM page-table writes to FB strictly
+/// before submitting `body` when `inval_pdbs` is non-empty and targets a VIDMEM tree (or the GPU's
+/// BAR1 WC PT pool is active).
+#[inline(never)]
+pub(crate) fn push_live_tracked_for_inval(
+    gpu_id: u32,
+    inval_pdbs: &[Phys],
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<(u64, u64), TrackedPushErr> {
+    let (build, payload) = push_live_async_inner(gpu_id, inval_pdbs, body)?;
     wait_live_tracked(gpu_id, build, payload)
 }
 
