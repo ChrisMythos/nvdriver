@@ -1317,53 +1317,64 @@ impl Ga10xGpu {
         let mut progress = false;
 
         if self.hwmon_disc.temp_max_state == ht::PROBE_PENDING {
-            match self.scratch_subdev_control_status(
-                ht::CMD_THERMAL_EVENT_TEMP,
-                ht::LEN_THERMAL_EVENT_TEMP,
-                |buf| {
-                    let _ = ht::encode_thermal_event_temp_req(buf, ht::THERMAL_EVENT_SLOWDOWN);
-                },
-            ) {
-                Ok(rsp) => {
-                    if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
-                        self.hwmon_temp_max_mc = mc;
-                        self.hwmon_disc.temp_max_state = ht::PROBE_READY;
-                    } else {
-                        self.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
-                    }
-                    progress = true;
+            // Match libnvidia-ml.so.620.85.02 (`0xc1790`): scan all 12 slowdown event IDs
+            // (`0x09..=0x14`), skipping `NV_ERR_NOT_SUPPORTED` (`0x56`), and keep the minimum
+            // valid threshold. On AD102 620 GSP-RM event `0x0d` returns `0x56`.
+            let mut min_mc: Option<i32> = None;
+            let mut saw_transient = false;
+            for ev in ht::THERMAL_SLOWDOWN_EVENTS {
+                match self.scratch_subdev_control_status(
+                    ht::CMD_THERMAL_EVENT_TEMP,
+                    ht::LEN_THERMAL_EVENT_TEMP,
+                    |buf| {
+                        let _ = ht::encode_thermal_event_temp_req(buf, ev);
+                    },
+                ) {
+                    Ok(rsp) => min_mc = ht::fold_thermal_event_min(min_mc, rsp),
+                    Err(SubdevCtrlErr::RmPermanent) => {}
+                    Err(SubdevCtrlErr::RmTransient) => saw_transient = true,
+                    Err(SubdevCtrlErr::Transport) => return (false, progress),
                 }
-                Err(SubdevCtrlErr::RmPermanent) => {
+            }
+            if !saw_transient {
+                if let Some(mc) = min_mc {
+                    self.hwmon_temp_max_mc = mc;
+                    self.hwmon_disc.temp_max_state = ht::PROBE_READY;
+                } else {
                     self.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
-                    progress = true;
                 }
-                Err(SubdevCtrlErr::RmTransient) => {}
-                Err(SubdevCtrlErr::Transport) => return (false, progress),
+                progress = true;
             }
         }
         if self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING {
-            match self.scratch_subdev_control_status(
-                ht::CMD_THERMAL_EVENT_TEMP,
-                ht::LEN_THERMAL_EVENT_TEMP,
-                |buf| {
-                    let _ = ht::encode_thermal_event_temp_req(buf, ht::THERMAL_EVENT_SHUTDOWN);
-                },
-            ) {
-                Ok(rsp) => {
-                    if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
-                        self.hwmon_temp_crit_mc = mc;
-                        self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
-                    } else {
-                        self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+            let mut saw_transient = false;
+            let mut found_mc: Option<i32> = None;
+            for ev in [ht::THERMAL_EVENT_SHUTDOWN, ht::THERMAL_EVENT_SHUTDOWN_OVERT] {
+                match self.scratch_subdev_control_status(
+                    ht::CMD_THERMAL_EVENT_TEMP,
+                    ht::LEN_THERMAL_EVENT_TEMP,
+                    |buf| {
+                        let _ = ht::encode_thermal_event_temp_req(buf, ev);
+                    },
+                ) {
+                    Ok(rsp) => {
+                        if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
+                            found_mc = Some(mc);
+                            break;
+                        }
                     }
-                    progress = true;
+                    Err(SubdevCtrlErr::RmPermanent) => {}
+                    Err(SubdevCtrlErr::RmTransient) => saw_transient = true,
+                    Err(SubdevCtrlErr::Transport) => return (false, progress),
                 }
-                Err(SubdevCtrlErr::RmPermanent) => {
-                    self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
-                    progress = true;
-                }
-                Err(SubdevCtrlErr::RmTransient) => {}
-                Err(SubdevCtrlErr::Transport) => return (false, progress),
+            }
+            if let Some(mc) = found_mc {
+                self.hwmon_temp_crit_mc = mc;
+                self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
+                progress = true;
+            } else if !saw_transient {
+                self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                progress = true;
             }
         }
         // Ada GSP-RM answers `0x2080_8546` with NOT_SUPPORTED; libnvidia-ml then takes the GPU

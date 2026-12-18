@@ -18,6 +18,14 @@ pub const LEN_THERMAL_CHANNEL_GET_STATUS: usize = 1832;
 pub const CMD_THERMAL_EVENT_TEMP: u32 = 0x2080_8546;
 pub const LEN_THERMAL_EVENT_TEMP: usize = 24;
 pub const THERMAL_EVENT_SLOWDOWN: u8 = 0x0d;
+/// Slowdown thermal event IDs scanned by `libnvidia-ml.so.620.85.02`
+/// (`cDeviceGetSlowdownTemperatureThresholdInternalUncached` @ `0xc1790`): every event in
+/// `0x09..=0x14` is queried via `0x2080_8546`, skipping `NV_ERR_NOT_SUPPORTED` (`0x56`), and the
+/// lowest valid threshold is returned.
+pub const THERMAL_SLOWDOWN_EVENTS: [u8; 12] = [
+    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+];
+pub const THERMAL_EVENT_SHUTDOWN_OVERT: u8 = 0x15;
 pub const THERMAL_EVENT_SHUTDOWN: u8 = 0x16;
 
 /// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO` (1784 B). Ada GSP-RM answers `0x2080_8546`
@@ -312,15 +320,37 @@ pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
     }
 }
 
-/// Extracts `(objMask, gpuMaxIdx)` from a `0x2080_852a` reply (libnvidia-ml `0xb6240`):
-/// `objMask` at `+0x08`, `policyIdxs[3]` (GPU max operating temp policy) at `+0x13`.
-pub fn parse_thermal_policy_info(buf: &[u8]) -> Option<(u32, u8)> {
-    let mask = rd32(buf, 0x08)?;
-    let idx = *buf.get(0x13)?;
-    (mask != 0 && idx < 16 && mask & (1 << idx) != 0).then_some((mask, idx))
+/// Folds a `0x2080_8546` reply into the running minimum valid slowdown threshold (matching
+/// `libnvidia-ml.so.620.85.02` `0xc1790`, which scans [`THERMAL_SLOWDOWN_EVENTS`] and keeps the
+/// lowest valid temperature).
+pub fn fold_thermal_event_min(current: Option<i32>, buf: &[u8]) -> Option<i32> {
+    match (current, decode_thermal_event_temp(buf)) {
+        (Some(cur), Some(mc)) => Some(cur.min(mc)),
+        (None, Some(mc)) => Some(mc),
+        (cur, None) => cur,
+    }
 }
 
-/// Encodes a `0x2080_852c` request: `objMask` at `+0x08` (libnvidia-ml `0xb70a4`).
+/// Extracts `(objMask, gpuPolicyIdx)` from a `0x2080_852a` reply (`libnvidia-ml.so.620.85.02`
+/// `0xc1520` / `0xc32c0` / `0xc84c0`): `objMask` at `+0x08`, preferring `policyIdxs[3]` (`+0x13`,
+/// GPU max operating temp, e.g. AD106M), then falling back when absent (`0xff`) to
+/// `policyIdxs[1]` (`+0x11`, GPU acoustic/target temperature, e.g. desktop AD102 RTX 4090) and
+/// `policyIdxs[0]` (`+0x10`, GPS). Never selects `policyIdxs[2]` (`+0x12`, memory).
+pub fn parse_thermal_policy_info(buf: &[u8]) -> Option<(u32, u8)> {
+    let mask = rd32(buf, 0x08)?;
+    if mask == 0 {
+        return None;
+    }
+    for off in [0x13usize, 0x11, 0x10] {
+        let idx = *buf.get(off)?;
+        if idx != 0xff {
+            return (idx < 16 && mask & (1 << idx) != 0).then_some((mask, idx));
+        }
+    }
+    None
+}
+
+/// Encodes a `0x2080_852c` request: `objMask` at `+0x08` (libnvidia-ml `0xb70a4` / `0xc880b`).
 pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
     if buf.len() < LEN_THERMAL_POLICY_GET_CONTROL || mask == 0 {
         return false;
@@ -330,12 +360,13 @@ pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
 }
 
 /// Decodes `(slowdown_mc, shutdown_mc)` from a `0x2080_852c` reply (`0x2080_852a` supplied
-/// `gpu_max_idx`). The GPU max operating temp is the S24.8 value at `0x24 + 88 * idx`; the
-/// header holds two T.Limit offsets (`+0x18`, `+0x1c`, S24.8 C, `0xff00` = unset) relative to
-/// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
-/// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
-pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
-    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32);
+/// `gpu_policy_idx`). The GPU operating/target temp is the S24.8 value at `0x24 + 88 * idx`; the
+/// header holds the two T.Limit offsets (`+0x18` = slowdown T.Limit `0xc2`, `+0x1c` = shutdown
+/// T.Limit `0xc1` in `libnvidia-ml.so.620.85.02` `0xc0610`, S24.8 C, `0xff00` = unset) relative
+/// to it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. Taking
+/// `(min, max)` preserves order regardless of header offset order.
+pub fn decode_thermal_policy_limits(buf: &[u8], gpu_policy_idx: u8) -> Option<(i32, i32)> {
+    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_policy_idx))? as i32);
     if !(30_000..=150_000).contains(&max_mc) {
         return None;
     }
@@ -998,6 +1029,72 @@ mod tests {
         wr32(&mut rsp, 0x1c, 0xff00); // unset offset
         assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
         assert_eq!(decode_thermal_policy_limits(&rsp, 0), None); // max op 0
+    }
+
+    #[test]
+    fn thermal_slowdown_event_scan_selects_lowest_valid() {
+        assert_eq!(
+            THERMAL_SLOWDOWN_EVENTS,
+            [0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14]
+        );
+        let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
+        assert!(encode_thermal_event_temp_req(&mut ev, 0x0a));
+        // Out-of-range / 0 reply does not poison the accumulator.
+        assert_eq!(fold_thermal_event_min(None, &ev), None);
+        wr32(&mut ev, 0x04, 92 << 8);
+        let min = fold_thermal_event_min(None, &ev);
+        assert_eq!(min, Some(92_000));
+        // Lower supported slowdown event wins (NVML 620.85.02 0xc1790 min selection).
+        wr32(&mut ev, 0x04, 86 << 8);
+        let min = fold_thermal_event_min(min, &ev);
+        assert_eq!(min, Some(86_000));
+        // Higher event or invalid reply keeps the minimum.
+        wr32(&mut ev, 0x04, 105 << 8);
+        assert_eq!(fold_thermal_event_min(min, &ev), Some(86_000));
+        wr32(&mut ev, 0x04, 0);
+        assert_eq!(fold_thermal_event_min(min, &ev), Some(86_000));
+    }
+
+    #[test]
+    fn thermal_policy_limits_ad102_desktop_620() {
+        // Desktop AD102 (RTX 4090, 620.85.02): GPU_MAX (+0x13) is 0xff absent; GPU Target /
+        // Acoustic policy (+0x11) holds 84 C, with slowdown T.Limit -2 C (+0x18) -> 86 C and
+        // shutdown T.Limit -7 C (+0x1c) -> 91 C.
+        let mut info = vec![0u8; LEN_THERMAL_POLICY_GET_INFO];
+        wr32(&mut info, 0x08, 0x1);
+        info[0x10] = 0xff; // gpsIdx absent
+        info[0x11] = 0; // acousticIdx (GPU target temp) = policy 0
+        info[0x12] = 0xff; // memMaxIdx absent
+        info[0x13] = 0xff; // gpuMaxIdx absent on desktop GeForce
+        assert_eq!(parse_thermal_policy_info(&info), Some((1, 0)));
+
+        // Memory-only policy (+0x12) must never be selected as GPU policy.
+        info[0x11] = 0xff;
+        info[0x12] = 0;
+        assert_eq!(parse_thermal_policy_info(&info), None);
+
+        // GPS fallback (+0x10) works when both +0x13 and +0x11 are 0xff.
+        info[0x10] = 0;
+        assert_eq!(parse_thermal_policy_info(&info), Some((1, 0)));
+
+        // Priority: +0x13 beats +0x11 beats +0x10.
+        wr32(&mut info, 0x08, 0x7);
+        info[0x10] = 0;
+        info[0x11] = 1;
+        info[0x13] = 2;
+        assert_eq!(parse_thermal_policy_info(&info), Some((7, 2)));
+        info[0x13] = 0xff;
+        assert_eq!(parse_thermal_policy_info(&info), Some((7, 1)));
+
+        // Decode RTX 4090 T.Limit offsets relative to 84 C target: -2 C -> 86 C, -7 C -> 91 C.
+        let mut rsp = vec![0u8; LEN_THERMAL_POLICY_GET_CONTROL];
+        wr32(&mut rsp, 0x24, 84 << 8);
+        wr32(&mut rsp, 0x18, (-2i32 * 256) as u32);
+        wr32(&mut rsp, 0x1c, (-7i32 * 256) as u32);
+        assert_eq!(
+            decode_thermal_policy_limits(&rsp, 0),
+            Some((86_000, 91_000))
+        );
     }
 
     /// `power1_cap` stays read-only: hwmon only sees the a61f arbitrated output,

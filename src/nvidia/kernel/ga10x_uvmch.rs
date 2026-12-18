@@ -106,11 +106,6 @@ unsafe extern "C" {
         size: u64,
         dma_out: *mut u64,
     ) -> i32;
-    fn nv_rs_ga10x_route_trace() -> bool;
-}
-
-fn route_trace_enabled() -> bool {
-    unsafe { nv_rs_ga10x_route_trace() }
 }
 
 /// `NV_ERR_NOT_SUPPORTED`: `ces_validate` found no usable CE, or one without system memory or P2P
@@ -927,7 +922,7 @@ fn build_and_test(g: &mut Ga10xGpu) {
         // running the ~15 ms diagnostic copy benchmark suite (`uvm_r620_kchan == 1` only).
         match push_wait(g, |p| p.host_init()) {
             Ok(_) => {
-                if route_trace_enabled() {
+                if crate::gsp_route::route_trace() {
                     let u = &g.uvmch;
                     ga10x_gsp::note(
                         g.pci,
@@ -2293,14 +2288,16 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) {
     g.uvmch.ch.build = b.teardown_freed(r);
     let (status, errno) = (u64::from(r.unwrap_or(0)), errno_note(r.err()));
     if r == Ok(0) {
-        ga10x_gsp::note(
-            g.pci,
-            b"R620 UVM channel: teardown client free (status, errno, ns, state)\0",
-            status,
-            errno,
-            ns,
-            g.uvmch.state as u64,
-        );
+        if crate::gsp_route::route_trace() {
+            ga10x_gsp::note(
+                g.pci,
+                b"R620 UVM channel: teardown client free (status, errno, ns, state)\0",
+                status,
+                errno,
+                ns,
+                g.uvmch.state as u64,
+            );
+        }
     } else {
         ga10x_gsp::error(
             g.pci,
