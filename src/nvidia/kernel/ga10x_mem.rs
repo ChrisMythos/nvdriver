@@ -371,14 +371,16 @@ impl Ga10xMem {
     /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
     /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
     /// must call [`crate::ga10x::Ga10xGpu::fb_flush_until`] and fail closed here with `EOPNOTSUPP`.
-    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() >= d`.
+    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() >= d`. The
+    /// deadline is checked after the BAR1 WC drain (whose readback can stall) and immediately
+    /// before the flush is triggered, so an expired budget never issues a new flush.
     pub fn fb_flush_until(&self, deadline_ns: Option<u64>) -> Result<(), i32> {
+        self.drain_bar1_wc();
         if let Some(deadline) = deadline_ns
             && crate::ga10x_gsp::now_ns() >= deadline
         {
             return Err(ETIMEDOUT);
         }
-        self.drain_bar1_wc();
         let ok = match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
