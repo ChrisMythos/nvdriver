@@ -16423,6 +16423,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	char ver[NV_RS_KMS_VERSION_LEN + 1];
 	u32 num_conns = 0;
 	bool conns_valid = false;
+	bool ver_is_580;
 	u32 num_heads = 0;
 	u32 num_disps = 0;
 	size_t reply_len;
@@ -16438,8 +16439,8 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		return -EFAULT;
 	memcpy(ver, req.version_string, NV_RS_KMS_VERSION_LEN);
 	ver[NV_RS_KMS_VERSION_LEN] = '\0';
-	if (!nv_rs_modeset_version_is_580(ver, NV_RS_KMS_VERSION_LEN) ||
-	    p->size != NV_RS_KMS_ALLOC_DEVICE_SIZE_580) {
+	ver_is_580 = nv_rs_modeset_version_is_580(ver, NV_RS_KMS_VERSION_LEN);
+	if (!ver_is_580 || p->size != NV_RS_KMS_ALLOC_DEVICE_SIZE_580) {
 		u32 mismatch_status = NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH;
 		bool has_device = false;
 
@@ -16460,12 +16461,27 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 				/* Best-effort status write before returning -ENOTTY. */
 			}
 		}
-		pr_warn_ratelimited(
-			"nvidia_rs_modeset: rejecting incompatible /dev/nvidia-modeset ABI "
-			"(comm=%s pid=%d cmd=%u size=%u expected_580_size=%u version='%s'); "
-			"only 580.x NVKMS UAPI is supported\n",
-			current->comm, task_pid_nr(current), p->cmd, p->size,
-			NV_RS_KMS_ALLOC_DEVICE_SIZE_580, ver);
+		if (!ver_is_580) {
+			/* Expected when non-580 userspace (e.g. 620.x Vulkan/GL) probes /dev/nvidia-modeset. */
+			pr_warn_once(
+				"nvidia_rs_modeset: rejecting incompatible /dev/nvidia-modeset ABI "
+				"(comm=%s pid=%d cmd=%u size=%u expected_580_size=%u version='%s'); "
+				"only 580.x NVKMS UAPI is supported (further mismatches logged at debug)\n",
+				current->comm, task_pid_nr(current), p->cmd, p->size,
+				NV_RS_KMS_ALLOC_DEVICE_SIZE_580, ver);
+			pr_debug(
+				"nvidia_rs_modeset: rejecting incompatible /dev/nvidia-modeset ABI "
+				"(comm=%s pid=%d cmd=%u size=%u expected_580_size=%u version='%s')\n",
+				current->comm, task_pid_nr(current), p->cmd, p->size,
+				NV_RS_KMS_ALLOC_DEVICE_SIZE_580, ver);
+		} else {
+			pr_warn_ratelimited(
+				"nvidia_rs_modeset: rejecting incompatible /dev/nvidia-modeset ABI "
+				"(comm=%s pid=%d cmd=%u size=%u expected_580_size=%u version='%s'); "
+				"only 580.x NVKMS UAPI is supported\n",
+				current->comm, task_pid_nr(current), p->cmd, p->size,
+				NV_RS_KMS_ALLOC_DEVICE_SIZE_580, ver);
+		}
 		return -ENOTTY;
 	}
 	{
@@ -20273,7 +20289,7 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 
 	pr_debug("nvidia_rs_modeset: nvkms ioctl cmd=%u size=%u\n", p.cmd, p.size);
 	if (atomic_read(&f->abi_mismatch)) {
-		pr_warn_ratelimited(
+		pr_debug(
 			"nvidia_rs_modeset: rejecting NVKMS ioctl on incompatible-ABI fd "
 			"(comm=%s pid=%d cmd=%u size=%u)\n",
 			current->comm, task_pid_nr(current), p.cmd, p.size);

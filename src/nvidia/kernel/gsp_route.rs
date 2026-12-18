@@ -365,9 +365,13 @@ fn is_gsp_media_class(class: u32) -> bool {
     fw::is_gsp_media_class(class)
 }
 
+pub(crate) fn route_trace() -> bool {
+    unsafe { nv_rs_ga10x_route_trace() }
+}
+
 pub(crate) fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
-    unsafe {
-        if nv_rs_ga10x_route_trace() {
+    if route_trace() {
+        unsafe {
             nv_rs_ga10x_note(
                 core::ptr::null_mut(),
                 what.as_ptr(),
@@ -5959,7 +5963,7 @@ fn post_map_memory_dma(
     let (root, space_id, _) = map.binding;
     match map_dma_ga10x(node, g, &map, h_mem, flags, kind_override) {
         Ok(true) => {
-            if map.binding.2.is_some() {
+            if map.binding.2.is_some() && route_trace() {
                 let last = map.va + map.map_len - 0x1000;
                 let (lv, e, _) = g.mem.probe4k(root, map.va);
                 let (lv_last, e_last, _) = g.mem.probe4k(root, last);
@@ -15318,10 +15322,10 @@ pub(crate) fn ga10x_page_directory(
     let g = ga10x::get(gpu)?;
     let r = match root {
         Some(r) => {
-            static NOTES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            static NOTED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
             let st = objs::set_page_directory(g, client, device, vas, r, sysmem);
-            let n = NOTES.fetch_add(1, core::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-            if !matches!(st, Ok(0)) || nv_rs_core::uvm::mmu_v2::rate_limited_note(n) {
+            if !matches!(st, Ok(0)) || !NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 crate::ga10x_gsp::note(
                     g.pci,
                     b"UVM page directory (VA space, root, sysmem, status)\0",

@@ -6601,6 +6601,8 @@ typedef uint64_t u64;
 #define NV_RS_KMS_VERSION_LEN 32U
 #define NV_RS_KMS_ALLOC_DEVICE_SIZE_580 1512U
 #define pr_warn_ratelimited(...) ((void)0)
+#define pr_warn_once(...) ((void)0)
+#define pr_debug(...) ((void)0)
 #define current ((void *)0)
 #define task_pid_nr(t) ((void)(t), 1)
 static inline void atomic_set(int *v, int x) {{ *v = x; }}
