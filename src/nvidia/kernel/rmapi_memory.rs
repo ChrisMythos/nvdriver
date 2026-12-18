@@ -487,27 +487,8 @@ fn map_video_user_hybrid(
     }
     let mut pieces = AutoKernelVec::new();
     let mut dyn_pairs = AutoKernelVec::new();
-    let mut has_static = false;
-    for &(phys, len) in pairs {
-        if phys.checked_add(len).is_none() {
-            return Err(status::INVALID_ADDRESS);
-        }
-        let (parts, count) =
-            nv_rs_core::gpu::ga10x_gsp::split_hybrid_bar1_segment(phys, len, static_end);
-        for part in parts.into_iter().take(count).flatten() {
-            match part {
-                nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece::Static { .. } => has_static = true,
-                nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece::Dynamic { phys, len } => {
-                    if dyn_pairs.0.push((phys, len)).is_none() {
-                        return Err(status::NO_MEMORY);
-                    }
-                }
-            }
-            if pieces.0.push(part).is_none() {
-                return Err(status::NO_MEMORY);
-            }
-        }
-    }
+    let has_static =
+        super::split_hybrid_bar1_pairs(pairs, static_end, &mut pieces.0, &mut dyn_pairs.0)?;
     if !has_static {
         return map_video_dynamic_user(gpu, pairs, false, descriptor)
             .map(|(address, cookie)| (address, cookie, 0));
@@ -530,26 +511,14 @@ fn map_video_user_hybrid(
         return map_video_scatter_owned(gpu, static_extents.0.as_slice(), descriptor)
             .map(|(address, owner)| (address, 0, owner));
     }
-    let mut dyn_chunks = AutoKernelVec::new();
-    let cookie =
-        super::bar1_dynamic_map(gpu, dyn_pairs.0.as_slice(), false, true, &mut dyn_chunks.0)?;
-    let mut dyn_tuples = AutoKernelVec::new();
-    for ext in dyn_chunks.0.as_slice() {
-        if dyn_tuples.0.push((ext.base, ext.last)).is_none() {
-            super::bar1_dynamic_unmap(gpu, cookie);
-            return Err(status::NO_MEMORY);
-        }
-    }
     let mut bar1_extents = AutoKernelVec::new();
-    let merged = nv_rs_core::gpu::ga10x_gsp::merge_hybrid_bar1_extents(
+    let cookie = super::map_hybrid_bar1_pieces(
+        gpu,
         pieces.0.as_slice(),
-        dyn_tuples.0.as_slice(),
-        |base, last| bar1_extents.0.push(Extent { base, last }).is_some(),
-    );
-    if !merged {
-        super::bar1_dynamic_unmap(gpu, cookie);
-        return Err(status::NO_MEMORY);
-    }
+        dyn_pairs.0.as_slice(),
+        false,
+        &mut bar1_extents.0,
+    )?;
     let mut address = 0u64;
     // SAFETY: `bar1_extents` is live for the call duration; caller holds the RM API node mutex.
     let rc = unsafe {
