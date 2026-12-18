@@ -3938,6 +3938,7 @@ int run_tests(void) {{
         win_upd_fn = extract_function(ms, "static void kms_hw_push_win_update(")
         pctl_fn = extract_function(ms, "static inline u32 nvdisp_win_present_control(")
         fp16_pipe_fn = extract_function(ms, "static inline bool kms_uses_fp16_pipe(")
+        cur_latch_fn = extract_function(ms, "static void kms_record_cur_latch_locked(")
 
         harness = f"""
 #include <stdint.h>
@@ -3991,6 +3992,7 @@ struct nv_rs_kms_head_state {{
     bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_pending_cleanup_dpy_mask, hw_dpy_id, hw_sor, hw_sor_proto, hw_fb_format, hw_cursor_w;
     u32 hw_latch_win_hi, hw_latch_win_lo, hw_latch_win_ctx, hw_latch_win_off;
+    u32 hw_latch_cur_hi, hw_latch_cur_lo, hw_latch_cur_ctx;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
@@ -4084,13 +4086,18 @@ static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {{
     }}
     return true;
 }}
-static bool nvdisp_poll_armed_eq(void *reg, u32 mask, u32 exp) {{ (void)reg;(void)mask;(void)exp; return true; }}
+/* Nonzero: the ARMED poll for this value (the OLUT ContextDma) times out. */
+static u32 armed_fail_exp = 0U;
+static bool nvdisp_poll_armed_eq(void *reg, u32 mask, u32 exp) {{
+    (void)reg;(void)mask;
+    return armed_fail_exp == 0U || exp != armed_fail_exp;
+}}
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hb;(void)c; }}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d;(void)h;(void)x;(void)y; }}
 static bool kms_hw_disarm_crc_sync(struct nv_rs_kms_device *d, u32 h, u32 hb, void *c) {{ (void)d;(void)h;(void)hb;(void)c; return true; }}
 static int kms_hw_disable_head(struct nv_rs_kms_device *d, u32 h, u32 hb, void *c, void *w) {{ (void)d;(void)h;(void)hb;(void)c;(void)w; return 0; }}
-static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
+{cur_latch_fn}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) {{ (void)d;(void)hb;(void)p; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
 static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ return (d->dsc_disconnected_mask & dpy) != 0U; }}
@@ -4305,6 +4312,58 @@ int run_tests(void) {{
         if (kms_hw_commit_head(&dev, &c) != -EBUSY) return 23;
         if (!dev.heads[0].hw_win_blanked || !dev.heads[0].hw_modeset_retry ||
             dev.heads[0].hw_win_latch_pending) return 24;
+        fail_core_make_room_min = 0;
+    }}
+
+    /* 2f. PRRT_kwDOV-kH5s7GVpCi: the FP16 modeset records the cursor-off latch at the
+     * first Core kickoff, before the OLUT wait. An OLUT timeout keeps -EBUSY and leaves
+     * the latch tracking the disabled cursor (not the stale ContextDma from an earlier
+     * cursor update); the second kickoff replaces it with the submitted cursor. */
+    {{
+        struct nv_rs_kms_memory cur = {{ .handle_id = 5U, .rm_ctxdma_handle = 0xdd0001U }};
+
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.heads[0].hw_cur_latch_pending = true;
+        dev.heads[0].hw_latch_cur_ctx = 0x770001U;
+        memset(&c, 0, sizeof(c));
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
+        c.mode.pixel_clock_khz = 148500U;
+        c.mode.hdisplay = 1920U; c.mode.htotal = 2200U;
+        c.mode.vdisplay = 1080U; c.mode.vtotal = 1125U;
+        c.cursor_mem = &cur; c.cursor_w = 64U; c.cursor_h = 64U;
+
+        reset_trace();
+        armed_fail_exp = lut.rm_ctxdma_handle;
+        if (kms_hw_commit_head(&dev, &c) != -EBUSY) return 25;
+        armed_fail_exp = 0U;
+        if (!dev.heads[0].hw_modeset_retry || !dev.heads[0].hw_cur_latch_pending ||
+            dev.heads[0].hw_latch_cur_ctx != 0U || dev.heads[0].hw_latch_cur_hi != 0U ||
+            dev.heads[0].hw_latch_cur_lo != 0U) return 26;
+
+        /* OLUT armed: the second kickoff submits the cursor, so its latch replaces it. */
+        reset_trace();
+        if (kms_hw_commit_head(&dev, &c) != 0) return 27;
+        if (!dev.heads[0].hw_cur_latch_pending || dev.heads[0].hw_latch_cur_ctx != 0xdd0001U)
+            return 28;
+
+        /* FP16 modeset with no cursor: no second kickoff, latch stays cursor-off. */
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.heads[0].hw_cur_latch_pending = true;
+        dev.heads[0].hw_latch_cur_ctx = 0x770001U;
+        c.cursor_mem = NULL; c.cursor_w = 0U; c.cursor_h = 0U;
+        reset_trace();
+        if (kms_hw_commit_head(&dev, &c) != 0) return 29;
+        if (!dev.heads[0].hw_cur_latch_pending || dev.heads[0].hw_latch_cur_ctx != 0U) return 30;
+
+        /* Non-FP16 modeset (no default LUT): one kickoff records the submitted cursor. */
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.default_lut = NULL;
+        c.cursor_mem = &cur; c.cursor_w = 64U; c.cursor_h = 64U;
+        reset_trace();
+        if (kms_hw_commit_head(&dev, &c) != 0) return 31;
+        dev.default_lut = &lut;
+        if (!dev.heads[0].hw_cur_latch_pending || dev.heads[0].hw_latch_cur_ctx != 0xdd0001U)
+            return 32;
     }}
 
     return 0;
@@ -6114,6 +6173,428 @@ int run_tests(void) {{
             lib.run_tests.restype = ctypes.c_int
             self.assertEqual(lib.run_tests(), 0)
 
+
+    def _build_and_run(self, harness: str, name: str) -> int:
+        with tempfile.TemporaryDirectory() as tmp:
+            so_path = Path(tmp) / f"{name}.so"
+            subprocess.run(
+                ["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(so_path)],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            lib = ctypes.CDLL(str(so_path))
+            lib.run_tests.restype = ctypes.c_int
+            return lib.run_tests()
+
+    def test_pr1241_r4_readonly_probe_suppresses_channel_alloc_warnings_compiled_c(self):
+        """PRRT_kwDOV-kH5s7GVpCW: readonly_probe=1 skips Core/Window allocation without logging
+        "core push buffer DMA alloc failed" or per-Window "not allocated"; writable sessions keep
+        both diagnostics. Compiles the real allocation gate and diagnostic tail of
+        kms_init_rm_display_session with the allocation body elided."""
+        ms = MODESET_C.read_text(encoding="utf-8")
+        # The KMS_MARK macro inside the body ends a line with "}", so slice up to its #undef.
+        init_start = ms.index("static void kms_init_rm_display_session(")
+        init_fn = ms[init_start:ms.index("#undef KMS_MARK\n}", init_start)]
+        gate_start = init_fn.index("\t/* Allocate DMA-coherent Core + per-head Window")
+        gate_end = init_fn.index("&dev->core_pb) == 0) {\n", gate_start) + len("&dev->core_pb) == 0) {\n")
+        core_warn = init_fn.index('pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed')
+        tail_start = init_fn.rindex("\n\t} else if (", gate_end, core_warn) + 1
+        tail_end = init_fn.index("\tdev->rm_disp_ready = true;", tail_start)
+        gate = init_fn[gate_start:gate_end]
+        tail = init_fn[tail_start:tail_end]
+
+        harness = f"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+
+typedef uint32_t u32;
+#define NV_RS_KMS_MAX_HEADS 4
+#define NVDISP_PB_RING_BYTES 0x1000U
+struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+struct nv_rs_kms_device {{
+    u32 gpu_id;
+    struct {{ bool display_present; u32 core_channel_class, window_channel_class; }} caps;
+    struct nv_rs_modeset_dma_buf core_pb;
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+}};
+static bool readonly_probe;
+static int dma_alloc_rc, dma_alloc_calls, body_runs, core_dma_warns, win_warns, other_warns;
+static bool body_win_ready[NV_RS_KMS_MAX_HEADS];
+static int nv_rs_modeset_dma_alloc(u32 gpu, u32 size, struct nv_rs_modeset_dma_buf *b) {{
+    (void)gpu; (void)size; (void)b; dma_alloc_calls++; return dma_alloc_rc;
+}}
+static void record_warn(const char *fmt) {{
+    if (strstr(fmt, "core push buffer DMA alloc failed")) core_dma_warns++;
+    else if (strstr(fmt, "not allocated")) win_warns++;
+    else other_warns++;
+}}
+#define pr_warn(fmt, ...) record_warn(fmt)
+
+static void run_init_tail(struct nv_rs_kms_device *dev, u32 head_count) {{
+    u32 h;
+
+{gate}
+\t\tbody_runs++;
+\t\tfor (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
+\t\t\tdev->win_ready[h] = body_win_ready[h];
+{tail}}}
+
+static void reset(struct nv_rs_kms_device *dev, bool ro, int rc) {{
+    memset(dev, 0, sizeof(*dev));
+    dev->caps.display_present = true;
+    dev->caps.core_channel_class = 0xc77dU;
+    dev->caps.window_channel_class = 0xc67eU;
+    readonly_probe = ro;
+    dma_alloc_rc = rc;
+    dma_alloc_calls = body_runs = core_dma_warns = win_warns = other_warns = 0;
+    memset(body_win_ready, 0, sizeof(body_win_ready));
+}}
+
+int run_tests(void) {{
+    struct nv_rs_kms_device dev;
+
+    /* 1. readonly_probe=1, valid classes: no DMA alloc, no channel body, no warnings. */
+    reset(&dev, true, 0);
+    run_init_tail(&dev, 4U);
+    if (dma_alloc_calls != 0 || body_runs != 0) return 1;
+    if (core_dma_warns != 0 || win_warns != 0 || other_warns != 0) return 2;
+
+    /* 2. Writable session whose Core push buffer DMA alloc fails keeps both warnings. */
+    reset(&dev, false, -12);
+    run_init_tail(&dev, 4U);
+    if (dma_alloc_calls != 1 || body_runs != 0) return 3;
+    if (core_dma_warns != 1 || win_warns != 4 || other_warns != 0) return 4;
+
+    /* 3. Writable session with every Window allocated logs nothing. */
+    reset(&dev, false, 0);
+    body_win_ready[0] = body_win_ready[1] = true;
+    run_init_tail(&dev, 2U);
+    if (body_runs != 1 || core_dma_warns != 0 || win_warns != 0) return 5;
+
+    /* 4. Writable session with one Window missing still reports that Window. */
+    reset(&dev, false, 0);
+    body_win_ready[0] = true;
+    run_init_tail(&dev, 2U);
+    if (body_runs != 1 || core_dma_warns != 0 || win_warns != 1) return 6;
+
+    /* 5. Writable session on a GPU without display classes: no Core DMA warning,
+     * Window diagnostic unchanged from before. */
+    reset(&dev, false, 0);
+    dev.caps.window_channel_class = 0U;
+    run_init_tail(&dev, 1U);
+    if (dma_alloc_calls != 0 || core_dma_warns != 0 || win_warns != 1) return 7;
+    return 0;
+}}
+"""
+        self.assertEqual(self._build_and_run(harness, "r4_readonly_warn"), 0)
+
+    def test_pr1241_r4_dmabuf_gem_free_abandons_kms_memory_compiled_c(self):
+        """PRRT_kwDOV-kH5s7GVpCd: the imported DMA-BUF GEM destructor hands its kms_mem to
+        abandon_memory (deferred retry on a refused RM_FREE) like the native-GEM branch, while
+        the PRIME framebuffer release keeps the caller-owned free_memory."""
+        drm = DRM_C.read_text(encoding="utf-8")
+        kind_start = drm.index("enum nv_rs_gem_kind {")
+        kind_enum = drm[kind_start:drm.index("};", kind_start) + 2]
+        abandon_fn = extract_function(drm, "static void nv_rs_abandon_kms_mem(")
+        free_fn = extract_function(drm, "static void nv_rs_gem_free_object(")
+        prime_fn = extract_function(drm, "static void nv_rs_release_prime_fb(")
+        self.assertIn("rc = nv_kms.free_memory(nv_dev->kms_dev, nv_fb->prime_kms_mem);", prime_fn)
+
+        harness = f"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdlib.h>
+
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define DMA_TO_DEVICE 1
+struct device {{ int d; }};
+struct pci_dev {{ struct device dev; }};
+struct drm_device {{ int refs; }};
+struct drm_gem_object {{ struct drm_device *dev; }};
+struct sg_table {{ int n; }};
+struct page;
+struct mm_struct {{ long pinned_vm; }};
+struct mutex {{ int m; }};
+struct nv_rs_kms_device {{ int d; }};
+struct nv_rs_kms_memory {{ int id; }};
+struct nv_rs_kms_semsurf {{ int s; }};
+struct nv_rs_drm_device {{ struct nv_rs_kms_device *kms_dev; struct pci_dev *pdev; }};
+{kind_enum}
+struct nv_rs_gem_object {{
+    struct drm_gem_object base;
+    struct nv_rs_drm_device *nv_dev;
+    int kind;
+    struct nv_rs_kms_memory *kms_mem;
+    struct page **user_pages;
+    unsigned long user_pages_count;
+    struct mm_struct *pinned_mm;
+    struct sg_table *import_sgt;
+    struct sg_table *fbdev_sgt;
+    struct nv_rs_kms_semsurf *semsurf;
+    struct mutex fence_signal_mutex;
+    struct mutex fence_ctx_lifecycle_lock;
+}};
+static struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *o) {{
+    return container_of(o, struct nv_rs_gem_object, base);
+}}
+static int free_calls, abandon_calls, prime_destroy_calls, released;
+static struct nv_rs_kms_memory *last_mem;
+static int kms_free(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{
+    (void)d; free_calls++; last_mem = m; return -16; /* RM_FREE refused */
+}}
+static void kms_abandon(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{
+    (void)d; abandon_calls++; last_mem = m;
+}}
+static void kms_semsurf_destroy(struct nv_rs_kms_device *d, struct nv_rs_kms_semsurf *s) {{ (void)d; (void)s; }}
+static struct {{
+    int (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+    void (*abandon_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+    void (*semsurf_destroy)(struct nv_rs_kms_device *, struct nv_rs_kms_semsurf *);
+}} nv_kms;
+static void dma_unmap_sgtable(struct device *d, struct sg_table *s, int dir, int a) {{ (void)d; (void)s; (void)dir; (void)a; }}
+static void sg_free_table(struct sg_table *s) {{ (void)s; }}
+static void kfree(void *p) {{ free(p); }}
+static void kvfree(void *p) {{ free(p); }}
+static void unpin_user_pages(struct page **p, unsigned long n) {{ (void)p; (void)n; }}
+static void atomic64_sub(unsigned long n, long *v) {{ *v -= (long)n; }}
+static void mmdrop(struct mm_struct *mm) {{ (void)mm; }}
+static void drm_prime_gem_destroy(struct drm_gem_object *o, struct sg_table *s) {{ (void)o; (void)s; prime_destroy_calls++; }}
+static void mutex_destroy(struct mutex *m) {{ (void)m; }}
+static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *g) {{ (void)g; }}
+static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *g) {{ (void)g; }}
+static void drm_gem_object_release(struct drm_gem_object *o) {{ (void)o; released++; }}
+static void drm_dev_put(struct drm_device *d) {{ d->refs--; }}
+
+{abandon_fn}
+
+{free_fn}
+
+static int free_one(struct nv_rs_drm_device *nv_dev, int kind, struct nv_rs_kms_memory *mem) {{
+    static struct drm_device ddev;
+    static struct sg_table sgt;
+    struct nv_rs_gem_object *g = calloc(1, sizeof(*g));
+
+    if (!g) return -1;
+    g->base.dev = &ddev;
+    g->nv_dev = nv_dev;
+    g->kind = kind;
+    g->kms_mem = mem;
+    g->import_sgt = &sgt;
+    free_calls = abandon_calls = prime_destroy_calls = released = 0;
+    last_mem = NULL;
+    nv_rs_gem_free_object(&g->base);
+    return 0;
+}}
+
+int run_tests(void) {{
+    struct nv_rs_kms_device kdev = {{ 0 }};
+    struct nv_rs_drm_device nv_dev = {{ .kms_dev = &kdev }};
+    struct nv_rs_kms_memory mem = {{ 1 }};
+
+    nv_kms.free_memory = kms_free;
+    nv_kms.abandon_memory = kms_abandon;
+    nv_kms.semsurf_destroy = kms_semsurf_destroy;
+
+    /* 1. Imported DMA-BUF: abandon (deferred retry owner), never caller-owned free. */
+    if (free_one(&nv_dev, NV_RS_GEM_DMABUF, &mem)) return 1;
+    if (abandon_calls != 1 || free_calls != 0 || last_mem != &mem) return 2;
+    if (prime_destroy_calls != 1 || released != 1) return 3;
+
+    /* 2. Native NVKMS GEM keeps its existing abandon routing. */
+    if (free_one(&nv_dev, NV_RS_GEM_NVKMS, &mem)) return 4;
+    if (abandon_calls != 1 || free_calls != 0 || prime_destroy_calls != 0) return 5;
+
+    /* 3. Imported DMA-BUF without kms_mem only drops the import. */
+    if (free_one(&nv_dev, NV_RS_GEM_DMABUF, NULL)) return 6;
+    if (abandon_calls != 0 || free_calls != 0 || prime_destroy_calls != 1) return 7;
+
+    /* 4. Imported DMA-BUF after the KMS device is gone touches no KMS op. */
+    nv_dev.kms_dev = NULL;
+    if (free_one(&nv_dev, NV_RS_GEM_DMABUF, &mem)) return 8;
+    if (abandon_calls != 0 || free_calls != 0 || prime_destroy_calls != 1) return 9;
+    nv_dev.kms_dev = &kdev;
+
+    /* 5. Older modeset ops table without abandon_memory: shared helper falls back to free. */
+    nv_kms.abandon_memory = NULL;
+    if (free_one(&nv_dev, NV_RS_GEM_DMABUF, &mem)) return 10;
+    if (abandon_calls != 0 || free_calls != 1 || prime_destroy_calls != 1) return 11;
+    return 0;
+}}
+"""
+        self.assertEqual(self._build_and_run(harness, "r4_dmabuf_abandon"), 0)
+
+    def test_pr1241_r4_crc_capture_drops_global_kms_lock_across_waits_compiled_c(self):
+        """PRRT_kwDOV-kH5s7GVpCn: kms_get_crc32 holds dev->commit_lock (not the global
+        nv_rs_kms_lock) across the arm, disarm and notifier waits, and copies the notifier
+        while commit_lock is still held. Compiles the real kms_get_crc32 and
+        kms_hw_disarm_crc_sync with lock-tracking stubs."""
+        ms = MODESET_C.read_text(encoding="utf-8")
+        defines = "\n".join(
+            line for line in ms.splitlines()
+            if line.startswith("#define NVDISP_HEAD_SET_CONTEXT_DMA_CRC")
+            or line.startswith("#define NVDISP_HEAD_SET_CRC_CONTROL")
+            or line.startswith("#define NVDISP_CORE_HEAD_BASE")
+            or line.startswith("#define NVDISP_SOR_PROTO_DP_")
+        )
+        crc_fn = extract_function(ms, "static int kms_get_crc32(")
+        disarm_fn = extract_function(ms, "static bool kms_hw_disarm_crc_sync(")
+
+        harness = f"""
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t u32;
+#define __iomem
+#define EINVAL 22
+#define ENODEV 19
+#define EBUSY 16
+#define ENOMEM 12
+#define GFP_KERNEL 0
+#define PAGE_SIZE 4096U
+#define NV_RS_KMS_MAX_HEADS 4
+{defines}
+
+static int nv_rs_kms_lock;
+static int violations, waits, notifier_polls, copies, done_after_polls;
+static int *commit_lock_p;
+static void mutex_lock(int *m) {{ (*m)++; }}
+static void mutex_unlock(int *m) {{ (*m)--; }}
+/* Every wait must run with commit_lock held and the global nv_rs_kms_lock free. */
+static void check_wait_locks(void) {{
+    waits++;
+    if (nv_rs_kms_lock != 0 || !commit_lock_p || *commit_lock_p != 1) violations++;
+}}
+static int read_once_check(void) {{
+    if (!commit_lock_p || *commit_lock_p != 1) violations++;
+    return 0;
+}}
+#define READ_ONCE(x) (read_once_check(), (x))
+static void wmb(void) {{ }}
+static void rmb(void) {{ }}
+static void *kmalloc_array(size_t n, size_t sz, int g) {{ (void)g; return calloc(n, sz); }}
+static void kfree(void *p) {{ free(p); }}
+
+struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+struct nv_rs_kms_head_state {{
+    bool hw_active, crc_notifier_ready, hw_crc_disarm_pending;
+    u32 crc_notifier_ctxdma, hw_sor, hw_sor_proto;
+    struct nv_rs_modeset_dma_buf crc_notifier_buf;
+}};
+struct nv_rs_kms_device {{
+    int commit_lock;
+    u32 num_heads;
+    bool pci_removed, hw_channels_ready;
+    void *disp_bar0;
+    struct {{ u32 core_channel_class; }} caps;
+    struct nv_rs_modeset_dma_buf core_pb;
+    u32 core_put;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+static bool readonly_probe;
+static int wait_idle_fail;
+static u32 notifier[1024];
+static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
+    (void)c; (void)pb; (void)put; (void)n; return true;
+}}
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
+    (void)pb; (void)m; (void)d; *put += 8U;
+}}
+static void kms_hw_push_core_update(struct nv_rs_kms_device *d, u32 a, u32 b) {{ (void)a; (void)b; d->core_put += 8U; }}
+static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
+    (void)c; (void)put; check_wait_locks();
+    if (wait_idle_fail > 0) {{ wait_idle_fail--; return false; }}
+    return true;
+}}
+static void usleep_range(unsigned long a, unsigned long b) {{
+    (void)a; (void)b; check_wait_locks();
+    if (++notifier_polls == done_after_polls) {{
+        notifier[0] |= 1U;
+        notifier[5] = 0x1234U;
+    }}
+}}
+static int nv_rs_nvkms_decode_crc32_notifier(const u32 *w, u32 *a, u32 *b, u32 *c) {{
+    if (commit_lock_p && *commit_lock_p != 0) violations++;
+    copies++;
+    if (!(w[0] & 1U) || w[5] != 0x1234U) return -EINVAL;
+    if (a) *a = w[5];
+    if (b) *b = 0U;
+    if (c) *c = 0U;
+    return 0;
+}}
+
+{disarm_fn}
+
+{crc_fn}
+
+static void reset(struct nv_rs_kms_device *d) {{
+    static int bar0;
+    static int core_buf;
+
+    memset(d, 0, sizeof(*d));
+    memset(notifier, 0, sizeof(notifier));
+    d->num_heads = 1U;
+    d->hw_channels_ready = true;
+    d->disp_bar0 = &bar0;
+    d->caps.core_channel_class = 0xc77dU;
+    d->core_pb.cpu_va = &core_buf;
+    d->heads[0].hw_active = true;
+    d->heads[0].crc_notifier_ready = true;
+    d->heads[0].crc_notifier_ctxdma = 0xcc0001U;
+    d->heads[0].crc_notifier_buf.cpu_va = notifier;
+    d->heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    commit_lock_p = &d->commit_lock;
+    violations = waits = notifier_polls = copies = 0;
+    wait_idle_fail = 0;
+    done_after_polls = 3;
+    nv_rs_kms_lock = 0;
+}}
+
+int run_tests(void) {{
+    struct nv_rs_kms_device dev;
+    u32 comp = 0, rg = 0, out = 0;
+
+    /* 1. Successful capture: arm + disarm waits and notifier polls all run without the
+     * global lock; notifier copied under commit_lock; both locks balanced afterwards. */
+    reset(&dev);
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != 0) return 1;
+    if (comp != 0x1234U || copies != 1) return 2;
+    if (waits < 2 + 2 || violations != 0) return 3;
+    if (dev.commit_lock != 0 || nv_rs_kms_lock != 0) return 4;
+    if (dev.heads[0].hw_crc_disarm_pending) return 5;
+
+    /* 2. Arm wait timeout: -EBUSY, disarm left pending, locks balanced, no global lock. */
+    reset(&dev);
+    wait_idle_fail = 2;
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -EBUSY) return 6;
+    if (!dev.heads[0].hw_crc_disarm_pending || violations != 0) return 7;
+    if (dev.commit_lock != 0 || nv_rs_kms_lock != 0) return 8;
+
+    /* 3. Notifier never completes: -EBUSY after the bounded poll, locks balanced. */
+    reset(&dev);
+    done_after_polls = -1;
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -EBUSY) return 9;
+    if (notifier_polls != 100 || violations != 0 || copies != 0) return 10;
+    if (dev.commit_lock != 0 || nv_rs_kms_lock != 0) return 11;
+
+    /* 4. PCI-removed / readonly gates still refuse before any MMIO. */
+    reset(&dev);
+    dev.pci_removed = true;
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -ENODEV) return 12;
+    if (waits != 0 || dev.commit_lock != 0 || nv_rs_kms_lock != 0) return 13;
+    reset(&dev);
+    readonly_probe = true;
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -ENODEV) return 14;
+    readonly_probe = false;
+    if (waits != 0 || dev.commit_lock != 0) return 15;
+    return 0;
+}}
+"""
+        self.assertEqual(self._build_and_run(harness, "r4_crc_locks"), 0)
 
 if __name__ == "__main__":
     unittest.main()

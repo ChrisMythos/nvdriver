@@ -1907,12 +1907,15 @@ win_crc_notifier:
 		} else {
 			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed\n");
 		}
-	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
+	} else if (!readonly_probe && dev->caps.display_present &&
+		   dev->caps.core_channel_class != 0 &&
 		   dev->caps.window_channel_class != 0) {
 		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
 	}
 
-	for (h = 0; h < head_count; h++) {
+	/* readonly_probe=1 never allocates Core/Window channels, so a missing
+	 * Window there is expected rather than a setup failure. */
+	for (h = 0; !readonly_probe && h < head_count; h++) {
 		if (!dev->win_ready[h])
 			pr_warn("nvidia_rs_modeset: win ch %u not allocated\n", h);
 	}
@@ -8531,6 +8534,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			kms_hw_push_cursor_core(dev, hbase, &empty_commit);
 			kms_hw_push_core_update(dev, 0U, 0U);
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+			/* The submitted Core update disabled the cursor: track that
+			 * latch now so an OLUT timeout below never leaves retirement
+			 * waiting for the previous cursor ContextDma. */
+			kms_record_cur_latch_locked(dev, hs, &empty_commit);
 			if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ||
 			    !nvdisp_poll_armed_eq(dev->disp_bar0 + NVDISP_CORE_ARMED_BAR0_OFF +
 						  hbase + NVDISP_HEAD_SET_CTX_OLUT,
@@ -8549,13 +8556,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				kms_hw_push_cursor_core(dev, hbase, commit);
 				kms_hw_push_core_update(dev, 0U, 0U);
 				nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+				kms_record_cur_latch_locked(dev, hs, commit);
 			}
 		} else {
 			kms_hw_push_cursor_core(dev, hbase, commit);
 			kms_hw_push_core_update(dev, 0U, 0U);
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+			kms_record_cur_latch_locked(dev, hs, commit);
 		}
-		kms_record_cur_latch_locked(dev, hs, commit);
 
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
@@ -8974,14 +8982,18 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (!words)
 		return -ENOMEM;
 
+	/* dev->commit_lock alone serializes this capture: every writer of the
+	 * Core pushbuffer, head hw state and CRC notifier fields (kms_hw_commit_head,
+	 * NVKMS cursor/LUT ioctls, kms_teardown_hw_client) holds it, and
+	 * nv_rs_ms_cb_remove() takes it as its BAR0 barrier after setting
+	 * pci_removed.  The global nv_rs_kms_lock is not held across the arm,
+	 * notifier and disarm waits, so other GPUs keep probing and publishing. */
 	mutex_lock(&dev->commit_lock);
-	mutex_lock(&nv_rs_kms_lock);
 	hs = &dev->heads[head];
-	if (readonly_probe || dev->pci_removed || !dev->disp_bar0 || !dev->hw_channels_ready ||
+	if (readonly_probe || READ_ONCE(dev->pci_removed) || !dev->disp_bar0 || !dev->hw_channels_ready ||
 	    !dev->core_pb.cpu_va || !hs->hw_active || !hs->crc_notifier_ready ||
 	    hs->crc_notifier_ctxdma == 0 || !hs->crc_notifier_buf.cpu_va ||
 	    dev->caps.core_channel_class >= 0xc97dU) {
-		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -ENODEV;
@@ -8997,7 +9009,6 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	/* Resolve any prior failed CRC disarm before arming a new one-shot capture. */
 	if (hs->hw_crc_disarm_pending &&
 	    !kms_hw_disarm_crc_sync(dev, head, hbase, core_ctrl)) {
-		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
@@ -9007,7 +9018,6 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	wmb();
 
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U)) {
-		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
@@ -9025,7 +9035,6 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 
 	stop_ok = kms_hw_disarm_crc_sync(dev, head, hbase, core_ctrl);
 	if (!start_ok || !stop_ok) {
-		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
@@ -9040,14 +9049,12 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	}
 	rmb();
 	if (!(READ_ONCE(src[0]) & 1U)) {
-		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
 	}
 	for (i = 0; i < 336; i++)
 		words[i] = READ_ONCE(src[i]);
-	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&dev->commit_lock);
 
 	rc = nv_rs_nvkms_decode_crc32_notifier(words, comp_crc, rg_crc, out_crc);

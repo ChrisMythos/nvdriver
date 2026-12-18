@@ -753,7 +753,9 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 		}
 	} else if (nv_gem->kind == NV_RS_GEM_DMABUF) {
 		if (nv_gem->kms_mem && nv_dev->kms_dev) {
-			nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
+			/* The GEM drops its only pointer here: abandon (not free) so a
+			 * refused RM_FREE lands on deferred_free_list and is retried. */
+			nv_rs_abandon_kms_mem(nv_dev, nv_gem->kms_mem);
 			nv_gem->kms_mem = NULL;
 		}
 		drm_prime_gem_destroy(obj, nv_gem->import_sgt);
