@@ -12753,11 +12753,10 @@ pub(crate) fn rusd_link(
         return;
     }
     let hwmon_rusd = g.gmc() && hwmon_poll_enabled();
-    if hwmon_rusd {
-        node.classes
-            .rusd
-            .set_kernel_mask_pending(gpu, rusd::POLL_HWMON);
-    }
+    node.classes.rusd.set_kernel_mask_pending(
+        gpu,
+        if hwmon_rusd { rusd::POLL_HWMON } else { 0 },
+    );
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;

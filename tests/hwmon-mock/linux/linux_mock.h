@@ -61,6 +61,62 @@ typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(l, f) do { assert(!(l)->locked); (l)->locked = 1; (void)(f); } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((l)->locked); (l)->locked = 0; (void)(f); } while (0)
 
+#ifndef container_of
+#define container_of(ptr, type, member) \
+    ((type *)((char *)(ptr) - offsetof(type, member)))
+#endif
+
+struct work_struct {
+    void (*func)(struct work_struct *);
+};
+
+struct delayed_work {
+    struct work_struct work;
+    int pending;
+    unsigned long due_jiffies;
+};
+
+static inline struct delayed_work *to_delayed_work(struct work_struct *w)
+{
+    return container_of(w, struct delayed_work, work);
+}
+
+#define INIT_DELAYED_WORK(dw, fn) do { \
+    (dw)->work.func = (fn); \
+    (dw)->pending = 0; \
+    (dw)->due_jiffies = 0; \
+} while (0)
+
+#define system_wq ((void *)0)
+#define system_percpu_wq ((void *)0)
+#define system_unbound_wq ((void *)0)
+#define system_dfl_wq ((void *)0)
+
+static inline bool queue_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
+{
+    (void)wq;
+    if (dw->pending)
+        return false;
+    dw->pending = 1;
+    dw->due_jiffies = mock_jiffies + delay;
+    return true;
+}
+
+static inline bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
+{
+    (void)wq;
+    dw->pending = 1;
+    dw->due_jiffies = mock_jiffies + delay;
+    return true;
+}
+
+static inline bool cancel_delayed_work_sync(struct delayed_work *dw)
+{
+    bool was = dw->pending != 0;
+    dw->pending = 0;
+    return was;
+}
+
 #define module_param(name, type, perm) \
     static void mock_set_##name(unsigned int v) { name = v; }
 #define MODULE_PARM_DESC(name, desc)

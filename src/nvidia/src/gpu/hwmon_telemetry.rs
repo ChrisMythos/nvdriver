@@ -794,7 +794,9 @@ pub fn mirror_gmc_control_reply(
 ) -> bool {
     match cmd {
         CMD_VOLT_RAILS_GET_STATUS => {
-            if let Some(mv) = decode_volt_rails_status_mv_gmc(params, primary_volt_rail) {
+            if primary_volt_rail.is_some()
+                && let Some(mv) = decode_volt_rails_status_mv_gmc(params, primary_volt_rail)
+            {
                 out.volt_mv = mv;
                 out.valid_mask |= VALID_VOLT;
                 return true;
@@ -1737,6 +1739,17 @@ mod tests {
         assert_eq!(rd32(&st, 0x04), Some(0b101));
         wr32(&mut st, 0x24 + 2 * 0x68, 865_000);
         assert_eq!(decode_volt_rails_status_mv_gmc(&st, Some(2)), Some(865));
+
+        let mut unprobed = HwmonSample::default();
+        assert!(!mirror_gmc_control_reply(
+            CMD_VOLT_RAILS_GET_STATUS,
+            &st,
+            None,
+            true,
+            true,
+            &mut unprobed,
+        ));
+        assert_eq!(unprobed.valid_mask, 0);
 
         let mut sample = HwmonSample::default();
         assert!(mirror_gmc_control_reply(

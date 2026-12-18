@@ -1142,6 +1142,77 @@ static void test_rusd_lazy_arm_routes_through_baseline(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void run_rusd_obs_work_until(struct nv_rs_hwmon_slot *slot, unsigned long target_jiffies)
+{
+    while (slot->rusd_obs_work.pending &&
+           !time_after(slot->rusd_obs_work.due_jiffies, target_jiffies)) {
+        mock_jiffies = slot->rusd_obs_work.due_jiffies;
+        slot->rusd_obs_work.pending = 0;
+        slot->rusd_obs_work.work.func(&slot->rusd_obs_work.work);
+    }
+    mock_jiffies = target_jiffies;
+}
+
+static void test_rusd_periodic_observer_and_nonblocking_unattached_volt(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    struct nv_rs_hwmon_sample mirror;
+
+    /* 1. Background rusd_obs_work keeps healthy telemetry available to monitors that
+     *    sample only every 2 s or 5 s (without extending the 2 s served-age bound). */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 43) == 0, "register periodic-observer slot");
+    slot = dev_get_drvdata(&mock_dev);
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 49000;
+    nv_rs_hwmon_attach_rusd(43, lazy_arm_rusd_buf, 3184u, true);
+    CHECK(slot->rusd_obs_work.pending == 1, "attach_rusd schedules immediate observer work");
+
+    /* Advance 2000 ms with NO sysfs reads (only background 500 ms observer ticks). */
+    run_rusd_obs_work_until(slot, mock_jiffies + 2000);
+    CHECK(read_temp() == 49000, "2 s cadence monitor gets healthy RUSD temp on first read");
+
+    /* Advance another 5000 ms (5 s monitor cadence) while producer stays healthy. */
+    run_rusd_obs_work_until(slot, mock_jiffies + 5000);
+    CHECK(read_temp() == 49000, "5 s cadence monitor gets healthy RUSD temp");
+
+    /* Passive-mirrored power1_cap survives RUSD snapshots that omit power1_cap. */
+    memset(&mirror, 0, sizeof(mirror));
+    mirror.power_cap_uw = 350000000ULL;
+    mirror.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
+    nv_rs_hwmon_update_sample(43, &mirror);
+    run_rusd_obs_work_until(slot, mock_jiffies + 1000);
+    CHECK(read_power_cap() == 350000000L, "passive-mirrored power1_cap survives RUSD snapshot without cap");
+
+    /* Freeze producer: background ticks stop renewing live_stamps -> expires after 2 s. */
+    mock_rusd_ts_auto_bump = 0;
+    run_rusd_obs_work_until(slot, mock_jiffies + 2500);
+    CHECK(read_temp() == -ENODATA, "2 s cadence monitor observes -ENODATA once firmware stalls past 2 s");
+    mock_rusd_ts_auto_bump = 1;
+
+    nv_rs_hwmon_detach_rusd(43);
+    CHECK(slot->rusd_obs_work.pending == 0, "detach_rusd cancels periodic observer work");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    CHECK(slot->rusd_obs_work.pending == 0, "unregister_dev cancels periodic observer work");
+
+    /* 2. Unattached GMC in0_input read never blocks on contended rmapi_node_lock,
+     *    and lazily arms + fetches voltage once uncontended. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 42) == 0, "register unattached-volt slot");
+    mock_volt_mv = 885;
+    mock_on_poll = lazy_arm_attach_in_poll;
+    mock_rmapi_trylock_fail = 1;
+    CHECK(read_volt() == -ENODATA, "unattached in0_input skips without blocking when rmapi_node_lock contended");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
+          "unattached in0_input never calls blocking nv_rs_rmapi_node_lock");
+    mock_rmapi_trylock_fail = 0;
+    CHECK(read_volt() == 885, "uncontended unattached in0_input lazily arms RUSD and reads voltage");
+    CHECK(mock_rmapi_lock_calls == 0 && mock_poll_calls == 1 && mock_volt_poll_calls == 1,
+          "unattached in0_input armed and fetched voltage via trylock only");
+    mock_on_poll = NULL;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1212,6 +1283,7 @@ int main(void)
     test_rusd_lock_free_fast_path_and_volt_trylock();
     test_rusd_volt_lock_isolation_and_limit_retry();
     test_rusd_lazy_arm_routes_through_baseline();
+    test_rusd_periodic_observer_and_nonblocking_unattached_volt();
 #else
     test_disabled_hwmon_stubs();
 #endif
