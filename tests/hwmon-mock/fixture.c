@@ -902,16 +902,18 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 40) == 0, "register rusd slot");
     CHECK(nv_rs_hwmon_poll_enabled(), "poll_enabled reflects default hwmon_poll_ms");
 
-    /* Attach RUSD coherent mapping: uninitialized (valid_mask=0) returns -ENODATA lock-free
-     * and records an observed zero-timestamp baseline at the current jiffies. */
+    /* Attach RUSD coherent mapping: an invalid/uninitialized snapshot (valid_mask=0)
+     * returns -ENODATA lock-free and leaves rusd_obs_valid=false so the next valid
+     * snapshot still requires fresh producer progress before publishing. */
     nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
     mock_jiffies += 1000;
     CHECK(read_temp() == -ENODATA, "uninitialized RUSD returns -ENODATA");
     CHECK(mock_rusd_read_calls == 1 && mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
           "RUSD fast path takes zero rmapi_node_lock and zero ga10x_hwmon_poll calls");
 
-    /* Populate all 8 RUSD channels + static thermal limits within 2 s of baseline:
-     * served lock-free with exact units and rusd_lock held across buffer reads. */
+    /* Populate all 8 RUSD channels + static thermal limits: first valid observation
+     * after an invalid observation records a baseline (-ENODATA), an unchanged stamp
+     * stays -ENODATA, and producer progress within 2 s publishes lock-free. */
     mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP |
                                   NV_RS_HWMON_VALID_POWER |
                                   NV_RS_HWMON_VALID_POWER_CAP |
@@ -930,12 +932,19 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     mock_rusd_sample.pstate = 8;
     nv_rs_hwmon_set_limits(40, 0, 84, 92);
 
+    mock_rusd_ts_auto_bump = 0;
     mock_jiffies += 600;
     saw_rusd_lock_held = 0;
     mock_on_rusd_read = verify_rusd_lock_during_read;
-    CHECK(read_temp() == 46250, "RUSD temp1_input in mC");
+    CHECK(read_temp() == -ENODATA, "first valid read after invalid RUSD observation records baseline");
     CHECK(saw_rusd_lock_held == 1, "rusd_lock is held across nv_rs_hwmon_read_rusd_620");
     mock_on_rusd_read = NULL;
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "unchanged producer stamp after invalid observation stays -ENODATA");
+
+    mock_rusd_ts_auto_bump = 1;
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "RUSD temp1_input in mC");
     CHECK(read_power() == 16090000L, "RUSD power1_average in uW");
     CHECK(read_power_cap() == 450000000L, "RUSD power1_cap in uW");
     CHECK(read_temp_max() == 84000, "static temp1_max preserved");
@@ -1142,6 +1151,15 @@ static void test_rusd_lazy_arm_routes_through_baseline(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void mirror_cap_during_rusd_read(void)
+{
+    struct nv_rs_hwmon_sample mirror;
+    memset(&mirror, 0, sizeof(mirror));
+    mirror.power_cap_uw = 350000000ULL;
+    mirror.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
+    nv_rs_hwmon_update_sample(43, &mirror);
+}
+
 static void run_rusd_obs_work_until(struct nv_rs_hwmon_slot *slot, unsigned long target_jiffies)
 {
     while (slot->rusd_obs_work.pending &&
@@ -1175,6 +1193,18 @@ static void test_rusd_periodic_observer_and_nonblocking_unattached_volt(void)
     /* Advance another 5000 ms (5 s monitor cadence) while producer stays healthy. */
     run_rusd_obs_work_until(slot, mock_jiffies + 5000);
     CHECK(read_temp() == 49000, "5 s cadence monitor gets healthy RUSD temp");
+
+    /* Concurrent mirror power1_cap during RUSD read must beat older 450 W RUSD snapshot
+     * and keep power_cap_from_rusd=false so later RUSD reads without cap preserve it. */
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER_CAP;
+    mock_rusd_sample.power_cap_uw = 450000000ULL;
+    mock_on_rusd_read = mirror_cap_during_rusd_read;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    mock_on_rusd_read = NULL;
+    CHECK(read_power_cap() == 350000000L, "concurrent mirrored power1_cap wins over older RUSD snapshot");
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    run_rusd_obs_work_until(slot, mock_jiffies + 500);
+    CHECK(read_power_cap() == 350000000L, "mirrored power1_cap ownership survives subsequent RUSD read without cap");
 
     /* Passive-mirrored power1_cap survives RUSD snapshots that omit power1_cap. */
     memset(&mirror, 0, sizeof(mirror));

@@ -146,6 +146,7 @@ struct nv_rs_hwmon_slot {
     bool rusd_obs_valid[NV_RS_HWMON_LIVE_COUNT];
     u8 rusd_power_src;
     bool power_cap_from_rusd;
+    u64 power_cap_pub_seq;
     u64 pub_seq[NV_RS_HWMON_LIVE_COUNT];
     atomic_t valid_mask;
     atomic_t temp_mc;
@@ -293,6 +294,7 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
 {
     struct nv_rs_hwmon_sample sample;
     u64 seq_before[NV_RS_HWMON_LIVE_COUNT];
+    u64 cap_seq_before = 0;
     u64 rusd_ts[NV_RS_HWMON_LIVE_COUNT];
     unsigned long flags;
     unsigned long obs_start;
@@ -321,6 +323,7 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
     if (rusd_kaddr) {
         for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++)
             seq_before[i] = slot->pub_seq[i];
+        cap_seq_before = slot->power_cap_pub_seq;
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 
@@ -410,7 +413,7 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
                     atomic_andnot(bit, &slot->valid_mask);
                     slot->rusd_live_ts[i] = 0;
                     slot->rusd_obs_jiffies[i] = obs_start;
-                    slot->rusd_obs_valid[i] = true;
+                    slot->rusd_obs_valid[i] = false;
                     if (i == NV_RS_HWMON_LIVE_POWER)
                         slot->rusd_power_src = 0;
                 }
@@ -418,17 +421,21 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
             if (rc == 0) {
                 struct nv_rs_hwmon_sample s = sample;
 
-                if (sample.valid_mask & NV_RS_HWMON_VALID_POWER_CAP) {
+                s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
+                                 NV_RS_HWMON_VALID_TEMP_CRIT |
+                                 NV_RS_HWMON_VALID_POWER_CAP);
+                if (slot->power_cap_pub_seq != cap_seq_before) {
+                    /* Preserve a newer cap reply mirrored concurrently during read. */
+                    s.valid_mask &= ~NV_RS_HWMON_VALID_POWER_CAP;
+                } else if (sample.valid_mask & NV_RS_HWMON_VALID_POWER_CAP) {
                     slot->power_cap_from_rusd = true;
                 } else if (slot->power_cap_from_rusd) {
                     atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
                     slot->power_cap_from_rusd = false;
                 }
-                s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
-                                 NV_RS_HWMON_VALID_TEMP_CRIT |
-                                 NV_RS_HWMON_VALID_POWER_CAP);
                 nv_rs_hwmon_apply_sample(slot, &s);
-            } else if (slot->power_cap_from_rusd) {
+            } else if (slot->power_cap_pub_seq == cap_seq_before &&
+                       slot->power_cap_from_rusd) {
                 atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
                 slot->power_cap_from_rusd = false;
             }
@@ -1164,6 +1171,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
     slot->rusd_power_src = 0;
     slot->power_cap_from_rusd = false;
+    slot->power_cap_pub_seq = 0;
     memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
     atomic_set(&slot->valid_mask, 0);
     atomic_set(&slot->temp_mc, 0);
@@ -1353,8 +1361,10 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                 slot->pub_seq[c]++;
             }
         slot->mirror_seq++;
-        if (sample->valid_mask & NV_RS_HWMON_VALID_POWER_CAP)
+        if (sample->valid_mask & NV_RS_HWMON_VALID_POWER_CAP) {
             slot->power_cap_from_rusd = false;
+            slot->power_cap_pub_seq++;
+        }
         nv_rs_hwmon_apply_sample(slot, sample);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
