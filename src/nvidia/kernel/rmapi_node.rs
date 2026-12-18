@@ -428,6 +428,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32, static_end: u64);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_bar1_static_ready(gpu_id: u32, static_end: u64);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
@@ -669,8 +671,16 @@ pub(crate) fn bar1_static_prefix_end(gpu_id: u32) -> u64 {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
-    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` after dynamic BAR1 init succeeded for `gpu_id`.
+    // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; `nv_rs_rmapi_dyn_bar1_ready` opens
+    // dynamic BAR1 admission and revokes any pre-activation raw BAR1 dma-bufs above `static_end`.
     unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id, static_end) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn mark_bar1_static_ready(gpu_id: u32, static_end: u64) {
+    // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; publishes the verified static BAR1
+    // extent without enabling dynamic BAR1 admission and revokes raw BAR1 dma-bufs above it.
+    unsafe { nv_rs_rmapi_bar1_static_ready(gpu_id, static_end) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3079,6 +3089,8 @@ pub(crate) unsafe fn activate_runtime(
         }
         if bar1_dynamic_active(gpu_id) {
             nv_rs_rmapi_dyn_bar1_ready(gpu_id, bar1_static_prefix_end(gpu_id));
+        } else if bar1_bytes != 0 {
+            nv_rs_rmapi_bar1_static_ready(gpu_id, bar1_bytes);
         }
         if nvlink_ready {
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);

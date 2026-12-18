@@ -608,6 +608,54 @@ static bool nv_rs_dmabuf_removing_locked(struct pci_dev *pdev)
     return false;
 }
 
+enum nv_rs_dmabuf_revoke_scope {
+    NV_RS_DMABUF_REVOKE_ALL = 0,
+    NV_RS_DMABUF_REVOKE_DYN_BAR1,
+    NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE,
+};
+
+static bool nv_rs_dmabuf_raw_bar1_above(const struct nv_rs_dmabuf_priv *priv,
+                                        resource_size_t bar1_start,
+                                        u64 static_end)
+{
+    u32 i;
+
+    if (priv->pins)
+        return false;
+    if (!bar1_start)
+        return true;
+    for (i = 0; i < priv->num_extents; i++) {
+        u64 phys = (u64)priv->extents[i].bar1_phys;
+        u64 off;
+
+        if (phys < (u64)bar1_start)
+            return true;
+        off = phys - (u64)bar1_start;
+        if (off >= static_end || priv->extents[i].size > static_end - off)
+            return true;
+    }
+    return false;
+}
+
+static bool nv_rs_dmabuf_matches_revoke(const struct nv_rs_dmabuf_priv *priv,
+                                        struct pci_dev *pdev,
+                                        enum nv_rs_dmabuf_revoke_scope scope,
+                                        resource_size_t bar1_start,
+                                        u64 static_end)
+{
+    if (priv->pdev != pdev)
+        return false;
+    switch (scope) {
+    case NV_RS_DMABUF_REVOKE_ALL:
+        return true;
+    case NV_RS_DMABUF_REVOKE_DYN_BAR1:
+        return priv->has_dyn_bar1;
+    case NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE:
+        return nv_rs_dmabuf_raw_bar1_above(priv, bar1_start, static_end);
+    }
+    return false;
+}
+
 static struct dma_buf *nv_rs_dmabuf_create_internal(
     struct pci_dev *pdev,
     u64 owner,
@@ -673,9 +721,9 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     exp_info.flags = O_RDWR | O_CLOEXEC;
     exp_info.priv = priv;
 
-    /* Held from the removal/runtime-live check to the list insertion: a removal or dynamic-BAR1
-     * runtime revoke of this device either already closed admission (refused here) or runs later
-     * and finds the dma-buf listed. */
+    /* Held from the removal/runtime-live/static-limit check to the list insertion: a removal,
+     * dynamic-BAR1 runtime revoke, or hybrid static-limit publication either already closed
+     * admission (refused here) or runs later and finds the dma-buf listed. */
     mutex_lock(&nv_rs_dmabuf_list_lock);
     if (nv_rs_dmabuf_removing_locked(pdev) ||
         (has_dyn_bar1 && !nv_rs_rmapi_dyn_bar1_is_live(gpu_id))) {
@@ -683,6 +731,19 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         /* the pins go back to the caller */
         nv_rs_dmabuf_free_priv(priv);
         return ERR_PTR(-ENODEV);
+    }
+    if (!pins) {
+        u64 static_limit = 0;
+
+        if (nv_rs_rmapi_pdev_bar1_static_limit(pdev, &static_limit)) {
+            resource_size_t bar1_start =
+                pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
+            if (nv_rs_dmabuf_raw_bar1_above(priv, bar1_start, static_limit)) {
+                mutex_unlock(&nv_rs_dmabuf_list_lock);
+                nv_rs_dmabuf_free_priv(priv);
+                return ERR_PTR(-ERANGE);
+            }
+        }
     }
     dmabuf = dma_buf_export(&exp_info);
     if (IS_ERR(dmabuf)) {
@@ -859,7 +920,11 @@ static LIST_HEAD(nv_rs_dmabuf_revoked_list);
 /* Whether a matching dma-buf over `pdev` is still on the live list. After the revoke's scan
  * only those whose last reference was already going remain: their release has not reached the
  * list yet. */
-static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev, bool dyn_bar1_only, int *seq)
+static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev,
+                                     enum nv_rs_dmabuf_revoke_scope scope,
+                                     resource_size_t bar1_start,
+                                     u64 static_end,
+                                     int *seq)
 {
     struct nv_rs_dmabuf_priv *priv;
     bool listed = false;
@@ -867,7 +932,7 @@ static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev, bool dyn_bar1_only, i
     mutex_lock(&nv_rs_dmabuf_list_lock);
     *seq = atomic_read(&nv_rs_dmabuf_release_seq);
     list_for_each_entry(priv, &nv_rs_dmabuf_list, list) {
-        if (priv->pdev == pdev && (!dyn_bar1_only || priv->has_dyn_bar1)) {
+        if (nv_rs_dmabuf_matches_revoke(priv, pdev, scope, bar1_start, static_end)) {
             listed = true;
             break;
         }
@@ -880,14 +945,21 @@ static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev, bool dyn_bar1_only, i
  * the others reading: first mark them all revoked (attach, map and faults refuse from then on)
  * and zap their CPU mappings, then invalidate their importers (those whose reservation object is
  * free first), and only then wait for each to go idle. One that still holds pins goes on the
- * revoked list with its reference. Admission is already closed before entering (device removal
- * or dyn_bar1_runtime_live=false), so a single scan finds them all; one already being released
- * is waited for until its release has queued its pins, which the caller flushes. */
-static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev, bool dyn_bar1_only)
+ * revoked list with its reference. Admission is already closed before entering (device removal,
+ * dyn_bar1_runtime_live=false, or dyn_bar1_static_end published), so a single scan finds them
+ * all; one already being released is waited for until its release has queued its pins, which the
+ * caller flushes. */
+static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
+                                    enum nv_rs_dmabuf_revoke_scope scope,
+                                    u64 static_end)
 {
     struct nv_rs_dmabuf_priv *priv, *tmp;
+    resource_size_t bar1_start = 0;
     LIST_HEAD(revoking);
     int seq;
+
+    if (scope == NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE)
+        bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
 
     mutex_lock(&nv_rs_dmabuf_revoke_lock);
     if (!atomic_read(&nv_rs_dmabuf_live_count)) {
@@ -897,7 +969,7 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev, bool dyn_bar1_only)
 
     mutex_lock(&nv_rs_dmabuf_list_lock);
     list_for_each_entry_safe(priv, tmp, &nv_rs_dmabuf_list, list) {
-        if (priv->pdev != pdev || (dyn_bar1_only && !priv->has_dyn_bar1))
+        if (!nv_rs_dmabuf_matches_revoke(priv, pdev, scope, bar1_start, static_end))
             continue;
         mutex_lock(&priv->lock);
         priv->revoked = true;
@@ -955,7 +1027,7 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev, bool dyn_bar1_only)
         dma_buf_put(dmabuf);
     }
 
-    while (nv_rs_dmabuf_pdev_listed(pdev, dyn_bar1_only, &seq))
+    while (nv_rs_dmabuf_pdev_listed(pdev, scope, bar1_start, static_end, &seq))
         wait_event(nv_rs_dmabuf_release_wq, atomic_read(&nv_rs_dmabuf_release_seq) != seq);
     mutex_unlock(&nv_rs_dmabuf_revoke_lock);
 }
@@ -967,14 +1039,21 @@ void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal 
     list_add_tail(&removal->list, &nv_rs_dmabuf_removals);
     mutex_unlock(&nv_rs_dmabuf_list_lock);
 
-    nv_rs_dmabuf_revoke_all(pdev, false);
+    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_ALL, 0);
 }
 
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev)
 {
     if (!pdev)
         return;
-    nv_rs_dmabuf_revoke_all(pdev, true);
+    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_DYN_BAR1, 0);
+}
+
+void nv_rs_dmabuf_revoke_raw_bar1_above(struct pci_dev *pdev, u64 static_end)
+{
+    if (!pdev)
+        return;
+    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE, static_end);
 }
 
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev)

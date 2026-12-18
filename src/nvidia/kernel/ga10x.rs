@@ -2110,7 +2110,8 @@ impl Ga10xGpu {
             );
         }
         let boot = self.boot_id();
-        self.mem.bar1_identity(boot, &mut self.dyn_bar1)?;
+        self.mem
+            .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
         self.sys.open(self.pci)?;
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
@@ -3155,16 +3156,18 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
 }
 
 /// Facts and the armed scrubber. The caller holds the RM node lock.
-fn publish_heap_locked(gpu_id: u32) {
+/// Returns `(dyn_bar1_active, bar1_static_end)` so `publish_facts` publishes BAR1 state after
+/// releasing `nv_rs_rmapi_node_lock`.
+fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
+        let bar1_state = (g.dyn_bar1.is_active(), g.mem.bar1_mapped);
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
-        if g.dyn_bar1.is_active() {
-            // SAFETY: Caller holds `nv_rs_rmapi_node_lock` and `g.dyn_bar1` is initialized and live.
-            unsafe { crate::rmapi_node::mark_dyn_bar1_ready(gpu_id, g.mem.bar1_mapped) };
-        }
         start_client_heap_scrub(gpu_id, g, base, last);
+        Some(bar1_state)
+    } else {
+        None
     }
 }
 
@@ -3173,13 +3176,24 @@ fn publish_heap_locked(gpu_id: u32) {
 fn publish_facts(gpu_id: u32) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
-    publish_heap_locked(gpu_id);
+    let bar1_state = publish_heap_locked(gpu_id);
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         g.apply_boot_clock_offsets_locked();
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
+    if let Some((dyn_active, static_end)) = bar1_state {
+        if dyn_active {
+            // SAFETY: `nv_rs_rmapi_node_lock` is released; `g.dyn_bar1` is active and live.
+            unsafe { crate::rmapi_node::mark_dyn_bar1_ready(gpu_id, static_end) };
+        } else {
+            // SAFETY: `nv_rs_rmapi_node_lock` is released; publishes the verified static BAR1
+            // extent (including static fallback after an earlier revoked hybrid session) without
+            // enabling dynamic BAR1 admission.
+            unsafe { crate::rmapi_node::mark_bar1_static_ready(gpu_id, static_end) };
+        }
+    }
 }
 
 /// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates

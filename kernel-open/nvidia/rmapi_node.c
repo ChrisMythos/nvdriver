@@ -3185,6 +3185,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
                                  bool read_only, u64 bar1_cookie, s32 descriptor, u64 *address);
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie);
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
+void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
 void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id);
@@ -11278,8 +11279,9 @@ static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
     return live;
 }
 
-void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end)
+static void nv_rs_rmapi_bar1_publish_state(u32 gpu_id, bool runtime_live, u64 static_end)
 {
+    struct pci_dev *pdev = NULL;
     unsigned long flags;
     int i;
 
@@ -11290,14 +11292,32 @@ void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id && !node->dyn_bar1_pm_lost) {
-            node->dyn_bar1_runtime_live = true;
+            node->dyn_bar1_runtime_live = runtime_live;
             node->dyn_bar1_configured = true;
             node->dyn_bar1_static_end = static_end;
+            if (!pdev && node->pdev)
+                pdev = pci_dev_get(node->pdev);
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
+    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock: revoke any raw BAR1 dma-buf
+     * exported before activation that extends beyond the verified static BAR1 ceiling. */
+    if (pdev) {
+        nv_rs_dmabuf_revoke_raw_bar1_above(pdev, static_end);
+        pci_dev_put(pdev);
+    }
+}
+
+void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end)
+{
+    nv_rs_rmapi_bar1_publish_state(gpu_id, true, static_end);
+}
+
+void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end)
+{
+    nv_rs_rmapi_bar1_publish_state(gpu_id, false, static_end);
 }
 
 static void nv_rs_dyn_bar1_free(struct kref *kref)
@@ -11557,7 +11577,7 @@ bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out)
 
         if (node->live && node->pdev == pdev && node->dyn_bar1_configured) {
             bounded = true;
-            limit = node->dyn_bar1_runtime_live ? node->dyn_bar1_static_end : 0;
+            limit = node->dyn_bar1_static_end;
             break;
         }
     }

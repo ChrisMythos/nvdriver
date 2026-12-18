@@ -852,6 +852,7 @@ impl Ga10xMem {
     pub fn bar1_identity(
         &mut self,
         chip: nv_rs_core::gpu::chip_arch::BootId,
+        gpu_id: u32,
         dyn_bar1: &mut crate::bar1_dynamic_hw::DynamicBar1Hw,
     ) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
@@ -946,6 +947,13 @@ impl Ga10xMem {
             small = Some(pt);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
+        if dyn_plan.is_some() {
+            // Bound and revoke any pre-activation raw BAR1 dma-bufs extending beyond `static_end`
+            // BEFORE switching BAR1 page tables to sparse/dynamic slots (`nv_rs_rmapi_node_lock`
+            // is not held here, and dynamic BAR1 admission remains closed until `publish_facts`).
+            // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
+            unsafe { crate::rmapi_node::mark_bar1_static_ready(gpu_id, static_end) };
+        }
         let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
             self.bar1_check(static_end)
         });

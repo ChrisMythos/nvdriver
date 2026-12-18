@@ -118,6 +118,7 @@ struct nv_rs_dmabuf_removal {
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
+void nv_rs_dmabuf_revoke_raw_bar1_above(struct pci_dev *pdev, u64 static_end);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
 
