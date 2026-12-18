@@ -481,6 +481,7 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     len: u32,
     out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     out_stamps: *mut u64,
+    out_power_src: *mut u8,
 ) -> i32 {
     use nv_rs_core::gpu::hwmon_telemetry::{
         decode_rusd_620_hwmon_sample_with_stamps, RUSD_LIVE_STAMP_COUNT,
@@ -494,17 +495,17 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
         || (base & 7) != 0
         || limit < SHARED_DATA_BYTES_620
         || (!out_stamps.is_null() && !valid(out_stamps))
+        || (!out_power_src.is_null() && !valid(out_power_src))
     {
         return -22; // -EINVAL
     }
-    let (sample, stamps) = decode_rusd_620_hwmon_sample_with_stamps(|off| {
+    let (sample, stamps, power_src) = decode_rusd_620_hwmon_sample_with_stamps(|off| {
         if off > limit - 8 || (off & 7) != 0 {
             return 0;
         }
         // SAFETY: `kaddr` is an 8-byte-aligned kernel virtual mapping of at least `len` bytes
-        // whose lifetime outlives every active hwmon sysfs reader (`hwmon_device_unregister`
-        // drains sysfs before `nv_rs_rmapi_node_gpu_remove` releases RUSD); volatile load is
-        // required because GSP-RM writes the coherent DMA page concurrently.
+        // protected by leaf mutex `slot->rusd_lock` (drained by `nv_rs_hwmon_detach_rusd`
+        // before RUSD teardown); volatile load is required because GSP-RM writes concurrently.
         unsafe { core::ptr::read_volatile((base + off) as *const u64) }
     });
     // SAFETY: `out` passed `valid(out)` above (non-null and properly aligned for `HwmonSample`).
@@ -514,6 +515,10 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
             // SAFETY: caller provides `RUSD_LIVE_STAMP_COUNT` (8) aligned `u64` entries when non-null.
             unsafe { core::ptr::write(out_stamps.add(i), ts) };
         }
+    }
+    if !out_power_src.is_null() {
+        // SAFETY: `out_power_src` passed `valid(out_power_src)` above.
+        unsafe { core::ptr::write(out_power_src, power_src) };
     }
     0
 }
@@ -587,6 +592,7 @@ mod hwmon_rusd_ffi_tests {
     fn hwmon_read_rusd_620_validates_args_and_decodes_aligned_buffer() {
         let mut out = HwmonSample::default();
         let mut stamps = [0u64; 8];
+        let mut power_src = 0xffu8;
         let mut buf = [0u64; SHARED_DATA_BYTES_620 / 8];
         let ptr = buf.as_ptr() as *const c_void;
 
@@ -596,6 +602,7 @@ mod hwmon_rusd_ffi_tests {
                 SHARED_DATA_BYTES_620 as u32,
                 &mut out,
                 stamps.as_mut_ptr(),
+                &mut power_src,
             ),
             -22
         );
@@ -605,6 +612,7 @@ mod hwmon_rusd_ffi_tests {
                 SHARED_DATA_BYTES_620 as u32,
                 core::ptr::null_mut(),
                 stamps.as_mut_ptr(),
+                &mut power_src,
             ),
             -22
         );
@@ -615,6 +623,7 @@ mod hwmon_rusd_ffi_tests {
                 SHARED_DATA_BYTES_620 as u32,
                 &mut out,
                 core::ptr::null_mut(),
+                core::ptr::null_mut(),
             ),
             -22
         );
@@ -623,6 +632,7 @@ mod hwmon_rusd_ffi_tests {
                 ptr,
                 (SHARED_DATA_BYTES_620 - 8) as u32,
                 &mut out,
+                core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ),
             -22
@@ -635,11 +645,13 @@ mod hwmon_rusd_ffi_tests {
                 SHARED_DATA_BYTES_620 as u32,
                 &mut out,
                 stamps.as_mut_ptr(),
+                &mut power_src,
             ),
             0
         );
         assert_eq!(out.valid_mask, 0);
         assert_eq!(stamps, [0u64; 8]);
+        assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_NONE);
 
         // Populate all 8 live RUSD channels with distinct committed sequence numbers / timestamps.
         write_u64(&mut buf, OFF_620_TEMP_GPU, 102);
@@ -663,6 +675,7 @@ mod hwmon_rusd_ffi_tests {
                 SHARED_DATA_BYTES_620 as u32,
                 &mut out,
                 stamps.as_mut_ptr(),
+                &mut power_src,
             ),
             0
         );
@@ -686,5 +699,6 @@ mod hwmon_rusd_ffi_tests {
         assert_eq!(out.mem_util_pct, 19);
         assert_eq!(out.pstate, 8);
         assert_eq!(stamps, [102, 204, 0, 306, 306, 408, 408, 510]);
+        assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_AVG);
     }
 }

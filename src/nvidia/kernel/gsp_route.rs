@@ -12859,17 +12859,14 @@ pub(crate) fn rusd_arm_hwmon(
     if kaddr == 0 {
         return -19;
     }
-    let rc = crate::nv_rs_hwmon_read_rusd_620(
-        kaddr as *const core::ffi::c_void,
-        rusd::SHARED_DATA_BYTES_620 as u32,
-        out,
-        core::ptr::null_mut(),
-    );
-    if rc == 0 {
-        // SAFETY: `out` was validated non-null by `nv_rs_hwmon_read_rusd_620`.
-        g.fill_hwmon_static_thermal_limits(unsafe { &mut *out });
+    // Do not publish an unproven pre-populated live RUSD snapshot from the arming call:
+    // `init_hwmon_gmc` already published static thermal limits, and `hwmon_adapter.c` routes
+    // the attached slot straight through its observation-window baseline path after unlock.
+    if !out.is_null() && (out as usize).is_multiple_of(core::mem::align_of::<nv_rs_core::gpu::hwmon_telemetry::HwmonSample>()) {
+        // SAFETY: `out` is non-null and aligned for `HwmonSample`, provided by `nv_rs_ga10x_hwmon_poll`.
+        unsafe { core::ptr::write(out, nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default()) };
     }
-    rc
+    0
 }
 
 /// The SET_DATA_POLL RPC of `rmapi::rusd` (`_gpushareddataSendDataPollRpc`) on GSP-RM's internal subdevice.

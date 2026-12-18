@@ -36,6 +36,7 @@ static int mock_rusd_read_rc;
 static struct nv_rs_hwmon_sample mock_rusd_sample;
 static u64 mock_rusd_ts;
 static int mock_rusd_ts_auto_bump;
+static u8 mock_rusd_power_src;
 static void (*mock_on_rusd_read)(void);
 static int mock_volt_poll_calls;
 static int mock_volt_poll_rc;
@@ -59,7 +60,8 @@ void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rma
 
 int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len,
                               struct nv_rs_hwmon_sample *out,
-                              u64 *stamps_out)
+                              u64 *stamps_out,
+                              u8 *power_src_out)
 {
     int i;
 
@@ -81,6 +83,10 @@ int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len,
                 else
                     stamps_out[i] = 0;
             }
+        }
+        if (power_src_out) {
+            *power_src_out = (mock_rusd_sample.valid_mask & NV_RS_HWMON_VALID_POWER)
+                             ? mock_rusd_power_src : 0;
         }
     }
     return mock_rusd_read_rc;
@@ -240,6 +246,7 @@ static void reset_slot(void)
     memset(&mock_rusd_sample, 0, sizeof(mock_rusd_sample));
     mock_rusd_ts = 100;
     mock_rusd_ts_auto_bump = 1;
+    mock_rusd_power_src = 1;
     mock_on_rusd_read = NULL;
     mock_volt_poll_calls = 0;
     mock_volt_poll_rc = 0;
@@ -963,17 +970,43 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     CHECK(read_volt() == 865, "RUSD refresh does not wipe valid cached in0_input");
     mock_rmapi_trylock_fail = 0;
 
-    /* Detach clears all live channels and power1_cap cleanly. */
+    /* Detach clears live channels, power1_cap, and static thermal limits across handoff. */
     nv_rs_hwmon_detach_rusd(40);
     CHECK(read_temp() == -ENODATA, "detach invalidated temp1_input");
     CHECK(read_power() == -ENODATA, "detach invalidated remaining live channels");
     CHECK(read_power_cap() == -ENODATA, "detach invalidated RUSD power1_cap");
+    CHECK(read_temp_max() == -ENODATA, "detach invalidated static temp1_max across handoff");
+    CHECK(read_temp_crit() == -ENODATA, "detach invalidated static temp1_crit across handoff");
 
     /* Re-attach requires fresh producer progress within 2 s before publishing. */
     nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
     CHECK(read_temp() == -ENODATA, "first read after attach establishes baseline without serving unproven snapshot");
     mock_jiffies += 600;
     CHECK(read_temp() == 46250, "re-attach publishes once producer advances within 2 s window");
+
+    /* Power source block switch (avg -> inst): different timestamp on a different block
+     * must reset baseline and require fresh progress on the new block before publishing. */
+    mock_rusd_ts_auto_bump = 0;
+    mock_rusd_power_src = 2; /* switched to instPowerUsage fallback */
+    mock_rusd_ts += 2;       /* inst block has a different (possibly stale) timestamp */
+    mock_jiffies += 600;
+    CHECK(read_power() == -ENODATA, "power source block switch resets baseline instead of treating diff ts as progress");
+    mock_jiffies += 600;
+    CHECK(read_power() == -ENODATA, "stalled fallback power block stays -ENODATA");
+    mock_rusd_ts += 2;       /* fallback block itself advances within 2 s */
+    mock_jiffies += 600;
+    CHECK(read_power() == 16090000L, "fallback power block publishes once it advances");
+    mock_rusd_power_src = 1;
+    mock_rusd_ts_auto_bump = 1;
+
+    /* Supported long hwmon_poll_ms (>= 2000 ms): lightweight RUSD observations still run
+     * within the 2 s window so healthy RUSD data publishes without extending served-age. */
+    mock_set_hwmon_poll_ms(2000);
+    mock_jiffies += 5000; /* simulate idle gap */
+    CHECK(read_temp() == -ENODATA, "hwmon_poll_ms=2000 after gap records baseline");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "hwmon_poll_ms=2000 publishes healthy RUSD on second observation within 2 s");
+    mock_set_hwmon_poll_ms(500);
 
     /* Producer timestamp freshness: equal values stay valid while producer timestamp
      * advances, but a frozen RUSD timestamp expires past 2 s from obs_jiffies and
@@ -1078,6 +1111,37 @@ static void test_rusd_volt_lock_isolation_and_limit_retry(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static const u64 lazy_arm_rusd_buf[400];
+static void lazy_arm_attach_in_poll(void)
+{
+    /* Simulates ga10x_rusd_arm_hwmon attaching RUSD on the first poll after
+     * hwmon_poll_ms is enabled post-boot, returning an empty sample. */
+    nv_rs_hwmon_attach_rusd(42, lazy_arm_rusd_buf, 3184u, true);
+    memset(&mock_sample, 0, sizeof(mock_sample));
+}
+
+static void test_rusd_lazy_arm_routes_through_baseline(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 42) == 0, "register lazy-arm slot");
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 53000;
+    mock_rusd_ts_auto_bump = 0; /* pre-populated snapshot with no producer progress yet */
+    mock_on_poll = lazy_arm_attach_in_poll;
+    mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "lazy-arm read routes through RUSD baseline and refuses pre-populated snapshot");
+    CHECK(mock_poll_calls == 1 && mock_rusd_read_calls == 1,
+          "lazy-arm invoked ga10x_hwmon_poll once then baseline RUSD read once");
+    mock_on_poll = NULL;
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "stalled producer stays -ENODATA after lazy arm");
+    mock_rusd_ts += 2;
+    mock_jiffies += 600;
+    CHECK(read_temp() == 53000, "fresh producer progress after lazy arm publishes lock-free");
+    CHECK(mock_poll_calls == 1, "subsequent reads after lazy arm never re-enter ga10x_hwmon_poll");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1147,6 +1211,7 @@ int main(void)
     test_temp1_label_selection();
     test_rusd_lock_free_fast_path_and_volt_trylock();
     test_rusd_volt_lock_isolation_and_limit_retry();
+    test_rusd_lazy_arm_routes_through_baseline();
 #else
     test_disabled_hwmon_stubs();
 #endif
