@@ -5702,6 +5702,7 @@ impl Backend for KernelUvmBackend {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let mut w = ManagedWrite::lock();
         uvm_managed::close_range(&mut w, owner, start, end);
+        close_eager_range(&mut w, owner, start, end);
         Ok(())
     }
 
@@ -6454,6 +6455,93 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     }
 }
 
+fn split_eager_managed_range(w: &mut ManagedWrite, owner: usize, boundary: u64) -> bool {
+    if !boundary.is_multiple_of(PAGE_4K) {
+        return false;
+    }
+    let table = ranges_mut(w);
+    let Some(idx) = table.iter().position(|slot| {
+        if !slot.active || slot.tracked || slot.owner != owner || slot.cpu_pages.is_null() {
+            return false;
+        }
+        let end = slot.base.saturating_add(u64::from(slot.pages) * PAGE_4K);
+        slot.base < boundary && boundary < end
+    }) else {
+        return true;
+    };
+    let (base, total_pages, old_pages) = {
+        let slot = &table.as_slice()[idx];
+        (slot.base, slot.pages as usize, slot.cpu_pages)
+    };
+    if !(boundary - base).is_multiple_of(PAGE_4K) {
+        return false;
+    }
+    let left_pages = ((boundary - base) / PAGE_4K) as usize;
+    let right_pages = total_pages - left_pages;
+    if left_pages == 0 || right_pages == 0 {
+        return false;
+    }
+    let Some(right_bytes) = right_pages.checked_mul(mem::size_of::<*mut c_void>()) else {
+        return false;
+    };
+    let right_arr = unsafe { nv_rs_uvm_kvzalloc(right_bytes).cast::<*mut c_void>() };
+    if right_arr.is_null() {
+        return false;
+    }
+    let right_idx = if let Some(free_idx) = table
+        .iter()
+        .position(|e| !e.active && !e.pending_free && !e.retired)
+    {
+        free_idx
+    } else if let Some(pushed) = table.push(ManagedRange::empty()) {
+        pushed
+    } else {
+        unsafe { nv_rs_uvm_kvfree(right_arr.cast()) };
+        return false;
+    };
+    unsafe {
+        let dst = core::slice::from_raw_parts_mut(right_arr.cast::<u8>(), right_bytes);
+        let src = core::slice::from_raw_parts(old_pages.add(left_pages).cast::<u8>(), right_bytes);
+        nv_rs_core::le::idx::copy(dst, src);
+        let old_tail =
+            core::slice::from_raw_parts_mut(old_pages.add(left_pages).cast::<u8>(), right_bytes);
+        nv_rs_core::le::idx::zero(old_tail);
+    }
+    table.as_mut_slice()[idx].pages = left_pages as u32;
+    let right_slot = &mut table.as_mut_slice()[right_idx];
+    *right_slot = ManagedRange::empty();
+    right_slot.active = true;
+    right_slot.owner = owner;
+    right_slot.base = boundary;
+    right_slot.pages = right_pages as u32;
+    right_slot.cpu_pages = right_arr;
+    true
+}
+
+fn close_eager_range(w: &mut ManagedWrite, owner: usize, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let _ = split_eager_managed_range(w, owner, start);
+    let _ = split_eager_managed_range(w, owner, end);
+    let n = ranges_mut(w).len();
+    for idx in 0..n {
+        let close = {
+            let slot = &ranges_mut(w).as_slice()[idx];
+            if !slot.active || slot.tracked || slot.owner != owner {
+                false
+            } else {
+                let slot_end = slot.base.saturating_add(u64::from(slot.pages) * PAGE_4K);
+                slot.base >= start && slot_end <= end
+            }
+        };
+        if close {
+            let slot = &mut ranges_mut(w).as_mut_slice()[idx];
+            free_managed_range_slot(slot, false);
+        }
+    }
+}
+
 fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let mut w = ManagedWrite::lock();
     for slot in ranges_mut(&mut w).iter_mut() {
@@ -7092,8 +7180,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
-        if rc == 0 && !tracked_out.is_null() && (&*file).managed_range_tracked_at(start) {
-            ptr::write(tracked_out, 1);
+        if rc == 0 && !tracked_out.is_null() {
+            ptr::write(tracked_out, (&*file).managed_range_kind_at(start));
         }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = ptr::null_mut();
@@ -7116,11 +7204,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(
         }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let mut backend = KernelUvmBackend::default();
-        if tracked {
-            let _ = (&mut *file).vma_closed_tracked(&mut backend, start, end);
-        } else {
-            (&mut *file).vma_closed(&mut backend, start);
-        }
+        let _ = (&mut *file).vma_closed_range(&mut backend, start, end, tracked);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
@@ -7152,7 +7236,12 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_split(file: *mut UvmFile, boundary: 
         if !valid(file) {
             return EINVAL;
         }
-        if (&mut *file).vma_split(boundary) == status::OK {
+        if (&mut *file).vma_split(boundary) != status::OK {
+            return -12;
+        }
+        let owner = file as usize;
+        let mut w = ManagedWrite::lock();
+        if split_eager_managed_range(&mut w, owner, boundary) {
             0
         } else {
             -12
@@ -13103,5 +13192,89 @@ mod r13_tests {
             assert_eq!(c[9], base_thrash + 4);
             assert_eq!(c[11], 0);
         }
+    }
+
+    static mut EAGER_VMA_FIXTURE: UvmFile = UvmFile::new();
+
+    #[test]
+    fn eager_uvm_vma_split_and_partial_close_keeps_surviving_pages() {
+        let prev_mode = uvm_managed::mode();
+        assert_eq!(nv_rs_uvm_set_managed_mode(0, 0), 0);
+        let file = ptr::addr_of_mut!(EAGER_VMA_FIXTURE);
+        unsafe { ptr::copy_nonoverlapping(ptr::addr_of!(EMPTY), file, 1) };
+        assert_eq!(
+            unsafe { (&mut *file).initialize_va_space(0, nv_rs_core::uvm::ioctl::INIT_FLAGS_MASK) },
+            status::OK
+        );
+
+        let base = 0x5500_0000u64;
+        let len = 4 * PAGE_4K;
+        let mid = base + 2 * PAGE_4K;
+        let mut dummy_vma = 0u64;
+        let mut kind = 0xffu8;
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_mmap(
+                    file,
+                    (&mut dummy_vma as *mut u64).cast::<c_void>(),
+                    base,
+                    base + len,
+                    base,
+                    true,
+                    true,
+                    &mut kind,
+                )
+            },
+            0
+        );
+        assert_eq!(kind, 2, "eager uvm_managed=0 mmap must report kind=2");
+
+        // Split at midpoint and close only [base, mid).
+        assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, mid) }, 0);
+        unsafe { nv_rs_uvm_file_vma_closed(file, base, mid, false) };
+
+        let owner = file as usize;
+        {
+            let r = ManagedRead::lock();
+            let live: std::vec::Vec<(u64, u32)> = ranges(&r)
+                .iter()
+                .filter(|slot| slot.active && !slot.tracked && slot.owner == owner)
+                .map(|slot| (slot.base, slot.pages))
+                .collect();
+            assert_eq!(live, std::vec![(mid, 2)]);
+        }
+
+        // Re-mmap freed [base, mid) cleanly, then close both halves.
+        let mut kind2 = 0xffu8;
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_mmap(
+                    file,
+                    (&mut dummy_vma as *mut u64).cast::<c_void>(),
+                    base,
+                    mid,
+                    base,
+                    true,
+                    true,
+                    &mut kind2,
+                )
+            },
+            0
+        );
+        assert_eq!(kind2, 2);
+        unsafe {
+            nv_rs_uvm_file_vma_closed(file, base, mid, false);
+            nv_rs_uvm_file_vma_closed(file, mid, base + len, false);
+        }
+        {
+            let r = ManagedRead::lock();
+            assert!(
+                !ranges(&r)
+                    .iter()
+                    .any(|slot| slot.active && slot.owner == owner)
+            );
+        }
+        unsafe { nv_rs_uvm_file_release(file) };
+        let _ = nv_rs_uvm_set_managed_mode(prev_mode, 0);
     }
 }

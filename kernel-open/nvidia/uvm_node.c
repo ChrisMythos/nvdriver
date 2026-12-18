@@ -72,8 +72,12 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
                                 struct nv_rs_external_map_diagnostic *diagnostic,
                                 const struct nv_rs_uvm_residency_samples *residency,
                                 bool mmap_locked, bool rm_lock_held);
+#define NV_RS_UVM_VMA_SEMAPHORE 0u
+#define NV_RS_UVM_VMA_TRACKED   1u
+#define NV_RS_UVM_VMA_EAGER     2u
+
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
-                               u64 offset, bool shared_rw, bool same_mm, u32 *tracked_out);
+                               u64 offset, bool shared_rw, bool same_mm, u8 *tracked_out);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool tracked);
 extern int nv_rs_uvm_file_teardown_stop(void *file, u64 start, bool rm_held);
 extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
@@ -1003,22 +1007,11 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
 {
     struct vm_area_struct *vma = vma_ptr;
     struct page *batch[64];
-    pgprot_t target_prot;
     u64 va0, va1;
     u32 cur_i, end_i;
 
     if (!vma || !chunk || first > 512 || count > 512 - first)
         return -EINVAL;
-    target_prot = vm_get_page_prot(vma->vm_flags);
-#ifdef CONFIG_X86
-    /* Pre-set hardware _PAGE_DIRTY on writable anonymous managed PTEs (safe: _PAGE_RW is set
-     * so x86 pfn_pte shadow-stack checks pass, and alloc_pages() has mapping == NULL) to avoid
-     * 65,536 hardware dirty-bit RMW PTE walks on first CPU write after VRAM->CPU migration. */
-    if ((vma->vm_flags & VM_WRITE) && (pgprot_val(target_prot) & _PAGE_RW))
-        target_prot = __pgprot(pgprot_val(target_prot) | _PAGE_DIRTY);
-#endif
-    if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot))
-        WRITE_ONCE(vma->vm_page_prot, target_prot);
     if (upgrade_va)
         unmap_mapping_range(vma->vm_file->f_mapping, upgrade_va, PAGE_SIZE, 1);
     va0 = max_t(u64, window_va + (u64)first * PAGE_SIZE, (u64)vma->vm_start);
@@ -1284,26 +1277,14 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
     struct page *page;
     if (!vma || !cpu_ptr)
         return -EINVAL;
-#ifdef CONFIG_X86
-    /* Pre-set hardware _PAGE_DIRTY on writable anonymous UVM CPU PTEs (safe: _PAGE_RW is set
-     * so x86 pfn_pte shadow-stack checks pass, and alloc_page() has mapping == NULL) to avoid
-     * hardware dirty-bit RMW PTE walks on first CPU write to each 4 KiB page. */
-    {
-        pgprot_t cur_prot = READ_ONCE(vma->vm_page_prot);
-        if ((vma->vm_flags & VM_WRITE) &&
-            (pgprot_val(cur_prot) & _PAGE_RW) &&
-            !(pgprot_val(cur_prot) & _PAGE_DIRTY))
-            WRITE_ONCE(vma->vm_page_prot,
-                       __pgprot(pgprot_val(cur_prot) | _PAGE_DIRTY));
-    }
-#endif
     page = virt_to_page(cpu_ptr);
     return vm_insert_page(vma, (unsigned long)addr, page);
 }
 
 struct nv_rs_uvm_handle {
     void *state;
-    /* uvm_managed != 0: this file's own address_space (stock uvm_open, uvm.c:145-180) */
+    /* Per-file address_space (stock uvm_open, uvm.c:152-177) so unmap_mapping_range
+     * never zaps PTEs of another /dev/nvidia-uvm open sharing the same offset. */
     struct address_space *mapping;
 };
 
@@ -1322,17 +1303,15 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return -ENOMEM;
     }
-    if (uvm_managed) {
-        handle->mapping = kzalloc(sizeof(*handle->mapping), GFP_KERNEL_ACCOUNT);
-        if (!handle->mapping) {
-            kvfree(handle->state);
-            kfree(handle);
-            return -ENOMEM;
-        }
-        address_space_init_once(handle->mapping);
-        handle->mapping->host = inode;
-        handle->mapping->a_ops = inode->i_mapping->a_ops;
+    handle->mapping = kzalloc(sizeof(*handle->mapping), GFP_KERNEL_ACCOUNT);
+    if (!handle->mapping) {
+        kvfree(handle->state);
+        kfree(handle);
+        return -ENOMEM;
     }
+    address_space_init_once(handle->mapping);
+    handle->mapping->host = inode;
+    handle->mapping->a_ops = inode->i_mapping->a_ops;
     nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
     nv_rs_rmapi_node_unlock();
@@ -1342,8 +1321,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return err;
     }
-    if (handle->mapping)
-        file->f_mapping = handle->mapping;
+    file->f_mapping = handle->mapping;
     file->private_data = handle;
     return 0;
 }
@@ -1360,23 +1338,25 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     if (handle->mapping) {
-        u64 c[12] = { 0 };
-
         file->f_mapping = NULL;
         kfree(handle->mapping);
-        nv_rs_uvm_managed_counters(c, uvm_managed == 4 ? 12 : 6);
-        pr_debug("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
-                 "pde0_splits=%llu pde0_split_failures=%llu\n",
-                 c[0], c[1], c[2], c[3], c[4], c[5]);
-        if (uvm_managed == 4) {
-            if (c[11]) {
-                pr_info("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
-                        "thrash_detected=%llu thrash_remote_maps=%llu\n",
-                        c[6], c[7], c[8], c[9], c[10]);
-            } else {
-                pr_debug("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
-                         "thrash_detected=%llu thrash_remote_maps=%llu\n",
-                         c[6], c[7], c[8], c[9], c[10]);
+        if (uvm_managed) {
+            u64 c[12] = { 0 };
+
+            nv_rs_uvm_managed_counters(c, uvm_managed == 4 ? 12 : 6);
+            pr_debug("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
+                     "pde0_splits=%llu pde0_split_failures=%llu\n",
+                     c[0], c[1], c[2], c[3], c[4], c[5]);
+            if (uvm_managed == 4) {
+                if (c[11]) {
+                    pr_info("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
+                            "thrash_detected=%llu thrash_remote_maps=%llu\n",
+                            c[6], c[7], c[8], c[9], c[10]);
+                } else {
+                    pr_debug("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
+                             "thrash_detected=%llu thrash_remote_maps=%llu\n",
+                             c[6], c[7], c[8], c[9], c[10]);
+                }
             }
         }
     }
@@ -1772,24 +1752,6 @@ static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct 
     nv_rs_rmapi_node_unlock();
 }
 
-static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
-{
-    struct nv_rs_uvm_handle *handle;
-    if (!vma || !vma->vm_file)
-        return;
-    handle = vma->vm_file->private_data;
-    if (!handle)
-        return;
-    nv_rs_uvm_vma_teardown_stop(handle, vma);
-    mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, false);
-    mutex_unlock(&nv_rs_uvm_lock);
-}
-
-static const struct vm_operations_struct nv_rs_uvm_vm_ops = {
-    .close = nv_rs_uvm_vma_close,
-};
-
 static vm_fault_t nv_rs_uvm_vm_fault_sigbus(struct vm_fault *vmf)
 {
     (void)vmf;
@@ -1802,13 +1764,14 @@ static const struct vm_operations_struct nv_rs_uvm_vm_ops_disabled = {
 
 static void nv_rs_uvm_disable_vma(struct vm_area_struct *vma)
 {
-    unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)vma->vm_pgoff << PAGE_SHIFT,
-                        vma->vm_end - vma->vm_start, 1);
+    if (vma->vm_file && vma->vm_file->f_mapping)
+        unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)vma->vm_pgoff << PAGE_SHIFT,
+                            vma->vm_end - vma->vm_start, 1);
     vma->vm_ops = &nv_rs_uvm_vm_ops_disabled;
     vma->vm_private_data = NULL;
 }
 
-static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
+static void nv_rs_uvm_vma_open_managed_common(struct vm_area_struct *vma, bool tracked)
 {
     struct vm_area_struct *original = vma->vm_private_data;
     struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
@@ -1817,6 +1780,8 @@ static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
 
     vma->vm_private_data = NULL;
     if (!handle || !original || vma->vm_mm != original->vm_mm ||
+        vma->vm_start < original->vm_start || vma->vm_end > original->vm_end ||
+        (vma->vm_start == original->vm_start && vma->vm_end == original->vm_end) ||
         (vma->vm_start != original->vm_start && vma->vm_end != original->vm_end)) {
         nv_rs_uvm_disable_vma(vma);
         return;
@@ -1826,7 +1791,8 @@ static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
     mutex_lock(&nv_rs_uvm_lock);
     rc = nv_rs_uvm_file_vma_split(handle->state, boundary);
     if (rc)
-        nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start, (u64)original->vm_end, true);
+        nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start, (u64)original->vm_end,
+                                  tracked);
     mutex_unlock(&nv_rs_uvm_lock);
     if (rc) {
         nv_rs_uvm_disable_vma(original);
@@ -1834,17 +1800,76 @@ static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
     }
 }
 
-static void nv_rs_uvm_vma_close_managed(struct vm_area_struct *vma)
+static void nv_rs_uvm_vma_close_common(struct vm_area_struct *vma, bool tracked)
 {
-    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    struct nv_rs_uvm_handle *handle;
 
+    if (!vma || !vma->vm_file)
+        return;
+    handle = vma->vm_file->private_data;
     if (!handle)
         return;
+    /* Zap PTEs at this VMA's per-file offset so a moved mremap() VMA sharing vm_pgoff
+     * cannot retain copied writable CPU PTEs after the old VMA closes (stock uvm.c:353-357). */
+    if (vma->vm_file->f_mapping)
+        unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)vma->vm_pgoff << PAGE_SHIFT,
+                            vma->vm_end - vma->vm_start, 1);
     nv_rs_uvm_vma_teardown_stop(handle, vma);
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, true);
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, tracked);
     mutex_unlock(&nv_rs_uvm_lock);
     vma->vm_private_data = NULL;
+}
+
+static void nv_rs_uvm_vma_open_semaphore(struct vm_area_struct *vma)
+{
+    struct vm_area_struct *original = vma->vm_private_data;
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    bool is_fork = !original || vma->vm_mm != original->vm_mm;
+
+    vma->vm_private_data = NULL;
+    nv_rs_uvm_disable_vma(vma);
+    if (!is_fork && original) {
+        if (handle) {
+            mutex_lock(&nv_rs_uvm_lock);
+            nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start,
+                                      (u64)original->vm_end, false);
+            mutex_unlock(&nv_rs_uvm_lock);
+        }
+        nv_rs_uvm_disable_vma(original);
+    }
+}
+
+static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
+{
+    nv_rs_uvm_vma_close_common(vma, false);
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops = {
+    .open = nv_rs_uvm_vma_open_semaphore,
+    .close = nv_rs_uvm_vma_close,
+    .fault = nv_rs_uvm_vm_fault_sigbus,
+};
+
+static void nv_rs_uvm_vma_open_eager(struct vm_area_struct *vma)
+{
+    nv_rs_uvm_vma_open_managed_common(vma, false);
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_eager = {
+    .open = nv_rs_uvm_vma_open_eager,
+    .close = nv_rs_uvm_vma_close,
+    .fault = nv_rs_uvm_vm_fault_sigbus,
+};
+
+static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
+{
+    nv_rs_uvm_vma_open_managed_common(vma, true);
+}
+
+static void nv_rs_uvm_vma_close_managed(struct vm_area_struct *vma)
+{
+    nv_rs_uvm_vma_close_common(vma, true);
 }
 
 static vm_fault_t nv_rs_uvm_cpu_fault(struct vm_fault *vmf, bool mkwrite)
@@ -1892,7 +1917,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
     bool shared_rw;
-    u32 tracked = 0;
+    u8 tracked = NV_RS_UVM_VMA_SEMAPHORE;
     int rc;
 
     if (!handle)
@@ -1907,6 +1932,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
 #endif
     vma->vm_ops = &nv_rs_uvm_vm_ops;
+    vma->vm_private_data = vma;
 
     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
         return -ERESTARTSYS;
@@ -1915,9 +1941,13 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
                              shared_rw, true, &tracked);
     mutex_unlock(&nv_rs_uvm_lock);
-    if (rc == 0 && tracked) {
-        vma->vm_ops = &nv_rs_uvm_vm_ops_managed;
-        vma->vm_private_data = vma;
+    if (rc == 0) {
+        if (tracked == NV_RS_UVM_VMA_TRACKED)
+            vma->vm_ops = &nv_rs_uvm_vm_ops_managed;
+        else if (tracked == NV_RS_UVM_VMA_EAGER)
+            vma->vm_ops = &nv_rs_uvm_vm_ops_eager;
+    } else {
+        vma->vm_private_data = NULL;
     }
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",

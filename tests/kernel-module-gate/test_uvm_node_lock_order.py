@@ -802,6 +802,48 @@ class TestNodeLockOrder(unittest.TestCase):
             open_lock_errors(mutated),
         )
 
+    def test_uvm_mmap_ffi_pgprot_and_vma_ops_hardening(self):
+        uvm_c = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
+        uvm_rs = without_comments((ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))
+
+        # 1. C/Rust FFI ABI match for nv_rs_uvm_file_mmap tracked_out: u8 * <-> *mut u8.
+        self.assertRegex(
+            uvm_c,
+            r"\bextern\s+int\s+nv_rs_uvm_file_mmap\s*\([^;]*\bu8\s*\*\s*tracked_out\s*\)\s*;",
+            "uvm_node.c must declare nv_rs_uvm_file_mmap(..., u8 *tracked_out)",
+        )
+        self.assertRegex(
+            uvm_rs,
+            r"\bfn\s+nv_rs_uvm_file_mmap\s*\([^{]*\btracked_out\s*:\s*\*mut\s+u8\b",
+            "uvm_node.rs must define nv_rs_uvm_file_mmap(..., tracked_out: *mut u8)",
+        )
+
+        # 2. Fault / page-insert helpers must never mutate vma->vm_page_prot under read mmap_lock.
+        for fn_name in ("nv_rs_uvm_insert_pages", "nv_rs_uvm_insert_page"):
+            body = c_body(uvm_c, fn_name)
+            self.assertNotRegex(
+                body,
+                r"vm_page_prot",
+                f"{fn_name} must not mutate vma->vm_page_prot",
+            )
+
+        # 3. Every active UVM vm_operations_struct must handle .open, .close, and .fault.
+        for ops_name in (
+            "nv_rs_uvm_vm_ops",
+            "nv_rs_uvm_vm_ops_eager",
+            "nv_rs_uvm_vm_ops_managed",
+        ):
+            m = re.search(rf"\b{ops_name}\s*=\s*\{{", uvm_c)
+            self.assertIsNotNone(m, f"Missing {ops_name}")
+            ops_body = block_body(uvm_c, m.end())
+            for hook in (".open", ".close", ".fault"):
+                self.assertIn(hook, ops_body, f"{ops_name} must define {hook}")
+
+        # 4. Per-file address_space must be allocated unconditionally in nv_rs_uvm_open.
+        open_body = c_body(uvm_c, "nv_rs_uvm_open")
+        self.assertNotRegex(open_body, r"\bif\s*\(\s*uvm_managed\s*\)")
+        self.assertRegex(open_body, r"\bfile->f_mapping\s*=\s*handle->mapping\s*;")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3690,34 +3690,52 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
-    /// A VMA of a tracked managed mapping split at `boundary` (`uvm_vm_open_managed`).
-    fn split_tracked(&mut self, boundary: u64) -> NvStatus {
-        if let Some(idx) = self.find(boundary)
-            && let Some(Range {
-                start,
-                kind: RangeKind::Managed { tracked: true, .. },
-                ..
-            }) = self.ranges[idx]
-            && start < boundary
+    /// A VMA of a managed mapping split at `boundary` (`uvm_vm_open_managed`).
+    fn split_managed(&mut self, boundary: u64) -> NvStatus {
+        let Some(idx) = self.find(boundary) else {
+            return status::OK;
+        };
+        let Some(Range {
+            start,
+            kind: RangeKind::Managed { vma_base, .. },
+            ..
+        }) = self.ranges[idx]
+        else {
+            return status::OK;
+        };
+        if start < boundary
             && let Err(st) = self.split_managed_at(idx, boundary)
         {
             return st;
         }
+        for slot in 0..self.range_count {
+            if let Some(Range {
+                start: rs,
+                kind: RangeKind::Managed { vma_base: base, .. },
+                ..
+            }) = self.ranges[slot].as_mut()
+                && *base == vma_base
+                && *rs >= boundary
+            {
+                *base = boundary;
+            }
+        }
         status::OK
     }
 
-    /// The VMA `[start, end)` of a tracked managed mapping closed (`uvm_vm_close_managed`).
-    fn close_tracked(
+    /// The VMA `[start, end)` of a managed mapping closed (`uvm_vm_close_managed`).
+    fn close_managed(
         &mut self,
         backend: &mut impl Backend,
         start: u64,
         end: u64,
+        tracked: bool,
     ) -> Result<(), Unavailable> {
         if end <= start {
             return Ok(());
         }
-        let _ = self.split_tracked(start);
-        let _ = self.split_tracked(end);
+        let _ = self.split_managed(start);
+        let _ = self.split_managed(end);
         let last = end - 1;
         let mut kept = 0;
         for slot in 0..self.range_count {
@@ -3727,8 +3745,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 Some(Range {
                     start: rs,
                     end: re,
-                    kind: RangeKind::Managed { tracked: true, .. },
-                }) if rs >= start && re <= last
+                    kind: RangeKind::Managed { tracked: t, .. },
+                }) if t == tracked && rs >= start && re <= last
             ) {
                 self.ranges[kept] = core::hint::black_box(range);
                 kept += 1;
@@ -4752,6 +4770,24 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.va_space.external_object(va, len)
     }
 
+    /// Transitions an uninitialized file to a VA space with `flags` (`UVM_INITIALIZE`),
+    /// respecting `init_mask`.
+    pub fn initialize_va_space(&mut self, flags: u64, init_mask: u64) -> NvStatus {
+        match self.kind {
+            0 => {
+                if flags & !init_mask != 0 {
+                    status::INVALID_ARGUMENT
+                } else {
+                    self.va_space.flags = flags;
+                    self.kind = 1;
+                    status::OK
+                }
+            }
+            1 if self.va_space.flags == flags => status::OK,
+            _ => status::INVALID_ARGUMENT,
+        }
+    }
+
     pub fn is_va_space(&self) -> bool {
         self.kind == 1
     }
@@ -4856,19 +4892,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                     } else {
                         self.init_flags_mask()
                     };
-                    match self.kind {
-                        0 => {
-                            if flags & !init_mask != 0 {
-                                status::INVALID_ARGUMENT
-                            } else {
-                                self.va_space.flags = flags;
-                                self.kind = 1;
-                                status::OK
-                            }
-                        }
-                        1 if self.va_space.flags == flags => status::OK,
-                        _ => status::INVALID_ARGUMENT,
-                    }
+                    self.initialize_va_space(flags, init_mask)
                 }
                 ioctl::UVM_MM_INITIALIZE => {
                     const IN_USE: NvStatus = NvStatus(0x17);
@@ -4952,24 +4976,67 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
     }
 
-    /// A VMA of a tracked managed mapping (`uvm_managed=1`) split at `boundary` (`vm_ops->open`).
+    /// A VMA of a managed mapping split at `boundary` (`vm_ops->open`).
     pub fn vma_split(&mut self, boundary: u64) -> NvStatus {
         if self.kind != 1 {
             return status::OK;
         }
-        self.va_space.split_tracked(boundary)
+        self.va_space.split_managed(boundary)
     }
 
-    /// Whether the managed range at `start` follows its VMA's splits.
+    /// Kind of VMA range starting at `start`: `1` = tracked managed (`uvm_managed=1..4`),
+    /// `2` = eager managed (`uvm_managed=0`), `0` = non-managed (e.g. semaphore pool).
+    pub fn managed_range_kind_at(&self, start: u64) -> u8 {
+        if self.kind != 1 {
+            return 0;
+        }
+        match self
+            .va_space
+            .find(start)
+            .and_then(|i| self.va_space.ranges[i])
+        {
+            Some(Range {
+                start: s,
+                kind: RangeKind::Managed { tracked, .. },
+                ..
+            }) if s == start => {
+                if tracked {
+                    1
+                } else {
+                    2
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the managed range at `start` follows its VMA's splits in tracked mode.
     pub fn managed_range_tracked_at(&self, start: u64) -> bool {
-        self.kind == 1
-            && self
-                .va_space
-                .find(start)
-                .and_then(|i| self.va_space.ranges[i])
-                .is_some_and(|r| {
-                    r.start == start && matches!(r.kind, RangeKind::Managed { tracked: true, .. })
-                })
+        self.managed_range_kind_at(start) == 1
+    }
+
+    /// The VMA `[start, end)` closed (`vm_ops->close`).
+    pub fn vma_closed_range(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+        tracked: bool,
+    ) -> Result<(), Unavailable> {
+        if self.kind != 1 {
+            return Ok(());
+        }
+        if !tracked
+            && let Some(index) = self.va_space.find(start)
+            && let Some(Range {
+                kind: RangeKind::SemaphorePool { cpu_mapped, .. },
+                ..
+            }) = self.va_space.ranges[index].as_mut()
+        {
+            *cpu_mapped = false;
+            return Ok(());
+        }
+        self.va_space.close_managed(backend, start, end, tracked)
     }
 
     /// The VMA `[start, end)` of a tracked managed mapping closed (`vm_ops->close`).
@@ -4979,10 +5046,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         start: u64,
         end: u64,
     ) -> Result<(), Unavailable> {
-        if self.kind != 1 {
-            return Ok(());
-        }
-        self.va_space.close_tracked(backend, start, end)
+        self.vma_closed_range(backend, start, end, true)
     }
 
     /// A VMA at `start` is about to close while its mm is torn down (`current->mm == NULL`).
