@@ -1360,16 +1360,16 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     if (handle->mapping) {
-        u64 c[11] = { 0 };
+        u64 c[12] = { 0 };
 
         file->f_mapping = NULL;
         kfree(handle->mapping);
-        nv_rs_uvm_managed_counters(c, uvm_managed == 4 ? 11 : 6);
+        nv_rs_uvm_managed_counters(c, uvm_managed == 4 ? 12 : 6);
         pr_debug("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
                  "pde0_splits=%llu pde0_split_failures=%llu\n",
                  c[0], c[1], c[2], c[3], c[4], c[5]);
         if (uvm_managed == 4) {
-            if (c[6] || c[7] || c[8] || c[9] || c[10]) {
+            if (c[11]) {
                 pr_info("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
                         "thrash_detected=%llu thrash_remote_maps=%llu\n",
                         c[6], c[7], c[8], c[9], c[10]);

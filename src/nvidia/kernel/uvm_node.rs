@@ -7354,6 +7354,14 @@ pub unsafe extern "C" fn nv_rs_uvm_managed_counters(out: *mut u64, n: u32) {
     }
     let (b2m, b4k, o9, o0) = uvm_managed::counters();
     let s6 = uvm_managed::s6_counters();
+    // Slot 11 (only populated when the caller asks for `n >= 12`, i.e. UVM file release in
+    // `uvm_managed=4` mode) reports whether any cumulative S6 counter advanced since the previous
+    // logged release snapshot so unchanged counters stay at `pr_debug`.
+    let s6_changed = if n >= 12 {
+        u64::from(uvm_managed::s6_take_changed(s6))
+    } else {
+        0
+    };
     let values = [
         b2m,
         b4k,
@@ -7366,6 +7374,7 @@ pub unsafe extern "C" fn nv_rs_uvm_managed_counters(out: *mut u64, n: u32) {
         s6[2],
         s6[3],
         s6[4],
+        s6_changed,
     ];
     for (i, v) in values.iter().enumerate().take(n as usize) {
         unsafe { ptr::write(out.add(i), *v) };
@@ -13063,5 +13072,36 @@ mod r13_tests {
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn uvm_managed_counters_slot11_only_flags_s6_advances() {
+        let mut c = [0u64; 12];
+        // Baseline drain of any S6 counter bumps from earlier tests in this process.
+        unsafe { nv_rs_uvm_managed_counters(c.as_mut_ptr(), 12) };
+        let base_thrash = c[9];
+
+        // Unchanged call with n=12 reports slot 11 == 0 (no pr_info).
+        unsafe { nv_rs_uvm_managed_counters(c.as_mut_ptr(), 12) };
+        assert_eq!(c[9], base_thrash);
+        assert_eq!(c[11], 0);
+
+        // Bump cumulative S6 thrash_detected by 4: an n=11 read-only query must NOT consume the
+        // advance, so the subsequent n=12 release query still reports slot 11 == 1 exactly once.
+        uvm_managed::test_bump_s6_thrash(4);
+        let mut ro = [0u64; 11];
+        unsafe { nv_rs_uvm_managed_counters(ro.as_mut_ptr(), 11) };
+        assert_eq!(ro[9], base_thrash + 4);
+
+        unsafe { nv_rs_uvm_managed_counters(c.as_mut_ptr(), 12) };
+        assert_eq!(c[9], base_thrash + 4);
+        assert_eq!(c[11], 1);
+
+        // Repeated closes with the same cumulative total stay quiet (slot 11 == 0).
+        for _ in 0..50 {
+            unsafe { nv_rs_uvm_managed_counters(c.as_mut_ptr(), 12) };
+            assert_eq!(c[9], base_thrash + 4);
+            assert_eq!(c[11], 0);
+        }
     }
 }

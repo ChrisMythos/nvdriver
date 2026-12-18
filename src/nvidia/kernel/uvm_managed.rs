@@ -145,6 +145,14 @@ static S6_EVICT_REUSES: AtomicU64 = AtomicU64::new(0);
 static S6_EVICT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static S6_THRASH_DETECTED: AtomicU64 = AtomicU64::new(0);
 static S6_THRASH_REMOTE_MAPS: AtomicU64 = AtomicU64::new(0);
+/// Last cumulative Stage S6 counter snapshot logged at `pr_info` on UVM file release.
+static S6_LAST_LOGGED: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 const ENOMEM: i32 = -12;
 const EFAULT: i32 = -14;
@@ -218,6 +226,40 @@ pub(crate) fn s6_counters() -> [u64; 5] {
         S6_THRASH_DETECTED.load(Ordering::Relaxed),
         S6_THRASH_REMOTE_MAPS.load(Ordering::Relaxed),
     ]
+}
+
+/// Monotonically advances `last` toward `current` via CAS and returns `true` iff at least one
+/// counter increased since the previous observation.
+fn s6_counters_advance(last: &[AtomicU64; 5], current: [u64; 5]) -> bool {
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < 5 {
+        let val = current[i];
+        let mut prev = last[i].load(Ordering::Relaxed);
+        while val > prev {
+            match last[i].compare_exchange_weak(prev, val, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    changed = true;
+                    break;
+                }
+                Err(actual) => prev = actual,
+            }
+        }
+        i += 1;
+    }
+    changed
+}
+
+/// Returns `true` iff any cumulative Stage S6 counter in `current` advanced since the last
+/// logged release snapshot, updating the high-water mark so unchanged subsequent UVM closes do
+/// not re-emit `pr_info`.
+pub(crate) fn s6_take_changed(current: [u64; 5]) -> bool {
+    s6_counters_advance(&S6_LAST_LOGGED, current)
+}
+
+#[cfg(test)]
+pub(crate) fn test_bump_s6_thrash(delta: u64) {
+    S6_THRASH_DETECTED.fetch_add(delta, Ordering::Relaxed);
 }
 
 /// A lazy mmap ran as mode 1 because a GPU of the process did not service faults: counted; the count comes back.
@@ -7619,5 +7661,36 @@ mod r13_tests {
         r.base = u64::MAX - 0xfff;
         r.pages = 2;
         assert!(geometry(&r).is_none());
+    }
+
+    #[test]
+    fn s6_counters_advance_dedups_unchanged_cumulative_snapshots() {
+        let last: [AtomicU64; 5] = [
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ];
+        // Initial all-zero counters must not emit `pr_info`.
+        assert!(!s6_counters_advance(&last, [0, 0, 0, 0, 0]));
+
+        // First thrash_detected advance (0 -> 4) logs once.
+        assert!(s6_counters_advance(&last, [0, 0, 0, 4, 0]));
+
+        // 200 subsequent UVM file closes with unchanged cumulative counters must NOT spam `pr_info`.
+        for _ in 0..200 {
+            assert!(!s6_counters_advance(&last, [0, 0, 0, 4, 0]));
+        }
+
+        // Stale/older snapshot cannot regress the high-water mark or trigger a log.
+        assert!(!s6_counters_advance(&last, [0, 0, 0, 2, 0]));
+        assert_eq!(last[3].load(Ordering::Relaxed), 4);
+
+        // Advancing another counter (evictions 0 -> 2) triggers `pr_info` once, then quiets again.
+        assert!(s6_counters_advance(&last, [2, 0, 0, 4, 0]));
+        assert!(!s6_counters_advance(&last, [2, 0, 0, 4, 0]));
+        assert_eq!(last[0].load(Ordering::Relaxed), 2);
+        assert_eq!(last[3].load(Ordering::Relaxed), 4);
     }
 }
