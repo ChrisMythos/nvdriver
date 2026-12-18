@@ -60,6 +60,10 @@ unsafe extern "C" {
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_hwmon_attach_rusd(gpu_id: u32, kaddr: *const core::ffi::c_void, len: u32);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_hwmon_poll_enabled() -> bool;
     #[cfg(not(test))]
     fn nv_rs_unlock_nvenc_sessions() -> bool;
     #[cfg(not(test))]
@@ -1618,14 +1622,38 @@ fn pass_through_gmc(
             let r = g
                 .rm_control_with_copyback_staged(client, object, cmd, params)
                 .map_err(|(e, _)| e);
-            finish_gmc_pass_through(
+            let st = finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
                 class,
                 cmd,
                 cache_key_before,
                 params,
                 r,
-            )
+            );
+            if st == 0 && matches!(r, Ok((0, true))) {
+                use nv_rs_core::gpu::hwmon_telemetry as ht;
+                if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
+                    if let Some((mask, idx)) = ht::parse_volt_rails_info_gmc(params) {
+                        g.record_hwmon_volt_rail(mask, idx);
+                    }
+                }
+                let mut sample = ht::HwmonSample::default();
+                if ht::mirror_gmc_control_reply(
+                    cmd,
+                    params,
+                    g.primary_hwmon_volt_rail(),
+                    &mut sample,
+                ) {
+                    #[cfg(not(test))]
+                    // SAFETY: `sample` is a valid stack `HwmonSample` copied synchronously by
+                    // `nv_rs_hwmon_update_sample`.
+                    unsafe {
+                        nv_rs_hwmon_update_sample(g.gpu_id, &sample);
+                    }
+                    let _ = (g.gpu_id, sample);
+                }
+            }
+            st
         }
     };
     trace(
@@ -12717,6 +12745,12 @@ pub(crate) fn rusd_link(
     if !g.rusd_linked {
         return;
     }
+    let hwmon_rusd = g.gmc() && hwmon_poll_enabled();
+    if hwmon_rusd {
+        node.classes
+            .rusd
+            .set_kernel_mask_pending(gpu, rusd::POLL_HWMON);
+    }
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;
@@ -12724,7 +12758,90 @@ pub(crate) fn rusd_link(
         let with_interval = core::mem::take(&mut first) || !shadow;
         rusd_send_on(g, req, with_interval)
     });
+    if hwmon_rusd && g.transport_running() {
+        g.init_hwmon_gmc();
+        if g.transport_running() {
+            rusd_attach_hwmon_kaddr(gpu, b.pages);
+        }
+    }
     rusd_refresh_gpu(node, gpu);
+}
+
+#[inline]
+fn hwmon_poll_enabled() -> bool {
+    #[cfg(not(any(test, feature = "host")))]
+    // SAFETY: `nv_rs_hwmon_poll_enabled` reads the module parameter via `READ_ONCE`.
+    unsafe {
+        nv_rs_hwmon_poll_enabled()
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn rusd_attach_hwmon_kaddr(gpu: u32, pages: nv_rs_core::rmapi::memory::OsToken) -> usize {
+    // SAFETY: `pages` is the live RUSD coherent allocation token owned by `node.classes.rusd`.
+    let kaddr = unsafe { nv_rs_rmapi_os_kernel_address(pages) } as usize;
+    if kaddr != 0 {
+        #[cfg(not(any(test, feature = "host")))]
+        // SAFETY: `kaddr` is the coherent kernel mapping of the live 620-layout RUSD buffer
+        // (`>= SHARED_DATA_BYTES_620` bytes) detached before the buffer is freed.
+        unsafe {
+            nv_rs_hwmon_attach_rusd(
+                gpu,
+                kaddr as *const core::ffi::c_void,
+                rusd::SHARED_DATA_BYTES_620 as u32,
+            );
+        }
+        let _ = gpu;
+    }
+    kaddr
+}
+
+/// Arms RUSD hwmon polling (`POLL_HWMON`), runs one-time GMC static discovery (`temp1_max`/
+/// `temp1_crit`/logic voltage rail), attaches the coherent RUSD mapping for lock-free future
+/// sysfs reads, and fills `out` with the current RUSD snapshot. Caller holds `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn rusd_arm_hwmon(
+    node: &mut Node,
+    g: &mut Ga10xGpu,
+    out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> i32 {
+    let gpu = g.gpu_id;
+    let Some(b) = node.classes.rusd.buffer(gpu).filter(|b| !b.shadow) else {
+        return -19; // -ENODEV
+    };
+    if (b.kernel_mask & rusd::POLL_HWMON) != rusd::POLL_HWMON {
+        let _ = node
+            .classes
+            .rusd
+            .set_kernel_mask(gpu, b.kernel_mask | rusd::POLL_HWMON, |_, req| {
+                rusd_send_on(g, req, true)
+            });
+    }
+    if !g.transport_running() {
+        return -19;
+    }
+    g.init_hwmon_gmc();
+    if !g.transport_running() {
+        return -19;
+    }
+    let kaddr = rusd_attach_hwmon_kaddr(gpu, b.pages);
+    if kaddr == 0 {
+        return -19;
+    }
+    let rc = crate::nv_rs_hwmon_read_rusd_620(
+        kaddr as *const core::ffi::c_void,
+        rusd::SHARED_DATA_BYTES_620 as u32,
+        out,
+    );
+    if rc == 0 {
+        // SAFETY: `out` was validated non-null by `nv_rs_hwmon_read_rusd_620`.
+        g.fill_hwmon_static_thermal_limits(unsafe { &mut *out });
+    }
+    rc
 }
 
 /// The SET_DATA_POLL RPC of `rmapi::rusd` (`_gpushareddataSendDataPollRpc`) on GSP-RM's internal subdevice.
