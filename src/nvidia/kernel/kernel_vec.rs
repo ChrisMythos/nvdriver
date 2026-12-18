@@ -291,6 +291,52 @@ impl<T, H: Heap> KernelVec<T, H> {
         self.cap = 0;
     }
 
+    /// Reallocates backing storage to `new_cap` zero-initialized slots and populates it via
+    /// `fill(old_slice, new_slice) -> Option<new_len>`. On allocation failure or `None`,
+    /// preserves the existing buffer untouched and returns `false`.
+    ///
+    /// # Safety
+    /// The all-zero byte pattern must represent a valid initialized `T` (e.g. POD slot structs),
+    /// and `T` must not require `Drop` on discarded elements.
+    #[inline(never)]
+    pub unsafe fn reallocate_zeroed_with(
+        &mut self,
+        new_cap: usize,
+        fill: impl FnOnce(&[T], &mut [T]) -> Option<usize>,
+    ) -> bool {
+        let elem_size = mem::size_of::<T>();
+        if new_cap == 0 || elem_size == 0 {
+            return false;
+        }
+        let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+            return false;
+        };
+        let new_raw = H::alloc(new_bytes);
+        if new_raw.is_null() {
+            return false;
+        }
+        if !new_raw.cast::<T>().is_aligned() {
+            // SAFETY: `new_raw` came from `H::alloc` and is not used again.
+            unsafe { H::free(new_raw) };
+            return false;
+        }
+        // SAFETY: `H::alloc` returns `new_bytes` zeroed bytes aligned for `T`, and caller
+        // guarantees all-zero bytes are a valid initialized `T`.
+        let new_slice = unsafe { slice::from_raw_parts_mut(new_raw.cast::<T>(), new_cap) };
+        let Some(new_len) = fill(self.as_slice(), new_slice) else {
+            unsafe { H::free(new_raw) };
+            return false;
+        };
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `H::alloc`.
+            unsafe { H::free(self.ptr.cast()) };
+        }
+        self.ptr = new_raw.cast::<T>();
+        self.len = new_len.min(new_cap);
+        self.cap = new_cap;
+        true
+    }
+
     /// Resets `len` to 0 while keeping the allocated buffer for reuse.
     #[inline]
     pub fn clear_len(&mut self) {
@@ -668,6 +714,46 @@ mod tests {
         v.retain(|_| false);
         assert!(v.is_empty());
         assert_eq!(v.cap(), cap_before);
+        v.clear_and_free();
+    }
+
+    #[test]
+    fn reallocate_zeroed_with_shrinks_and_preserves_old_buffer_on_oom() {
+        let mut v: KernelVec<u64> = KernelVec::new();
+        for i in 0..64u64 {
+            assert!(v.push(i + 1).is_some());
+        }
+        assert_eq!(v.cap(), 64);
+
+        // OOM during reallocation leaves existing storage untouched.
+        {
+            let _oom = test_oom::FailAfterGuard::fail_after(0);
+            let ok = unsafe {
+                v.reallocate_zeroed_with(16, |_old, _new| {
+                    panic!("fill must not run on OOM");
+                })
+            };
+            assert!(!ok);
+        }
+        assert_eq!(v.cap(), 64);
+        assert_eq!(v.len(), 64);
+        assert_eq!(v.as_slice()[63], 64);
+
+        // Returning None from fill frees the new allocation and leaves old storage intact.
+        assert!(!unsafe { v.reallocate_zeroed_with(16, |_old, _new| None) });
+        assert_eq!(v.cap(), 64);
+        assert_eq!(v.len(), 64);
+
+        // Successful shrink replaces the backing slab cleanly.
+        assert!(unsafe {
+            v.reallocate_zeroed_with(16, |old, new| {
+                new[0] = old[0];
+                new[1] = old[63];
+                Some(2)
+            })
+        });
+        assert_eq!(v.cap(), 16);
+        assert_eq!(v.as_slice(), &[1, 64]);
         v.clear_and_free();
     }
 }
