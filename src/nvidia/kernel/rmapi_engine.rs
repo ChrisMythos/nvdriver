@@ -11238,6 +11238,10 @@ impl LiveEnginePool {
             .any(|e| e.active && e.fault_ring.enabled)
     }
 
+    pub fn gpu_fault_buffer_enabled(&self, gpu_id: u32) -> bool {
+        self.by_gpu(gpu_id).is_some_and(|e| e.fault_ring.enabled)
+    }
+
     pub fn service_all_replayable_faults(
         &mut self,
         mapper: &mut impl FaultPageMapper,

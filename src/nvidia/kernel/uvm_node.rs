@@ -2457,6 +2457,53 @@ fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     tree.active && tree.owner == owner && tree.hold.takes_new_mappings() && !tree.vid_lost
 }
 
+/// Whether `gpu_id` services replayable MMU faults for eager coherent-sysmem `ManagedRange`s
+/// (GV100 `LIVE_ENGINES` hardware fault buffer). GPUs without an active replayable fault servicer
+/// (e.g. Turing/Ampere/Ada on 580 GSP-RM, Maxwell, Pascal) must keep coherent sysmem PTEs mapped
+/// across `UVM_MIGRATE(CPU)` (matching stock 580.178.04 `uvm_va_block_make_resident_copy`,
+/// `uvm_va_block.c:4919-4928`: already CPU-resident pages and non-faultable GPUs are never
+/// unmapped, preventing `Xid 31 FAULT_PTE` when a subsequent GPU kernel reads without re-prefetch).
+fn gpu_can_service_eager_replayable_faults(gpu_id: u32) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = tests::eager_fault_buffer_override(gpu_id) {
+        return forced;
+    }
+    unsafe { rmapi_node::gpu_replayable_fault_buffer_enabled(gpu_id) }
+}
+
+fn takes_eager_managed_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
+    takes_owner_mappings(tree, owner) && !gpu_can_service_eager_replayable_faults(tree.gpu_id)
+}
+
+fn flush_eager_managed_trees_trylock(trees: &[SysmemPageTree], owner: usize) {
+    for tree in trees.iter() {
+        if takes_eager_managed_mappings(tree, owner)
+            && !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+        {
+            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn range_span_fully_kept(table: &[ManagedRange], owner: usize, base: u64, end: u64) -> bool {
+    let mut cur = base;
+    while cur < end {
+        let next = table
+            .iter()
+            .filter(|range| range.keeps_eager_gpu_mapping(owner))
+            .filter_map(|range| {
+                let r_end = range.end();
+                (range.base <= cur && cur < r_end).then_some(r_end)
+            })
+            .max();
+        match next {
+            Some(r_end) if r_end > cur => cur = r_end.min(end),
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees
@@ -4274,12 +4321,11 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-        let on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
+        let any_on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        if !on_demand
-            && trees
-                .iter()
-                .any(|tree| takes_owner_mappings(tree, owner) && tree.is_quarantined())
+        if trees
+            .iter()
+            .any(|tree| takes_eager_managed_mappings(tree, owner) && tree.is_quarantined())
         {
             return Ok(status::BUSY_RETRY);
         }
@@ -4315,22 +4361,20 @@ impl Backend for KernelUvmBackend {
                 failed = true;
                 break;
             }
-            if !on_demand {
-                for tree in trees.iter_mut() {
-                    if takes_owner_mappings(tree, owner) {
-                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                        if dma == 0
-                            || !tree.map_page_4k_in(
-                                va,
-                                dma,
-                                Protection::ReadWriteAtomic,
-                                false,
-                                SplitTlb::TryLock,
-                            )
-                        {
-                            failed = true;
-                            break;
-                        }
+            for tree in trees.iter_mut() {
+                if takes_eager_managed_mappings(tree, owner) {
+                    let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                    if dma == 0
+                        || !tree.map_page_4k_in(
+                            va,
+                            dma,
+                            Protection::ReadWriteAtomic,
+                            false,
+                            SplitTlb::TryLock,
+                        )
+                    {
+                        failed = true;
+                        break;
                     }
                 }
             }
@@ -4340,11 +4384,9 @@ impl Backend for KernelUvmBackend {
         }
         if failed {
             for i in 0..allocated {
-                if !on_demand {
-                    for tree in trees.iter_mut() {
-                        if takes_owner_mappings(tree, owner) {
-                            tree.unmap_page_4k_in(base + (i as u64) * PAGE_4K, SplitTlb::TryLock);
-                        }
+                for tree in trees.iter_mut() {
+                    if takes_eager_managed_mappings(tree, owner) {
+                        tree.unmap_page_4k_in(base + (i as u64) * PAGE_4K, SplitTlb::TryLock);
                     }
                 }
                 let cpu = unsafe { ptr::read(ptr_array.add(i)) };
@@ -4353,28 +4395,10 @@ impl Backend for KernelUvmBackend {
                 }
             }
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            if !on_demand {
-                for tree in trees.iter() {
-                    if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
-                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                        }
-                    }
-                }
-            }
+            flush_eager_managed_trees_trylock(trees.as_slice(), owner);
             return Ok(status::NO_MEMORY);
         }
-        if !on_demand {
-            for tree in trees.iter() {
-                if takes_owner_mappings(tree, owner) {
-                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
-        }
+        flush_eager_managed_trees_trylock(trees.as_slice(), owner);
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
             pending_free: false,
@@ -4384,7 +4408,7 @@ impl Backend for KernelUvmBackend {
             pages: pages as u32,
             cpu_pages: ptr_array,
         };
-        if on_demand {
+        if any_on_demand {
             unsafe { nv_rs_uvm_fault_poll_start() };
         }
         Ok(status::OK)
@@ -4562,13 +4586,47 @@ impl Backend for KernelUvmBackend {
         if length == 0 {
             return Ok(status::OK);
         }
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let end = base.saturating_add(length);
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            let eff_owner = if owner != 0 { owner } else { tree.owner };
+            let keep_eager = !gpu_can_service_eager_replayable_faults(tree.gpu_id);
+            let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
+            if keep_eager
+                && !tree.tlb_rollback_pending
+                && range_span_fully_kept(table, eff_owner, base, end)
+            {
+                return Ok(status::OK);
+            }
             let (prep, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
             let prep_st = self.finish_prepare_step(tree, prep, changed);
             if prep_st != status::OK {
                 return Ok(prep_st);
             }
-            let unmapped = tree.unmap_range(base, length);
+            let has_kept_overlap = keep_eager
+                && table.iter().any(|range| {
+                    range.keeps_eager_gpu_mapping(eff_owner)
+                        && range.base < end
+                        && base < range.end()
+                });
+            let unmapped = if !has_kept_overlap {
+                tree.unmap_range(base, length)
+            } else {
+                let pages = length / PAGE_4K;
+                let mut ok = true;
+                for i in 0..pages {
+                    let va = base + i * PAGE_4K;
+                    let kept = table.iter().any(|range| {
+                        range.keeps_eager_gpu_mapping(eff_owner)
+                            && va >= range.base
+                            && va < range.end()
+                    });
+                    if !kept {
+                        ok &= tree.unmap_page_4k(va);
+                    }
+                }
+                ok
+            };
             if let Err(st) = tree.flush_tlb_checked() {
                 tree.tlb_rollback_pending = true;
                 return Ok(st);
@@ -4603,6 +4661,14 @@ impl ManagedRange {
             pages: 0,
             cpu_pages: ptr::null_mut(),
         }
+    }
+
+    fn end(&self) -> u64 {
+        self.base.saturating_add(u64::from(self.pages) * PAGE_4K)
+    }
+
+    fn keeps_eager_gpu_mapping(&self, owner: usize) -> bool {
+        self.active && (owner == 0 || self.owner == owner)
     }
 
     fn matches_tree(&self, tree: &SysmemPageTree) -> bool {
@@ -5730,6 +5796,29 @@ mod tests {
             const { core::cell::RefCell::new(None) };
         static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
             const { core::cell::RefCell::new(None) };
+        static EAGER_FAULT_BUF_OVERRIDE: core::cell::Cell<Option<(u32, bool)>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    pub(super) fn eager_fault_buffer_override(gpu_id: u32) -> Option<bool> {
+        EAGER_FAULT_BUF_OVERRIDE.with(|cell| {
+            cell.get()
+                .and_then(|(target, enabled)| (target == 0 || target == gpu_id).then_some(enabled))
+        })
+    }
+
+    struct EagerFaultBufferGuard(Option<(u32, bool)>);
+
+    impl EagerFaultBufferGuard {
+        fn set(gpu_id: u32, enabled: bool) -> Self {
+            Self(EAGER_FAULT_BUF_OVERRIDE.with(|cell| cell.replace(Some((gpu_id, enabled)))))
+        }
+    }
+
+    impl Drop for EagerFaultBufferGuard {
+        fn drop(&mut self) {
+            EAGER_FAULT_BUF_OVERRIDE.with(|cell| cell.set(self.0));
+        }
     }
 
     pub(super) fn run_peek_dma_hook(
@@ -9256,6 +9345,140 @@ mod tests {
             let (p0, i0) = tree.pde0_of(base_b).unwrap();
             assert_eq!(tree.pde0_low(p0, i0).unwrap(), 0);
             assert!(tree.find_child(p0, i0).is_none());
+        }
+    }
+
+    #[test]
+    fn managed_unmap_gpu_preserves_eager_range_without_replayable_fault_buffer() {
+        let page_trees = PageTreesTestGuard::lock();
+        const TOKEN: u64 = 0x10d;
+        const GPU_TU106: u32 = 0x0000_2900;
+        const OWNER: usize = 0x777;
+        let base = 0x0000_7fd5_8200_0000u64;
+        let phys_base = 0x0000_0003_4000_0000u64;
+        let pages = 16u32;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.gpu_id = GPU_TU106;
+        tree.owner = OWNER;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        for i in 0..u64::from(pages) {
+            let pte = expected_sysmem_pte(phys_base + i * PAGE_4K, false);
+            assert!(tree.write_pte_4k(base + i * PAGE_4K, pte));
+        }
+        // Also map one uncovered page right past the eager range to verify partial-overlap unmap.
+        let uncovered_va = base + u64::from(pages) * PAGE_4K;
+        let uncovered_pte = expected_sysmem_pte(phys_base + u64::from(pages) * PAGE_4K, false);
+        assert!(tree.write_pte_4k(uncovered_va, uncovered_pte));
+        page_trees.push(tree);
+
+        // Insert an active eager ManagedRange matching TU106 580 GSP-RM.
+        unsafe {
+            let table = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
+            table.clear_and_free();
+            table
+                .push(ManagedRange {
+                    active: true,
+                    owner: OWNER,
+                    base,
+                    pages,
+                    ..ManagedRange::empty()
+                })
+                .expect("push eager managed range");
+        }
+
+        struct CleanupRanges;
+        impl Drop for CleanupRanges {
+            fn drop(&mut self) {
+                unsafe {
+                    (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+                }
+            }
+        }
+        let _cleanup_ranges = CleanupRanges;
+
+        let mut backend = KernelUvmBackend::default();
+
+        // 1. Without a replayable fault buffer (TU106 580 GSP-RM): UVM_MIGRATE(CPU) ->
+        //    managed_unmap_gpu must keep every coherent sysmem PTE intact and skip TLB flush.
+        {
+            let _fb = EagerFaultBufferGuard::set(GPU_TU106, false);
+            let flushes = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let flushes_cb = flushes.clone();
+            let _tlb = TlbInvalidateGuard::completes();
+            let _hook = TlbInvalidateHookGuard::install(move || {
+                flushes_cb.set(flushes_cb.get() + 1);
+            });
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base, u64::from(pages) * PAGE_4K),
+                Ok(status::OK)
+            );
+            assert_eq!(
+                flushes.get(),
+                0,
+                "fully kept eager range must not issue a redundant TLB invalidate"
+            );
+            // Every PTE inside the eager range remains valid (no Xid 31 FAULT_PTE on GPU step2).
+            let tree = find_tree_mut(TOKEN).unwrap();
+            for i in 0..u64::from(pages) {
+                let va = base + i * PAGE_4K;
+                let (p0, i0) = tree.pde0_of(va).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                let ip = ((va >> 12) & 0x1ff) as u32;
+                assert_eq!(
+                    tree.read64(sp, ip * 8).unwrap(),
+                    expected_sysmem_pte(phys_base + i * PAGE_4K, false)
+                );
+            }
+        }
+
+        // 2. Partial overlap (eager range + 1 uncovered page past it): eager range stays mapped,
+        //    uncovered page is unmapped.
+        {
+            let _fb = EagerFaultBufferGuard::set(GPU_TU106, false);
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base, u64::from(pages + 1) * PAGE_4K),
+                Ok(status::OK)
+            );
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            let sp = tree.find_child(p0, i0).unwrap();
+            assert_eq!(
+                tree.read64(sp, ((base >> 12) & 0x1ff) as u32 * 8).unwrap(),
+                expected_sysmem_pte(phys_base, false),
+                "covered eager page must remain mapped"
+            );
+            assert_eq!(
+                tree.read64(sp, ((uncovered_va >> 12) & 0x1ff) as u32 * 8).unwrap(),
+                0,
+                "uncovered page must be unmapped"
+            );
+        }
+
+        // 3. With a replayable fault buffer enabled (GV100 on-demand fault servicing):
+        //    managed_unmap_gpu still clears PTEs so GV100 faults them back in on demand.
+        {
+            let _fb = EagerFaultBufferGuard::set(GPU_TU106, true);
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base, u64::from(pages) * PAGE_4K),
+                Ok(status::OK)
+            );
+            let tree = find_tree_mut(TOKEN).unwrap();
+            for i in 0..u64::from(pages) {
+                let va = base + i * PAGE_4K;
+                let (p0, i0) = tree.pde0_of(va).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                let ip = ((va >> 12) & 0x1ff) as u32;
+                assert_eq!(
+                    tree.read64(sp, ip * 8).unwrap(),
+                    0,
+                    "fault-capable GPU must clear PTE on migrate to CPU"
+                );
+            }
         }
     }
 
