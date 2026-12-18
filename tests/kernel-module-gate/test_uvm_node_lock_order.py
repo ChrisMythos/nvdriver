@@ -744,6 +744,64 @@ class TestNodeLockOrder(unittest.TestCase):
             "slot.pending_free must be stored before releasing TLB_FLUSH_PENDING",
         )
 
+    def test_kms_close_device_locked_open_lock_balance(self):
+        modeset_path = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+        raw = modeset_path.read_text(encoding="utf-8")
+        src = without_comments(raw)
+
+        def open_lock_errors(text):
+            errs = []
+            locked_body = c_body(text, "kms_close_device_locked")
+            if re.search(r"\bmutex_(?:lock|unlock)\s*\(\s*&nv_rs_kms_open_lock\s*\)", locked_body):
+                errs.append("kms_close_device_locked must not lock or unlock nv_rs_kms_open_lock")
+            if not re.search(
+                r"#\s*ifdef\s+lockdep_assert_held\s*\n\s*lockdep_assert_held\s*\(\s*&nv_rs_kms_open_lock\s*\)\s*;\s*\n\s*#\s*endif",
+                locked_body,
+            ):
+                errs.append("kms_close_device_locked must assert lockdep_assert_held(&nv_rs_kms_open_lock)")
+            return errs
+
+        self.assertEqual(open_lock_errors(src), [])
+
+        # Every caller of kms_close_device_locked() must hold nv_rs_kms_open_lock across
+        # the call and unlock it on return.
+        call_sites = list(re.finditer(r"\bkms_close_device_locked\s*\(", src))
+        # Prototype + definition + callers (kms_open_device error path, kms_close_device).
+        self.assertEqual(
+            len(call_sites),
+            4,
+            "Unexpected caller of kms_close_device_locked(); audit its nv_rs_kms_open_lock balance",
+        )
+
+        close_body = c_body(src, "kms_close_device")
+        close_events = re.findall(
+            r"\b(mutex_lock|mutex_unlock)\s*\(\s*&nv_rs_kms_open_lock\s*\)"
+            r"|\b(kms_close_device_locked)\s*\(",
+            close_body,
+        )
+        self.assertEqual(
+            [a or b for a, b in close_events],
+            ["mutex_lock", "kms_close_device_locked", "mutex_unlock"],
+        )
+
+        open_body = c_body(src, "kms_open_device")
+        self.assertRegex(
+            open_body,
+            r"\bkms_close_device_locked\s*\(\s*dev\s*\)\s*;\s*mutex_unlock\s*\(\s*&nv_rs_kms_open_lock\s*\)\s*;",
+        )
+
+        # Negative check: reintroducing a stray unlock inside kms_close_device_locked fails.
+        locked_body = c_body(src, "kms_close_device_locked")
+        mutated = src.replace(
+            locked_body,
+            locked_body + "\nmutex_unlock(&nv_rs_kms_open_lock);\n",
+            1,
+        )
+        self.assertIn(
+            "kms_close_device_locked must not lock or unlock nv_rs_kms_open_lock",
+            open_lock_errors(mutated),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3991,8 +3991,8 @@ static inline s64 atomic64_read(const atomic64_t *a) {{ return a->v; }}
 static inline s64 atomic64_inc_return(atomic64_t *a) {{ return ++a->v; }}
 
 static int nv_rs_kms_open_lock, nv_rs_kms_lock, nv_rs_kms_closing_lock, nv_rs_kms_close_wq;
-static inline void mutex_lock(int *m) {{ (void)m; }}
-static inline void mutex_unlock(int *m) {{ (void)m; }}
+static inline void mutex_lock(int *m) {{ if (*m != 0) abort(); *m = 1; }}
+static inline void mutex_unlock(int *m) {{ if (*m != 1) abort(); *m = 0; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 static inline void spin_unlock_irqrestore(int *l, unsigned long f) {{ (void)l; (void)f; }}
 static inline void wake_up_all(int *w) {{ (void)w; }}
@@ -6382,8 +6382,8 @@ static inline s64 atomic64_read(const atomic64_t *a) {{ return a->v; }}
 static inline s64 atomic64_inc_return(atomic64_t *a) {{ return ++a->v; }}
 
 static int nv_rs_kms_open_lock, nv_rs_kms_lock, nv_rs_kms_closing_lock, nv_rs_kms_close_wq;
-static inline void mutex_lock(int *m) {{ (void)m; }}
-static inline void mutex_unlock(int *m) {{ (void)m; }}
+static inline void mutex_lock(int *m) {{ if (*m != 0) abort(); *m = 1; }}
+static inline void mutex_unlock(int *m) {{ if (*m != 1) abort(); *m = 0; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 static inline void spin_unlock_irqrestore(int *l, unsigned long f) {{ (void)l; (void)f; }}
 static inline void wake_up_all(int *w) {{ (void)w; }}

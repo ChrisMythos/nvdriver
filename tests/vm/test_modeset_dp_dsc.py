@@ -3357,9 +3357,9 @@ static inline void list_splice_tail_init(struct list_head *list, struct list_hea
         INIT_LIST_HEAD(list);
     }}
 }}
-static void mutex_lock(int *m) {{ (void)m; }}
-static void mutex_unlock(int *m) {{ (void)m; }}
-static void mutex_destroy(int *m) {{ (void)m; }}
+static void mutex_lock(int *m) {{ assert(*m == 0); *m = 1; }}
+static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
+static void mutex_destroy(int *m) {{ assert(*m == 0); }}
 static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)

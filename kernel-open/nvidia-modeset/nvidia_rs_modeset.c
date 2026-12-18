@@ -4616,6 +4616,10 @@ static void kms_close_device_locked(struct nv_rs_kms_device *dev)
 	bool has_retained_backing = false;
 	int i;
 
+#ifdef lockdep_assert_held
+	lockdep_assert_held(&nv_rs_kms_open_lock);
+#endif
+
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->refcount > 1) {
 		dev->refcount--;
@@ -5230,7 +5234,6 @@ static void kms_close_device_locked(struct nv_rs_kms_device *dev)
 			kfree(dev);
 			kms_retire_retained_devices(closed_gpu_id, true);
 		}
-		mutex_unlock(&nv_rs_kms_open_lock);
 		return;
 	}
 
@@ -5369,7 +5372,6 @@ static void kms_close_device_locked(struct nv_rs_kms_device *dev)
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&dev->teardown_lock);
 			wake_up_all(&nv_rs_kms_close_wq);
-			mutex_unlock(&nv_rs_kms_open_lock);
 			return;
 		}
 
