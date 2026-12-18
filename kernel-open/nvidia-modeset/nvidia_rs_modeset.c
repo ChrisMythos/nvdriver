@@ -559,6 +559,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_PLANAR_STRG0    0x0230U
 #define NVDISP_WIN_SET_CTX_DMA_ISO0    0x0240U
 #define NVDISP_WIN_SET_OFFSET_ISO0     0x0260U
+#define NVDISP_WIN_SET_POINT_IN0       0x0290U /* NVC37E..NVCC7E_SET_POINT_IN(0): (y << 16) | x */
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
@@ -3437,7 +3438,12 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 			u8 mp[128];
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
-			u32 alloc_flags = 0x00008000U; /* NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED */
+			/* Kernel RM_ALLOC for CLASS_VIDEO (0x0040) runs memory::derive_attrs()
+			 * (_nv015907rm -> _nv000741rm), which decodes mp+0x08 as NVOS02 flags
+			 * (bits 7:4 physicality, bits 15:12 coherency 0..=5; 0 = contiguous +
+			 * uncached VIDMEM). Never pass NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED
+			 * (0x8000), whose bits 15:12 == 8 fail with NV_ERR_INVALID_FLAGS. */
+			u32 alloc_flags = 0U;
 			u32 alloc_attr = (2U << 27) | (2U << 23); /* CONTIGUOUS | VIDMEM | PAGE_64K */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
@@ -3479,9 +3485,14 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					   bar1_phys != 0) {
 					bar1_ok = true;
 				} else if (nv_rs_modeset_bar1_map(dev->gpu_id, vram_off, vram_size,
-								  &bar1_phys, &bar1_cookie) == 0 &&
-					   bar1_phys != 0 && bar1_cookie != 0) {
-					bar1_ok = true;
+								  &bar1_phys, &bar1_cookie) == 0) {
+					if (bar1_phys != 0 && bar1_cookie != 0) {
+						bar1_ok = true;
+					} else if (bar1_cookie != 0) {
+						nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
+						bar1_cookie = 0;
+						bar1_phys = 0;
+					}
 				}
 
 				if (!bar1_ok) {
@@ -3549,10 +3560,18 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
 							bool mem_freed;
 
-							if (bar1_cookie)
+							/* Drop the dynamic BAR1 window BEFORE freeing the RM
+							 * memory handle so BAR1 PTEs never outlive VRAM (#1272). */
+							if (bar1_cookie) {
 								nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
-							mem_freed = kms_rm_free_confirmed(
-								dev->h_client, NV_KMS_H_DEVICE, h_mem);
+								entry->mem.bar1_cookie = 0;
+								entry->mem.bar1_phys = 0;
+							}
+							mem_freed = (ctx_freed &&
+								     kms_rm_free_confirmed(
+									     dev->h_client,
+									     NV_KMS_H_DEVICE,
+									     h_mem));
 							if (ctx_freed && mem_freed)
 								ida_free(&dev->fb_slot_ida, slot);
 							entry->fb_slot = 0;
@@ -6385,6 +6404,26 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x
 	}
 }
 
+static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commit,
+				       u32 *out_point_in, u32 *out_crop_wh)
+{
+	u32 src_x = commit->src_x;
+	u32 src_y = commit->src_y;
+	u32 src_w = commit->src_w ? commit->src_w : commit->fb_width;
+	u32 src_h = commit->src_h ? commit->src_h : commit->fb_height;
+
+	if (src_w == 0U || src_h == 0U ||
+	    src_x >= commit->fb_width || src_y >= commit->fb_height ||
+	    src_w > commit->fb_width - src_x || src_h > commit->fb_height - src_y ||
+	    src_x > 0xffffU || src_y > 0xffffU ||
+	    src_w > 0x7fffU || src_h > 0x7fffU)
+		return -EINVAL;
+
+	*out_point_in = ((src_y & 0xffffU) << 16) | (src_x & 0xffffU);
+	*out_crop_wh = ((src_h & 0x7fffU) << 16) | (src_w & 0x7fffU);
+	return 0;
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -6398,6 +6437,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
+	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, will_flip, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
@@ -6517,6 +6557,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 (hs->hw_cursor_w != commit->cursor_w);
 	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
 		       commit->fb_width > 0 && commit->fb_height > 0;
+	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))
+		return -EINVAL;
 	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
 		    have_surface;
 	/* A commit that carries a scanout surface has to go through the head's
@@ -6915,9 +6957,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					(u32)(commit->fb_offset >> 8));
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
+				NVDISP_WIN_SET_POINT_IN0, crop_xy);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_SIZE_OUT, wh);
+				NVDISP_WIN_SET_CROPPED_SIZE_IN, crop_wh);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SIZE_OUT, crop_wh);
 		/* Program NVC37E..NVC97E_SET_PRESENT_CONTROL (0x0308, EvoFlipC3Common):
 		 * - async/tearing flip: BEGIN_MODE=IMMEDIATE (1<<4), MIN_PRESENT_INTERVAL=0
 		 * - vsync flip:         BEGIN_MODE=NON_TEARING (0),  MIN_PRESENT_INTERVAL=1
@@ -8985,6 +9029,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		if (req[3] == 0) {
 			struct nv_rs_kms_head_commit c;
 			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+			u32 head_stride = nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U;
 
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
@@ -8995,12 +9040,15 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			}
 			memset(&c, 0, sizeof(c));
 			c.head = req[2];
-			kms_hw_push_cursor_core(kms_dev, 0x2000U + req[2] * 0x400U, &c);
+			kms_hw_push_cursor_core(kms_dev,
+						NVDISP_CORE_HEAD_BASE + req[2] * head_stride, &c);
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
+			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
+			kms_dev->heads[req[2]].hw_cursor_w = 0;
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
