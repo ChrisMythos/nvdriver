@@ -353,6 +353,9 @@ pub(crate) struct Ga10xGpu {
     pub zbc_mutated: bool,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
+    /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
+    #[cfg(test)]
+    pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
