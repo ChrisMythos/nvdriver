@@ -4,6 +4,8 @@
  *
  * Exposes standard lm-sensors / btop / nvtop / Prometheus node_exporter channels:
  *   - temp1_input (millidegrees C), temp1_max (slowdown mC), temp1_crit (shutdown mC)
+ *   - temp2_input / temp2_label ("hotspot", GPU hotspot millidegrees C when present)
+ *   - temp3_input / temp3_label ("mem", VRAM junction millidegrees C when present)
  *   - power1_average (microwatts), power1_cap (active TGP limit microwatts)
  *   - in0_input (millivolts)
  * plus live GPU clock, utilization, and P-state sysfs attributes:
@@ -47,13 +49,16 @@
  * the served-age bound. */
 #define NV_RS_HWMON_RUSD_OBS_MAX_MS 500u
 #define NV_RS_HWMON_LIVE_MASK                                             \
-    (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER |                   \
+    (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_TEMP_HOTSPOT |            \
+     NV_RS_HWMON_VALID_TEMP_MEM | NV_RS_HWMON_VALID_POWER |               \
      NV_RS_HWMON_VALID_VOLT | NV_RS_HWMON_VALID_GPC_CLK |                 \
      NV_RS_HWMON_VALID_MEM_CLK | NV_RS_HWMON_VALID_GPU_UTIL |             \
      NV_RS_HWMON_VALID_MEM_UTIL | NV_RS_HWMON_VALID_PSTATE)
 
 enum nv_rs_hwmon_live_channel {
     NV_RS_HWMON_LIVE_TEMP = 0,
+    NV_RS_HWMON_LIVE_TEMP_HOTSPOT,
+    NV_RS_HWMON_LIVE_TEMP_MEM,
     NV_RS_HWMON_LIVE_POWER,
     NV_RS_HWMON_LIVE_VOLT,
     NV_RS_HWMON_LIVE_GPC_CLK,
@@ -65,14 +70,17 @@ enum nv_rs_hwmon_live_channel {
 };
 
 static const u32 nv_rs_hwmon_live_bits[NV_RS_HWMON_LIVE_COUNT] = {
-    NV_RS_HWMON_VALID_TEMP,     NV_RS_HWMON_VALID_POWER,
-    NV_RS_HWMON_VALID_VOLT,     NV_RS_HWMON_VALID_GPC_CLK,
-    NV_RS_HWMON_VALID_MEM_CLK,  NV_RS_HWMON_VALID_GPU_UTIL,
-    NV_RS_HWMON_VALID_MEM_UTIL, NV_RS_HWMON_VALID_PSTATE,
+    NV_RS_HWMON_VALID_TEMP,         NV_RS_HWMON_VALID_TEMP_HOTSPOT,
+    NV_RS_HWMON_VALID_TEMP_MEM,     NV_RS_HWMON_VALID_POWER,
+    NV_RS_HWMON_VALID_VOLT,         NV_RS_HWMON_VALID_GPC_CLK,
+    NV_RS_HWMON_VALID_MEM_CLK,      NV_RS_HWMON_VALID_GPU_UTIL,
+    NV_RS_HWMON_VALID_MEM_UTIL,     NV_RS_HWMON_VALID_PSTATE,
 };
 
-static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
+static_assert(sizeof(struct nv_rs_hwmon_sample) == 64,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
+static_assert(NV_RS_HWMON_LIVE_COUNT == 10,
+              "NV_RS_HWMON_LIVE_COUNT ABI mismatch with Rust RUSD_LIVE_STAMP_COUNT");
 
 /*
  * CONFIG_HWMON is optional: Debian's cloud-amd64 kernel ships with it unset, and
@@ -150,6 +158,8 @@ struct nv_rs_hwmon_slot {
     u64 pub_seq[NV_RS_HWMON_LIVE_COUNT];
     atomic_t valid_mask;
     atomic_t temp_mc;
+    atomic_t temp_hotspot_mc;
+    atomic_t temp_mem_mc;
     atomic_t temp_max_mc;
     atomic_t temp_crit_mc;
     atomic64_t power_uw;
@@ -216,6 +226,15 @@ static bool nv_rs_hwmon_has_rusd(const struct nv_rs_hwmon_slot *slot)
     return slot && !slot->poll_fn && READ_ONCE(slot->rusd_kaddr) != NULL;
 }
 
+/* Channels not populated by the 615/620 RUSD shared buffer keep their own
+ * passive mirror / trylock-RPC freshness across RUSD reads. */
+static bool nv_rs_hwmon_channel_is_rusd(int idx)
+{
+    return idx != NV_RS_HWMON_LIVE_TEMP_HOTSPOT &&
+           idx != NV_RS_HWMON_LIVE_TEMP_MEM &&
+           idx != NV_RS_HWMON_LIVE_VOLT;
+}
+
 static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
                                      const struct nv_rs_hwmon_sample *s)
 {
@@ -225,6 +244,10 @@ static void nv_rs_hwmon_apply_sample(struct nv_rs_hwmon_slot *slot,
         return;
     if (m & NV_RS_HWMON_VALID_TEMP)
         atomic_set(&slot->temp_mc, s->temp_mc);
+    if (m & NV_RS_HWMON_VALID_TEMP_HOTSPOT)
+        atomic_set(&slot->temp_hotspot_mc, s->temp_hotspot_mc);
+    if (m & NV_RS_HWMON_VALID_TEMP_MEM)
+        atomic_set(&slot->temp_mem_mc, s->temp_mem_mc);
     if (m & NV_RS_HWMON_VALID_TEMP_MAX)
         atomic_set(&slot->temp_max_mc, s->temp_max_mc);
     if (m & NV_RS_HWMON_VALID_TEMP_CRIT)
@@ -351,7 +374,7 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
         if (rc != 0 && rc != -ENODEV) {
             spin_lock_irqsave(&slot->sample_lock, flags);
             for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
-                if (i != NV_RS_HWMON_LIVE_VOLT) {
+                if (nv_rs_hwmon_channel_is_rusd(i)) {
                     atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
                     slot->rusd_live_ts[i] = 0;
                     slot->rusd_obs_valid[i] = false;
@@ -375,8 +398,8 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
                 u32 bit = nv_rs_hwmon_live_bits[i];
                 bool source_changed;
 
-                /* Voltage is not in RUSD; keep its own mirror/volt-poll freshness. */
-                if (i == NV_RS_HWMON_LIVE_VOLT || slot->pub_seq[i] != seq_before[i])
+                /* Non-RUSD channels (hotspot, mem, volt) keep their own mirror/RPC freshness. */
+                if (!nv_rs_hwmon_channel_is_rusd(i) || slot->pub_seq[i] != seq_before[i])
                     continue;
                 if (rc == 0 && (sample.valid_mask & bit) && rusd_ts[i] != 0) {
                     source_changed = (i == NV_RS_HWMON_LIVE_POWER &&
@@ -821,20 +844,27 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       int channel)
 {
     (void)drvdata;
-    if (channel != 0)
-        return 0;
     switch (type) {
     case hwmon_temp:
-        if (attr == hwmon_temp_input || attr == hwmon_temp_max ||
-            attr == hwmon_temp_crit || attr == hwmon_temp_label)
-            return 0444;
+        if (channel == 0) {
+            if (attr == hwmon_temp_input || attr == hwmon_temp_max ||
+                attr == hwmon_temp_crit || attr == hwmon_temp_label)
+                return 0444;
+            return 0;
+        }
+        if (channel == 1 || channel == 2) {
+            if (attr == hwmon_temp_input || attr == hwmon_temp_label)
+                return 0444;
+            return 0;
+        }
         return 0;
     case hwmon_power:
-        if (attr == hwmon_power_average || attr == hwmon_power_cap)
+        if (channel == 0 &&
+            (attr == hwmon_power_average || attr == hwmon_power_cap))
             return 0444;
         return 0;
     case hwmon_in:
-        if (attr == hwmon_in_input)
+        if (channel == 0 && attr == hwmon_in_input)
             return 0444;
         return 0;
     default:
@@ -875,6 +905,12 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     switch (idx) {
     case NV_RS_HWMON_LIVE_TEMP:
         value = atomic_read(&slot->temp_mc);
+        break;
+    case NV_RS_HWMON_LIVE_TEMP_HOTSPOT:
+        value = atomic_read(&slot->temp_hotspot_mc);
+        break;
+    case NV_RS_HWMON_LIVE_TEMP_MEM:
+        value = atomic_read(&slot->temp_mem_mc);
         break;
     case NV_RS_HWMON_LIVE_POWER:
         value = (long)atomic64_read(&slot->power_uw);
@@ -926,11 +962,23 @@ static int nv_rs_hwmon_read(struct device *dev,
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
     u32 mask;
 
-    if (!slot || channel != 0)
+    if (!slot)
         return -EINVAL;
 
     switch (type) {
     case hwmon_temp:
+        if (channel == 1) {
+            if (attr == hwmon_temp_input)
+                return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP_HOTSPOT, val);
+            return -EOPNOTSUPP;
+        }
+        if (channel == 2) {
+            if (attr == hwmon_temp_input)
+                return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP_MEM, val);
+            return -EOPNOTSUPP;
+        }
+        if (channel != 0)
+            return -EINVAL;
         if (attr == hwmon_temp_input)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_TEMP, val);
         nv_rs_hwmon_maybe_refresh(slot);
@@ -957,6 +1005,8 @@ static int nv_rs_hwmon_read(struct device *dev,
         }
         return -EOPNOTSUPP;
     case hwmon_power:
+        if (channel != 0)
+            return -EINVAL;
         if (attr == hwmon_power_average)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_POWER, val);
         nv_rs_hwmon_maybe_refresh(slot);
@@ -974,6 +1024,8 @@ static int nv_rs_hwmon_read(struct device *dev,
         }
         return -EOPNOTSUPP;
     case hwmon_in:
+        if (channel != 0)
+            return -EINVAL;
         if (attr == hwmon_in_input)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_VOLT, val);
         return -EOPNOTSUPP;
@@ -990,16 +1042,30 @@ static int nv_rs_hwmon_read_string(struct device *dev,
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
 
-    if (!slot || channel != 0 || type != hwmon_temp ||
-        attr != hwmon_temp_label || !slot->label)
+    if (!slot || type != hwmon_temp || attr != hwmon_temp_label)
         return -EOPNOTSUPP;
-    *str = slot->label;
-    return 0;
+    if (channel == 0) {
+        if (!slot->label)
+            return -EOPNOTSUPP;
+        *str = slot->label;
+        return 0;
+    }
+    if (channel == 1) {
+        *str = "hotspot";
+        return 0;
+    }
+    if (channel == 2) {
+        *str = "mem";
+        return 0;
+    }
+    return -EOPNOTSUPP;
 }
 
 static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
-    HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT |
-                              HWMON_T_LABEL),
+    HWMON_CHANNEL_INFO(temp,
+                       HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT | HWMON_T_LABEL,
+                       HWMON_T_INPUT | HWMON_T_LABEL,
+                       HWMON_T_INPUT | HWMON_T_LABEL),
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
     NULL,
@@ -1175,6 +1241,8 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
     atomic_set(&slot->valid_mask, 0);
     atomic_set(&slot->temp_mc, 0);
+    atomic_set(&slot->temp_hotspot_mc, 0);
+    atomic_set(&slot->temp_mem_mc, 0);
     atomic_set(&slot->temp_max_mc, 0);
     atomic_set(&slot->temp_crit_mc, 0);
     atomic64_set(&slot->power_uw, 0);

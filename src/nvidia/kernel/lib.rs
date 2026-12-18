@@ -473,7 +473,7 @@ pub extern "C" fn nv_rs_ga10x_hwmon_retry_limits(gpu_id: u32) -> i32 {
 }
 
 /// Lock-free seqlock reader decoding a 615/620/621 DMA-coherent `NV00DE_SHARED_DATA` buffer
-/// into an `HwmonSample` (and optionally writing the 8 per-channel producer `lastModifiedTimestamp`
+/// into an `HwmonSample` (and optionally writing the 10 per-channel producer `lastModifiedTimestamp`
 /// values to `out_stamps` when non-null) without holding `nv_rs_rmapi_node_lock` or issuing any
 /// GSP RPC.
 #[unsafe(no_mangle)]
@@ -513,7 +513,7 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     unsafe { core::ptr::write(out, sample) };
     if !out_stamps.is_null() {
         for (i, &ts) in stamps.iter().enumerate().take(RUSD_LIVE_STAMP_COUNT) {
-            // SAFETY: caller provides `RUSD_LIVE_STAMP_COUNT` (8) aligned `u64` entries when non-null.
+            // SAFETY: caller provides `RUSD_LIVE_STAMP_COUNT` (10) aligned `u64` entries when non-null.
             unsafe { core::ptr::write(out_stamps.add(i), ts) };
         }
     }
@@ -592,7 +592,7 @@ mod hwmon_rusd_ffi_tests {
     #[test]
     fn hwmon_read_rusd_620_validates_args_and_decodes_aligned_buffer() {
         let mut out = HwmonSample::default();
-        let mut stamps = [0u64; 8];
+        let mut stamps = [0u64; 10];
         let mut power_src = 0xffu8;
         let mut buf = [0u64; SHARED_DATA_BYTES_620 / 8];
         let ptr = buf.as_ptr() as *const c_void;
@@ -651,7 +651,7 @@ mod hwmon_rusd_ffi_tests {
             0
         );
         assert_eq!(out.valid_mask, 0);
-        assert_eq!(stamps, [0u64; 8]);
+        assert_eq!(stamps, [0u64; 10]);
         assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_NONE);
 
         // Populate all 8 live RUSD channels with distinct committed sequence numbers / timestamps.
@@ -699,7 +699,7 @@ mod hwmon_rusd_ffi_tests {
         assert_eq!(out.gpu_util_pct, 37);
         assert_eq!(out.mem_util_pct, 19);
         assert_eq!(out.pstate, 8);
-        assert_eq!(stamps, [102, 204, 0, 306, 306, 408, 408, 510]);
+        assert_eq!(stamps, [102, 0, 0, 204, 0, 306, 306, 408, 408, 510]);
         assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_AVG);
     }
 }
