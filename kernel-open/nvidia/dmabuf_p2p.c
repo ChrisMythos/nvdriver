@@ -807,19 +807,18 @@ int nv_rs_dmabuf_export_append_fd(int fd,
         ret = -EINVAL;
         goto out_unlock;
     }
-    if (batch_has_dyn) {
-        /* Publish has_dyn_bar1 while holding list_lock -> priv->lock so any concurrent
-         * dynamic-BAR1 runtime revoke sees it and waits on priv->lock for our appended pins. */
-        priv->has_dyn_bar1 = true;
-        mutex_unlock(&nv_rs_dmabuf_list_lock);
-        list_locked = false;
-    }
     ret = nv_rs_dmabuf_reserve_extents(priv, num_extents);
     if (ret)
         goto out_unlock;
     ret = nv_rs_dmabuf_reserve_pins(priv, num_pins);
     if (ret)
         goto out_unlock;
+
+    /* Publish has_dyn_bar1 only after all fallible reservations succeed, while still holding
+     * list_lock -> priv->lock so a failed append leaves a static-only export intact and a
+     * committed dynamic append cannot escape a concurrent runtime revoke scan. */
+    if (batch_has_dyn)
+        priv->has_dyn_bar1 = true;
 
     memcpy(&priv->extents[priv->num_extents], extents, (size_t)num_extents * sizeof(*extents));
     priv->num_extents += num_extents;
@@ -1011,6 +1010,7 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
 {
     resource_size_t bar1_start, bar1_len;
     struct nv_rs_dmabuf_extent ext;
+    u64 static_limit = 0;
 
     if (!pdev || size == 0 || (size & (PAGE_SIZE - 1)) || (bar1_offset & (PAGE_SIZE - 1)))
         return ERR_PTR(-EINVAL);
@@ -1018,6 +1018,9 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
     bar1_len = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 1));
     if (!bar1_start || bar1_offset >= (u64)bar1_len || size > (u64)bar1_len - bar1_offset)
+        return ERR_PTR(-ERANGE);
+    if (nv_rs_rmapi_pdev_bar1_static_limit(pdev, &static_limit) &&
+        (bar1_offset >= static_limit || size > static_limit - bar1_offset))
         return ERR_PTR(-ERANGE);
 
     ext.bar1_phys = bar1_start + (resource_size_t)bar1_offset;

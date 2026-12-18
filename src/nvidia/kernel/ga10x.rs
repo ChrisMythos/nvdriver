@@ -3162,7 +3162,7 @@ fn publish_heap_locked(gpu_id: u32) {
         unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
         if g.dyn_bar1.is_active() {
             // SAFETY: Caller holds `nv_rs_rmapi_node_lock` and `g.dyn_bar1` is initialized and live.
-            unsafe { crate::rmapi_node::mark_dyn_bar1_ready(gpu_id) };
+            unsafe { crate::rmapi_node::mark_dyn_bar1_ready(gpu_id, g.mem.bar1_mapped) };
         }
         start_client_heap_scrub(gpu_id, g, base, last);
     }

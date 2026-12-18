@@ -426,7 +426,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
+    fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32, static_end: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
@@ -668,9 +668,9 @@ pub(crate) fn bar1_static_prefix_end(gpu_id: u32) -> u64 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32) {
+pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller holds `nv_rs_rmapi_node_lock` after dynamic BAR1 init succeeded for `gpu_id`.
-    unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
+    unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id, static_end) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3078,7 +3078,7 @@ pub(crate) unsafe fn activate_runtime(
             });
         }
         if bar1_dynamic_active(gpu_id) {
-            nv_rs_rmapi_dyn_bar1_ready(gpu_id);
+            nv_rs_rmapi_dyn_bar1_ready(gpu_id, bar1_static_prefix_end(gpu_id));
         }
         if nvlink_ready {
             engines.set_nvlink_ready_and_train(gpu_id, &node.classes.channels);
