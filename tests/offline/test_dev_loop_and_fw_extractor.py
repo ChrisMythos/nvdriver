@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -14,6 +15,20 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+
+
+def sandboxed_bind_script(root: Path) -> str:
+    """tools/bind_dev_nodes.sh with its fixed host paths moved under the fixture root.
+
+    The container markers move too, so --bind sees the fixture's markers rather than those of
+    the host running the tests (a container CI runner would otherwise trip the namespace guard).
+    One pass, so a fixture root whose own path holds one of these tokens is not rewritten again.
+    """
+    source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+    return BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
+
+
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
 
 
@@ -478,11 +493,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 (modules / "nvidia_uvm").symlink_to(uvm_entry)
             # Redirect fixed device paths and trap commands so regressions cannot
             # touch host devices. The stub makes an accidental --unbind observable.
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
-            source = source.replace("/.dockerenv", f"{root}/.dockerenv").replace(
-                "/run/.containerenv", f"{root}/run/.containerenv")
+            source = sandboxed_bind_script(root)
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             for name in ("nvidiactl", *node_names):
@@ -596,9 +607,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
                 "Character devices:\n195 nvidia-ctl\n195 nvidia-gpu\n235 nvidia-caps\n"
                 "Block devices:\n"
             )
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_bind_script(root)
             script = root / "bind_dev_nodes.sh"
             script.write_text(source)
             log = root / "commands.log"
@@ -678,9 +687,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                                  "rw,nosuid shared:2 - devtmpfs udev rw")
                 (root / "proc/self").mkdir()
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_bind_script(root)
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"

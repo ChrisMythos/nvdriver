@@ -160,14 +160,22 @@ pub use super::bar0_poll::is_pri_fault_word as is_pri_error;
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
-        let status = io.read32(GR_STATUS);
-        let cur = io.read32(GR_CUR_CTX);
+        // Check PMC_ENABLE_GR before reading PGRAPH registers: when GR is held in
+        // reset (e.g. Maxwell GM108 teardown/suspend), GR_STATUS and GR_CUR_CTX
+        // return 0xbadf_1100 (PRI_ERROR) and would falsely report TIMEOUT.
         let pmc = io.read32(PMC_ENABLE);
-        if is_pri_error(status) || is_pri_error(cur) || is_pri_error(pmc) {
+        if is_pri_error(pmc) {
             return TIMEOUT;
         }
-        let enabled = (pmc & PMC_ENABLE_GR) != 0;
-        if (cur & 0x8000_0000) == 0 || !enabled {
+        if (pmc & PMC_ENABLE_GR) == 0 {
+            return NvStatus::OK;
+        }
+        let status = io.read32(GR_STATUS);
+        let cur = io.read32(GR_CUR_CTX);
+        if is_pri_error(status) || is_pri_error(cur) {
+            return TIMEOUT;
+        }
+        if (cur & 0x8000_0000) == 0 {
             return NvStatus::OK;
         }
         let pending = io.read32(GR_ACTIVITY_PENDING);
@@ -1095,6 +1103,27 @@ mod tests {
         let mut pri_err = PriErrorGpu;
         assert_eq!(wait_gr_idle(&mut pri_err), TIMEOUT);
         assert_eq!(ctxsw_reset(&mut pri_err), TIMEOUT);
+
+        // When PMC_ENABLE_GR == 0 (GR held in reset), wait_gr_idle must return OK
+        // without touching GR_STATUS / GR_CUR_CTX (which return 0xbadf_1100 on GM108).
+        struct GrInResetGpu {
+            pgraph_reads: u32,
+        }
+        impl Io for GrInResetGpu {
+            fn read32(&mut self, offset: u32) -> u32 {
+                if offset == PMC_ENABLE {
+                    0
+                } else {
+                    self.pgraph_reads += 1;
+                    0xbadf_1100
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+        let mut gr_reset = GrInResetGpu { pgraph_reads: 0 };
+        assert_eq!(wait_gr_idle(&mut gr_reset), NvStatus::OK);
+        assert_eq!(gr_reset.pgraph_reads, 0);
 
         // 0xbad0_xxxx PRI error on FECS_MAILBOX0 must bail immediately in fecs_bind and fecs_save.
         struct MailboxPriErr {
