@@ -18,8 +18,8 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
-    GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, UnmapOutcome,
-    Vma, FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, KernelFile, ManagedUnmapReason, Protection, QuarantineOutcome, RmUserObject,
+    TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
@@ -2477,11 +2477,43 @@ fn takes_eager_managed_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
 
 fn flush_eager_managed_trees_trylock(trees: &[SysmemPageTree], owner: usize) {
     for tree in trees.iter() {
-        if takes_eager_managed_mappings(tree, owner)
-            && !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
-        {
+        if takes_eager_managed_mappings(tree, owner) && !managed_tlb_flushed(tree, false) {
             TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         }
+    }
+}
+
+/// Rolls back a partially populated `managed_map_cpu_gpu` allocation.
+///
+/// When at least one eager GPU page tree may have received PTEs, transitions the partially
+/// allocated pages through `free_managed_range_slot(..., false)` so unmap + TLB invalidation
+/// complete *before* backing pages and DMA mappings are released (retaining them in
+/// `pending_free` if trylock contends on `nv_rs_rmapi_lock` or flush fails).
+fn rollback_managed_map_cpu_gpu(
+    slot_idx: usize,
+    owner: usize,
+    base: u64,
+    allocated: usize,
+    ptr_array: *mut *mut c_void,
+    mapped_any_gpu: bool,
+) {
+    if mapped_any_gpu && allocated > 0 {
+        // SAFETY: caller holds `nv_rs_uvm_lock`, `slot_idx` was reserved in `MANAGED_RANGES`
+        // earlier in `managed_map_cpu_gpu`, and no alias to `PAGE_TREES` is live here.
+        let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        table.as_mut_slice()[slot_idx] = ManagedRange {
+            active: true,
+            pending_free: false,
+            unmap_pending: false,
+            owner,
+            closed_owner: 0,
+            base,
+            pages: allocated as u32,
+            cpu_pages: ptr_array,
+        };
+        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], false);
+    } else {
+        free_managed_backing_pages(allocated, ptr_array);
     }
 }
 
@@ -4322,21 +4354,27 @@ impl Backend for KernelUvmBackend {
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let any_on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        if trees
-            .iter()
-            .any(|tree| takes_eager_managed_mappings(tree, owner) && tree.is_quarantined())
         {
-            return Ok(status::BUSY_RETRY);
+            // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before rollback/free.
+            let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+            if trees
+                .iter()
+                .any(|tree| takes_eager_managed_mappings(tree, owner) && tree.is_quarantined())
+            {
+                return Ok(status::BUSY_RETRY);
+            }
         }
-        let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.pending_free) {
-            idx
-        } else {
-            let Some(idx) = table.push(ManagedRange::empty()) else {
-                return Ok(status::NO_MEMORY);
-            };
-            idx
+        let slot_idx = {
+            // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before rollback/free.
+            let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            if let Some(idx) = table.iter().position(|e| !e.active && !e.pending_free) {
+                idx
+            } else {
+                let Some(idx) = table.push(ManagedRange::empty()) else {
+                    return Ok(status::NO_MEMORY);
+                };
+                idx
+            }
         };
         let ptr_array = unsafe { nv_rs_uvm_kvzalloc(ptr_array_bytes).cast::<*mut c_void>() };
         if ptr_array.is_null() {
@@ -4344,64 +4382,64 @@ impl Backend for KernelUvmBackend {
         }
         let mut allocated = 0usize;
         let mut failed = false;
-        for i in 0..pages {
-            if (i & 0x3ff) == 0x3ff {
-                unsafe { nv_rs_uvm_cond_resched() };
-            }
-            let mut phys = 0u64;
-            let mut cpu: *mut c_void = ptr::null_mut();
-            if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
-                failed = true;
-                break;
-            }
-            unsafe { ptr::write(ptr_array.add(i), cpu) };
-            allocated = i + 1;
-            let va = base + (i as u64) * PAGE_4K;
-            if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
-                failed = true;
-                break;
-            }
-            for tree in trees.iter_mut() {
-                if takes_eager_managed_mappings(tree, owner) {
-                    let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                    if dma == 0
-                        || !tree.map_page_4k_in(
+        let mut mapped_any_gpu = false;
+        {
+            // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before `rollback_managed_map_cpu_gpu`.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            for i in 0..pages {
+                if (i & 0x3ff) == 0x3ff {
+                    unsafe { nv_rs_uvm_cond_resched() };
+                }
+                let mut phys = 0u64;
+                let mut cpu: *mut c_void = ptr::null_mut();
+                if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+                    failed = true;
+                    break;
+                }
+                unsafe { ptr::write(ptr_array.add(i), cpu) };
+                allocated = i + 1;
+                let va = base + (i as u64) * PAGE_4K;
+                if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
+                    failed = true;
+                    break;
+                }
+                for tree in trees.iter_mut() {
+                    if takes_eager_managed_mappings(tree, owner) {
+                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                        if dma == 0 {
+                            failed = true;
+                            break;
+                        }
+                        mapped_any_gpu = true;
+                        if !tree.map_page_4k_in(
                             va,
                             dma,
                             Protection::ReadWriteAtomic,
                             false,
                             SplitTlb::TryLock,
-                        )
-                    {
-                        failed = true;
-                        break;
+                        ) {
+                            failed = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if failed {
-                break;
+                if failed {
+                    break;
+                }
             }
         }
         if failed {
-            for i in 0..allocated {
-                for tree in trees.iter_mut() {
-                    if takes_eager_managed_mappings(tree, owner) {
-                        tree.unmap_page_4k_in(base + (i as u64) * PAGE_4K, SplitTlb::TryLock);
-                    }
-                }
-                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                if !cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                }
-            }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            flush_eager_managed_trees_trylock(trees.as_slice(), owner);
+            rollback_managed_map_cpu_gpu(slot_idx, owner, base, allocated, ptr_array, mapped_any_gpu);
             return Ok(status::NO_MEMORY);
         }
+        // SAFETY: caller holds `nv_rs_uvm_lock`; `trees` and `MANAGED_RANGES` are disjoint.
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
         flush_eager_managed_trees_trylock(trees.as_slice(), owner);
+        let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
             pending_free: false,
+            unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -4582,6 +4620,7 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
+        reason: ManagedUnmapReason,
     ) -> Result<NvStatus, Unavailable> {
         if length == 0 {
             return Ok(status::OK);
@@ -4590,7 +4629,8 @@ impl Backend for KernelUvmBackend {
         let end = base.saturating_add(length);
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             let eff_owner = if owner != 0 { owner } else { tree.owner };
-            let keep_eager = !gpu_can_service_eager_replayable_faults(tree.gpu_id);
+            let keep_eager = reason == ManagedUnmapReason::CpuMigrate
+                && !gpu_can_service_eager_replayable_faults(tree.gpu_id);
             let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
             if keep_eager
                 && !tree.tlb_rollback_pending
@@ -4643,6 +4683,7 @@ impl Backend for KernelUvmBackend {
 struct ManagedRange {
     active: bool,
     pending_free: bool,
+    unmap_pending: bool,
     owner: usize,
     closed_owner: u16,
     base: u64,
@@ -4655,6 +4696,7 @@ impl ManagedRange {
         Self {
             active: false,
             pending_free: false,
+            unmap_pending: false,
             owner: 0,
             closed_owner: 0,
             base: 0,
@@ -4785,6 +4827,32 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         return;
     }
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let split_tlb = if rmapi_lock_held {
+        SplitTlb::Locked
+    } else {
+        SplitTlb::TryLock
+    };
+    if has_pending_free {
+        for slot in ranges.iter_mut() {
+            if !slot.pending_free || !slot.unmap_pending {
+                continue;
+            }
+            let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
+            let mut all_unmapped = true;
+            for tree in trees.iter_mut() {
+                if tree.active
+                    && slot.matches_tree(tree)
+                    && !tree.unmap_range_in(slot.base, total_len, split_tlb)
+                {
+                    all_unmapped = false;
+                }
+            }
+            if all_unmapped {
+                slot.unmap_pending = false;
+                slot.base = 0;
+            }
+        }
+    }
     // Flush each active tree at most once per drain pass and store per-tree completion on
     // the tree itself (unbounded tree count) so an unrelated GPU whose flush fails cannot
     // block another file's pending_free backing.
@@ -4812,7 +4880,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             let owner_flushed = !trees
                 .iter()
                 .any(|tree| tree.active && slot.matches_tree(tree) && tree.drain_flush_failed);
-            if owner_flushed {
+            if !slot.unmap_pending && owner_flushed {
                 free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
                 *slot = ManagedRange::empty();
             } else {
@@ -4842,9 +4910,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     } else {
         SplitTlb::TryLock
     };
+    let mut all_unmapped = true;
     for tree in trees.iter_mut() {
-        if tree.active && tree.owner == owner {
-            tree.unmap_range_in(base, total_len, split_tlb);
+        if tree.active && tree.owner == owner && !tree.unmap_range_in(base, total_len, split_tlb) {
+            all_unmapped = false;
         }
     }
     // 2. Flush GPU TLBs before returning backing host pages to Linux.
@@ -4854,18 +4923,21 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
             all_flushed = false;
         }
     }
-    // 3. Free backing host pages only after GPU TLB invalidation has completed.
+    // 3. Free backing host pages only after GPU PTE removal and TLB invalidation have completed.
     //    If trylock contended under mmap_lock or the flush timed out, keep ownership
     //    in-place in this slot (allocation-free) marked `pending_free` (preserving `slot.owner`
     //    so deferred drains only require this owner's trees to flush).
-    if all_flushed || ptr_array.is_null() {
+    if (all_unmapped && all_flushed) || ptr_array.is_null() {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
     } else {
         TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         slot.active = false;
         slot.pending_free = true;
-        slot.base = 0;
+        slot.unmap_pending = !all_unmapped;
+        if all_unmapped {
+            slot.base = 0;
+        }
         arm_managed_flush_worker();
         unsafe { nv_rs_uvm_schedule_deferred_drain() };
     }
@@ -7221,6 +7293,7 @@ mod tests {
         let range = ManagedRange {
             active: true,
             pending_free: false,
+            unmap_pending: false,
             owner: 1,
             closed_owner: 0,
             base: 0x2_0000_0000,
@@ -7293,6 +7366,7 @@ mod tests {
         let range = ManagedRange {
             active: true,
             pending_free: false,
+            unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -9252,7 +9326,12 @@ mod tests {
             let _tlb = TlbInvalidateGuard::completes();
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base_a + 3 * PAGE_4K,
+                    PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(status::NO_MEMORY)
             );
         }
@@ -9268,7 +9347,12 @@ mod tests {
         {
             let _tlb = TlbInvalidateGuard::fails();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base_a + 3 * PAGE_4K,
+                    PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(nv_rs_core::rmapi::status::TIMEOUT)
             );
         }
@@ -9293,7 +9377,12 @@ mod tests {
                 }
             });
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base_a + 3 * PAGE_4K,
+                    PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(nv_rs_core::rmapi::status::TIMEOUT)
             );
         }
@@ -9316,7 +9405,12 @@ mod tests {
         {
             let _tlb = TlbInvalidateGuard::fails();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base_a + 3 * PAGE_4K,
+                    PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(nv_rs_core::rmapi::status::TIMEOUT)
             );
             assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
@@ -9325,7 +9419,12 @@ mod tests {
         {
             let _tlb = TlbInvalidateGuard::completes();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base_a + 3 * PAGE_4K,
+                    PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(status::OK)
             );
             assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
@@ -9336,7 +9435,7 @@ mod tests {
             let _tlb = TlbInvalidateGuard::completes();
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base_b, PAGE_2M),
+                backend.managed_unmap_gpu(TOKEN, base_b, PAGE_2M, ManagedUnmapReason::CpuMigrate),
                 Ok(status::OK)
             );
         }
@@ -9412,7 +9511,12 @@ mod tests {
                 flushes_cb.set(flushes_cb.get() + 1);
             });
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base, u64::from(pages) * PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base,
+                    u64::from(pages) * PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(status::OK)
             );
             assert_eq!(
@@ -9434,13 +9538,18 @@ mod tests {
             }
         }
 
-        // 2. Partial overlap (eager range + 1 uncovered page past it): eager range stays mapped,
-        //    uncovered page is unmapped.
+        // 2. Partial overlap (eager range + 1 uncovered page past it) under CpuMigrate:
+        //    eager range stays mapped, uncovered page is unmapped.
         {
             let _fb = EagerFaultBufferGuard::set(GPU_TU106, false);
             let _tlb = TlbInvalidateGuard::completes();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base, u64::from(pages + 1) * PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base,
+                    u64::from(pages + 1) * PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(status::OK)
             );
             let tree = find_tree_mut(TOKEN).unwrap();
@@ -9458,13 +9567,70 @@ mod tests {
             );
         }
 
-        // 3. With a replayable fault buffer enabled (GV100 on-demand fault servicing):
-        //    managed_unmap_gpu still clears PTEs so GV100 faults them back in on demand.
+        // 3. ExplicitRevoke (UVM_DISCARD(UNMAP=1) / CPU-preferred non-migratable
+        //    UVM_SET_RANGE_GROUP) MUST revoke PTEs and flush TLB even without a replayable
+        //    fault buffer (both full-coverage and partial-overlap).
+        {
+            let _fb = EagerFaultBufferGuard::set(GPU_TU106, false);
+            let flushes = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let flushes_cb = flushes.clone();
+            let _tlb = TlbInvalidateGuard::completes();
+            let _hook = TlbInvalidateHookGuard::install(move || {
+                flushes_cb.set(flushes_cb.get() + 1);
+            });
+            // Revoke first half (full coverage within eager range).
+            assert_eq!(
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base,
+                    u64::from(pages / 2) * PAGE_4K,
+                    ManagedUnmapReason::ExplicitRevoke
+                ),
+                Ok(status::OK)
+            );
+            assert_eq!(flushes.get(), 1, "ExplicitRevoke must flush TLB");
+            // Revoke second half + uncovered page (partial overlap).
+            assert_eq!(
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base + u64::from(pages / 2) * PAGE_4K,
+                    u64::from(pages / 2 + 1) * PAGE_4K,
+                    ManagedUnmapReason::ExplicitRevoke
+                ),
+                Ok(status::OK)
+            );
+            assert_eq!(flushes.get(), 2, "ExplicitRevoke partial overlap must flush TLB");
+            let tree = find_tree_mut(TOKEN).unwrap();
+            for i in 0..u64::from(pages) {
+                let va = base + i * PAGE_4K;
+                let (p0, i0) = tree.pde0_of(va).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                let ip = ((va >> 12) & 0x1ff) as u32;
+                assert_eq!(
+                    tree.read64(sp, ip * 8).unwrap(),
+                    0,
+                    "ExplicitRevoke must clear eager PTE even on non-fault-servicing GPU"
+                );
+            }
+            // Re-populate PTEs for step 4.
+            for i in 0..u64::from(pages) {
+                let pte = expected_sysmem_pte(phys_base + i * PAGE_4K, false);
+                assert!(tree.write_pte_4k(base + i * PAGE_4K, pte));
+            }
+        }
+
+        // 4. With a replayable fault buffer enabled (GV100 on-demand fault servicing):
+        //    CpuMigrate still clears PTEs so GV100 faults them back in on demand.
         {
             let _fb = EagerFaultBufferGuard::set(GPU_TU106, true);
             let _tlb = TlbInvalidateGuard::completes();
             assert_eq!(
-                backend.managed_unmap_gpu(TOKEN, base, u64::from(pages) * PAGE_4K),
+                backend.managed_unmap_gpu(
+                    TOKEN,
+                    base,
+                    u64::from(pages) * PAGE_4K,
+                    ManagedUnmapReason::CpuMigrate
+                ),
                 Ok(status::OK)
             );
             let tree = find_tree_mut(TOKEN).unwrap();
@@ -9480,6 +9646,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn managed_map_rollback_retains_backing_until_tlb_flush_confirmed() {
+        let page_trees = PageTreesTestGuard::lock();
+        const OWNER: usize = 0x778;
+        const GPU_GV100: u32 = 0x0000_2901;
+        const GPU_TU106: u32 = 0x0000_2902;
+        let base = 0x0000_7fd5_8400_0000u64;
+
+        let mut gv100_tree = SysmemPageTree::new();
+        gv100_tree.active = true;
+        gv100_tree.token = 0x10e;
+        gv100_tree.gpu_id = GPU_GV100;
+        gv100_tree.owner = OWNER;
+        assert_eq!(gv100_tree.alloc_page(0), Some(0));
+        page_trees.push(gv100_tree);
+
+        let mut tu106_tree = SysmemPageTree::new();
+        tu106_tree.active = true;
+        tu106_tree.token = 0x10f;
+        tu106_tree.gpu_id = GPU_TU106;
+        tu106_tree.owner = OWNER;
+        assert_eq!(tu106_tree.alloc_page(0), Some(0));
+        let phys_page = 0x0000_0003_5000_0000u64;
+        assert!(tu106_tree.write_pte_4k(base, expected_sysmem_pte(phys_page, false)));
+        page_trees.push(tu106_tree);
+
+        let _fb_gv100 = EagerFaultBufferGuard::set(GPU_GV100, true);
+        let _fb_tu106 = EagerFaultBufferGuard::set(GPU_TU106, false);
+
+        // SAFETY: serialized under `PageTreesTestGuard`.
+        let (slot_idx, ptr_array) = unsafe {
+            let table = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
+            table.clear_and_free();
+            let slot = table.push(ManagedRange::empty()).expect("reserve slot");
+            let arr = nv_rs_uvm_kvzalloc(2 * mem::size_of::<*mut c_void>()).cast::<*mut c_void>();
+            let (mut phys, mut cpu) = (0u64, ptr::null_mut());
+            assert_eq!(nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu), 0);
+            ptr::write(arr, cpu);
+            (slot, arr)
+        };
+
+        struct CleanupRollback;
+        impl Drop for CleanupRollback {
+            fn drop(&mut self) {
+                TLB_FLUSH_OK.with(|ok| ok.set(true));
+                TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+                unsafe {
+                    (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+                }
+            }
+        }
+        let _cleanup = CleanupRollback;
+
+        // Simulate contended RM lock (`flush_gpu_tlb_trylock` returns false): rollback must clear
+        // the TU106 PTE and retain the backing in `pending_free` until deferred drain confirms flush.
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        rollback_managed_map_cpu_gpu(slot_idx, OWNER, base, 1, ptr_array, true);
+
+        let tu106 = find_tree_mut(0x10f).unwrap();
+        let (p0, i0) = tu106.pde0_of(base).unwrap();
+        let sp = tu106.find_child(p0, i0).unwrap();
+        assert_eq!(
+            tu106.read64(sp, ((base >> 12) & 0x1ff) as u32 * 8).unwrap(),
+            0,
+            "rollback must clear partial TU106 PTE"
+        );
+        let held = unsafe { (*ptr::addr_of!(MANAGED_RANGES)).as_slice()[slot_idx] };
+        assert!(held.pending_free && !held.active && held.cpu_pages == ptr_array);
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        // Once deferred drain confirms TLB invalidation, the retained backing is released.
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        let freed = unsafe { (*ptr::addr_of!(MANAGED_RANGES)).as_slice()[slot_idx] };
+        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
     }
 
     #[cfg(not(nv_rs_edu_guest))]
