@@ -89,6 +89,13 @@ u32 run_cursor(unsigned int core, unsigned int cursor_width, unsigned int *out_w
             if line.startswith("#define NVDISP_")
         )
         c9_plus_fn = function(source, "static inline bool nvdisp_core_is_c9_plus(")
+        ca_indep_fn = function(source, "static void ca_independent_core_update(")
+        ca_route_match_fn = function(source, "static bool ca_dp_route_matches(")
+        ca_possible_fn = function(source, "static u32 ca_possible_heads(")
+        ca_check_fn = function(source, "static int ca_check_route(")
+        ca_rgb8_fn = function(source, "static bool ca_use_rgb8(")
+        ca_sec_tile_fn = function(source, "static int ca_secondary_tile(")
+        ca_restore_fn = function(source, "static void ca_restore_boot(")
         iso0_fn = function(source, "static void kms_hw_push_window_iso0(")
         kick_fn = function(source, "static void kms_hw_kick_window_update(")
         hw_vblank_fn = function(source, "static u64 kms_head_hw_vblank_seq(")
@@ -114,10 +121,14 @@ typedef int64_t s64;
 #define NV_RS_KMS_CONN_DP 3U
 #define NV_RS_KMS_CONN_EDP 4U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+static bool ca_multi, ca_rgb8;
 {defines}
 typedef struct {{ int64_t counter; }} atomic64_t;
 static inline int64_t atomic64_read(const atomic64_t *v) {{ return v->counter; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
+static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline u64 nv_rs_modeset_hw_vblank_seq(u32 gpu_id, u32 head) {{ (void)gpu_id; (void)head; return 0ULL; }}
 
 struct nv_rs_kms_mode_timings {{
@@ -145,6 +156,8 @@ struct nv_rs_kms_head_state {{
 struct nv_rs_kms_device {{
     u32 gpu_id;
     bool rm_open, rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
+    bool dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
@@ -305,7 +318,17 @@ static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *d, u32 head, u32 s
 static bool kms_sor_has_other_claimant(const struct nv_rs_kms_device *d, u32 head, u32 sor, bool inc) {{ (void)d; (void)head; (void)sor; (void)inc; return false; }}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
+struct ca_boot_state {{ u32 sor, window, display, cursor; }};
+
 {c9_plus_fn}
+{ca_indep_fn}
+{ca_route_match_fn}
+{ca_possible_fn}
+{ca_check_fn}
+{ca_rgb8_fn}
+{ca_sec_tile_fn}
+{ca_restore_fn}
 {iso0_fn}
 {kick_fn}
 {hw_vblank_fn}
@@ -445,6 +468,7 @@ int main(void) {{
         iso0_fn = function(source, "static void kms_hw_push_window_iso0(")
         kick_fn = function(source, "static void kms_hw_kick_window_update(")
         blank_fn = function(source, "static bool kms_hw_blank_window_sync(")
+        ca_indep_fn = function(source, "static void ca_independent_core_update(")
         detach_fn = function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{")
         cursor_disabled_fn = function(source, "static u32 nvdisp_cursor_ctrl_disabled(")
         cursor_size_fn = function(source, "static u32 nvdisp_cursor_size_code(")
@@ -672,6 +696,7 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_
 {iso0_fn}
 {kick_fn}
 {blank_fn}
+{ca_indep_fn}
 {detach_fn}
 
 int main(void) {{

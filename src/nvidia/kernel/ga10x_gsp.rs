@@ -3832,7 +3832,7 @@ impl Ga10xGsp {
         self.sysmem_flush_programmed = true;
         if turing {
             self.wr(0x10_0c10, (addr >> 8) as u32);
-        } else if fsp::boots_through_fsp(self.fw_family) {
+        } else if fsp::boots_through_cot(self.fw_family) {
             fsp::program_sysmem_flush(&mut PciRegIo(self.pci, None), addr).map_err(|_| EIO)?;
         } else {
             self.wr(0x10_0c40, (addr >> 40) as u32);
@@ -3910,56 +3910,59 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kgspBootstrap_GH100` on GB20x: the FSP authenticates the GSP-FMC and starts it, and the FMC starts GSP-RM.
+    /// `kgspBootstrap_GH100` on `GB20x` (FSP) and `GB20y` (`GB20B`/`GB20C`, SEC2 `COTv2`):
+    /// the COT peer authenticates the GSP-FMC and starts it, and the FMC starts GSP-RM.
     #[inline(never)]
     fn fsp_boot(&mut self, wpr_meta_dma: u64) -> Result<(), i32> {
+        let ch = fsp::cot_channel_for_family(self.fw_family).ok_or(EOPNOTSUPP)?;
         let mut io = PciRegIo(self.pci, None);
-        // kfspWaitForSecureBoot_GB202
-        if !poll_sleep(5_000_000, || fsp::boot_complete(&mut io) == Ok(true)) {
-            self.error(b"FSP: its own boot did not complete\0", 0, 0, 0, 0);
+        // kfspWaitForSecureBoot_GB202 / ksec2WaitForSecureBoot_GB20B
+        if !poll_sleep(5_000_000, || ch.boot_complete(&mut io) == Ok(true)) {
+            self.error(b"COT: secure boot did not complete\0", 0, 0, 0, 0);
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let pmu =
             nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let path = nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE;
+        let path = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
         let (data, size, handle) = self.request_fw_path(path)?;
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
         unsafe { nv_rs_firmware_release(handle) };
         r?;
 
-        if !poll_sleep(1_000_000, || fsp::can_send(&mut io) == Ok(true)) {
-            self.fsp_dump(b"FSP: message queue busy\0", 0, 0);
+        if !poll_sleep(1_000_000, || ch.can_send(&mut io) == Ok(true)) {
+            self.fsp_dump(&ch, b"COT: message queue busy\0", 0, 0);
             return Err(ETIMEDOUT);
         }
         self.frts_started = true;
         self.launch_reached = true;
-        fsp::send(&mut io, packet.get()).map_err(|_| EINVAL)?;
+        ch.send(&mut io, packet.get()).map_err(|_| EINVAL)?;
         let mut reply = Ok(None);
         poll_sleep(5_000_000, || {
-            reply = fsp::take_reply(&mut io);
+            reply = ch.take_reply(&mut io);
             reply != Ok(None)
         });
         match reply {
             Ok(Some(r)) if r.error == 0 => {}
             Ok(Some(r)) => {
                 self.fsp_dump(
-                    b"FSP refused the GSP-FMC (error, command, FSP scratch)\0",
+                    &ch,
+                    b"COT refused the GSP-FMC (error, command, peer scratch/mailbox)\0",
                     u64::from(r.error),
                     u64::from(r.command),
                 );
                 return Err(EIO);
             }
             _ => {
-                self.fsp_dump(b"FSP: no valid reply to the GSP-FMC boot message\0", 0, 0);
+                self.fsp_dump(&ch, b"COT: no valid reply to the GSP-FMC boot message\0", 0, 0);
                 return Err(ETIMEDOUT);
             }
         }
-        // kfspWaitForGspTargetMaskReleased_GH100: until then the GSP's registers answer only the FSP
+        // kfspWaitForGspTargetMaskReleased_GH100: until then the GSP's registers answer only the COT peer
         if !poll_sleep(5_000_000, || fsp::gsp_released(&mut io) == Ok(true)) {
-            self.fsp_dump(b"FSP: GSP registers were not released\0", 0, 0);
+            self.fsp_dump(&ch, b"COT: GSP registers were not released\0", 0, 0);
             return Err(ETIMEDOUT);
         }
         // _kgspLockdownReleasedOrFmcError
@@ -3971,7 +3974,8 @@ impl Ga10xGsp {
         });
         if done != Ok(true) {
             self.fsp_dump(
-                b"GSP-FMC failed (mbox0, mbox1, FSP scratch)\0",
+                &ch,
+                b"GSP-FMC failed (mbox0, mbox1, peer scratch/mailbox)\0",
                 u64::from(self.frd(GSP, 0x040)),
                 u64::from(self.frd(GSP, 0x044)),
             );
@@ -3985,7 +3989,7 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// Puts the GSP-FMC and its arguments into system memory and builds the FSP message for them.
+    /// Puts the GSP-FMC and its arguments into system memory and builds the `COTv2` message for them.
     #[inline(never)]
     fn fsp_message(
         &mut self,
@@ -3994,15 +3998,16 @@ impl Ga10xGsp {
         pmu_reserved: u64,
         packet: &mut [u8],
     ) -> Result<(), i32> {
-        let fmc = fsp::parse_fmc(file).map_err(fw_errno)?;
+        let fmc = fsp::parse_fmc_for_family(file, self.fw_family).map_err(fw_errno)?;
         self.fmc.alloc_into(&mut self.dma, fmc.image.len() as u64)?;
         self.fmc.write(&mut self.dma, 0, fmc.image)?;
         self.fmc_args.alloc_into(&mut self.dma, GSP_PAGE)?;
         fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
         self.fmc_args
             .write(&mut self.dma, 0, &packet[..fsp::FMC_ARGS_BYTES])?;
-        fsp::write_cot_packet(
+        fsp::write_cot_packet_for_family(
             packet,
+            self.fw_family,
             &fmc,
             self.fmc.addr(),
             self.fmc_args.addr(),
@@ -4011,18 +4016,35 @@ impl Ga10xGsp {
         .map_err(fw_errno)
     }
 
-    /// `kfspDumpDebugState_GH100`.
+    /// `kfspDumpDebugState_GH100` / SEC2 mailbox fallback for `GB20B`.
     #[inline(never)]
-    fn fsp_dump(&self, what: &'static [u8], a: u64, b: u64) {
-        let s = |i: u32| u64::from(self.rd(fsp::SCRATCH_GROUP_2 + i * 4));
-        self.error(what, a, b, s(0), s(1));
-        self.error(
-            b"  FSP scratch 2, 3; GSP HWCFG2\0",
-            s(2),
-            s(3),
-            u64::from(self.frd(GSP, 0x0f4)),
-            0,
-        );
+    fn fsp_dump(&self, ch: &fsp::CotChannel, what: &'static [u8], a: u64, b: u64) {
+        if let Some(base) = ch.scratch_group_2 {
+            let s = |i: u32| u64::from(self.rd(base + i * 4));
+            self.error(what, a, b, s(0), s(1));
+            self.error(
+                b"  FSP scratch 2, 3; GSP HWCFG2\0",
+                s(2),
+                s(3),
+                u64::from(self.frd(GSP, 0x0f4)),
+                0,
+            );
+        } else {
+            self.error(
+                what,
+                a,
+                b,
+                u64::from(self.frd(SEC2, 0x040)),
+                u64::from(self.frd(SEC2, 0x044)),
+            );
+            self.error(
+                b"  SEC2 queue/msgq head; GSP HWCFG2\0",
+                u64::from(self.rd(ch.queue_head)),
+                u64::from(self.rd(ch.msgq_head)),
+                u64::from(self.frd(GSP, 0x0f4)),
+                0,
+            );
+        }
     }
 
     #[inline(never)]
@@ -4213,7 +4235,7 @@ impl Ga10xGsp {
             }
         }
         // each branch sets launch_reached at its first step that can start firmware on a falcon
-        if fsp::boots_through_fsp(self.fw_family) {
+        if fsp::boots_through_cot(self.fw_family) {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
@@ -4513,7 +4535,7 @@ impl Ga10xGsp {
         // example, Bus Master enable rejected by suspend revocation, or a Turing/GB20x boot
         // before FWSEC-FRTS / FSP FMC) gave no falcon an address and set up no WPR2.
         if (!self.launch_reached && !self.running && !self.frts_started)
-            || ((self.tu_falcons() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started)
+            || ((self.tu_falcons() || fsp::boots_through_cot(self.fw_family)) && !self.frts_started)
         {
             return true;
         }
@@ -4581,7 +4603,7 @@ impl Ga10xGsp {
                 },
             }
         }
-        if fsp::boots_through_fsp(self.fw_family) {
+        if fsp::boots_through_cot(self.fw_family) {
             // kgspTeardown_GH100: the FMC ends GSP-RM and halts the core (RISCV_CPUCTL.HALTED); nothing is reset here
             let halted = poll_sleep(2_000_000, || {
                 let v = self.frd(GSP, RV + 0x388);
@@ -4703,7 +4725,7 @@ impl Ga10xGsp {
                 }
             }
             if quiesced && !invalidated && disabled.is_ok() && flush_exposed && self.rd(0) != u32::MAX {
-                if fsp::boots_through_fsp(self.fw_family) {
+                if fsp::boots_through_cot(self.fw_family) {
                     let _ = fsp::program_sysmem_flush(&mut PciRegIo(self.pci, self.teardown_writes()), 0);
                 } else {
                     self.wr(0x10_0c10, 0);

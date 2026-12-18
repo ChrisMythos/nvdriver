@@ -2142,6 +2142,8 @@ def detach_head_core(source):
         "#ifndef NVDISP_CORE_SOR_SET_CTRL_BASE\n"
         "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n"
         "#endif\n"
+        + extract_function(source, "static void ca_independent_core_update(")
+        + "\n"
         + extract_function(source, signature)
     )
 
@@ -3679,7 +3681,7 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
 static mutex_t nv_rs_modeset_owner_lock = PTHREAD_MUTEX_INITIALIZER;
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; }};
 struct nv_rs_nvkms_attr_valid_values {{ u32 flags; s64 min_or_mask; s64 max_val; }};
-struct nv_rs_kms_device_slot {{ u32 rm_device_id; struct nv_rs_kms_device *kms_dev; }};
+struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id; struct nv_rs_kms_device *kms_dev; }};
 struct nv_rs_modeset_file {{ mutex_t lock; struct nv_rs_kms_device_slot slot; }};
 static unsigned long copy_from_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static unsigned long copy_to_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
@@ -3691,7 +3693,7 @@ static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct n
 static bool nv_rs_nvkms_perm_has(u64 f, u32 r, u32 p) {{ (void)f;(void)r;(void)p; return false; }}
 static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)r;(void)dpy;(void)attr;(void)val; return 0; }}
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
-static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
+static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -3870,6 +3872,7 @@ int main(void) {{
         struct nv_rs_kms_retained_session *rs = calloc(1, sizeof(*rs));
         assert(rs != NULL);
         INIT_LIST_HEAD(&rs->link);
+        INIT_LIST_HEAD(&rs->retained_mem_list);
         rs->gpu_id = 0x10U;
         rs->h_client = 0xc1d09999U;
         rs->unquiesced_sink_mask = 0x2000U;
@@ -4215,6 +4218,8 @@ struct nv_rs_kms_head_state {{
 struct nv_rs_kms_device {{
     u32 gpu_id;
     bool rm_open, rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
+    bool dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
@@ -4426,6 +4431,9 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
     return true;
 }}
 
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+static bool ca_multi, ca_rgb8;
 {mark_fn}
 {pending_fn}
 {cancel_pwr_fn}
@@ -4444,6 +4452,13 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
 {quiesce_sor_fn}
 {hw_vblank_seq_fn}
 {vblank_tramp_fn}
+{extract_function(source, "static bool ca_dp_route_matches(")}
+{extract_function(source, "static u32 ca_possible_heads(")}
+{extract_function(source, "static int ca_check_route(")}
+{extract_function(source, "static bool ca_use_rgb8(")}
+{extract_function(source, "static int ca_secondary_tile(")}
+{extract_block(source, "struct ca_boot_state {", "};")}
+{extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
 {commit_fn}
 static int run_hw_commit(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_commit *c) {{
@@ -5187,6 +5202,7 @@ int main(void) {{
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
+            extract_function(source, "static bool ca_use_rgb8("),
             extract_function(source, "static int kms_validate_mode_locked("),
         ]
         funcs_code = "\n\n".join(funcs)
@@ -5221,7 +5237,10 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
+#define NV_RS_KMS_CONN_HDMI 2U
+static bool ca_rgb8, ca_multi;
 struct nv_rs_kms_device {{
+    u32 ca_boot_dpy;
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     struct {{ u32 core_channel_class, max_sors; }} caps;
@@ -5699,6 +5718,7 @@ int main(void) {{
         iso0_fn = extract_function(source, "static void kms_hw_push_window_iso0(")
         kick_fn = extract_function(source, "static void kms_hw_kick_window_update(")
         blank_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
+        ca_indep_fn = extract_function(source, "static void ca_independent_core_update(")
         detach_fn = extract_function(
             source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
         )
@@ -5861,6 +5881,7 @@ static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_
 {iso0_fn}
 {kick_fn}
 {blank_fn}
+{ca_indep_fn}
 {detach_fn}
 
 int main(void) {{
@@ -6658,6 +6679,62 @@ int main(void) {{
                 check=True,
             )
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+
+    def test_side_modeset_waits_for_boot_hardware(self):
+        source = DRM_SOURCE.read_text()
+        helper = extract_function(source, 'static int nv_rs_wait_boot_commit(')
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+typedef unsigned u32;
+#define BIT(i) (1U << (i))
+#define HZ 100
+struct completion { bool done; };
+struct commit { struct completion hw_done; };
+struct drm_crtc_state { bool active, modeset; struct commit *commit; };
+struct crtc { int mutex; struct drm_crtc_state *state; };
+struct nv_rs_drm_device { void *kms_dev; unsigned num_heads; struct { struct crtc base; } crtcs[2]; };
+typedef struct { struct drm_crtc_state *states[2]; void *acquire_ctx; } nv_rs_drm_atomic_state_t;
+static struct nv_rs_drm_device dev;
+static int waits, locks, lock_error;
+static long wait_result = 1;
+static void nv_rs_kms_boot_route(void *d, u32 *b, u32 *p, u32 *s) { (void)d; *b=0; *p=1; *s=2; }
+static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s, struct crtc *c) { return s->states[c == &dev.crtcs[1].base]; }
+static bool drm_atomic_crtc_needs_modeset(struct drm_crtc_state *s) { return s->modeset; }
+static int drm_modeset_lock(int *m, void *ctx) { (void)m; (void)ctx; locks++; return lock_error; }
+static bool completion_done(struct completion *c) { return c->done; }
+static long wait_for_completion_interruptible_timeout(struct completion *c, long t) { (void)c; (void)t; waits++; return wait_result; }
+'''
+        main = r'''
+int main(void) {
+ struct commit commit = {0};
+ struct drm_crtc_state boot = {true, true, &commit}, side = {true, true, 0};
+ nv_rs_drm_atomic_state_t state = {{0, &side}, 0};
+ dev.kms_dev=&dev; dev.num_heads=2; dev.crtcs[0].base.state=&boot;
+ assert(nv_rs_wait_boot_commit(&dev,&state,true)==-EBUSY);
+ assert(waits==0 && locks==1 && state.states[0]==0);
+ commit.hw_done.done=true;
+ assert(nv_rs_wait_boot_commit(&dev,&state,true)==0);
+ assert(nv_rs_wait_boot_commit(&dev,&state,false)==0 && waits==1);
+ wait_result=0;
+ assert(nv_rs_wait_boot_commit(&dev,&state,false)==-ETIMEDOUT);
+ wait_result=-EINTR;
+ assert(nv_rs_wait_boot_commit(&dev,&state,false)==-EINTR);
+ lock_error=-EDEADLK;
+ assert(nv_rs_wait_boot_commit(&dev,&state,false)==-EDEADLK);
+ state.states[0]=&boot;
+ assert(nv_rs_wait_boot_commit(&dev,&state,true)==0);
+ state.states[0]=0; side.modeset=false;
+ assert(nv_rs_wait_boot_commit(&dev,&state,true)==0);
+ return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'probe'
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(exe)], input=harness+helper+main, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

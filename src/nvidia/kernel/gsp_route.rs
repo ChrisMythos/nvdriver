@@ -105,7 +105,7 @@ fn disable_cuda_p2() -> bool {
     }
     #[cfg(test)]
     {
-        false
+        tests::disable_cuda_p2()
     }
 }
 
@@ -1138,6 +1138,15 @@ fn find_slot(client: u32, object: u32) -> Option<usize> {
 /// A mirrored object (not a client root) via O(1) hash lookup.
 fn find(client: u32, object: u32) -> Option<Mirror> {
     find_slot(client, object).map(|idx| table()[idx])
+}
+
+/// The mirror of `parent` that `object` may be made under in GSP-RM: the caller's own (`owner`) and on the GPU the RM
+/// server put `object` on. A mirror with the same handles that another file left (a retained mirror), or one on
+/// another GPU, is not it: forwarding there would make the object on that owner's GPU.
+fn find_parent(node: &Node, client: u32, parent: u32, object: u32, owner: u64) -> Option<Mirror> {
+    let par = find(client, parent)?;
+    let gpu = node.classes.find(client, object)?.gpu_id;
+    (par.owner == owner && par.gpu == gpu).then_some(par)
 }
 
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
@@ -4209,12 +4218,19 @@ pub(crate) fn post(
                         wr(top, st_off, st);
                     }
                 }
-            } else if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
-                if st != 0 {
-                    node.drop_failed_alloc(os, owner, client, object);
-                    wr(top, st_off, st);
-                }
+            } else {
+                post_alloc_or_drop(node, os, top, st_off, (client, parent, object, class), params, owner);
             }
+        }
+        // NV_ESC_RM_ALLOC_OBJECT (NVOS05: hRoot, hParent, hNew, hClass, status at +0x10) allocates through the same
+        // server path as 0x2b, without parameters. NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED take optional ones
+        // (`RS_OPTIONAL` in resource_list.h), so their GSP-RM object is made here as for 0x2b, with the same rollback.
+        0x28 if top.len() >= 0x14 => {
+            let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
+            if rd(top, 0x10) != 0 || !matches!(class, 0x2081 | 0x2082) {
+                return;
+            }
+            post_alloc_or_drop(node, os, top, 0x10, (client, parent, object, class), &mut [], owner);
         }
         0x29 if top.len() >= 16 => {
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
@@ -6131,7 +6147,7 @@ fn pre_free_virtual_sparse(
 
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x9096)
+    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x2082 | 0x9096)
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
@@ -6139,6 +6155,25 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_display_class(class)
         || is_gsp_sync_export_class(class)
         || is_gsp_media_class(class)
+}
+
+/// [`post_alloc`] for an allocation the RM server has made: when GSP-RM refuses its object, the server's object is
+/// dropped again and GSP-RM's status replaces the escape's (`top[st_off..]`), as for 0x2b and 0x28.
+fn post_alloc_or_drop(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    top: &mut [u8],
+    st_off: usize,
+    (client, parent, object, class): (u32, u32, u32, u32),
+    params: &mut [u8],
+    owner: u64,
+) {
+    if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
+        if st != 0 {
+            node.drop_failed_alloc(os, owner, client, object);
+            wr(top, st_off, st);
+        }
+    }
 }
 
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
@@ -6575,12 +6610,31 @@ fn post_alloc(
         // managed directly in `Node` + `disp_instmem_pa` with zero GSP-RM round-trips.
         0x0002 => None,
         // pure GSP-side objects below a mirrored device / subdevice / display:
-        // NV2081_BINAPI, KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
+        // NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED (both `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` in the 580.178.04 and
+        // 615.71.09 resource_list.h; the privileged one's administrator check, `RS_FLAGS_ALLOC_PRIVILEGED`, is done by
+        // the server's class flags before this), KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
         // Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
         // and ZBC (0x9096).
-        c if c == 0x2081 || c == 0xa080 || is_gsp_display_class(c) || is_gsp_sync_export_class(c) => {
-            let par = find(client, parent)?;
+        c if c == 0x2081
+            || c == 0x2082
+            || c == 0xa080
+            || is_gsp_display_class(c)
+            || is_gsp_sync_export_class(c) =>
+        {
+            let Some(par) = find_parent(node, client, parent, object, owner) else {
+                // a binary-API object whose parent GSP-RM does not have for this caller on this GPU (e.g. a
+                // subdevice allocated through 0x28 without parameters): refuse it rather than leave a handle with no
+                // object, as for channels below
+                if matches!(class, 0x2081 | 0x2082) {
+                    return node
+                        .classes
+                        .find(client, object)
+                        .filter(|e| ga10x::is_ga10x(e.gpu_id))
+                        .map(|_| ST_INVALID_STATE);
+                }
+                return None;
+            };
             let g = ga10x::get(par.gpu)?;
             if !has_mirror_slots(1) {
                 return Some(ST_NO_MEMORY);
@@ -9863,7 +9917,7 @@ fn raise_fast_semsurf_value(
         return Err(ST_INVALID_STATE);
     }
     // Atomically raise 64-bit `maxSubmitted` first so concurrent writers never move it backwards.
-    let _ = atomic_raise_u64(
+    let max_raised = atomic_raise_u64(
         rec.gpu,
         max_pages,
         off + FAST_SEMSURF_MAX_SUBMITTED_OFF,
@@ -9884,7 +9938,8 @@ fn raise_fast_semsurf_value(
         }
         let cur = (max_sub & 0xffff_ffff_0000_0000) | sem32;
         if cur >= target {
-            return Ok(false);
+            // The high word alone can advance the reconstructed value.
+            return Ok(max_raised);
         }
         match os.cmpxchg_u32(rec.gpu, rec.sem_pages, off, sem32 as u32, target as u32) {
             Ok(prev) if prev == sem32 as u32 => return Ok(true),
@@ -10181,6 +10236,17 @@ fn find_fast_semsurf_waiter_candidates(
     (first, first_firing)
 }
 
+/// A modeset advance can be claimed before the atomic write. Its caller
+/// must retry outside the lock until the write commits or rolls back.
+/// Callback-only waiters keep the existing callback delivery contract.
+fn cancel_firing_waiter(w: &mut FastSemWaiter) -> u32 {
+    if w.direct_cb && w.callback_fn != 0 && w.new_val != 0 {
+        return ST_BUSY_RETRY;
+    }
+    w.cancel_requested = true;
+    ST_OBJECT_NOT_FOUND
+}
+
 /// Rolls back a `firing = true` waiter after a transient error or KCB `Full`.
 /// Returns `true` if a concurrent `UNREGISTER_WAITER` marked `cancel_requested` and the
 /// waiter was retired instead of kept active for retry.
@@ -10280,7 +10346,7 @@ fn pre_semsurf_unregister_with(
             UnregAction::DeferToRm
         } else {
             if let Some((_, idx)) = first_firing {
-                waiters[idx].cancel_requested = true;
+                return Some(cancel_firing_waiter(&mut waiters[idx]));
             }
             UnregAction::NotFound
         }
@@ -11059,7 +11125,7 @@ fn fast_semsurf_control_with(
                     true
                 } else {
                     if let Some((_, idx)) = first_firing {
-                        waiters[idx].cancel_requested = true;
+                        return Some(cancel_firing_waiter(&mut waiters[idx]));
                     }
                     false
                 }
@@ -13731,6 +13797,100 @@ mod tests {
     }
 
     #[test]
+    fn cuda_limit_disable_p2_ignores_device_control_without_refcount_or_forward() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::status;
+
+        let gpu = 0x0e00u32;
+        let owner = 0x77aau64;
+        let client = 0xc1d0_0e00u32;
+        let dev = 0x0080_0e00u32;
+
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: dev,
+                    class: 0x80,
+                    cuda_limit_refcnt: 2,
+                    ..EMPTY
+                }));
+                let slot = find_slot(client, dev).expect("device mirror present");
+                let mut node = Node::new();
+
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, dev);
+                wr(&mut top, 8, 0x0080_1909);
+                wr(&mut top, 16, 0x1000);
+                wr(&mut top, 24, 1);
+
+                {
+                    let _guard = DisableCudaP2Guard::set(true);
+                    assert!(disable_cuda_p2());
+
+                    // Enabling the CUDA limit is acknowledged without forwarding to GSP-RM
+                    // and without moving the stock refcount mirror.
+                    let mut enable = [1u8; 1];
+                    assert_eq!(
+                        pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut enable,
+                            &mut [],
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(rd(&top, 28), status::OK.0);
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 2);
+                    assert!(!table()[slot].cuda_limit_desynced);
+
+                    // The matching context teardown is also ignored; stock's refcount-0
+                    // INVALID_REQUEST does not leak to the caller.
+                    table()[slot].cuda_limit_refcnt = 0;
+                    let mut disable = [0u8; 1];
+                    assert_eq!(
+                        pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut disable,
+                            &mut [],
+                        ),
+                        Some(0)
+                    );
+                    assert_eq!(rd(&top, 28), status::OK.0);
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                    assert!(!table()[slot].cuda_limit_desynced);
+                }
+                assert!(!disable_cuda_p2());
+
+                drop_client(gpu, client);
+            })
+        });
+        let _ = result;
+    }
+
+    #[test]
     fn info_v2_skips_host_fast_path_for_device_class() {
         let mut v2 = [0u8; 12];
         wr(&mut v2, 0, 1);
@@ -14082,7 +14242,35 @@ mod tests {
         }
         assert!(!has_mirror_slots(1));
 
+        // The RM server records the object on its parent device's GPU before post_alloc
+        // (`GpuClasses::child`, `Kind::BinaryApi`); post_alloc forwards only under that GPU's
+        // parent mirror of the same owner.
         let mut node = Node::new();
+        assert!(node
+            .classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle: vgpu_obj,
+                parent: device,
+                kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+                gpu_id: gpu,
+                instance: 0xa080,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [0; 3],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .is_ok());
         let mut params = [0u8; 4];
         let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -15602,6 +15790,25 @@ mod tests {
             20
         );
 
+        // A whole 32-bit epoch changes only maxSubmitted. The ready
+        // advance must still wake the waiter at the lower threshold.
+        let hits = HITS.load(Ordering::Acquire);
+        let mut wrap = [0u8; 32];
+        wrap[..8].copy_from_slice(&2u64.to_le_bytes());
+        wrap[8..16].copy_from_slice(&1u64.to_le_bytes());
+        wrap[24..].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(entry32.client, entry32.handle, 0x00da_0003, &mut wrap, true, &mut os),
+            Some(0)
+        );
+        wrap[8..].fill(0);
+        wrap[16..24].copy_from_slice(&(1u64 << 32).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(entry32.client, entry32.handle, 0x00da_0003, &mut wrap, true, &mut os),
+            Some(0)
+        );
+        assert_eq!(HITS.load(Ordering::Acquire), hits + 1);
+
         // 3. NOT_SUPPORTED on cmpxchg falls back to RM (None) on REGISTER_WAITER immediate-hit
         //    and 32-bit SET_VALUE without corrupting semaphore values.
         os.wr64(0x1001, 0, 20);
@@ -16064,6 +16271,23 @@ mod tests {
     }
 
     #[test]
+    fn modeset_cancel_waits_for_claimed_write_but_not_callback_delivery() {
+        let mut w = FastSemWaiter {
+            active: true,
+            firing: true,
+            direct_cb: true,
+            callback_fn: 1,
+            new_val: 7,
+            ..FastSemWaiter::EMPTY
+        };
+        assert_eq!(cancel_firing_waiter(&mut w), ST_BUSY_RETRY);
+        assert!(!w.cancel_requested);
+        w.new_val = 0;
+        assert_eq!(cancel_firing_waiter(&mut w), ST_OBJECT_NOT_FOUND);
+        assert!(w.cancel_requested);
+    }
+
+    #[test]
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
         use core::sync::atomic::Ordering;
         use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
@@ -16494,10 +16718,29 @@ mod tests {
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static EVENT_DATA_QUEUE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static EVENTS_LATER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static DISABLE_CUDA_P2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     pub(super) fn event_data_queue_fail() -> bool {
         EVENT_DATA_QUEUE_FAIL.with(|f| f.get())
+    }
+
+    pub(super) fn disable_cuda_p2() -> bool {
+        DISABLE_CUDA_P2.with(|f| f.get())
+    }
+
+    struct DisableCudaP2Guard(bool);
+
+    impl DisableCudaP2Guard {
+        fn set(enabled: bool) -> Self {
+            Self(DISABLE_CUDA_P2.with(|f| f.replace(enabled)))
+        }
+    }
+
+    impl Drop for DisableCudaP2Guard {
+        fn drop(&mut self) {
+            DISABLE_CUDA_P2.with(|f| f.set(self.0));
+        }
     }
 
     pub(super) fn record_posted_file(owner: u64) {
