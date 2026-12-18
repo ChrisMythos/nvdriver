@@ -2536,6 +2536,24 @@ fn range_span_fully_kept(table: &[ManagedRange], owner: usize, base: u64, end: u
     true
 }
 
+/// True when `owner` has a `pending_free` slot whose deferred GPU PTE unmap (`unmap_pending`)
+/// still owns a VA interval overlapping `[base, base + length)`. Any new mapping at an
+/// overlapping VA must return `BUSY_RETRY` until `drain_deferred_tlb_and_frees` finishes
+/// unmapping the stale slot so deferred cleanup can never clear replacement PTEs.
+fn has_pending_unmap_overlap(owner: usize, base: u64, length: u64) -> bool {
+    let end = base.saturating_add(length);
+    // SAFETY: caller holds `nv_rs_uvm_lock`, serializing all `MANAGED_RANGES` access.
+    let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
+    table.iter().any(|e| {
+        e.pending_free
+            && e.unmap_pending
+            && e.closed_owner == 0
+            && (owner == 0 || e.owner == 0 || e.owner == owner)
+            && e.base < end
+            && base < e.end()
+    })
+}
+
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees
@@ -3599,6 +3617,9 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
+        if has_pending_unmap_overlap(tree.owner, base, length) {
+            return Ok(status::BUSY_RETRY);
+        }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
@@ -4053,6 +4074,9 @@ impl Backend for KernelUvmBackend {
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
         }
+        if has_pending_unmap_overlap(tree.owner, va, resource.size) {
+            return Ok(status::BUSY_RETRY);
+        }
         // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
         let (descriptor, video) = (
             resource.descriptor & !(1u64 << 63),
@@ -4179,6 +4203,10 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
+        let pool_len = (table.pools.as_slice()[pool_idx].pages.len() as u64) * PAGE_4K;
+        if has_pending_unmap_overlap(tree.owner, base, pool_len) {
+            return Ok(status::BUSY_RETRY);
+        }
         let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx) else {
             return Ok(status::NO_MEMORY);
         };
@@ -4292,6 +4320,9 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
+        if has_pending_unmap_overlap(tree.owner, base, length) {
+            return Ok(status::BUSY_RETRY);
+        }
         let pages = length / PAGE_4K;
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
@@ -4335,7 +4366,14 @@ impl Backend for KernelUvmBackend {
 
     #[inline(never)]
     fn managed_map_cpu_gpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
-        if length == 0 || !length.is_multiple_of(PAGE_4K) || !eager_pages_admit_now(length) {
+        if length == 0 || !length.is_multiple_of(PAGE_4K) {
+            return Ok(status::NO_MEMORY);
+        }
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        if has_pending_unmap_overlap(owner, base, length) {
+            return Ok(status::BUSY_RETRY);
+        }
+        if !eager_pages_admit_now(length) {
             return Ok(status::NO_MEMORY);
         }
         let page_count_u64 = length / PAGE_4K;
@@ -4352,7 +4390,6 @@ impl Backend for KernelUvmBackend {
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
         }
-        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let any_on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         {
             // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before rollback/free.
@@ -4500,6 +4537,9 @@ impl Backend for KernelUvmBackend {
         }
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let tree_owner = tree.owner;
+        if has_pending_unmap_overlap(tree_owner, base, length) {
+            return Ok(status::BUSY_RETRY);
+        }
         if !length.is_multiple_of(PAGE_4K) {
             return Ok(status::INVALID_ADDRESS);
         }
@@ -5868,28 +5908,33 @@ mod tests {
             const { core::cell::RefCell::new(None) };
         static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
             const { core::cell::RefCell::new(None) };
-        static EAGER_FAULT_BUF_OVERRIDE: core::cell::Cell<Option<(u32, bool)>> =
-            const { core::cell::Cell::new(None) };
+        static EAGER_FAULT_BUF_OVERRIDE: core::cell::RefCell<Vec<(u32, bool)>> =
+            const { core::cell::RefCell::new(Vec::new()) };
     }
 
     pub(super) fn eager_fault_buffer_override(gpu_id: u32) -> Option<bool> {
         EAGER_FAULT_BUF_OVERRIDE.with(|cell| {
-            cell.get()
-                .and_then(|(target, enabled)| (target == 0 || target == gpu_id).then_some(enabled))
+            cell.borrow()
+                .iter()
+                .rev()
+                .find_map(|&(target, enabled)| (target == 0 || target == gpu_id).then_some(enabled))
         })
     }
 
-    struct EagerFaultBufferGuard(Option<(u32, bool)>);
+    struct EagerFaultBufferGuard;
 
     impl EagerFaultBufferGuard {
         fn set(gpu_id: u32, enabled: bool) -> Self {
-            Self(EAGER_FAULT_BUF_OVERRIDE.with(|cell| cell.replace(Some((gpu_id, enabled)))))
+            EAGER_FAULT_BUF_OVERRIDE.with(|cell| cell.borrow_mut().push((gpu_id, enabled)));
+            Self
         }
     }
 
     impl Drop for EagerFaultBufferGuard {
         fn drop(&mut self) {
-            EAGER_FAULT_BUF_OVERRIDE.with(|cell| cell.set(self.0));
+            EAGER_FAULT_BUF_OVERRIDE.with(|cell| {
+                let _ = cell.borrow_mut().pop();
+            });
         }
     }
 
@@ -9719,12 +9764,113 @@ mod tests {
         assert!(held.pending_free && !held.active && held.cpu_pages == ptr_array);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
+        // Verify mixed-GPU per-tree eager selection works simultaneously (GV100 fault-capable
+        // skips eager mappings while TU106 without fault buffer takes eager mappings).
+        {
+            let gv100 = find_tree(0x10e).unwrap();
+            let tu106 = find_tree(0x10f).unwrap();
+            assert!(!takes_eager_managed_mappings(gv100, OWNER));
+            assert!(takes_eager_managed_mappings(tu106, OWNER));
+        }
+
         // Once deferred drain confirms TLB invalidation, the retained backing is released.
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
         let freed = unsafe { (*ptr::addr_of!(MANAGED_RANGES)).as_slice()[slot_idx] };
         assert!(!freed.pending_free && freed.cpu_pages.is_null());
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn managed_map_rejects_overlap_with_pending_unmap_until_drain() {
+        let page_trees = PageTreesTestGuard::lock();
+        const OWNER: usize = 0x779;
+        const GPU_TU106: u32 = 0x0000_2903;
+        let base = 0x0000_7fd5_8600_0000u64;
+        let non_overlap = 0x0000_7fd5_8700_0000u64;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = 0x110;
+        tree.gpu_id = GPU_TU106;
+        tree.owner = OWNER;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+
+        let _fb = EagerFaultBufferGuard::set(GPU_TU106, false);
+
+        // Seed a `pending_free && unmap_pending` slot owning `[base, base + 4 KiB)`.
+        // SAFETY: serialized under `PageTreesTestGuard`.
+        let slot_idx = unsafe {
+            let table = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
+            table.clear_and_free();
+            let arr = nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()).cast::<*mut c_void>();
+            let (mut phys, mut cpu) = (0u64, ptr::null_mut());
+            assert_eq!(nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu), 0);
+            ptr::write(arr, cpu);
+            table
+                .push(ManagedRange {
+                    active: false,
+                    pending_free: true,
+                    unmap_pending: true,
+                    owner: OWNER,
+                    closed_owner: 0,
+                    base,
+                    pages: 1,
+                    cpu_pages: arr,
+                })
+                .expect("push pending unmap slot")
+        };
+
+        struct CleanupOverlap {
+            prev_file: usize,
+            prev_vma: *mut c_void,
+        }
+        impl Drop for CleanupOverlap {
+            fn drop(&mut self) {
+                TLB_FLUSH_OK.with(|ok| ok.set(true));
+                TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+                unsafe {
+                    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = self.prev_file;
+                    *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = self.prev_vma;
+                    (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+                }
+            }
+        }
+        let mut dummy_vma = 0u8;
+        let _cleanup = unsafe {
+            let prev_file = *ptr::addr_of!(CURRENT_UVM_FILE);
+            let prev_vma = *ptr::addr_of!(CURRENT_MMAP_VMA);
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = OWNER;
+            *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = (&mut dummy_vma as *mut u8).cast::<c_void>();
+            CleanupOverlap { prev_file, prev_vma }
+        };
+
+        // Overlapping VA is rejected with BUSY_RETRY while unmap_pending is set;
+        // non-overlapping VA is not blocked by has_pending_unmap_overlap.
+        let mut backend = KernelUvmBackend::default();
+        assert!(has_pending_unmap_overlap(OWNER, base, PAGE_4K));
+        assert!(!has_pending_unmap_overlap(OWNER, non_overlap, PAGE_4K));
+        assert_eq!(
+            backend.managed_map_cpu_gpu(base, PAGE_4K),
+            Ok(status::BUSY_RETRY)
+        );
+        assert_eq!(
+            backend.map_sked_reflected(0x110, base, PAGE_4K),
+            Ok(status::BUSY_RETRY)
+        );
+        assert_eq!(
+            backend.managed_prefetch_gpu(0x110, base, PAGE_4K),
+            Ok(status::BUSY_RETRY)
+        );
+
+        // Once deferred drain finishes unmapping and invalidating, overlap clears cleanly.
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        let cleared = unsafe { (*ptr::addr_of!(MANAGED_RANGES)).as_slice()[slot_idx] };
+        assert!(!cleared.pending_free && !cleared.unmap_pending);
+        assert!(!has_pending_unmap_overlap(OWNER, base, PAGE_4K));
     }
 
     #[cfg(not(nv_rs_edu_guest))]
