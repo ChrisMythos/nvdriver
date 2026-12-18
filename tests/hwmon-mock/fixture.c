@@ -878,10 +878,12 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
-static u32 detach_mid_read_gpu_id;
-static void detach_rusd_during_read(void)
+static int saw_rusd_lock_held;
+static void verify_rusd_lock_during_read(void)
 {
-    nv_rs_hwmon_detach_rusd(detach_mid_read_gpu_id);
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+    if (slot && slot->rusd_lock.locked)
+        saw_rusd_lock_held = 1;
 }
 
 static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
@@ -893,14 +895,16 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 40) == 0, "register rusd slot");
     CHECK(nv_rs_hwmon_poll_enabled(), "poll_enabled reflects default hwmon_poll_ms");
 
-    /* Attach RUSD coherent mapping: uninitialized (valid_mask=0) returns -ENODATA lock-free. */
+    /* Attach RUSD coherent mapping: uninitialized (valid_mask=0) returns -ENODATA lock-free
+     * and records an observed zero-timestamp baseline at the current jiffies. */
     nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
     mock_jiffies += 1000;
     CHECK(read_temp() == -ENODATA, "uninitialized RUSD returns -ENODATA");
     CHECK(mock_rusd_read_calls == 1 && mock_rmapi_lock_calls == 0 && mock_poll_calls == 0,
           "RUSD fast path takes zero rmapi_node_lock and zero ga10x_hwmon_poll calls");
 
-    /* Populate all 8 RUSD channels + static thermal limits: served lock-free with exact units. */
+    /* Populate all 8 RUSD channels + static thermal limits within 2 s of baseline:
+     * served lock-free with exact units and rusd_lock held across buffer reads. */
     mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP |
                                   NV_RS_HWMON_VALID_POWER |
                                   NV_RS_HWMON_VALID_POWER_CAP |
@@ -920,7 +924,11 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     nv_rs_hwmon_set_limits(40, 0, 84, 92);
 
     mock_jiffies += 600;
+    saw_rusd_lock_held = 0;
+    mock_on_rusd_read = verify_rusd_lock_during_read;
     CHECK(read_temp() == 46250, "RUSD temp1_input in mC");
+    CHECK(saw_rusd_lock_held == 1, "rusd_lock is held across nv_rs_hwmon_read_rusd_620");
+    mock_on_rusd_read = NULL;
     CHECK(read_power() == 16090000L, "RUSD power1_average in uW");
     CHECK(read_power_cap() == 450000000L, "RUSD power1_cap in uW");
     CHECK(read_temp_max() == 84000, "static temp1_max preserved");
@@ -955,32 +963,44 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
     CHECK(read_volt() == 865, "RUSD refresh does not wipe valid cached in0_input");
     mock_rmapi_trylock_fail = 0;
 
-    /* Detach racing a RUSD read must discard the raced snapshot and return -ENODATA. */
-    mock_jiffies += 600;
-    detach_mid_read_gpu_id = 40;
-    mock_on_rusd_read = detach_rusd_during_read;
-    CHECK(read_temp() == -ENODATA, "detach racing RUSD read discards stale snapshot");
-    mock_on_rusd_read = NULL;
+    /* Detach clears all live channels and power1_cap cleanly. */
+    nv_rs_hwmon_detach_rusd(40);
+    CHECK(read_temp() == -ENODATA, "detach invalidated temp1_input");
     CHECK(read_power() == -ENODATA, "detach invalidated remaining live channels");
+    CHECK(read_power_cap() == -ENODATA, "detach invalidated RUSD power1_cap");
 
-    /* Re-attach resets attempt cooldown so recovery is immediate. */
+    /* Re-attach requires fresh producer progress within 2 s before publishing. */
     nv_rs_hwmon_attach_rusd(40, fake_rusd_buf, 3184u, true);
-    CHECK(read_temp() == 46250, "re-attach recovers immediately without waiting poll_ms");
+    CHECK(read_temp() == -ENODATA, "first read after attach establishes baseline without serving unproven snapshot");
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "re-attach publishes once producer advances within 2 s window");
 
     /* Producer timestamp freshness: equal values stay valid while producer timestamp
-     * advances, but a frozen RUSD timestamp must expire after 2 s and recover once bumped. */
-    mock_jiffies += 1500;
+     * advances, but a frozen RUSD timestamp expires past 2 s from obs_jiffies and
+     * recovers immediately once producer advances again. */
+    mock_jiffies += 600;
     CHECK(read_temp() == 46250, "equal temp stays fresh when RUSD producer ts advances");
     mock_rusd_ts_auto_bump = 0; /* freeze GSP producer timestamp */
     mock_jiffies += 1000;
-    CHECK(read_temp() == 46250, "frozen RUSD ts still valid within 2 s bound");
-    mock_jiffies += 1500;
+    CHECK(read_temp() == 46250, "frozen RUSD ts still valid within 2 s of obs_jiffies");
+    mock_jiffies += 1000;
     CHECK(read_temp() == -ENODATA, "frozen RUSD ts expires to -ENODATA past 2 s bound");
     mock_jiffies += 600;
     CHECK(read_temp() == -ENODATA, "frozen RUSD ts stays -ENODATA until producer advances");
     mock_rusd_ts += 2; /* GSP publishes a fresh snapshot */
     mock_jiffies += 600;
     CHECK(read_temp() == 46250, "advancing RUSD producer ts recovers immediately");
+
+    /* Delayed observation gap (>= 2 s idle): a changed timestamp alone cannot prove
+     * freshness; require fresh producer progress within 2 s before serving. */
+    mock_rusd_ts += 2; /* firmware wrote B right after last read, then stalled */
+    mock_jiffies += 5000;
+    CHECK(read_temp() == -ENODATA, "delayed observation after >= 2 s gap refuses unproven snapshot");
+    mock_jiffies += 600;
+    CHECK(read_temp() == -ENODATA, "stalled producer stays -ENODATA after gap baseline");
+    mock_rusd_ts += 2; /* firmware advances to C within 2 s of baseline */
+    mock_jiffies += 600;
+    CHECK(read_temp() == 46250, "fresh producer progress after gap recovers immediately");
     mock_rusd_ts_auto_bump = 1;
 
     nv_rs_hwmon_unregister_dev(&mock_dev);
@@ -988,17 +1008,19 @@ static void test_rusd_lock_free_fast_path_and_volt_trylock(void)
 
 static long concurrent_rusd_temp_result;
 static long concurrent_limit_read_result;
+static long concurrent_volt_read_result;
 static void read_temp_during_volt_rpc(void)
 {
-    /* Temporarily drop rmapi lock depth to simulate another thread calling read_temp()
-     * and read_temp_max() concurrently while volt_lock is held by the in-flight voltage
-     * RPC: read_temp() must not contend on poll_lock, and read_temp_max() must skip via
-     * mutex_trylock(&slot->volt_lock) instead of blocking/asserting. */
+    /* Temporarily drop rmapi lock depth to simulate another thread calling read_temp(),
+     * read_temp_max(), and read_volt() concurrently while volt_lock is held by the
+     * in-flight voltage RPC: read_temp() must not contend on poll_lock, and both
+     * read_temp_max() and read_volt() must skip via mutex_trylock(&slot->volt_lock). */
     int saved_depth = mock_rmapi_lock_depth;
     mock_rmapi_lock_depth = 0;
     mock_jiffies += 600;
     concurrent_rusd_temp_result = read_temp();
     concurrent_limit_read_result = read_temp_max();
+    concurrent_volt_read_result = read_volt();
     mock_rmapi_lock_depth = saved_depth;
 }
 
@@ -1012,20 +1034,25 @@ static void test_rusd_volt_lock_isolation_and_limit_retry(void)
     mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
     mock_rusd_sample.temp_mc = 51000;
     mock_jiffies += 1000;
+    CHECK(read_temp() == -ENODATA, "first read records baseline on pre-populated RUSD");
+    mock_jiffies += 600;
     CHECK(read_temp() == 51000, "initial RUSD temp before volt RPC");
 
-    /* Reading temp1_input and temp1_max while volt_lock is held must not block. */
+    /* Reading temp1_input, temp1_max, and in0_input while volt_lock is held must not block. */
     mock_volt_mv = 910;
     concurrent_rusd_temp_result = -1;
     concurrent_limit_read_result = 0;
+    concurrent_volt_read_result = 0;
     mock_on_volt_poll = read_temp_during_volt_rpc;
     CHECK(read_volt() == 910, "volt RPC completes");
     CHECK(concurrent_rusd_temp_result == 51000,
           "non-voltage RUSD read runs independently of volt_lock");
     CHECK(concurrent_limit_read_result == -ENODATA,
           "limit retry skips without blocking while volt_lock is held");
-    CHECK(mock_limits_retry_calls == 0,
-          "contended volt_lock skips limit retry RPC");
+    CHECK(concurrent_volt_read_result == -ENODATA,
+          "concurrent volt read skips without blocking while volt_lock is held");
+    CHECK(mock_limits_retry_calls == 0 && mock_volt_poll_calls == 1,
+          "contended volt_lock skips limit retry and duplicate volt RPC");
     mock_on_volt_poll = NULL;
 
     /* Even when a passive 0x0d fallback already populated temp1_max (92 C), unsettled

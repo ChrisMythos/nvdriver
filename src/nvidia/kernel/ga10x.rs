@@ -1251,16 +1251,20 @@ impl Ga10xGpu {
                         }
                     }
                     Err(SubdevCtrlErr::RmPermanent) => {}
-                    Err(SubdevCtrlErr::RmTransient) => saw_transient = true,
+                    Err(SubdevCtrlErr::RmTransient) => {
+                        saw_transient = true;
+                        break;
+                    }
                     Err(SubdevCtrlErr::Transport) => return (false, progress),
                 }
             }
-            if let Some(mc) = found_mc {
-                self.hwmon_temp_crit_mc = mc;
-                self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
-                progress = true;
-            } else if !saw_transient {
-                self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+            if !saw_transient {
+                if let Some(mc) = found_mc {
+                    self.hwmon_temp_crit_mc = mc;
+                    self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
+                } else {
+                    self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                }
                 progress = true;
             }
         }

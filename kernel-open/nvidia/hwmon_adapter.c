@@ -101,9 +101,10 @@ struct nv_rs_hwmon_slot {
     nv_rs_hwmon_poll_fn poll_fn;
     void *poll_cookie;
     /* DMA-coherent 620-layout RUSD kernel mapping for lock-free telemetry reads.
-     * Lifetime is guaranteed by pci_remove() ordering: hwmon_device_unregister()
-     * drains all sysfs readers before nv_rs_rmapi_node_gpu_remove() frees RUSD.
-     * Mutated under sample_lock; rusd_gen increments on attach/detach. */
+     * Serialized by leaf mutex rusd_lock (lock order: poll_lock -> rusd_lock ->
+     * sample_lock, and rmapi_node_lock -> rusd_lock -> sample_lock) so
+     * nv_rs_hwmon_detach_rusd() always drains any in-flight reader before
+     * returning, in addition to pci_remove() ordering. */
     const void *rusd_kaddr;
     u32 rusd_len;
     u64 rusd_gen;
@@ -111,6 +112,8 @@ struct nv_rs_hwmon_slot {
      * literal, never freed. */
     const char *label;
     struct mutex poll_lock;
+    /* Leaf mutex protecting active RUSD buffer dereferences against detach. */
+    struct mutex rusd_lock;
     /* Serializes on-demand GMC voltage and pending-limit trylock RPCs separately
      * from poll_lock so non-voltage RUSD reads never wait on an in-flight RPC. */
     struct mutex volt_lock;
@@ -126,6 +129,8 @@ struct nv_rs_hwmon_slot {
     unsigned long last_limits_poll_jiffies;
     unsigned long live_stamps[NV_RS_HWMON_LIVE_COUNT];
     u64 rusd_live_ts[NV_RS_HWMON_LIVE_COUNT];
+    unsigned long rusd_obs_jiffies[NV_RS_HWMON_LIVE_COUNT];
+    bool rusd_obs_valid[NV_RS_HWMON_LIVE_COUNT];
     u64 pub_seq[NV_RS_HWMON_LIVE_COUNT];
     atomic_t valid_mask;
     atomic_t temp_mc;
@@ -298,9 +303,13 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
     memset(&sample, 0, sizeof(sample));
 
     /* Fast path for GMCAPI GSP-RM GPUs with an attached RUSD coherent buffer:
-     * snapshot all RUSD telemetry blocks directly via per-block seqlocks
-     * without ever taking nv_rs_rmapi_node_lock or issuing a GSP RPC. */
+     * hold leaf mutex rusd_lock across the bounded seqlock snapshot so
+     * nv_rs_hwmon_detach_rusd() always drains any in-flight reader before
+     * returning, without ever taking nv_rs_rmapi_node_lock or issuing a GSP RPC. */
     if (!poll_fn) {
+        u64 rusd_ts[NV_RS_HWMON_LIVE_COUNT];
+
+        mutex_lock(&slot->rusd_lock);
         spin_lock_irqsave(&slot->sample_lock, flags);
         rusd_kaddr = slot->rusd_kaddr;
         rusd_len = slot->rusd_len;
@@ -310,70 +319,94 @@ static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
                 seq_before[i] = slot->pub_seq[i];
         }
         spin_unlock_irqrestore(&slot->sample_lock, flags);
-    }
+        if (rusd_kaddr) {
+            memset(rusd_ts, 0, sizeof(rusd_ts));
+            rc = nv_rs_hwmon_read_rusd_620(rusd_kaddr, rusd_len, &sample, rusd_ts);
+        }
+        mutex_unlock(&slot->rusd_lock);
 
-    if (rusd_kaddr) {
-        u64 rusd_ts[NV_RS_HWMON_LIVE_COUNT];
+        if (rusd_kaddr) {
+            unsigned long max_age = msecs_to_jiffies(NV_RS_HWMON_ACTIVE_MAX_AGE_MS);
+            unsigned long now = jiffies;
 
-        memset(rusd_ts, 0, sizeof(rusd_ts));
-        rc = nv_rs_hwmon_read_rusd_620(rusd_kaddr, rusd_len, &sample, rusd_ts);
-        if (READ_ONCE(slot->removing)) {
-            if (rc != 0 && rc != -ENODEV) {
-                spin_lock_irqsave(&slot->sample_lock, flags);
-                for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
-                    if (i != NV_RS_HWMON_LIVE_VOLT) {
-                        atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
-                        slot->rusd_live_ts[i] = 0;
+            if (READ_ONCE(slot->removing)) {
+                if (rc != 0 && rc != -ENODEV) {
+                    spin_lock_irqsave(&slot->sample_lock, flags);
+                    for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
+                        if (i != NV_RS_HWMON_LIVE_VOLT) {
+                            atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
+                            slot->rusd_live_ts[i] = 0;
+                            slot->rusd_obs_valid[i] = false;
+                        }
+                    }
+                    atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
+                    spin_unlock_irqrestore(&slot->sample_lock, flags);
+                }
+                mutex_unlock(&slot->poll_lock);
+                return;
+            }
+            spin_lock_irqsave(&slot->sample_lock, flags);
+            if (slot->rusd_gen == rusd_gen && slot->rusd_kaddr) {
+                if (rc != -ENODEV) {
+                    for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
+                        u32 bit = nv_rs_hwmon_live_bits[i];
+
+                        /* Voltage is not in RUSD; keep its own mirror/volt-poll freshness. */
+                        if (i == NV_RS_HWMON_LIVE_VOLT || slot->pub_seq[i] != seq_before[i])
+                            continue;
+                        if (rc == 0 && (sample.valid_mask & bit) && rusd_ts[i] != 0) {
+                            if (slot->rusd_obs_valid[i] &&
+                                time_before(now, slot->rusd_obs_jiffies[i] + max_age)) {
+                                if (rusd_ts[i] != slot->rusd_live_ts[i]) {
+                                    /* Producer advanced from the timestamp observed at
+                                     * rusd_obs_jiffies[i] (< 2 s ago), bounding true
+                                     * production age conservatively by now - obs_jiffies. */
+                                    struct nv_rs_hwmon_sample s = sample;
+
+                                    s.valid_mask = bit;
+                                    slot->live_stamps[i] = slot->rusd_obs_jiffies[i];
+                                    slot->rusd_live_ts[i] = rusd_ts[i];
+                                    nv_rs_hwmon_apply_sample(slot, &s);
+                                }
+                                slot->rusd_obs_jiffies[i] = now;
+                            } else {
+                                /* First observation after attach or after an idle gap >= 2 s:
+                                 * record baseline and require fresh producer progress within
+                                 * the 2 s window before publishing. */
+                                atomic_andnot(bit, &slot->valid_mask);
+                                slot->rusd_live_ts[i] = rusd_ts[i];
+                                slot->rusd_obs_jiffies[i] = now;
+                                slot->rusd_obs_valid[i] = true;
+                            }
+                        } else {
+                            atomic_andnot(bit, &slot->valid_mask);
+                            slot->rusd_live_ts[i] = 0;
+                            slot->rusd_obs_jiffies[i] = now;
+                            slot->rusd_obs_valid[i] = true;
+                        }
+                    }
+                    if (rc == 0) {
+                        struct nv_rs_hwmon_sample s = sample;
+
+                        if (!(sample.valid_mask & NV_RS_HWMON_VALID_POWER_CAP))
+                            atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
+                        s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
+                                         NV_RS_HWMON_VALID_TEMP_CRIT |
+                                         NV_RS_HWMON_VALID_POWER_CAP);
+                        nv_rs_hwmon_apply_sample(slot, &s);
+                    } else {
+                        atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
                     }
                 }
-                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                WRITE_ONCE(slot->last_poll_jiffies, now);
+                WRITE_ONCE(slot->attempted, true);
+                if (rc == 0 && sample.valid_mask != 0)
+                    WRITE_ONCE(slot->has_poll, true);
             }
+            spin_unlock_irqrestore(&slot->sample_lock, flags);
             mutex_unlock(&slot->poll_lock);
             return;
         }
-        spin_lock_irqsave(&slot->sample_lock, flags);
-        if (slot->rusd_gen == rusd_gen && slot->rusd_kaddr) {
-            if (rc != -ENODEV) {
-                for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
-                    u32 bit = nv_rs_hwmon_live_bits[i];
-
-                    /* Voltage is not in RUSD; keep its own mirror/volt-poll freshness. */
-                    if (i == NV_RS_HWMON_LIVE_VOLT || slot->pub_seq[i] != seq_before[i])
-                        continue;
-                    if (rc == 0 && (sample.valid_mask & bit)) {
-                        /* Only renew freshness when GSP-RM advanced the block's
-                         * lastModifiedTimestamp seqlock value; an unchanged snapshot
-                         * must not extend live_stamps past the 2 s served-age bound. */
-                        if (rusd_ts[i] != 0 && rusd_ts[i] != slot->rusd_live_ts[i]) {
-                            struct nv_rs_hwmon_sample s = sample;
-
-                            s.valid_mask = bit;
-                            slot->rusd_live_ts[i] = rusd_ts[i];
-                            nv_rs_hwmon_apply_sample(slot, &s);
-                            slot->live_stamps[i] = jiffies;
-                        }
-                    } else {
-                        atomic_andnot(bit, &slot->valid_mask);
-                        slot->rusd_live_ts[i] = 0;
-                    }
-                }
-                if (rc == 0) {
-                    struct nv_rs_hwmon_sample s = sample;
-
-                    s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
-                                     NV_RS_HWMON_VALID_TEMP_CRIT |
-                                     NV_RS_HWMON_VALID_POWER_CAP);
-                    nv_rs_hwmon_apply_sample(slot, &s);
-                }
-            }
-            WRITE_ONCE(slot->last_poll_jiffies, jiffies);
-            WRITE_ONCE(slot->attempted, true);
-            if (rc == 0 && sample.valid_mask != 0)
-                WRITE_ONCE(slot->has_poll, true);
-        }
-        spin_unlock_irqrestore(&slot->sample_lock, flags);
-        mutex_unlock(&slot->poll_lock);
-        return;
     }
 
     if (!poll_fn) {
@@ -494,7 +527,8 @@ static void nv_rs_hwmon_maybe_refresh_volt(struct nv_rs_hwmon_slot *slot)
         time_before(jiffies, READ_ONCE(slot->last_volt_poll_jiffies) + ttl))
         return;
 
-    mutex_lock(&slot->volt_lock);
+    if (!mutex_trylock(&slot->volt_lock))
+        return;
     if (READ_ONCE(slot->removing) ||
         (READ_ONCE(slot->volt_attempted) &&
          time_before(jiffies, READ_ONCE(slot->last_volt_poll_jiffies) + ttl))) {
@@ -512,15 +546,24 @@ static void nv_rs_hwmon_maybe_refresh_volt(struct nv_rs_hwmon_slot *slot)
     seq_before = slot->pub_seq[NV_RS_HWMON_LIVE_VOLT];
     spin_unlock_irqrestore(&slot->sample_lock, flags);
 
-    /* Lock order: volt_lock -> rmapi_node_lock (trylock) -> sample_lock. */
+    /* Lock order: volt_lock (trylock) -> rmapi_node_lock (trylock) -> sample_lock. */
     if (!nv_rs_rmapi_node_trylock()) {
         mutex_unlock(&slot->volt_lock);
         return;
     }
-    if (READ_ONCE(slot->removing)) {
-        nv_rs_rmapi_node_unlock();
-        mutex_unlock(&slot->volt_lock);
-        return;
+    {
+        bool attached;
+
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        attached = !READ_ONCE(slot->removing) &&
+                   slot->rusd_gen == rusd_gen &&
+                   slot->rusd_kaddr != NULL;
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        if (!attached) {
+            nv_rs_rmapi_node_unlock();
+            mutex_unlock(&slot->volt_lock);
+            return;
+        }
     }
     gpu_id = READ_ONCE(slot->gpu_id);
     rc = nv_rs_ga10x_hwmon_poll_volt(gpu_id, &volt_mv);
@@ -599,10 +642,19 @@ static void nv_rs_hwmon_maybe_retry_limits(struct nv_rs_hwmon_slot *slot)
         mutex_unlock(&slot->volt_lock);
         return;
     }
-    if (READ_ONCE(slot->removing)) {
-        nv_rs_rmapi_node_unlock();
-        mutex_unlock(&slot->volt_lock);
-        return;
+    {
+        bool attached;
+
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        attached = !READ_ONCE(slot->removing) &&
+                   slot->rusd_gen == rusd_gen &&
+                   slot->rusd_kaddr != NULL;
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        if (!attached) {
+            nv_rs_rmapi_node_unlock();
+            mutex_unlock(&slot->volt_lock);
+            return;
+        }
     }
     gpu_id = READ_ONCE(slot->gpu_id);
     rc = nv_rs_ga10x_hwmon_retry_limits(gpu_id);
@@ -943,6 +995,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     }
 
     mutex_init(&slot->poll_lock);
+    mutex_init(&slot->rusd_lock);
     mutex_init(&slot->volt_lock);
     spin_lock_init(&slot->sample_lock);
     slot->removing = false;
@@ -967,6 +1020,8 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     slot->last_limits_poll_jiffies = 0;
     memset(slot->live_stamps, 0, sizeof(slot->live_stamps));
     memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
+    memset(slot->rusd_obs_jiffies, 0, sizeof(slot->rusd_obs_jiffies));
+    memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
     memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
     atomic_set(&slot->valid_mask, 0);
     atomic_set(&slot->temp_mc, 0);
@@ -1033,6 +1088,7 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             mutex_lock(&slot->poll_lock);
             slot->poll_fn = NULL;
             slot->poll_cookie = NULL;
+            mutex_lock(&slot->rusd_lock);
             {
                 unsigned long flags;
                 spin_lock_irqsave(&slot->sample_lock, flags);
@@ -1040,8 +1096,11 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
                 slot->rusd_len = 0;
                 slot->rusd_gen++;
                 memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
+                memset(slot->rusd_obs_jiffies, 0, sizeof(slot->rusd_obs_jiffies));
+                memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
             }
+            mutex_unlock(&slot->rusd_lock);
             mutex_unlock(&slot->poll_lock);
             /* Drain any in-flight voltage or pending-limit trylock RPC. */
             mutex_lock(&slot->volt_lock);
@@ -1175,18 +1234,22 @@ void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits
     slot = nv_rs_hwmon_find_slot(gpu_id);
     if (!slot)
         return;
+    mutex_lock(&slot->rusd_lock);
     spin_lock_irqsave(&slot->sample_lock, flags);
     if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
         WRITE_ONCE(slot->rusd_kaddr, kaddr);
         slot->rusd_len = len;
         slot->rusd_gen++;
         memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
+        memset(slot->rusd_obs_jiffies, 0, sizeof(slot->rusd_obs_jiffies));
+        memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
         WRITE_ONCE(slot->attempted, false);
         WRITE_ONCE(slot->volt_attempted, false);
         WRITE_ONCE(slot->limits_settled, limits_settled);
         WRITE_ONCE(slot->limits_attempted, false);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
+    mutex_unlock(&slot->rusd_lock);
 }
 
 void nv_rs_hwmon_detach_rusd(u32 gpu_id)
@@ -1197,20 +1260,25 @@ void nv_rs_hwmon_detach_rusd(u32 gpu_id)
 
     if (!slot)
         return;
+    mutex_lock(&slot->rusd_lock);
     spin_lock_irqsave(&slot->sample_lock, flags);
     if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
         WRITE_ONCE(slot->rusd_kaddr, NULL);
         slot->rusd_len = 0;
         slot->rusd_gen++;
         memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
+        memset(slot->rusd_obs_jiffies, 0, sizeof(slot->rusd_obs_jiffies));
+        memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
         WRITE_ONCE(slot->limits_settled, false);
         WRITE_ONCE(slot->limits_attempted, false);
         for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
             atomic_andnot(nv_rs_hwmon_live_bits[i], &slot->valid_mask);
             slot->pub_seq[i]++;
         }
+        atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
+    mutex_unlock(&slot->rusd_lock);
 }
 
 bool nv_rs_hwmon_poll_enabled(void)
