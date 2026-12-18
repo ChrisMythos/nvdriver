@@ -28659,4 +28659,346 @@ mod tests {
         assert!(should_propagate_event_alloc_error(0x79, 0x0073));
         assert!(!should_propagate_event_alloc_error(0x79, 0x0080));
     }
+
+    /// End-to-end regression test for Vulkan `SIGKILL` (`vk_trace.err` / BUG-1B-1):
+    /// - `fd=3` (`owner_fd3`) owns TWO live RM clients (`cl_a` creator of the kernel-managed
+    ///   `0x90f1` VAS + `cl_b` sibling client — multi-client-per-FD).
+    /// - `fd=13` (`owner_fd13`) owns `cl_c`, which holds a duped reference to the same large
+    ///   tracked `0x90f1` VAS (256 page tables >> `BOUNDED_FREE_TREE_NODES = 16`), an active
+    ///   channel, and a 32 MiB `CLASS_LOCAL` VRAM allocation in `Node.classes.memory`.
+    /// On abnormal exit closing `fd=3` then `fd=13`, `gsp_route::close` must retire every client
+    /// synchronously WITHOUT parking `cl_c` on `retained_owner`, so `Node::close_full` reclaims
+    /// 100% of the 32 MiB VRAM immediately (0 B leaked, 0 deferred retry ticks).
+    #[test]
+    fn vulkan_sigkill_multi_fd_large_vas_reclaims_all_client_vram_immediately() {
+        use nv_rs_abi::{CardInfo, PciInfo};
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            client::UserWrites,
+            gpu::GpuFacts,
+            memory::{CLASS_VIDEO, Extent, NoOs, PARAMS, VideoRegion},
+            node::Call,
+            server::Caller,
+            system::Gpu,
+        };
+
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu_id = 0x0007_1b01u32;
+        let owner_fd3 = 0x3333_0003u64;
+        let owner_fd13 = 0x3333_0013u64;
+        let retained_owner = 0x9999_1b01u64;
+        let vram_size = 0x0800_0000u64; // 128 MiB
+        let vram_region = Extent {
+            base: 0x1000_0000,
+            last: 0x1000_0000 + vram_size - 1,
+        };
+        let alloc_bytes = 0x0200_0000u64; // 32 MiB
+        const TOTAL_PT_PAGES: usize = 256;
+
+        let mut node = Box::new(Node::new());
+        let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x10de_1660, 0xa1);
+        facts.video = Some(VideoRegion {
+            base: vram_region.base,
+            last: vram_region.last,
+        });
+        let gpu_desc = Gpu {
+            card: CardInfo {
+                valid: 0,
+                pci_info: PciInfo {
+                    domain: 0,
+                    bus: 0,
+                    slot: 0,
+                    function: 0,
+                    vendor_id: 0x10de,
+                    device_id: 0x2684,
+                },
+                gpu_id,
+                interrupt_line: 0,
+                reg_address: 0xde00_0000,
+                reg_size: 0x100_0000,
+                fb_address: 0x40_0000_0000,
+                fb_size: vram_region.last + 1,
+                minor_number: 0,
+                dev_name: [0; 10],
+            },
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        };
+        node.gpus.add(gpu_desc).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let mk_caller = |owner: u64| Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: 1,
+            pinned: false,
+        };
+        let who_fd3 = mk_caller(owner_fd3);
+        let who_fd13 = mk_caller(owner_fd13);
+
+        let mut alloc_root = |who: Caller| -> u32 {
+            let mut top = [0u8; 0x30];
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        };
+        // fd=3 allocates two clients (`cl_a` + `cl_b`); fd=13 allocates `cl_c`.
+        let cl_a = alloc_root(who_fd3);
+        let cl_b = alloc_root(who_fd3);
+        let cl_c = alloc_root(who_fd13);
+
+        let mut alloc_dev = |who: Caller, cl: u32| -> u32 {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, cl);
+            wr(&mut top, 4, cl);
+            wr(&mut top, 12, 0x0080);
+            wr(&mut top, 16, 0x1000);
+            let mut dev_p = [0u8; 56];
+            wr(&mut dev_p, 4, cl);
+            dev_p[48] = 2;
+            wr(&mut top, 24, dev_p.len() as u32);
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut dev_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+            rd(&top, 8)
+        };
+        let dev_a = alloc_dev(who_fd3, cl_a);
+        let dev_b = alloc_dev(who_fd3, cl_b);
+        let dev_c = alloc_dev(who_fd13, cl_c);
+
+        // Allocate 32 MiB `DEVICE_LOCAL` VRAM on `cl_c` (fd=13) via `RM_ALLOC CLASS_LOCAL`.
+        let h_vram = 0x0000_005eu32;
+        {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, cl_c);
+            wr(&mut top, 4, dev_c);
+            wr(&mut top, 8, h_vram);
+            wr(&mut top, 12, CLASS_VIDEO);
+            wr(&mut top, 16, 0x1000);
+            let mut mem_p = [0u8; PARAMS];
+            mem_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            mem_p[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes());
+            mem_p[64..72].copy_from_slice(&alloc_bytes.to_le_bytes());
+            wr(&mut top, 24, mem_p.len() as u32);
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: who_fd13,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut top,
+                    &mut mem_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&top, 40), 0);
+        }
+        let (used_before, _) = node
+            .classes
+            .memory
+            .video_heap_stats(gpu_id, vram_region)
+            .unwrap();
+        assert_eq!(used_before, alloc_bytes);
+
+        // Register GSP-RM mirrors for all three clients across `owner_fd3` and `owner_fd13`.
+        for (owner, cl, dev) in [
+            (owner_fd3, cl_a, dev_a),
+            (owner_fd3, cl_b, dev_b),
+            (owner_fd13, cl_c, dev_c),
+        ] {
+            assert!(add(Mirror {
+                used: true,
+                gpu: gpu_id,
+                owner,
+                client: cl,
+                parent: 0,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(add(Mirror {
+                used: true,
+                gpu: gpu_id,
+                owner,
+                client: cl,
+                parent: cl,
+                object: dev,
+                class: 0x0080,
+                ..EMPTY
+            }));
+        }
+
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let replies = [
+            (fw::function::FREE, &free_reply[..]),
+            (fw::function::FREE, &free_reply[..]),
+            (fw::function::FREE, &free_reply[..]),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [u64::MAX; TOTAL_PT_PAGES / 64];
+                let base = 0x200_0000u64;
+                g.mem
+                    .test_set_pool(base, TOTAL_PT_PAGES, bitmap.as_mut_ptr());
+                g.mem.int_used = (TOTAL_PT_PAGES as u64) * 0x1000;
+                g.mem.v3 = false;
+
+                let pages: Vec<u64> = (0..TOTAL_PT_PAGES as u64)
+                    .map(|k| base + k * 0x1000)
+                    .collect();
+                let root = pages[0];
+                g.mem.test_register_vas_pages(root, &pages);
+
+                // `cl_a` (fd=3) creates the VAS; `cl_c` (fd=13) holds a duped handle + active chan.
+                let vas_src = 0xfade_0003u32;
+                let vas_dup_h = 0xbeef_0300u32;
+                let space_id = 777u64;
+                objs::seed_test_vas(g, cl_a, dev_a, vas_src, root, space_id);
+                assert_eq!(objs::vas_dup(g, cl_a, vas_src, cl_c, dev_c, vas_dup_h), Ok(()));
+                objs::seed_test_channel(g, cl_c, 0xbeef_0100, 0, 0);
+                objs::test_set_tlb_inval_ok(Some(true));
+
+                // Close `fd=3` first (frees `cl_a` and `cl_b`, keeps `root` and `cl_c` VRAM live).
+                let mut unconfirmed_fd3 = Vec::new();
+                {
+                    let gpu_nice = &mut node.gpu_nice;
+                    let events = &mut node.classes.events;
+                    let memory = &mut node.classes.memory;
+                    let server = &mut node.server;
+                    close(
+                        gpu_nice,
+                        Some(events),
+                        Some(memory),
+                        owner_fd3,
+                        retained_owner,
+                        |ev, client| {
+                            unconfirmed_fd3.push(client);
+                            if let Some(ev) = ev {
+                                let _ = Node::retain_client_owner_parts(
+                                    ev,
+                                    server,
+                                    client,
+                                    retained_owner,
+                                );
+                            }
+                        },
+                    );
+                }
+                assert!(unconfirmed_fd3.is_empty(), "fd=3 clients must retire cleanly");
+                let _ = node.close_full(&mut os, &mut eng, owner_fd3);
+                assert_eq!(
+                    node.classes
+                        .memory
+                        .video_heap_stats(gpu_id, vram_region)
+                        .unwrap()
+                        .0,
+                    alloc_bytes,
+                    "closing fd=3 must leave fd=13 client VRAM intact"
+                );
+                assert_eq!(ga10x::get(gpu_id).unwrap().mem.int_used, (TOTAL_PT_PAGES as u64) * 0x1000);
+
+                // Close `fd=13` next (last holder of `root` + 32 MiB VRAM + active channel):
+                // MUST NOT park `cl_c` on `retained_owner`, and MUST reclaim 100% of VRAM now!
+                let mut unconfirmed_fd13 = Vec::new();
+                {
+                    let gpu_nice = &mut node.gpu_nice;
+                    let events = &mut node.classes.events;
+                    let memory = &mut node.classes.memory;
+                    let server = &mut node.server;
+                    close(
+                        gpu_nice,
+                        Some(events),
+                        Some(memory),
+                        owner_fd13,
+                        retained_owner,
+                        |ev, client| {
+                            unconfirmed_fd13.push(client);
+                            if let Some(ev) = ev {
+                                let _ = Node::retain_client_owner_parts(
+                                    ev,
+                                    server,
+                                    client,
+                                    retained_owner,
+                                );
+                            }
+                        },
+                    );
+                }
+                assert!(
+                    unconfirmed_fd13.is_empty(),
+                    "fd=13 client with 256-table tracked VAS must not be parked on retained_owner"
+                );
+                assert_eq!(
+                    next_retained_retry_delay_ms_with(retained_owner, 1_000_000_000, &[]),
+                    0
+                );
+                let _ = node.close_full(&mut os, &mut eng, owner_fd13);
+
+                let (used_after, free_after) = node
+                    .classes
+                    .memory
+                    .video_heap_stats(gpu_id, vram_region)
+                    .unwrap();
+                assert_eq!(used_after, 0, "100% of Vulkan client VRAM must be reclaimed immediately");
+                assert_eq!(free_after, vram_size);
+
+                let g_end = ga10x::get(gpu_id).unwrap();
+                assert_eq!(g_end.mem.int_used, 0);
+                assert_eq!(g_end.mem.test_tracked_vas_count(), 0);
+                assert!(bitmap.iter().all(|&w| w == 0));
+
+                objs::test_set_tlb_inval_ok(None);
+                g_end.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+
+        clear_all_mirrors_for_test();
+    }
 }

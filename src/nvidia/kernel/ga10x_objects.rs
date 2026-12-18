@@ -215,6 +215,10 @@ struct UnretiredVas {
     /// `true` once FB flush + TLB invalidation has already succeeded for `root` and only
     /// remaining page-table reclamation (`free_space_until`) is still pending.
     tlb_invalidated: bool,
+    /// Per-level resume cursor (`cursor[level]`, `0..=4`) for bounded fallback `free_tree_inner`
+    /// walks so resumed passes visit every directory entry at most once (`O(N)` instead of
+    /// `O(N^2)` BAR1 rescans). Level 0 indexes 512 qword half-slots (`slot * 2 + half`).
+    cursor: [u16; 5],
 }
 
 impl UnretiredVas {
@@ -223,6 +227,7 @@ impl UnretiredVas {
         root: 0,
         space_id: 0,
         tlb_invalidated: false,
+        cursor: [0; 5],
     };
 }
 
@@ -1018,11 +1023,13 @@ std::thread_local! {
     static TEST_LAST_TLB_ROOT: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     static TEST_PT_MEM: core::cell::RefCell<std::collections::BTreeMap<u64, u64>> =
         const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    static TEST_PT_RD_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 fn pt_rd64(g: &Ga10xGpu, pa: u64) -> u64 {
     #[cfg(test)]
     if g.mem.regs.0.is_null() {
+        TEST_PT_RD_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         return TEST_PT_MEM.with(|m| m.borrow().get(&pa).copied().unwrap_or(0));
     }
     g.mem.rd64(pa)
@@ -1073,11 +1080,10 @@ fn unmap_ctx_range(g: &mut Ga10xGpu, root: u64, va: u64, len: u64) {
         let _ = (root, va, len);
         return;
     }
-    let mut off = 0u64;
-    while off < len {
-        g.mem.unmap4k(root, va + off);
-        off += 0x1000;
+    if len == 0 {
+        return;
     }
+    let _ = g.mem.unmap4k_range(root, va, len.div_ceil(0x1000));
 }
 
 /// Returns `true` if any concrete quarantined VA-space entry in `unretired_vas` matches
@@ -1279,6 +1285,12 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
             continue;
         }
         if let Some(b) = budget.as_deref_mut() {
+            if g.mem.free_tracked_vas_pages(u.root) {
+                b.made_progress = true;
+                g.objs.unretired_vas.as_mut_slice()[i] = UnretiredVas::EMPTY;
+                record_retired_vas(g, u.root, u.space_id);
+                continue;
+            }
             if incomplete
                 || b.nodes_left == 0
                 || ((needs_tlb_inval || b.made_progress) && now_fn() > b.deadline_ns)
@@ -1287,10 +1299,12 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
                 incomplete = true;
                 continue;
             }
-            if free_space_until(g, u.root, b, now_fn) {
+            let mut cursor = u.cursor;
+            if free_space_until(g, u.root, b, &mut cursor, now_fn) {
                 g.objs.unretired_vas.as_mut_slice()[i] = UnretiredVas::EMPTY;
                 record_retired_vas(g, u.root, u.space_id);
             } else {
+                g.objs.unretired_vas.as_mut_slice()[i].cursor = cursor;
                 remaining = true;
                 incomplete = true;
             }
@@ -1319,6 +1333,7 @@ fn record_unretired_vas_state(
     root: u64,
     space_id: u64,
     tlb_invalidated: bool,
+    cursor: [u16; 5],
 ) {
     if root == 0 {
         return;
@@ -1326,6 +1341,9 @@ fn record_unretired_vas_state(
     for slot in g.objs.unretired_vas.iter_mut() {
         if slot.root == root && slot.space_id == space_id {
             slot.tlb_invalidated |= tlb_invalidated;
+            if cursor.iter().any(|&c| c != 0) {
+                slot.cursor = cursor;
+            }
             if slot.client != client {
                 slot.client = 0;
             }
@@ -1337,6 +1355,7 @@ fn record_unretired_vas_state(
         root,
         space_id,
         tlb_invalidated,
+        cursor,
     };
     for slot in g.objs.unretired_vas.iter_mut() {
         if slot.root == 0 {
@@ -1721,95 +1740,112 @@ impl WalkBudget {
     }
 }
 
-/// Frees the tables of the kernel-managed space with root `root` unconditionally (`free_tree_inner`).
+/// Frees the tables of the kernel-managed space with root `root` unconditionally: uses the
+/// O(N) CPU-RAM table list when tracked (zero PCIe BAR1/BAR0 reads, stock `mmuWalkDestroy`
+/// parity), falling back to [`free_tree_inner`] for untracked or OOM-fallback trees.
 fn free_space(g: &mut Ga10xGpu, root: u64) {
+    if g.mem.free_tracked_vas_pages(root) {
+        return;
+    }
     let level = if g.mem.v3 { 4 } else { 3 };
-    let _ = free_tree_inner(g, root, level, None, &mut || 0);
+    let mut cursor = [0u16; 5];
+    let _ = free_tree_inner(g, root, level, None, &mut cursor, &mut || 0);
 }
 
-/// Resumably frees the tables of the kernel-managed space with root `root`, stopping once
-/// `budget` reaches its table quota or `deadline_ns` (after freeing at least one table).
-/// Every freed child's PDE is zeroed in its parent so the next retry pass skips finished subtrees.
+/// Resumably frees the tables of the kernel-managed space with root `root`.
+/// CPU-tracked spaces free all pages purely in RAM in one pass (zero MMIO reads); untracked or
+/// OOM-fallback spaces walk the hardware tree from `cursor` and stop once `budget` reaches its
+/// table quota or `deadline_ns` (after freeing at least one table), persisting `cursor` so the
+/// next pass never re-scans already-visited entries (`O(N)` total reads).
 fn free_space_until<T: FnMut() -> u64>(
     g: &mut Ga10xGpu,
     root: u64,
     budget: &mut WalkBudget,
+    cursor: &mut [u16; 5],
     now_fn: &mut T,
 ) -> bool {
+    if g.mem.free_tracked_vas_pages(root) {
+        budget.made_progress = true;
+        return true;
+    }
     let level = if g.mem.v3 { 4 } else { 3 };
-    free_tree_inner(g, root, level, Some(budget), now_fn)
+    free_tree_inner(g, root, level, Some(budget), cursor, now_fn)
 }
 
 /// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
 /// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level`: 4 = PD4 (the root
-/// in MMU format version 3) .. 0 = PD0.
+/// in MMU format version 3) .. 0 = PD0. `cursor[level]` persists the exact resume qword index across bounded passes.
 #[inline(never)]
 fn free_tree_inner<T: FnMut() -> u64>(
     g: &mut Ga10xGpu,
     table: u64,
     level: u32,
     mut budget: Option<&mut WalkBudget>,
+    cursor: &mut [u16; 5],
     now_fn: &mut T,
 ) -> bool {
     if table < g.mem.int_floor || table >= g.mem.int_top {
         return true;
     }
-    let (entries, stride) = match level {
-        4 => (2u64, 8u64),
-        3 if !g.mem.v3 => (4, 8),
-        1..=3 => (512, 8),
-        0 => (256, 16),
-        _ => (0, 0),
+    // Every directory is contiguous 8-byte qwords: PD4 (2), v2 PD3 (4), v3 PD3 / PD2 / PD1 (512),
+    // and PD0 (256 dual-PDE slots x 2 halves = 512 qwords: even = big-PT / 2 MiB PTE, odd = small-PT).
+    let qwords = match level {
+        4 => 2u64,
+        3 if !g.mem.v3 => 4,
+        0..=3 => 512,
+        _ => 0,
     };
-    for i in 0..entries {
-        if (i & 63) == 0 && i != 0 {
+    let lvl = level as usize;
+    let start = u64::from(cursor[lvl]);
+    for pos in start..qwords {
+        if (pos & 63) == 0 && pos != start {
             if let Some(b) = budget.as_deref()
                 && b.exhausted(now_fn)
             {
+                cursor[lvl] = pos as u16;
                 return false;
             }
         }
-        let off = i * stride;
-        // PD0: the small-page table pointer is the upper half; the lower half is a big-page table or a 2 MiB PTE
-        let halves: &[u64] = if level == 0 { &[0, 8] } else { &[0] };
-        for &h in halves {
-            let entry_pa = table + off + h;
-            let Some(child) = g.mem.pde_target(pt_rd64(g, entry_pa)) else {
-                continue; // a PTE, or nothing
-            };
-            if child < g.mem.int_floor || child >= g.mem.int_top {
-                continue; // GSP-RM's own table; leave untouched
-            }
-            if let Some(b) = budget.as_deref()
-                && b.exhausted(now_fn)
-            {
+        let entry_pa = table + pos * 8;
+        let Some(child) = g.mem.pde_target(pt_rd64(g, entry_pa)) else {
+            continue; // a PTE, or nothing
+        };
+        if child < g.mem.int_floor || child >= g.mem.int_top {
+            continue; // GSP-RM's own table; leave untouched
+        }
+        if let Some(b) = budget.as_deref()
+            && b.exhausted(now_fn)
+        {
+            cursor[lvl] = pos as u16;
+            return false;
+        }
+        if level > 0 {
+            if !free_tree_inner(g, child, level - 1, budget.as_deref_mut(), cursor, now_fn) {
+                cursor[lvl] = pos as u16;
                 return false;
             }
-            if level > 0 {
-                if !free_tree_inner(g, child, level - 1, budget.as_deref_mut(), now_fn) {
-                    return false;
-                }
-                if budget.is_some() {
-                    pt_wr64(g, entry_pa, 0);
-                }
-            } else {
-                g.mem.free(child, 0x1000);
-                if let Some(b) = budget.as_deref_mut() {
-                    pt_wr64(g, entry_pa, 0);
-                    b.note_freed();
-                }
+            if budget.is_some() {
+                pt_wr64(g, entry_pa, 0);
+            }
+        } else {
+            g.mem.free(child, 0x1000);
+            if let Some(b) = budget.as_deref_mut() {
+                pt_wr64(g, entry_pa, 0);
+                b.note_freed();
             }
         }
     }
     if let Some(b) = budget.as_deref()
         && b.exhausted(now_fn)
     {
+        cursor[lvl] = qwords as u16;
         return false;
     }
     g.mem.free(table, 0x1000);
     if let Some(b) = budget.as_deref_mut() {
         b.note_freed();
     }
+    cursor[lvl] = 0;
     true
 }
 #[inline(never)]
@@ -1899,12 +1935,21 @@ fn vas_release_until<T: FnMut() -> u64>(
         // walk stale PTEs in a reused root page.
         if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
             if let Some(b) = budget {
+                // CPU-tracked VAS spaces free all tables purely in RAM (zero PCIe BAR1/BAR0 reads,
+                // stock `mmuWalkDestroy` parity), completing synchronously without parking the
+                // client on `RETAINED_UNCONFIRMED_OWNER` and holding VRAM hostage.
+                if g.mem.free_tracked_vas_pages(root) {
+                    b.made_progress = true;
+                    record_retired_vas(g, root, space_id);
+                    return true;
+                }
                 if b.nodes_left == 0 || now_fn() > b.deadline_ns {
-                    record_unretired_vas_state(g, client, root, space_id, true);
+                    record_unretired_vas_state(g, client, root, space_id, true, [0; 5]);
                     return false;
                 }
-                if !free_space_until(g, root, b, now_fn) {
-                    record_unretired_vas_state(g, client, root, space_id, true);
+                let mut cursor = [0u16; 5];
+                if !free_space_until(g, root, b, &mut cursor, now_fn) {
+                    record_unretired_vas_state(g, client, root, space_id, true, cursor);
                     return false;
                 }
                 record_retired_vas(g, root, space_id);
@@ -1914,7 +1959,7 @@ fn vas_release_until<T: FnMut() -> u64>(
                 true
             }
         } else {
-            record_unretired_vas_state(g, client, root, space_id, false);
+            record_unretired_vas_state(g, client, root, space_id, false, [0; 5]);
             false
         }
     } else {
@@ -4757,6 +4802,33 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_test_vas(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    root: u64,
+    space_id: u64,
+) {
+    let slot = g.objs.free_vas_slot().expect("free vas slot");
+    g.objs.vas[slot] = Vas {
+        client,
+        parent,
+        handle,
+        gsp_handle: handle,
+        retained: false,
+        root,
+        space_id,
+    };
+    g.objs.note_vas_used(slot);
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_tlb_inval_ok(ok: Option<bool>) {
+    TEST_TLB_INVAL_OK.with(|c| c.set(ok));
+}
+
+#[cfg(test)]
 pub(crate) fn seed_test_channel(
     g: &mut Ga10xGpu,
     client: u32,
@@ -5650,7 +5722,7 @@ mod tests {
                 // dependency on client_a.
                 assert!(g.objs.unretired_vas.reserve(4));
                 assert!(g.objs.unretired_ctx.reserve(2));
-                record_unretired_vas_state(g, client_a, root_a, 101, false);
+                record_unretired_vas_state(g, client_a, root_a, 101, false, [0; 5]);
                 record_unretired_ctx(g, client_a, root_a, ctx_a, 0x1000, 0);
 
                 // Even while TLB invalidation fails, unrelated client_b with its own empty VAS or
@@ -5699,7 +5771,7 @@ mod tests {
 
                 // An unowned/shared (`client == 0`) quarantined entry blocks every client until
                 // TLB invalidation succeeds.
-                record_unretired_vas_state(g, 0, shared_root, 103, false);
+                record_unretired_vas_state(g, 0, shared_root, 103, false, [0; 5]);
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
                 assert!(
                     !client_free_bounded_with(g, client_b, 500, Some(BOUNDED_FREE_TREE_NODES), || {
@@ -6608,6 +6680,255 @@ mod tests {
                     nv_rs_core::gpu::kchan::kernel_chid(|c| g.objs.chid_used(c as usize)),
                     Some(1)
                 );
+            });
+        });
+    }
+
+    /// Reproduces Vulkan `SIGKILL` (`vk_trace.err`): `fd=3` holds `C1` (creator of kernel-managed
+    /// `0x90f1` VAS `0xfade0003`) + `C2`, while `fd=13` holds `C3` (duped VAS `0xbeef0300`, active
+    /// channel/TSG, and large VRAM mappings creating 2,048 page tables >> `BOUNDED_FREE_TREE_NODES`).
+    /// Closing `fd=3` first preserves `C3`'s shared root, and closing `fd=13` retires ALL 2,048
+    /// tracked tables synchronously in a single bounded pass with ZERO BAR1/PT reads — matching
+    /// stock `mmuWalkDestroy` and preventing `C3` from being parked on `RETAINED_UNCONFIRMED_OWNER`.
+    #[test]
+    fn vulkan_sigkill_duped_large_tracked_vas_retires_synchronously_with_zero_pt_reads() {
+        let gpu_id = 0x0007_0063u32;
+        let client_fd3_a = 0xc1d0_1b61u32;
+        let client_fd3_b = 0xc1d0_1b63u32;
+        let client_fd13 = 0xc1d0_1b64u32;
+        let vas_src = 0xfade_0003u32;
+        let vas_dup_h = 0xbeef_0300u32;
+        let space_id = 9001u64;
+        const TOTAL_PAGES: usize = 2048;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = vec![u64::MAX; TOTAL_PAGES / 64];
+                let base = 0x100_0000u64;
+                g.mem.test_set_pool(base, TOTAL_PAGES, bitmap.as_mut_ptr());
+                g.mem.int_used = (TOTAL_PAGES as u64) * 0x1000;
+                g.mem.v3 = false;
+
+                let pages: Vec<u64> = (0..TOTAL_PAGES as u64)
+                    .map(|k| base + k * 0x1000)
+                    .collect();
+                let root = pages[0];
+                g.mem.test_register_vas_pages(root, &pages);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                assert_eq!(g.mem.test_vas_page_count(root), Some(TOTAL_PAGES));
+
+                seed_test_vas(g, client_fd3_a, 0xfade_0001, vas_src, root, space_id);
+                assert_eq!(
+                    vas_dup(
+                        g,
+                        client_fd3_a,
+                        vas_src,
+                        client_fd13,
+                        0xbeef_0003,
+                        vas_dup_h
+                    ),
+                    Ok(())
+                );
+                assert!(g.objs.unretired_vas.reserve(2));
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_PT_RD_CALLS.with(|c| c.set(0));
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+
+                // 1. Ascending FD close order (`fd=3` before `fd=13`): freeing `C1` and `C2` must
+                //    succeed immediately while keeping `root` and all 2,048 tracked tables live
+                //    because `C3` still holds the duped VAS reference.
+                let mut fd3_budget =
+                    ClientRetireBudget::new(200_000, Some(BOUNDED_FREE_TREE_NODES));
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_fd3_a,
+                    &mut fd3_budget,
+                    || 1_000_000
+                ));
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_fd3_b,
+                    &mut fd3_budget,
+                    || 1_000_000
+                ));
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 0);
+                assert_eq!(g.mem.int_used, (TOTAL_PAGES as u64) * 0x1000);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                assert!(has_vas_root_for_space(g, root, space_id));
+
+                // 2. `fd=13` closes `C3` (last holder of `root`) with production `close()` budget
+                //    (`BOUNDED_FREE_TREE_NODES = 16`): all 2,048 tables MUST retire in ONE single
+                //    synchronous pass with ZERO hardware page-table reads.
+                let mut fd13_budget =
+                    ClientRetireBudget::new(200_000, Some(BOUNDED_FREE_TREE_NODES));
+                assert!(
+                    client_free_with_budget_using(g, client_fd13, &mut fd13_budget, || 2_000_000),
+                    "CPU-tracked 2048-table Vulkan VAS must retire synchronously in one close pass"
+                );
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+                assert_eq!(
+                    TEST_PT_RD_CALLS.with(|c| c.get()),
+                    0,
+                    "CPU-tracked VAS teardown must perform zero PCIe/PT reads"
+                );
+                assert!(!is_vas_space_unretired(g, root, space_id));
+                assert!(has_retired_vas(g, root, space_id));
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                assert!(bitmap.iter().all(|&w| w == 0));
+
+                // 3. Reverse FD close order (`fd=13` before `fd=3`): verify releasing `C3` first
+                //    keeps `root` live for `C1`, and releasing `C1` frees all tracked pages cleanly.
+                bitmap.fill(u64::MAX);
+                g.mem.int_used = (TOTAL_PAGES as u64) * 0x1000;
+                g.mem.test_register_vas_pages(root, &pages);
+                seed_test_vas(g, client_fd3_a, 0xfade_0001, vas_src, root, space_id + 1);
+                assert_eq!(
+                    vas_dup(
+                        g,
+                        client_fd3_a,
+                        vas_src,
+                        client_fd13,
+                        0xbeef_0003,
+                        vas_dup_h
+                    ),
+                    Ok(())
+                );
+                let mut rev_b1 = ClientRetireBudget::new(200_000, Some(BOUNDED_FREE_TREE_NODES));
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_fd13,
+                    &mut rev_b1,
+                    || 3_000_000
+                ));
+                assert_eq!(g.mem.int_used, (TOTAL_PAGES as u64) * 0x1000);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                let mut rev_b2 = ClientRetireBudget::new(200_000, Some(BOUNDED_FREE_TREE_NODES));
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_fd3_a,
+                    &mut rev_b2,
+                    || 4_000_000
+                ));
+                assert_eq!(TEST_PT_RD_CALLS.with(|c| c.get()), 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                assert!(has_retired_vas(g, root, space_id + 1));
+
+                // 4. OOM during `test_register_vas_pages` (simulated kernel-heap failure) drops
+                //    tracking cleanly without leaking and falls back to `free_tree_inner`.
+                let mut small_bm = [0b1_1111u64; 1];
+                g.mem.test_set_pool(base, 16, small_bm.as_mut_ptr());
+                g.mem.int_used = 5 * 0x1000;
+                let v2_pde = |pa: u64| ((pa >> 12) << 8) | (1 << 1);
+                pt_wr64(g, base, v2_pde(base + 0x1000));
+                pt_wr64(g, base + 0x1000, v2_pde(base + 0x2000));
+                pt_wr64(g, base + 0x2000, v2_pde(base + 0x3000));
+                pt_wr64(g, base + 0x3000, v2_pde(base + 0x4000));
+                {
+                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                    g.mem.test_register_vas_pages(base, &[base, base + 0x1000]);
+                }
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                seed_test_vas(g, client_fd13, 0xbeef_0003, vas_dup_h, base, space_id + 2);
+                assert!(client_free_bounded_with(
+                    g,
+                    client_fd13,
+                    500,
+                    Some(BOUNDED_FREE_TREE_NODES),
+                    || 5_000_000
+                ));
+                assert_eq!(small_bm[0], 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert!(
+                    TEST_PT_RD_CALLS.with(|c| c.get()) > 0,
+                    "OOM-untracked root must fall back cleanly to free_tree_inner"
+                );
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    /// Verifies that the untracked / OOM-fallback `free_tree_inner` walk persists its per-level
+    /// `UnretiredVas::cursor` across bounded retry passes so every directory entry is read at most
+    /// once (`O(N)` reads total instead of `O(N^2)` BAR1 rescans from `PD3[0]`).
+    #[test]
+    fn untracked_fallback_free_tree_uses_resume_cursor_for_linear_reads() {
+        let gpu_id = 0x0007_0064u32;
+        let client = 0xc1e0_0064u32;
+        let vas_handle = 0x0064_0001u32;
+        let space_id = 9002u64;
+        let v2_pde = |pa: u64| ((pa >> 12) << 8) | (1 << 1);
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // 30 pages: 0=PD3, 1=PD2, 2=PD1, 3..6=3 PD0s (at PD1 slots 0, 100, 200),
+                // 6..30=24 leaf PTs (8 per PD0, mixing low big-PT half and high small-PT half
+                // at high PD0 offsets to catch any rescanning of earlier empty slots).
+                let total_pages = 30usize;
+                let mut bitmap = [(1u64 << total_pages) - 1; 1];
+                let base = 0x20_0000u64;
+                g.mem.test_set_pool(base, 64, bitmap.as_mut_ptr());
+                g.mem.int_used = (total_pages as u64) * 0x1000;
+                g.mem.v3 = false;
+
+                let root = base;
+                let pd2 = base + 0x1000;
+                let pd1 = base + 0x2000;
+                let pd0s = [base + 0x3000, base + 0x4000, base + 0x5000];
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                pt_wr64(g, root, v2_pde(pd2));
+                pt_wr64(g, pd2, v2_pde(pd1));
+                for (d, &pd0) in pd0s.iter().enumerate() {
+                    pt_wr64(g, pd1 + (d as u64 * 100) * 8, v2_pde(pd0));
+                    for k in 0..8u64 {
+                        let leaf = base + ((6 + d * 8 + k as usize) as u64) * 0x1000;
+                        let half = (k & 1) * 8;
+                        let slot = 200 + (k >> 1) * 10;
+                        pt_wr64(g, pd0 + slot * 16 + half, v2_pde(leaf));
+                    }
+                }
+
+                seed_test_vas(g, client, client, vas_handle, root, space_id);
+                assert!(g.objs.unretired_vas.reserve(1));
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+                TEST_PT_RD_CALLS.with(|c| c.set(0));
+
+                let mut passes = 0u32;
+                let mut now = 1_000_000u64;
+                loop {
+                    passes += 1;
+                    assert!(passes <= 20, "fallback tree walk must converge quickly");
+                    if client_free_bounded_with(g, client, 500, Some(3), || now) {
+                        break;
+                    }
+                    now += 1_000_000;
+                }
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+                assert_eq!(bitmap[0], 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert!(!is_vas_space_unretired(g, root, space_id));
+                assert!(has_retired_vas(g, root, space_id));
+                // Exact full tree qwords = PD3(4) + PD2(512) + PD1(512) + 3*PD0(1536) = 2564,
+                // plus at most 4 parent-pointer re-reads per resumed pass (~40 reads total).
+                // Without the resume cursor, 10+ passes would re-scan >15,000 qwords!
+                let reads = TEST_PT_RD_CALLS.with(|c| c.get());
+                assert!(
+                    reads <= 2_700,
+                    "resumed walk must be O(N) via cursor (got {reads} reads over {passes} passes)"
+                );
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
         });
     }
