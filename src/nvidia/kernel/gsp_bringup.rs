@@ -3207,6 +3207,10 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
     #[cfg(not(nv_rs_edu_guest))]
     {
         crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+        // Release dynamic BAR1 VMAs/ioremap mappings and memory-table records AFTER
+        // quarantining the slot (zero MMIO on a lost/AER GPU; covers AER and timeout paths
+        // where `revoke_runtime_userd` or `ga10x::open` teardown did not run).
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
         // Lost-GPU suspend skips `nv_rs_gpu_pm_suspend_cleanup`; forget this load's
         // heap-zero record here under the node lock so a later boot zeros VRAM again.
         unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
@@ -3252,6 +3256,9 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     let _node_guard = NodeLockGuard::acquire();
     #[cfg(not(nv_rs_edu_guest))]
     let ga10x_err = {
+        // Release user/kernel dynamic BAR1 mappings while GSP-RM is still live (covers
+        // non-parked `level < 9` opens and bounded runtime-stop timeouts) before `end()`.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
         let r = crate::ga10x::end(gpu_id, removing);
         // A hibernated card may come back from another OS, a D3cold one with VRAM lost.
         unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };

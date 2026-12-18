@@ -7188,6 +7188,47 @@ fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
         u32::from_le_bytes(gsp_valid_ram[8..12].try_into().unwrap()),
         (phys_fb_12g >> 10) as u32
     );
+
+    // Dynamic BAR1 stats (0x1d BAR1_AVAIL_SIZE, 0x1f BAR1_MAX_CONTIGUOUS_AVAIL_SIZE) are
+    // patched in KiB when dynamic BAR1 is active, and left untouched when None.
+    let mut gsp_bar1 = [0u8; 4 + 2 * 8];
+    gsp_bar1[0..4].copy_from_slice(&2u32.to_le_bytes());
+    gsp_bar1[4..8].copy_from_slice(&0x1du32.to_le_bytes());
+    gsp_bar1[8..12].copy_from_slice(&0x1111u32.to_le_bytes());
+    gsp_bar1[12..16].copy_from_slice(&0x1fu32.to_le_bytes());
+    gsp_bar1[16..20].copy_from_slice(&0x2222u32.to_le_bytes());
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        &mut gsp_bar1,
+        0,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+        None,
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[8..12].try_into().unwrap()),
+        0x1111
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
+        0x2222
+    );
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        &mut gsp_bar1,
+        0,
+        phys_client_12g,
+        phys_client_12g,
+        phys_client_12g,
+        Some((0x95f_0000, 0x600_0000)),
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[8..12].try_into().unwrap()),
+        (0x95f_0000u64 >> 10) as u32
+    );
+    assert_eq!(
+        u32::from_le_bytes(gsp_bar1[16..20].try_into().unwrap()),
+        (0x600_0000u64 >> 10) as u32
+    );
 }
 
 #[test]
