@@ -1865,7 +1865,10 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
-        if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
+        if !matches!(
+            g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT),
+            Ok(0 | ST_OBJECT_NOT_FOUND)
+        ) {
             return if g.golden_done {
                 Ok(())
             } else {
@@ -1957,7 +1960,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         golden_release(g, t);
     } else {
         let freed = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
-        if freed == Ok(0) {
+        if matches!(freed, Ok(0 | ST_OBJECT_NOT_FOUND)) {
             golden_release(g, t);
         } else {
             ga10x_gsp::error(
@@ -3949,5 +3952,34 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn golden_retry_releases_held_chid_on_object_not_found() {
+        let gpu_id = 0x0007_0064u32;
+        let mut free_reply = [0u8; 16];
+        fw::wr32(&mut free_reply, 12, ST_OBJECT_NOT_FOUND).unwrap();
+
+        let (res, held_after, chid_used_after) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.objs.chid_set(1, true);
+                    g.golden_done = true;
+                    g.golden_held = GoldenTemps {
+                        held: true,
+                        chid: 1,
+                        vid: [0; 4],
+                        vid_size: [0; 4],
+                        mthd: 0,
+                        mthd_size: 0,
+                    };
+                    let res = golden(g);
+                    (res, g.golden_held.held, g.objs.chid_used(1))
+                })
+            });
+        assert_eq!(res, Ok(()));
+        assert!(!held_after);
+        assert!(!chid_used_after);
     }
 }
