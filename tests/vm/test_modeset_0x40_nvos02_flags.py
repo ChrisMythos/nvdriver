@@ -245,7 +245,7 @@ struct nv_rs_kms_mem_entry {
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing;
+    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing; bool pci_removed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -623,6 +623,20 @@ int run_tests(void) {
         return 36;
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
+
+    /* 8. After PCI remove (pci_removed=true, h_client=0), freeing an old-generation entry
+     *    must NOT call nv_rs_modeset_bar1_unmap() with a stale cookie against a re-probed GPU. */
+    reset_evs();
+    dev.pci_removed = false;
+    mem = kms_alloc_memory(&dev, size_1440p, 1, 0, 0);
+    if (!mem || mem->bar1_cookie == 0ULL) return 38;
+    reset_evs();
+    dev.pci_removed = true;
+    dev.h_client = 0U;
+    kms_free_memory(&dev, mem);
+    if (find_ev(EV_BAR1_UNMAP) >= 0 || find_ev(EV_RM_FREE_MEM) >= 0 || live_ida_slots != 0)
+        return 39;
+    dev.pci_removed = false;
 
     return 0;
 }

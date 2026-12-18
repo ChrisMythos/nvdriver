@@ -5953,8 +5953,10 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 		 * before dropping pinned scanout FB / retained PRIME GEM references.
 		 * Only drop retained refs if quiesce_device confirms RM teardown; if
 		 * it returns -EBUSY, hw_teardown_unconfirmed keeps same-GPU opens
-		 * gated until the last DRM reference closes and transfers the device
-		 * to retained teardown (where positive GPU stop evidence can lift it). */
+		 * gated while firmware stop remains unconfirmed (once PCI teardown
+		 * confirms stop, re-probe settles the stopped pci_removed device
+		 * without dropping DRM's outstanding references, or final close moves
+		 * it to retained teardown). */
 		if (nv_kms.quiesce_device(nv_dev->kms_dev) == 0) {
 			made_progress = true;
 			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {

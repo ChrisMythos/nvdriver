@@ -242,7 +242,7 @@ static inline struct nv_rs_kms_mem_entry *kms_alloc_mem_entry(void) {
 static inline void kms_free_mem_entry_shell(struct nv_rs_kms_mem_entry *e) { free(e); }
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing;
+    bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing; bool pci_removed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -3079,7 +3079,7 @@ struct nv_rs_kms_device {{
     u32 gpu_id; u32 h_client;
     int commit_lock;
     bool rm_disp_ready; bool hw_channels_ready; bool core_ch_ready;
-    bool notify_ready; bool hw_quiescing;
+    bool notify_ready; bool hw_quiescing; bool pci_removed;
     bool hw_teardown_unconfirmed;
     void *disp_bar0;
     void *disp_fe;
@@ -4999,6 +4999,7 @@ int run_tests(void) {{
         td_hw_fn = extract_function(ms, "static int kms_teardown_hw_client(")
         fin_dev_fn = extract_function(ms, "static void kms_finish_retired_device(")
         rel_stop_dev_fn = extract_function(ms, "static bool kms_release_stopped_retained_devices(")
+        settle_live_fn = extract_function(ms, "static void kms_settle_stopped_live_devices(")
         retire_dev_fn = extract_function(ms, "static void kms_retire_retained_devices(")
         close_fn = extract_function(ms, "static void kms_close_device(")
         needs_q_fn = extract_function(ms, "static bool kms_head_needs_quiesce(")
@@ -5146,9 +5147,17 @@ static int vram_freed_cnt = 0;
 static int irq_reg_calls = 0;
 static int irq_reg_hotplug_calls = 0;
 static int irq_reg_vblank_calls = 0;
+static int close_gpu_calls = 0;
+static int dma_free_calls = 0;
+static int rm_free_calls = 0;
+static int deferred_retry_calls = 0;
 static bool mock_blank_ok = false;
 
-static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ memset(b, 0, sizeof(*b)); }}
+static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
+    if (b->os_handle)
+        dma_free_calls++;
+    memset(b, 0, sizeof(*b));
+}}
 static void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) {{ (void)g;(void)c; memset(b, 0, sizeof(*b)); }}
 static void nv_rs_modeset_vram_free(u32 g, u64 tok) {{ (void)g; if (tok) vram_freed_cnt++; }}
 static void put_page(struct page *p) {{ if (p) p->ref--; }}
@@ -5255,6 +5264,7 @@ struct nv_rs_kms_device {{
     int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
+#define READ_ONCE(x) (x)
 static inline void ida_init(int *ida) {{ (void)ida; }}
 static inline void ida_destroy(int *ida) {{ (void)ida; }}
 static inline void mutex_destroy(int *m) {{ (void)m; }}
@@ -5277,7 +5287,7 @@ static bool detach_pushbuf = false;
 static bool readonly_probe = false;
 static u32 virtual_heads = 2U;
 
-static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{ (void)r;(void)p;(void)o; return mock_rm_free_st; }}
+static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{ (void)r;(void)p;(void)o; rm_free_calls++; return mock_rm_free_st; }}
 static u32 kms_rm_free(u32 r, u32 p, u32 o) {{ return kms_rm_free_status(r, p, o); }}
 static void nv_rs_irq_stats_dump(void) {{}}
 static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 g, u32 c, u32 cls, u32 inst) {{ (void)g;(void)c;(void)cls;(void)inst; return 0; }}
@@ -5306,7 +5316,7 @@ static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
     memset(c, 0, sizeof(*c)); c->gpu_id = g; c->display_present = 1; c->max_heads = 2; return 0;
 }}
 static int nv_rs_modeset_open_gpu(u32 g, void *sp) {{ (void)g;(void)sp; return 0; }}
-static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{ (void)g;(void)sp; }}
+static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{ (void)g;(void)sp; close_gpu_calls++; }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
     (void)g;(void)h;(void)z;(void)f;(void)a;
     irq_reg_calls++;
@@ -5332,6 +5342,15 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_me
     free(e->park);
     free(e);
     return 0;
+}}
+static void kms_retry_deferred_entries_impl(struct nv_rs_kms_device *d, bool from_worker, bool force) {{
+    struct nv_rs_kms_mem_entry *e, *tmp;
+    (void)from_worker; (void)force;
+    deferred_retry_calls++;
+    list_for_each_entry_safe(e, tmp, &d->deferred_free_list, link) {{
+        list_del_init(&e->link);
+        (void)kms_free_memory_entry(d, e);
+    }}
 }}
 static bool kms_has_closing_device(u32 gpu_id) {{
     struct nv_rs_kms_device *d;
@@ -5378,10 +5397,12 @@ static void kms_stop_vblanks_and_irqs(struct nv_rs_kms_device *dev) {{
 {adopt_fn}
 static void kms_retire_retained_devices(u32, bool);
 static bool kms_release_stopped_retained_devices(u32);
+static void kms_settle_stopped_live_devices(u32);
 {open_fn}
 {td_hw_fn}
 {fin_dev_fn}
 {rel_stop_dev_fn}
+{settle_live_fn}
 {retire_dev_fn}
 {close_fn}
 {park_dev_fn}
@@ -5594,6 +5615,91 @@ int run_tests(void) {{
         return 36;
     kms_close_device(reopened);
     reopened = NULL;
+
+    /* 1h. PRRT_kwDOV-kH5s7GWOLY: a stopped PCI generation with a live KMS device still
+     * held open by an old unplugged DRM file must not block same-GPU re-probe once PCI
+     * teardown confirms firmware stop.  Preserve d's refcount and mem_list ownership,
+     * migrate DSC cleanup to Gen 2, clear rm_open so late close of d never closes Gen 2,
+     * and keep refusing re-probe while stop is unconfirmed or d->pci_removed is false. */
+    {{
+        static int dummy_core_h = 0, dummy_win_h = 0;
+        struct nv_rs_kms_mem_entry *def_e;
+
+        mock_blank_ok = false;
+        mock_rm_free_st = 0x65U;
+        init_session_calls = 0;
+        dma_free_calls = 0;
+        close_gpu_calls = 0;
+        deferred_retry_calls = 0;
+        reopened = NULL;
+
+        d = make_active_non_dsc_dev(0x19U, 0xc1e00019U, false, 0x200U);
+        d->rm_open = true;
+        d->core_pb.os_handle = &dummy_core_h;
+        d->win_pb[0].os_handle = &dummy_win_h;
+        d->heads[0].hw_dsc_enabled = true;
+        d->heads[0].hw_dpy_id = 0x2000U;
+        def_e = (struct nv_rs_kms_mem_entry *)calloc(1, sizeof(*def_e));
+        INIT_LIST_HEAD(&def_e->link);
+        def_e->mem.tag = 0x300U;
+        list_add_tail(&def_e->link, &d->deferred_free_list);
+        list_add_tail(&d->link, &nv_rs_kms_devices);
+        d->hw_retired = true;
+
+        /* Emergency quiesce fails root RM_FREE during unplug -> hw_teardown_unconfirmed=true. */
+        if (kms_teardown_hw_client(d) != -EBUSY || !d->hw_teardown_unconfirmed || d->h_client != 0xc1e00019U)
+            return 37;
+
+        /* Unconfirmed stop (clean_err != 0) + pci_removed=true STILL refuses re-probe with -EBUSY. */
+        d->pci_removed = true;
+        nv_rs_modeset_dma_note_gpu_quiescence(0x19U, false);
+        if (kms_open_device(0x19U, &reopened) != -EBUSY || reopened != NULL || init_session_calls != 0)
+            return 38;
+        if (!d->hw_teardown_unconfirmed || d->h_client != 0xc1e00019U || d->refcount != 1U ||
+            !d->rm_open || list_empty(&d->mem_list) || dma_free_calls != 0)
+            return 39;
+
+        /* Confirmed stop verdict does NOT touch a non-pci_removed live device. */
+        d->pci_removed = false;
+        nv_rs_modeset_dma_note_gpu_quiescence(0x19U, true);
+        if (kms_open_device(0x19U, &reopened) != -EBUSY || reopened != NULL || init_session_calls != 0)
+            return 40;
+        if (!d->hw_teardown_unconfirmed || d->h_client != 0xc1e00019U || !d->rm_open)
+            return 41;
+
+        /* Confirmed stop + pci_removed=true settles the old generation's hardware state
+         * without dropping d->refcount or d->mem_list, and allows Gen 2 re-probe! */
+        d->pci_removed = true;
+        if (kms_open_device(0x19U, &reopened) != 0 || reopened == NULL || reopened == d ||
+            init_session_calls != 1)
+            return 42;
+        if (d->refcount != 1U || list_empty(&d->link) || list_empty(&d->mem_list))
+            return 43;
+        if (d->hw_teardown_unconfirmed || d->h_client != 0U || !d->hw_retired || d->rm_open ||
+            d->disp_bar0 != NULL || d->core_pb.os_handle != NULL || d->win_pb[0].os_handle != NULL ||
+            d->heads[0].hw_dpy_id != 0U || d->heads[0].hw_dsc_enabled ||
+            !list_empty(&d->deferred_free_list) || dma_free_calls != 2 || deferred_retry_calls < 1)
+            return 44;
+        /* Gen 2 adopted the DSC/FEC cleanup mask migrated from the stopped Gen 1 live device. */
+        if ((reopened->dsc_teardown_sink_mask & 0x2000U) == 0U)
+            return 45;
+
+        /* Delayed close of the old unplugged DRM file while Gen 2 is open must neither send
+         * RM_FREE nor call nv_rs_modeset_close_gpu() against Gen 2, and must free d cleanly. */
+        rm_free_calls = 0;
+        close_gpu_calls = 0;
+        kms_close_device(d);
+        if (rm_free_calls != 0 || close_gpu_calls != 0 ||
+            !list_empty(&nv_rs_kms_retained_devices) || !list_empty(&nv_rs_retained_session_list))
+            return 46;
+
+        /* Closing Gen 2 cleanly closes Gen 2's GPU session once. */
+        mock_rm_free_st = 0U;
+        kms_close_device(reopened);
+        reopened = NULL;
+        if (close_gpu_calls != 1)
+            return 47;
+    }}
 
     return 0;
 }}

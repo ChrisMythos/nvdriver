@@ -2280,7 +2280,7 @@ struct nv_rs_kms_mem_entry {
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing;
+    bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing; bool pci_removed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;

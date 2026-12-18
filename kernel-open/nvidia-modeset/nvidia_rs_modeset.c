@@ -2379,6 +2379,7 @@ static bool kms_has_retiring_session(u32 gpu_id)
 
 static void kms_retire_retained_devices(u32, bool);
 static bool kms_release_stopped_retained_devices(u32);
+static void kms_settle_stopped_live_devices(u32);
 
 static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 {
@@ -2401,9 +2402,12 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 			return true;
 	}
 	/* A live device still referenced by DRM keeps the same-GPU reopen gate
-	 * armed while teardown is unconfirmed; positive GPU stop evidence lifts
-	 * the gate only after the last DRM reference closes and moves the device
-	 * onto retained teardown, preserving live pin ownership until then. */
+	 * armed while teardown is unconfirmed (or while retiring/quiescing with
+	 * a live RM client).  When PCI teardown confirms firmware stop,
+	 * kms_settle_stopped_live_devices() applies that evidence to any
+	 * pci_removed live device without dropping its outstanding references,
+	 * clearing hw_teardown_unconfirmed and h_client so re-probe is not
+	 * blocked. */
 	list_for_each_entry(d, &nv_rs_kms_devices, link) {
 		if (d->gpu_id == gpu_id &&
 		    (d->hw_teardown_unconfirmed ||
@@ -2521,6 +2525,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		mutex_lock(&nv_rs_kms_open_lock);
 		settled = kms_release_stopped_retained_sessions(gpu_id) &&
 			  kms_release_stopped_retained_devices(gpu_id);
+		kms_settle_stopped_live_devices(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
@@ -2856,6 +2861,7 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				 struct nv_rs_kms_mem_entry *entry)
 {
 	u32 h_client;
+	bool pci_removed = false;
 
 	if (!entry)
 		return 0;
@@ -2869,6 +2875,7 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			return -EBUSY;
 		}
 		h_client = dev->h_client;
+		pci_removed = dev->pci_removed;
 		mutex_unlock(&nv_rs_kms_lock);
 	} else {
 		h_client = 0U;
@@ -2889,7 +2896,8 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		if (kmap_io)
 			iounmap(kmap_io);
 		if (dev && entry->mem.bar1_cookie) {
-			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
+			if (!pci_removed)
+				nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
@@ -3237,7 +3245,7 @@ static void kms_finish_retired_device(struct nv_rs_kms_device *target)
 	kfree(target->exit_park);
 	target->exit_park = NULL;
 	mutex_unlock(&target->teardown_lock);
-	if (target->rm_open) {
+	if (target->rm_open && !target->pci_removed) {
 		nv_rs_modeset_close_gpu(target->gpu_id, NULL);
 		target->rm_open = false;
 	}
@@ -3294,6 +3302,85 @@ static bool kms_release_stopped_retained_devices(u32 gpu_id)
 			nv_rs_modeset_dma_release_client(victim->gpu_id, h_client);
 		kms_finish_retired_device(victim);
 		wake_up_all(&nv_rs_kms_close_wq);
+	}
+}
+
+/* Applies confirmed PCI-teardown stop evidence to any live KMS device left on
+ * nv_rs_kms_devices by the stopped PCI generation (e.g., an unplugged DRM
+ * device still held open by userspace after emergency root RM_FREE failed).
+ * Preserves dev->refcount, dev->mem_list, and DRM pin ownership while retiring
+ * the dead generation's RM client handle, channel DMA, BAR0/FE mappings,
+ * rm_open ownership, and sink cleanup masks so same-GPU re-probe is not
+ * blocked on hw_teardown_unconfirmed.
+ * Caller holds nv_rs_kms_open_lock (strict lock order: nv_rs_kms_open_lock ->
+ * dev->teardown_lock -> dev->commit_lock -> nv_rs_kms_lock). */
+static void kms_settle_stopped_live_devices(u32 gpu_id)
+{
+	struct nv_rs_kms_device *d;
+
+	if (gpu_id == 0U || !nv_rs_modeset_dma_gpu_stop_confirmed(gpu_id))
+		return;
+
+	list_for_each_entry(d, &nv_rs_kms_devices, link) {
+		u32 h_client, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
+		bool needs_settle;
+		int i;
+
+		if (d->gpu_id != gpu_id || !READ_ONCE(d->pci_removed))
+			continue;
+
+		mutex_lock(&d->teardown_lock);
+		mutex_lock(&d->commit_lock);
+		mutex_lock(&nv_rs_kms_lock);
+		h_client = d->h_client;
+		sink_mask = d->dsc_teardown_sink_mask;
+		fec_mask = d->dsc_teardown_fec_mask;
+		fec_ready_mask = d->dsc_teardown_fec_ready_mask;
+		power_off_mask = d->dsc_pending_power_off_mask;
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (d->heads[i].hw_dsc_enabled && d->heads[i].hw_dpy_id != 0U) {
+				u32 dpy = d->heads[i].hw_dpy_id;
+
+				sink_mask |= dpy;
+				fec_mask |= dpy;
+				fec_ready_mask |= dpy;
+				d->heads[i].hw_dsc_enabled = false;
+			}
+			d->heads[i].hw_dpy_id = 0U;
+		}
+		if ((sink_mask | fec_mask | fec_ready_mask | power_off_mask) != 0U) {
+			kms_dp_retain_masks_locked(d->gpu_id, sink_mask, fec_mask,
+						   fec_ready_mask, power_off_mask);
+			d->dsc_teardown_sink_mask = 0U;
+			d->dsc_teardown_fec_mask = 0U;
+			d->dsc_teardown_fec_ready_mask = 0U;
+			d->dsc_pending_power_off_mask = 0U;
+		}
+		/* The stopped PCI generation's GPU slot was already unregistered
+		 * during remove; clear rm_open so a later final close of this
+		 * unplugged device cannot release the re-probed generation. */
+		d->rm_open = false;
+		needs_settle = (h_client != 0U || d->hw_teardown_unconfirmed ||
+				d->hw_quiescing || d->hw_channels_ready ||
+				d->rm_disp_ready || d->disp_bar0 != NULL ||
+				d->disp_fe != NULL);
+		if (needs_settle) {
+			d->hw_retired = true;
+			d->h_client = 0U;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&d->commit_lock);
+
+		if (needs_settle) {
+			pr_info("nvidia_rs_modeset: gpu %u firmware confirmed stopped, settling live unplugged device client 0x%x without an RM free\n",
+				gpu_id, h_client);
+			kms_stop_vblanks_and_irqs(d);
+			(void)kms_teardown_hw_client(d);
+			if (h_client != 0U)
+				nv_rs_modeset_dma_release_client(d->gpu_id, h_client);
+			kms_retry_deferred_entries_impl(d, false, true);
+		}
+		mutex_unlock(&d->teardown_lock);
 	}
 }
 
@@ -3708,7 +3795,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n",
 				root_st, tries);
 			root_freed = kms_rm_free_status_confirmed(root_st);
-			if (!root_freed && dev->rm_open) {
+			if (!root_freed && dev->rm_open && !dev->pci_removed) {
 				/* Close the RM GPU session (which may stop GSP if last client),
 				 * then retry root RM_FREE once before deciding DMA has stopped. */
 				nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
@@ -3773,7 +3860,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		kfree(dev->exit_park);
 		dev->exit_park = NULL;
 		mutex_unlock(&dev->teardown_lock);
-		if (dev->rm_open) {
+		if (dev->rm_open && !dev->pci_removed) {
 			nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 			dev->rm_open = false;
 		}

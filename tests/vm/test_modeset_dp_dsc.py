@@ -3315,6 +3315,7 @@ static bool mock_teardown_return = true;
 struct nv_rs_kms_mem_entry {{ struct list_head link; int mem; }};
 static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu) {{ (void)gpu_id; (void)filter_gpu; }}
 static bool kms_release_stopped_retained_devices(u32 gpu_id) {{ (void)gpu_id; return true; }}
+static void kms_settle_stopped_live_devices(u32 gpu_id) {{ (void)gpu_id; }}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_modeset_retained_mem {{ u32 unused; }};
 struct nv_rs_kms_retained_session {{
