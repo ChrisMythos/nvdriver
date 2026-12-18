@@ -430,6 +430,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_acquire_kms_pages(
         token: u64,
         expected_bytes: u64,
@@ -639,10 +641,41 @@ pub(crate) fn bar1_identity_unmapped(gpu_id: u32) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
-    unsafe {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
+    let gv100 = unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|e| e.has_dynamic_bar1())
+    };
+    gv100 || crate::ga10x::has_dynamic_bar1(gpu_id)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn bar1_allows_static_modeset_prefix(gpu_id: u32) -> bool {
+    !bar1_dynamic_active(gpu_id) || crate::ga10x::has_static_bar1_client_prefix(gpu_id)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` after dynamic BAR1 init succeeded for `gpu_id`.
+    unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) {
+    // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`, matching `rmapi_node.c` revocation lock order.
+    unsafe { nv_rs_rmapi_revoke_runtime_userd(gpu_id, pm_lost) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_bar1_mappings_locked(gpu_id: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, which guards `RMAPI_NODE_PTR` and its memory table.
+    unsafe {
+        if let Some(node) = live_rmapi_node_mut() {
+            node.classes
+                .memory
+                .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
+        }
     }
 }
 
@@ -650,9 +683,10 @@ pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {
         (*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)?
-            .bar1_dynamic_stats()
+            .by_gpu(gpu_id)
+            .and_then(|e| e.bar1_dynamic_stats())
     }
+    .or_else(|| crate::ga10x::bar1_dynamic_stats(gpu_id))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -668,11 +702,11 @@ pub(crate) fn bar1_dynamic_map(
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
         }
-        let Some(engine) = (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
-            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
-        };
-        engine.bar1_map_dynamic(extents, read_only, allow_discontig, out_extents)
+        if let Some(engine) = (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            return engine.bar1_map_dynamic(extents, read_only, allow_discontig, out_extents);
+        }
     }
+    crate::ga10x::bar1_map_dynamic(gpu_id, extents, read_only, allow_discontig, out_extents)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -709,6 +743,7 @@ pub(crate) fn bar1_dynamic_unmap(gpu_id: u32, cookie: u64) {
     unsafe {
         (*ptr::addr_of_mut!(LIVE_ENGINES)).bar1_unmap_dynamic(gpu_id, cookie);
     }
+    crate::ga10x::bar1_unmap_dynamic(gpu_id, cookie);
 }
 
 /// Classifies `gpu_id`'s runtime BAR1 identity state for [`modeset_bar1_window`], keeping
@@ -3677,9 +3712,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
-            unsafe extern "C" {
-                fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
-            }
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             let node_ptr = RMAPI_NODE_PTR;
@@ -5962,6 +5994,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         #[cfg(not(nv_rs_edu_guest))]
         {
             set_live_pstate_low_power(gpu_id, false);
+            // Revoke user/kernel dynamic BAR1 mappings while GSP-RM is still live so
+            // `DynamicBar1Hw::teardown_and_free` can re-sparsify and return all PT pages.
+            (*node)
+                .classes
+                .memory
+                .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             let _ = crate::ga10x::end(gpu_id, true);
             // A waited teardown already dropped the channel without closing. Closing
             // again would leave scrub-on-free off for the rest of this load.
@@ -6664,12 +6702,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         else {
             return -19; // -ENODEV
         };
-        let dyn_bar1 = bar1_dynamic_active(gpu_id);
+        let static_prefix = bar1_allows_static_modeset_prefix(gpu_id);
         let bar1_req = (flags & 1) != 0;
-        // On dynamic-BAR1 GPUs, fail closed on `BAR1_MAPPABLE` modeset allocations until
-        // DRM GEM VMA revocation is wired (scanout-only `flags & 1 == 0` stays supported).
+        // On pure dynamic-BAR1 GPUs (GV100), fail closed on `BAR1_MAPPABLE` modeset allocations;
+        // on hybrid GSP-RM dynamic BAR1 (e.g. TU106), permit the permanent 1:1 static prefix
+        // `[client_base, bar1_mapped)` (e.g. display head LUTs) while leaving high VRAM dynamic.
         let region_last = if bar1_req {
-            if dyn_bar1 || bar1_phys_base == 0 || bar1_mapped == 0 {
+            if !static_prefix || bar1_phys_base == 0 || bar1_mapped == 0 {
                 return -12; // -ENOMEM
             }
             client_last.min(bar1_mapped.saturating_sub(1))
@@ -6801,10 +6840,10 @@ pub(crate) unsafe fn modeset_vram_alloc(
             return -12; // -ENOMEM
         }
 
-        let (is_bar1, out_bar1_phys) = if dyn_bar1 {
-            (false, 0)
-        } else {
+        let (is_bar1, out_bar1_phys) = if static_prefix {
             static_bar1_mappable(bar1_phys_base, bar1_mapped, granted.offset, granted.size)
+        } else {
+            (false, 0)
         };
         *out = crate::modeset_ffi::NvRsModesetVramAlloc {
             vram_offset: granted.offset,
@@ -6916,13 +6955,14 @@ pub(crate) unsafe fn query_modeset_rm_mem(
                 if scatter_id != 0 || bytes == 0 {
                     return -22; // -EINVAL
                 }
-                // Never hand out an unrefcounted dynamic BAR1 physical address to modeset/DRM.
-                let (is_bar1, out_bar1_phys) = if bar1_dynamic_active(gpu_id) {
-                    (false, 0)
-                } else {
+                // Never hand out an unrefcounted dynamic BAR1 physical address to modeset/DRM;
+                // only expose ranges inside a permanent 1:1 static BAR1 window/prefix.
+                let (is_bar1, out_bar1_phys) = if bar1_allows_static_modeset_prefix(gpu_id) {
                     let (bar1_phys_base, bar1_mapped) =
                         modeset_bar1_window(node, gpu_id).unwrap_or((0, 0));
                     static_bar1_mappable(bar1_phys_base, bar1_mapped, offset, bytes)
+                } else {
+                    (false, 0)
                 };
                 *out = crate::modeset_ffi::NvRsModesetVramAlloc {
                     vram_offset: offset,
@@ -7084,7 +7124,7 @@ pub(crate) unsafe fn modeset_vram_bar1_info(
         let Some(node) = live_rmapi_node_mut() else {
             return -19; // -ENODEV
         };
-        if bar1_dynamic_active(gpu_id) {
+        if !bar1_allows_static_modeset_prefix(gpu_id) {
             return -34; // -ERANGE (unrefcounted dynamic BAR1 addresses are never exposed)
         }
         let Some((bar1_phys_base, bar1_mapped)) = modeset_bar1_window(node, gpu_id) else {

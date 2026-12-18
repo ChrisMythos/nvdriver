@@ -4553,6 +4553,27 @@ pub fn patch_fb_info_v2_gsp_reply(
     heap_free_bytes: u64,
     largest_free_bytes: u64,
 ) {
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        params,
+        ram_cap_bytes,
+        heap_total_bytes,
+        heap_free_bytes,
+        largest_free_bytes,
+        None,
+    );
+}
+
+/// Same as [`patch_fb_info_v2_gsp_reply`], plus dynamic BAR1 availability indices
+/// (`BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, in KiB) when
+/// `bar1_stats` is `Some((avail_bytes, max_contiguous_bytes))`.
+pub fn patch_fb_info_v2_gsp_reply_with_bar1(
+    params: &mut [u8],
+    ram_cap_bytes: u64,
+    heap_total_bytes: u64,
+    heap_free_bytes: u64,
+    largest_free_bytes: u64,
+    bar1_stats: Option<(u64, u64)>,
+) {
     if params.len() < 4 {
         return;
     }
@@ -4564,6 +4585,12 @@ pub fn patch_fb_info_v2_gsp_reply(
     let total_kib = (heap_total_bytes >> 10).min(u64::from(u32::MAX)) as u32;
     let free_kib = (heap_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
     let largest_free_kib = (largest_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let bar1_kib = bar1_stats.map(|(avail, max_contig)| {
+        (
+            (avail >> 10).min(u64::from(u32::MAX)) as u32,
+            (max_contig >> 10).min(u64::from(u32::MAX)) as u32,
+        )
+    });
     for i in 0..count {
         let idx = get(params, 4 + i * 8);
         match idx {
@@ -4576,6 +4603,16 @@ pub fn patch_fb_info_v2_gsp_reply(
             0x09 => put(params, 8 + i * 8, total_kib),
             0x12 => put(params, 8 + i * 8, largest_free_kib),
             0x16 => put(params, 8 + i * 8, free_kib),
+            0x1d => {
+                if let Some((avail_kib, _)) = bar1_kib {
+                    put(params, 8 + i * 8, avail_kib);
+                }
+            }
+            0x1f => {
+                if let Some((_, max_contig_kib)) = bar1_kib {
+                    put(params, 8 + i * 8, max_contig_kib);
+                }
+            }
             _ => {}
         }
     }
