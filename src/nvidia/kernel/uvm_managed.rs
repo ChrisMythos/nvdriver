@@ -429,7 +429,9 @@ fn array_set_kva(array: *mut c_void, page: usize, kva: *mut c_void) {
 }
 
 fn geometry(range: &ManagedRange) -> Option<RangeGeometry> {
-    RangeGeometry::new(range.base, range.base + u64::from(range.pages) * PAGE_4K - 1)
+    let len = u64::from(range.pages).checked_mul(PAGE_4K)?;
+    let last = len.checked_sub(1).and_then(|d| range.base.checked_add(d))?;
+    RangeGeometry::new(range.base, last)
 }
 
 /// Sentinel stored in `range.slots[i]` when an entire 2 MiB block has been closed via munmap
@@ -1357,8 +1359,21 @@ pub(super) fn map_range(
     lazy: bool,
 ) -> NvStatus {
     LAST_TRACKED_BASE.store(u64::MAX, Ordering::Relaxed);
-    let Some(geo) = RangeGeometry::new(base, base + length - 1) else {
+    let Some(last) = length.checked_sub(1).and_then(|d| base.checked_add(d)) else {
         return status::INVALID_ARGUMENT;
+    };
+    let Some(geo) = RangeGeometry::new(base, last) else {
+        return status::INVALID_ARGUMENT;
+    };
+    let Ok(pages_u32) = u32::try_from(length / PAGE_4K) else {
+        return status::NO_MEMORY;
+    };
+    let nblocks = geo.num_blocks();
+    if nblocks == 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    let Ok(nblocks_u32) = u32::try_from(nblocks) else {
+        return status::NO_MEMORY;
     };
     let table = ranges_mut(w);
     let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.retired) {
@@ -1369,16 +1384,15 @@ pub(super) fn map_range(
         };
         idx
     };
-    let nblocks = geo.num_blocks();
     if lazy {
+        let Some(slots_bytes) = nblocks.checked_mul(mem::size_of::<AtomicPtr<LazyBlock>>()) else {
+            return status::NO_MEMORY;
+        };
         let s5_enabled = mm::is_vram_mode(mode());
         if s5_enabled && !ensure_s5_scratch_and_pending() {
             return status::NO_MEMORY;
         }
-        let slots = unsafe {
-            nv_rs_uvm_kvzalloc(nblocks.saturating_mul(mem::size_of::<AtomicPtr<LazyBlock>>()))
-        }
-        .cast::<AtomicPtr<LazyBlock>>();
+        let slots = unsafe { nv_rs_uvm_kvzalloc(slots_bytes) }.cast::<AtomicPtr<LazyBlock>>();
         if slots.is_null() {
             return status::NO_MEMORY;
         }
@@ -1398,9 +1412,9 @@ pub(super) fn map_range(
         *range = ManagedRange::empty();
         range.owner = owner;
         range.base = base;
-        range.pages = (length / PAGE_4K) as u32;
+        range.pages = pages_u32;
         range.tracked = true;
-        range.nblocks = nblocks as u32;
+        range.nblocks = nblocks_u32;
         range.mapping = mapping;
         range.lazy = true;
         range.slots = slots;
@@ -1411,8 +1425,10 @@ pub(super) fn map_range(
         LAST_TRACKED_BASE.store(base, Ordering::Relaxed);
         return status::OK;
     }
-    let blocks = unsafe { nv_rs_uvm_kvzalloc(nblocks.saturating_mul(mem::size_of::<BlockBacking>())) }
-        .cast::<BlockBacking>();
+    let Some(blocks_bytes) = nblocks.checked_mul(mem::size_of::<BlockBacking>()) else {
+        return status::NO_MEMORY;
+    };
+    let blocks = unsafe { nv_rs_uvm_kvzalloc(blocks_bytes) }.cast::<BlockBacking>();
     if blocks.is_null() {
         return status::NO_MEMORY;
     }
@@ -1420,10 +1436,10 @@ pub(super) fn map_range(
     *range = ManagedRange::empty();
     range.owner = owner;
     range.base = base;
-    range.pages = (length / PAGE_4K) as u32;
+    range.pages = pages_u32;
     range.tracked = true;
     range.blocks = blocks;
-    range.nblocks = nblocks as u32;
+    range.nblocks = nblocks_u32;
     range.mapping = mapping;
     let mut st = status::OK;
     for (i, b) in blocks_mut(range).iter_mut().enumerate() {
@@ -1554,7 +1570,7 @@ pub(super) fn close_range(w: &mut ManagedWrite, owner: usize, start: u64, end: u
         if !range.active || !range.tracked || range.owner != owner {
             continue;
         }
-        let range_end = range.base + u64::from(range.pages) * PAGE_4K;
+        let range_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
         if end <= range.base || start >= range_end {
             continue;
         }
@@ -2027,7 +2043,7 @@ pub(super) fn prefetch(
         let Some(block) = geo.block(i) else {
             continue;
         };
-        if block.end < base || block.start >= base + length {
+        if block.end < base || block.start >= base.saturating_add(length) {
             continue;
         }
         if is_slot_dead(range, i) {
@@ -6625,7 +6641,7 @@ pub(super) fn update_policy(
         if !range.active || !range.tracked || range.owner != owner || !is_s5(range) {
             continue;
         }
-        let r_end = range.base + u64::from(range.pages) * PAGE_4K;
+        let r_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
         if end <= range.base || base >= r_end {
             continue;
         }
@@ -7456,5 +7472,135 @@ mod r13_tests {
         batch.reset();
         assert_eq!(batch.n_maps, 0);
         assert_eq!(batch.next_wait_idx, 0);
+    }
+
+    #[test]
+    fn lazy_mmap_one_gib_and_multi_gib_create_partial_close_and_teardown() {
+        const GIB: u64 = 1 << 30;
+        const OWNER: usize = 0xdead_beef_1000;
+        let saved_mode = mode();
+        let saved_sys2m = SYS_2M.load(Ordering::Relaxed);
+
+        for &test_mode in &[2u32, 4u32] {
+            assert!(set_mode(test_mode, 1));
+            for &(base, len, expect_blocks) in &[
+                // Exact Run 108 failing 1 GiB aligned span.
+                (0x7fbd_3000_0000u64, GIB, 512u32),
+                // Unaligned-to-2MiB 1 GiB span crosses 513 2 MiB windows.
+                (0x7fbd_3010_0000u64, GIB, 513u32),
+                // Multi-GiB (4 GiB) lazy range.
+                (0x7fc0_0000_0000u64, 4 * GIB, 2048u32),
+            ] {
+                let mut w = ManagedWrite::lock();
+                let st = map_range(&mut w, OWNER, ptr::null_mut(), base, len, true);
+                assert_eq!(st, status::OK, "mode={test_mode} base={base:#x} len={len:#x}");
+                assert!(take_tracked(base));
+
+                let idx = ranges(&w)
+                    .iter()
+                    .position(|r| r.active && r.owner == OWNER && r.base == base)
+                    .expect("mapped lazy range present");
+                {
+                    let r = &ranges(&w).as_slice()[idx];
+                    assert!(r.lazy);
+                    assert!(r.tracked);
+                    assert_eq!(r.pages, (len / PAGE_4K) as u32);
+                    assert_eq!(r.nblocks, expect_blocks);
+                    assert!(!r.slots.is_null());
+                    assert_eq!(r.s5_enabled, mm::is_vram_mode(test_mode));
+                    assert_eq!(!r.policy.is_null(), mm::is_vram_mode(test_mode));
+                    // O(1) lazy mmap must not eagerly allocate any per-block backing.
+                    for bi in 0..(expect_blocks as usize) {
+                        let p = unsafe { (*r.slots.add(bi)).load(Ordering::Acquire) };
+                        assert!(p.is_null(), "slot {bi} should start untouched");
+                    }
+                    let geo = geometry(r).expect("valid geometry");
+                    assert_eq!(geo.start, base);
+                    assert_eq!(geo.end, base + len - 1);
+                    assert_eq!(geo.num_blocks(), expect_blocks as usize);
+                }
+
+                // Partial munmap of the first 2 MiB marks slot 0 dead without freeing the range.
+                close_range(&mut w, OWNER, base, base + PAGE_2M);
+                {
+                    let r = &ranges(&w).as_slice()[idx];
+                    assert!(r.active, "range stays active after partial close");
+                    let p0 = unsafe { (*r.slots).load(Ordering::Acquire) } as usize;
+                    if base.is_multiple_of(PAGE_2M) {
+                        assert_eq!(p0, DEAD_SLOT_PTR, "whole first 2M block marked dead");
+                    } else {
+                        assert!(p0 == DEAD_SLOT_PTR || p0 > DEAD_SLOT_PTR);
+                    }
+                }
+
+                // Closing the remaining span frees slots, policy, and deactivates the range.
+                close_range(&mut w, OWNER, base + PAGE_2M, base + len);
+                let r = &ranges(&w).as_slice()[idx];
+                assert!(!r.active, "range torn down after full close");
+                assert!(r.slots.is_null());
+                assert!(r.policy.is_null());
+                drop(w);
+            }
+        }
+
+        s5_module_exit();
+        let _ = set_mode(saved_mode, saved_sys2m);
+    }
+
+    #[test]
+    fn map_range_rejects_zero_unaligned_and_overflow_bounds() {
+        const OWNER: usize = 0xdead_beef_2000;
+        let mut w = ManagedWrite::lock();
+        // Zero length and unaligned base/length.
+        assert_eq!(
+            map_range(&mut w, OWNER, ptr::null_mut(), 0x1000_0000, 0, true),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            map_range(&mut w, OWNER, ptr::null_mut(), 0x1000_0001, PAGE_4K, true),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            map_range(&mut w, OWNER, ptr::null_mut(), 0x1000_0000, PAGE_4K + 1, true),
+            status::INVALID_ARGUMENT
+        );
+        // base + length overflow.
+        assert_eq!(
+            map_range(&mut w, OWNER, ptr::null_mut(), u64::MAX - 0xfff, 2 * PAGE_4K, true),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            map_range(
+                &mut w,
+                OWNER,
+                ptr::null_mut(),
+                u64::MAX - (1 << 21) + 1,
+                1 << 30,
+                true,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        // Exceeds u32 page-count limit (> RANGE_MAX_PAGES * 4 KiB).
+        assert_eq!(
+            map_range(
+                &mut w,
+                OWNER,
+                ptr::null_mut(),
+                0x20_0000,
+                (u64::from(u32::MAX) + 1) * PAGE_4K,
+                true,
+            ),
+            status::NO_MEMORY
+        );
+        drop(w);
+
+        // geometry() guards against zero-page and overflowing ManagedRange records.
+        let mut r = ManagedRange::empty();
+        r.base = 0x20_0000;
+        r.pages = 0;
+        assert!(geometry(&r).is_none());
+        r.base = u64::MAX - 0xfff;
+        r.pages = 2;
+        assert!(geometry(&r).is_none());
     }
 }

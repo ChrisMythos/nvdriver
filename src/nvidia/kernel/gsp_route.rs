@@ -15412,6 +15412,11 @@ pub(crate) fn ga10x_retain_into(
         };
     }
     out.resource_count = n;
+    if let Some(inst) = objs::channel_instance(g, client, object) {
+        out.instance = inst;
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::uvm_r620::channel_retained(g.pci, object, &inst);
+    }
     trace(
         b"UVM retain channel (channel, runlist, group, buffers)\0",
         object,

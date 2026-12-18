@@ -4348,11 +4348,11 @@ fn managed_map_gpu(
     let pages = length / PAGE_4K;
     let mut changed = false;
     for range in table.iter() {
-        let r_end = range.base + u64::from(range.pages) * PAGE_4K;
+        let r_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
         if range.active
             && range.tracked
             && (owner == 0 || range.owner == owner)
-            && range.base < base + length
+            && range.base < base.saturating_add(length)
             && base < r_end
         {
             match uvm_managed::prefetch(&r, range, gpu_va_space, base, length, need) {
@@ -4435,6 +4435,20 @@ impl Backend for KernelUvmBackend {
         let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
+        // First retain on an R620 GPU builds the UVM kernel copy channel (`uvm_r620_kchan` >= 1,
+        // stock `uvm_gpu_retain` -> `uvm_channel_manager_create`) and then probes/registers the
+        // R620 replayable & non-replayable fault buffers (`uvm_r620_faults` >= 1) once the
+        // channel is Ready, enabling lazy >= 1 GiB managed mmap (`uvm_managed=2..=4`).
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(minor) } {
+            if crate::ga10x_uvmch::mode() != 0 {
+                let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+                crate::ga10x_uvmch::gpu_retained(gpu_id, owner);
+            }
+            if crate::uvm_r620::mode() != 0 {
+                crate::uvm_r620::gpu_retained(gpu_id);
+            }
+        }
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
         Ok(Ok(GpuProperties::for_arch_impl(
@@ -4445,7 +4459,22 @@ impl Backend for KernelUvmBackend {
         )))
     }
 
-    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+        // Last release on an R620 GPU evicts any remaining VRAM-resident blocks for this owner
+        // back to CPU and destroys the UVM kernel channel + fault buffers (stock `uvm_gpu_release`
+        // -> `deinit_gpu`).
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(gpu) } {
+            let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+            if nv_rs_core::uvm::managed::is_vram_mode(uvm_managed::mode()) {
+                uvm_managed::evict_owner_gpu_to_cpu(owner, gpu_id, gpu);
+            }
+            if crate::ga10x_uvmch::mode() != 0 {
+                crate::ga10x_uvmch::gpu_released(gpu_id, owner);
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = gpu;
         Ok(())
     }
 
@@ -5079,6 +5108,13 @@ impl Backend for KernelUvmBackend {
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+            // `uvm_r620_faults` 2 or 3: enter the channel into the fault handler's instance table
+            // with its GPU VA space's PDB (`uvm_parent_gpu_add_user_channel`).
+            if crate::uvm_r620::registers()
+                && let Some((_, root)) = tree_target(_gpu_va_space)
+            {
+                crate::uvm_r620::channel_entered(root, out);
+            }
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -5226,7 +5262,15 @@ impl Backend for KernelUvmBackend {
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        // `uvm_r620_faults` 2 or 3: remove the channel from the fault handler's instance table
+        // and drain/flush fault buffers (`uvm_deferred_free_object_channel`).
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::uvm_r620::registers() {
+            crate::uvm_r620::channel_released(channel);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = channel;
         Ok(())
     }
 
@@ -5443,9 +5487,6 @@ impl Backend for KernelUvmBackend {
         let Ok(pages) = usize::try_from(page_count_u64) else {
             return Ok(status::NO_MEMORY);
         };
-        let Some(ptr_array_bytes) = pages.checked_mul(mem::size_of::<*mut c_void>()) else {
-            return Ok(status::NO_MEMORY);
-        };
         let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
@@ -5455,6 +5496,9 @@ impl Backend for KernelUvmBackend {
             let mapping = unsafe { nv_rs_uvm_vma_mapping(vma) };
             return Ok(uvm_managed::map_range(&mut w, owner, mapping, base, length, lazy));
         }
+        let Some(ptr_array_bytes) = pages.checked_mul(mem::size_of::<*mut c_void>()) else {
+            return Ok(status::NO_MEMORY);
+        };
         let on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         if !on_demand {
             let mut g = PtGuard::lock();
@@ -5652,7 +5696,7 @@ impl Backend for KernelUvmBackend {
         let end = base.saturating_add(length);
         let r = ManagedRead::lock();
         for range in ranges(&r).iter() {
-            let r_end = range.base + u64::from(range.pages) * PAGE_4K;
+            let r_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
             if range.active
                 && range.tracked
                 && range.lazy
@@ -5717,6 +5761,21 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
         if length == 0 {
+            return Ok(status::OK);
+        }
+        // On an R620 GPU, tracked ranges stay mapped on CPU migration unless `uvm_r620_test_revoke=1`
+        // is active (S5/S6 VRAM-resident blocks already revoked their VID mappings in `migrate_to_cpu`;
+        // taking `test_revoke_active` here preserves lock order: `FaultService` before `ManagedRead`).
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((gpu_id, _)) = tree_target(gpu_va_space)
+            && crate::ga10x::r620_gpu(gpu_id)
+        {
+            if crate::uvm_r620::test_revoke_active(gpu_id) {
+                let r = ManagedRead::lock();
+                let n = uvm_managed::revoke(&r, gpu_va_space, base, length);
+                drop(r);
+                crate::uvm_r620::revoked(gpu_id, base, length, n);
+            }
             return Ok(status::OK);
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };

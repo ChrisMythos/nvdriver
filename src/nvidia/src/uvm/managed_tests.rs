@@ -887,6 +887,29 @@ fn a_lazy_mmap_needs_every_tree_of_the_process_ready() {
     assert_eq!(tree_ready(READY), Ok(()));
 }
 
+#[test]
+fn mode_3_and_4_lazy_choice_enables_1gib_and_multi_gib_mmap() {
+    let not_serviced = TreeService {
+        servicing: false,
+        ..READY
+    };
+    for mode in [MANAGED_MODE_VRAM, MANAGED_MODE_EVICT] {
+        // When retain_gpu registers the R620 fault buffers + UvmCh, tree_ready succeeds and
+        // lazy_choice selects the O(1) lazy mmap path (no 256 MiB eager cap).
+        assert_eq!(lazy_choice(mode, [READY]), Ok(true));
+        for len in [1024 * MIB, 4 * 1024 * MIB, 16 * 1024 * MIB] {
+            assert!(mmap_length_ok(true, len));
+        }
+        // Without fault-buffer registration, lazy_choice degrades to eager mode 1 where 1 GiB
+        // fails with ENOMEM (Run 108 Kink #4 regression).
+        assert_eq!(
+            lazy_choice(mode, [not_serviced]),
+            Err(NotReady::FaultBuffer)
+        );
+        assert!(!mmap_length_ok(false, 1024 * MIB));
+    }
+}
+
 /// The replayable buffer serviced but not the non-replayable shadow buffer (`nr_register` failed under memory pressure,
 /// its RPC failed, no size from the probe, or the queue's header went unreadable): a copy-engine access to an
 /// unpopulated lazy block would be a non-replayable fault that GSP-RM handles itself (an RC), so the GPU takes no lazy

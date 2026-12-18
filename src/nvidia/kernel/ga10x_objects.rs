@@ -112,6 +112,8 @@ struct Chan {
     /// Parent TSG handle (`0xa06c`), or `0` for standalone Device-parented channels
     /// (used by NVENC/NVDEC/NVJPG/OFA and non-TSG Vulkan/CUDA clients).
     tsg: u32,
+    /// Bound `FERMI_CONTEXT_SHARE_A` (`0x9067`) handle (`hContextShare`), or `0` for legacy subcontext 0.
+    share: u32,
     /// Non-zero (`slot + 1`) when a standalone Device-parented GR channel created a local TSG tracking slot.
     internal_tsg_slot: u16,
     /// `NV2080_ENGINE_TYPE_*` for this channel (standalone or TSG).
@@ -2416,6 +2418,7 @@ fn chan_release_until(
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
+    c.share = 0;
     c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
@@ -2964,6 +2967,7 @@ pub(crate) fn channel_alloc(
         c.handle = object;
         c.parent = parent;
         c.tsg = if tsg_idx.is_some() { parent } else { 0 };
+        c.share = h_ctxshare;
         c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
@@ -4287,6 +4291,57 @@ pub(crate) fn channel_info(
         }
     }
     Some((runlist, t as u32, k))
+}
+
+/// Fault-handler channel instance table entry for `UVM_REGISTER_CHANNEL`
+/// (`uvm_parent_gpu_add_user_channel`).
+#[inline(never)]
+pub(crate) fn channel_instance(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+) -> Option<nv_rs_core::uvm::va_space::ChannelInstance> {
+    let c = g.objs.chan(client, handle)?;
+    let ch = g.objs.chan[c];
+    let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let rm_eng = fw::nv2080_to_rm_engine_type(engine).unwrap_or(1);
+    let policy =
+        nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    let token = g
+        .engine_topology()
+        .work_submit_token(policy, engine, ch.chid)
+        .unwrap_or(0);
+    let legacy = ch.share == 0;
+    let veid = if legacy || ch.tsg == 0 {
+        None
+    } else {
+        g.objs
+            .active_shares()
+            .iter()
+            .find(|s| {
+                s.handle != 0 && s.client == client && s.handle == ch.share && s.tsg == ch.tsg
+            })
+            .map(|s| s.id)
+    };
+    let gr = nv_rs_core::gpu::gsp_objects::is_gr_engine(rm_eng as u32);
+    let in_subctx = gr && veid.is_some();
+    let max_subctx = if g.gr_max_subctx != 0 {
+        g.gr_max_subctx
+    } else {
+        nv_rs_core::gpu::gsp_objects::MAX_SUBCONTEXTS
+    };
+    Some(nv_rs_core::uvm::va_space::ChannelInstance {
+        valid: true,
+        base: ch.inst,
+        sysmem: false,
+        chid: ch.chid,
+        in_subctx,
+        subctx_id: if in_subctx { veid.unwrap_or(0) } else { 0 },
+        tsg_max_subctx: if legacy { 2 } else { max_subctx },
+        smc_ve_id_offset: 0,
+        work_submit_token: token,
+        gr,
+    })
 }
 
 /// The binding: PROMOTE_CTX with each buffer's GPU VA (bInitialize 0, bNonmapped 0) on the client's subdevice, as
@@ -6377,6 +6432,76 @@ mod tests {
                 assert!(g.objs.unretired_ctx.is_empty());
                 assert!(mem.find(KERNEL_CTX_VRAM_CLIENT, handle).is_none());
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
+            });
+        });
+    }
+
+    #[test]
+    fn channel_instance_resolves_legacy_and_subcontext_veid() {
+        let gpu_id = 0x0007_0013u32;
+        let client = 0xc1e0_0013u32;
+        let tsg = 0xa06c_0003u32;
+        let share = 0x9067_0003u32;
+        let gr_chan = 0xc56f_0010u32;
+        let ce_chan = 0xc56f_0011u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                g.gr_max_subctx = 64;
+                g.runlist[1] = 0;
+                g.runlist_valid[1] = true;
+                g.runlist[0x0b] = 1;
+                g.runlist_valid[0x0b] = true;
+
+                g.objs.tsg[0].client = client;
+                g.objs.tsg[0].handle = tsg;
+                g.objs.tsg[0].engine = 1; // GR0
+                g.objs.note_tsg_used(0);
+
+                g.objs.share[0] = Share {
+                    client,
+                    handle: share,
+                    tsg,
+                    vas: 0x5c00_0001,
+                    id: 5,
+                };
+                g.objs.note_share_used(0);
+
+                // Subcontext GR channel.
+                g.objs.test_seed_chan(0, client, tsg, gr_chan, 8);
+                g.objs.chan[0].tsg = tsg;
+                g.objs.chan[0].share = share;
+                g.objs.chan[0].inst = 0x5e00_1000;
+
+                // Legacy CE channel (no ContextShare).
+                g.objs.test_seed_chan(1, client, client, ce_chan, 11);
+                g.objs.chan[1].tsg = 0;
+                g.objs.chan[1].share = 0;
+                g.objs.chan[1].engine = 0x0b; // COPY2
+                g.objs.chan[1].inst = 0x5e00_2000;
+
+                let gr = channel_instance(g, client, gr_chan).expect("GR channel instance");
+                assert!(gr.valid);
+                assert_eq!(gr.base, 0x5e00_1000);
+                assert!(!gr.sysmem);
+                assert_eq!(gr.chid, 8);
+                assert!(gr.gr);
+                assert!(gr.in_subctx);
+                assert_eq!(gr.subctx_id, 5);
+                assert_eq!(gr.tsg_max_subctx, 64);
+                assert_eq!(gr.work_submit_token, 8);
+
+                let ce = channel_instance(g, client, ce_chan).expect("CE channel instance");
+                assert!(ce.valid);
+                assert_eq!(ce.base, 0x5e00_2000);
+                assert!(!ce.sysmem);
+                assert_eq!(ce.chid, 11);
+                assert!(!ce.gr);
+                assert!(!ce.in_subctx);
+                assert_eq!(ce.subctx_id, 0);
+                assert_eq!(ce.tsg_max_subctx, 2);
+                assert_eq!(ce.work_submit_token, (1 << 16) | 11);
             });
         });
     }

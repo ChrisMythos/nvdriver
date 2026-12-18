@@ -337,3 +337,35 @@ fn the_fault_servicer_takes_no_global_lock() {
         }
     }
 }
+
+#[test]
+fn r620_managed_and_fault_servicer_hooks_are_wired() {
+    // Regression guard (Run 108 Kink #4): ensure R620 UvmCh/fault-buffer/channel-instance hooks
+    // are never silently dropped during rebases (which downgrades uvm_managed=2..4 to eager
+    // mode 1 and breaks >= 1 GiB managed mmap with -ENOMEM).
+    let node = source("kernel/uvm_node.rs");
+    for call in [
+        "ga10x_uvmch::gpu_retained(",
+        "uvm_r620::gpu_retained(",
+        "uvm_managed::evict_owner_gpu_to_cpu(",
+        "ga10x_uvmch::gpu_released(",
+        "uvm_r620::channel_entered(",
+        "uvm_r620::channel_released(",
+        "uvm_r620::test_revoke_active(",
+        "uvm_managed::revoke(",
+        "uvm_r620::revoked(",
+    ] {
+        assert!(node.contains(call), "kernel/uvm_node.rs missing `{call}`");
+    }
+    let route = source("kernel/gsp_route.rs");
+    for call in ["objs::channel_instance(", "uvm_r620::channel_retained("] {
+        assert!(route.contains(call), "kernel/gsp_route.rs missing `{call}`");
+    }
+    let objs = source("kernel/ga10x_objects.rs");
+    for needle in ["pub(crate) fn channel_instance(", "c.share = h_ctxshare;"] {
+        assert!(
+            objs.contains(needle),
+            "kernel/ga10x_objects.rs missing `{needle}`"
+        );
+    }
+}
