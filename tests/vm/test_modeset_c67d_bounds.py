@@ -140,6 +140,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
         program = "\n".join((MOCK, defines, function(source, "static u32 nvdisp_cursor_size_code("),
                              function(source, disabled) if disabled in source else "",
+                             "static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }",
                              cursor, detach, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
@@ -227,7 +228,8 @@ struct nv_rs_kms_head_state {{
 struct nv_rs_kms_device {{
     u32 gpu_id;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
-    bool hw_teardown_unconfirmed, hw_quiescing, pci_removed;
+    bool hw_teardown_unconfirmed, hw_quiescing, pci_removed, dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
@@ -250,6 +252,16 @@ struct nv_rs_kms_head_commit {{
 }};
 
 static bool readonly_probe = false;
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+static bool ca_multi = false;
+static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
+struct ca_boot_state {{ u32 sor, window, display, cursor; }};
+static bool ca_dp_route_matches(u32 c, u32 h) {{ (void)c; (void)h; return false; }}
+static int ca_check_route(const struct nv_rs_kms_device *d, u32 dpy, u32 h) {{ (void)d; (void)dpy; (void)h; return 0; }}
+static bool ca_use_rgb8(const struct nv_rs_kms_device *d, u32 dpy, u32 ct) {{ (void)d; (void)dpy; (void)ct; return false; }}
+static int ca_secondary_tile(void *b, u32 h, u32 w) {{ (void)b; (void)h; (void)w; return 0; }}
+static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_boot_state *b) {{ (void)d; (void)h; (void)b; }}
 static u32 core_pb_tag = 0U, win_pb_tag = 1U;
 static u8 mock_bar0[0x70000];
 static u32 core_payload[0x3000 / 4];

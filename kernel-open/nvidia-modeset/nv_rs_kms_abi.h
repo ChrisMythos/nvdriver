@@ -260,6 +260,10 @@ struct nv_rs_kms_semsurf_waiter;
 
 typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post);
+
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
 	void (*gpu_remove)(u32 gpu_id);
@@ -391,6 +395,9 @@ struct nv_rs_kms_ops {
 	 * hardware/PCI state is unconfirmed. */
 	int (*poll_head_latched)(struct nv_rs_kms_device *dev, u32 head);
 };
+
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask);
 
 #define NV_RS_KMS_ABI_VERSION      2U
 

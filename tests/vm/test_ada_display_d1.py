@@ -823,7 +823,7 @@ int run_tests(void) {
         disarm_crc_fn = extract_function(ms, "static bool kms_hw_disarm_crc_sync(")
         self.assertIn("NVDISP_HEAD_SET_CONTEXT_DMA_CRC", crc_fn)
         self.assertIn("NVDISP_HEAD_SET_CRC_CONTROL", crc_fn)
-        self.assertIn("dev->caps.core_channel_class >= 0xc97dU", crc_fn)
+        self.assertIn("nvdisp_core_is_c9_plus(dev)", crc_fn)
         self.assertEqual(crc_fn.count("kms_hw_push_core_update(dev, 0U, 0U);"), 1)
         self.assertEqual(disarm_crc_fn.count("kms_hw_push_core_update(dev, 0U, 0U);"), 1)
         cur_img_fn = extract_function(ms, "static long nv_rs_modeset_set_cursor_image(")
@@ -3815,6 +3815,7 @@ static int kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_me
 }}
 
 {needs_q_fn}
+static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
 {detach_fn}
 {close_fn}
 
@@ -4019,8 +4020,20 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
+    bool dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+static bool ca_multi = false;
+static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
+struct ca_boot_state {{ u32 sor, window, display, cursor; }};
+static bool ca_dp_route_matches(u32 c, u32 h) {{ (void)c; (void)h; return false; }}
+static int ca_check_route(const struct nv_rs_kms_device *d, u32 dpy, u32 h) {{ (void)d; (void)dpy; (void)h; return 0; }}
+static bool ca_use_rgb8(const struct nv_rs_kms_device *d, u32 dpy, u32 ct) {{ (void)d; (void)dpy; (void)ct; return false; }}
+static int ca_secondary_tile(void *b, u32 h, u32 w) {{ (void)b; (void)h; (void)w; return 0; }}
+static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_boot_state *b) {{ (void)d; (void)h; (void)b; }}
 static bool readonly_probe = false;
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ return d->caps.core_channel_class >= 0xc97dU; }}
 
@@ -4136,6 +4149,7 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 cls, u32 f) {{ (void)cls;(void)f; return 
 {core_upd_fn}
 {win_upd_fn}
 {needs_q_fn}
+static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
 {detach_fn}
 {quiesce_fn}
 {attach_fn}
@@ -6438,6 +6452,7 @@ int run_tests(void) {{
             or line.startswith("#define NVDISP_CORE_HEAD_BASE")
             or line.startswith("#define NVDISP_SOR_PROTO_DP_")
         )
+        c9_fn = extract_function(ms, "static inline bool nvdisp_core_is_c9_plus(")
         crc_fn = extract_function(ms, "static int kms_get_crc32(")
         disarm_fn = extract_function(ms, "static bool kms_hw_disarm_crc_sync(")
 
@@ -6453,6 +6468,7 @@ typedef uint32_t u32;
 #define ENODEV 19
 #define EBUSY 16
 #define ENOMEM 12
+#define EOPNOTSUPP 95
 #define GFP_KERNEL 0
 #define PAGE_SIZE 4096U
 #define NV_RS_KMS_MAX_HEADS 4
@@ -6527,6 +6543,8 @@ static int nv_rs_nvkms_decode_crc32_notifier(const u32 *w, u32 *a, u32 *b, u32 *
     return 0;
 }}
 
+{c9_fn}
+
 {disarm_fn}
 
 {crc_fn}
@@ -6591,6 +6609,15 @@ int run_tests(void) {{
     if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -ENODEV) return 14;
     readonly_probe = false;
     if (waits != 0 || dev.commit_lock != 0) return 15;
+
+    /* 5. C97D+ (Blackwell) returns -EOPNOTSUPP when active and -ENODEV when inactive. */
+    reset(&dev);
+    dev.caps.core_channel_class = 0xca7dU;
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -EOPNOTSUPP) return 16;
+    if (waits != 0 || dev.commit_lock != 0) return 17;
+    dev.heads[0].hw_active = false;
+    if (kms_get_crc32(&dev, 0U, &comp, &rg, &out) != -ENODEV) return 18;
+    if (waits != 0 || dev.commit_lock != 0) return 19;
     return 0;
 }}
 """
