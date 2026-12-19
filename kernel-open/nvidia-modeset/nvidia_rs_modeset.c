@@ -10079,17 +10079,21 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
 		/* Before starting a modeset to a different display while an earlier
-		 * detach, submitted Core switch, or restored firmware route is pending,
-		 * wait for Core idle (submitting and confirming a detach for an
-		 * abandoned switch or restored firmware route, while keeping an
-		 * idle-only check for an already submitted detach), finish outgoing
-		 * VRR teardown, and retry/defer outgoing power-off; preserve
-		 * same-display reattach untouched. */
+		 * detach, submitted Core switch, restored firmware route, or
+		 * undetached dirty VRR head is pending, wait for Core idle
+		 * (submitting and confirming a detach for an abandoned switch,
+		 * restored firmware route, or dirty inactive VRR head while keeping
+		 * an idle-only check for an already submitted detach), finish
+		 * outgoing VRR teardown, and retry/defer outgoing power-off;
+		 * preserve same-display reattach untouched. */
 		if (((hs->hw_detach_pending && !hs->hw_dsc_enabled) ||
-		     hs->hw_switch_pending || hs->hw_boot_route_restored) &&
+		     hs->hw_switch_pending || hs->hw_boot_route_restored ||
+		     (!hs->hw_active && hs->hw_vrr_dirty)) &&
 		    prev_dpy != 0U && prev_dpy != commit->dpy_id) {
 			bool was_switch_pending = hs->hw_switch_pending;
-			bool need_detach = was_switch_pending || hs->hw_boot_route_restored;
+			bool need_detach = was_switch_pending || hs->hw_boot_route_restored ||
+					   (!hs->hw_detach_pending && !hs->hw_active &&
+					    hs->hw_vrr_dirty);
 			bool want_power_off = (hs->hw_detach_pending ||
 					       was_switch_pending) &&
 					      hs->hw_detach_power_off_pending &&
