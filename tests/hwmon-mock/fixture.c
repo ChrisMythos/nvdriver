@@ -40,7 +40,9 @@ static u64 mock_rusd_cap_ts;
 static u8 mock_rusd_power_src;
 static void (*mock_on_rusd_read)(void);
 static void (*mock_on_rmapi_lock)(void);
+static void (*mock_on_rmapi_trylock)(void);
 static int mock_disarm_rusd_calls;
+static int mock_disarm_rusd_rc;
 static u32 mock_disarm_rusd_last_gpu;
 static int mock_volt_poll_calls;
 static int mock_volt_poll_rc;
@@ -64,6 +66,8 @@ int nv_rs_rmapi_node_trylock(void)
     if (mock_rmapi_trylock_fail)
         return 0;
     mock_rmapi_lock_depth++;
+    if (mock_on_rmapi_trylock)
+        mock_on_rmapi_trylock();
     return 1;
 }
 void nv_rs_rmapi_node_unlock(void) { assert(mock_rmapi_lock_depth > 0); mock_rmapi_lock_depth--; }
@@ -112,7 +116,7 @@ int nv_rs_ga10x_hwmon_disarm_rusd(u32 gpu_id)
     assert(mock_rmapi_lock_depth > 0);
     mock_disarm_rusd_calls++;
     mock_disarm_rusd_last_gpu = gpu_id;
-    return 0;
+    return mock_disarm_rusd_rc;
 }
 
 int nv_rs_ga10x_hwmon_poll_volt(u32 gpu_id, u32 *volt_mv_out)
@@ -273,10 +277,14 @@ static void reset_slot(void)
     mock_rusd_power_src = 1;
     mock_on_rusd_read = NULL;
     mock_on_rmapi_lock = NULL;
+    mock_on_rmapi_trylock = NULL;
     mock_disarm_rusd_calls = 0;
+    mock_disarm_rusd_rc = 0;
     mock_disarm_rusd_last_gpu = 0;
-    nv_rs_hwmon_stopping = false;
-    nv_rs_hwmon_disarm_work.pending = 0;
+    mock_pr_warn_calls = 0;
+    nv_rs_hwmon_exit();
+    mock_set_hwmon_poll_ms(500);
+    nv_rs_hwmon_init();
     mock_volt_poll_calls = 0;
     mock_volt_poll_rc = 0;
     mock_volt_mv = 0;
@@ -285,7 +293,6 @@ static void reset_slot(void)
     mock_limits_retry_rc = 0;
     mock_limits_retry_temp_max_c = 0;
     mock_limits_retry_temp_crit_c = 0;
-    mock_set_hwmon_poll_ms(500);
     sample_temp(40000);
 }
 
@@ -1292,8 +1299,10 @@ static void disable_poll_during_rmapi_lock(void)
 static void run_disarm_work(void)
 {
     if (nv_rs_hwmon_disarm_work.pending) {
+        if (time_after(nv_rs_hwmon_disarm_work.due_jiffies, mock_jiffies))
+            mock_jiffies = nv_rs_hwmon_disarm_work.due_jiffies;
         nv_rs_hwmon_disarm_work.pending = 0;
-        nv_rs_hwmon_disarm_work.func(&nv_rs_hwmon_disarm_work);
+        nv_rs_hwmon_disarm_work.work.func(&nv_rs_hwmon_disarm_work.work);
     }
 }
 
@@ -1447,6 +1456,105 @@ static void test_rusd_periodic_observer_and_nonblocking_unattached_volt(void)
     nv_rs_hwmon_exit();
     CHECK(nv_rs_hwmon_disarm_work.pending == 0, "nv_rs_hwmon_exit cancels deferred disarm work");
     nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 5. Load-time parameter parsing guard: setting hwmon_poll_ms=0 before nv_rs_hwmon_init()
+     *    (or after nv_rs_hwmon_exit()) must NOT queue disarm work, so a subsequent invalid
+     *    load parameter or early init failure leaves zero pending module work. */
+    reset_slot();
+    nv_rs_hwmon_exit();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0,
+          "load-time hwmon_poll_ms=0 before nv_rs_hwmon_init never queues disarm work");
+    {
+        struct kernel_param kp = { .arg = &hwmon_poll_ms };
+        CHECK(nv_rs_hwmon_poll_ms_ops.set("bad", &kp) == -EINVAL &&
+              nv_rs_hwmon_disarm_work.pending == 0,
+              "invalid load-time hwmon_poll_ms rejects without leaving pending disarm work");
+    }
+    nv_rs_hwmon_init();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 &&
+          nv_rs_hwmon_disarm_work.due_jiffies == mock_jiffies,
+          "nv_rs_hwmon_init reconciles hwmon_poll_ms=0 once module init commits");
+    run_disarm_work();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0, "post-init disarm reconciliation drains cleanly");
+    nv_rs_hwmon_exit();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0,
+          "post-exit hwmon_poll_ms=0 never queues disarm work");
+
+    /* 6. Failed firmware disarm retries with bounded backoff, warns, recovers on retry,
+     *    exhausts cleanly on persistent failure, and does not retry -ENODEV. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 46) == 0, "register disarm-retry slot");
+    slot = dev_get_drvdata(&mock_dev);
+    nv_rs_hwmon_attach_rusd(46, lazy_arm_rusd_buf, 3184u, true);
+    mock_disarm_rusd_rc = -ENODATA;
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(slot->rusd_kaddr == NULL && slot->is_gmc,
+          "transient disarm failure still pauses RUSD while preserving is_gmc for retry");
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 &&
+          nv_rs_hwmon_disarm_work.due_jiffies ==
+              mock_jiffies + msecs_to_jiffies(NV_RS_HWMON_DISARM_RETRY_MS) &&
+          mock_pr_warn_calls == 1,
+          "transient disarm failure logs warning and schedules delayed retry");
+    /* Next retry succeeds: resets retry counter and stops rescheduling. */
+    mock_disarm_rusd_rc = 0;
+    run_disarm_work();
+    CHECK(mock_disarm_rusd_calls == 2 && nv_rs_hwmon_disarm_work.pending == 0 &&
+          nv_rs_hwmon_disarm_retries == 0,
+          "successful delayed disarm retry clears retry state and stops rescheduling");
+
+    /* Persistent transient failure exhausts after NV_RS_HWMON_DISARM_MAX_RETRIES retries. */
+    mock_disarm_rusd_calls = 0;
+    mock_pr_warn_calls = 0;
+    mock_disarm_rusd_rc = -ENODATA;
+    mock_set_hwmon_poll_ms(0);
+    {
+        unsigned int step;
+        for (step = 0; step <= NV_RS_HWMON_DISARM_MAX_RETRIES + 2; step++)
+            run_disarm_work();
+    }
+    CHECK(mock_disarm_rusd_calls == (int)(NV_RS_HWMON_DISARM_MAX_RETRIES + 1) &&
+          nv_rs_hwmon_disarm_work.pending == 0 &&
+          mock_pr_warn_calls == (int)(NV_RS_HWMON_DISARM_MAX_RETRIES + 1),
+          "persistent disarm failure retries bounded count, reports exhaustion, and stops");
+
+    /* Fresh hwmon_poll_ms=0 write preempts a pending delayed retry immediately with fresh budget. */
+    mock_disarm_rusd_calls = 0;
+    mock_pr_warn_calls = 0;
+    mock_disarm_rusd_rc = -ENODATA;
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 && nv_rs_hwmon_disarm_retries == 1,
+          "first failure arms retry 1");
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_disarm_work.pending == 1 &&
+          nv_rs_hwmon_disarm_work.due_jiffies == mock_jiffies &&
+          nv_rs_hwmon_disarm_retries == 0,
+          "fresh hwmon_poll_ms=0 resets retry budget and reschedules immediately");
+    /* -ENODEV is terminal: no retry and no warning. */
+    mock_pr_warn_calls = 0;
+    mock_disarm_rusd_rc = -ENODEV;
+    run_disarm_work();
+    CHECK(nv_rs_hwmon_disarm_work.pending == 0 && mock_pr_warn_calls == 0,
+          "-ENODEV disarm stops without retry or warning");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 7. Passive-mode fence: voltage and thermal-limit reads already admitted under nonzero
+     *    hwmon_poll_ms must skip GMC RPCs if hwmon_poll_ms flipped to 0 before trylock succeeds. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 47) == 0, "register passive-fence slot");
+    nv_rs_hwmon_attach_rusd(47, lazy_arm_rusd_buf, 3184u, false);
+    mock_volt_mv = 900;
+    mock_on_rmapi_trylock = disable_poll_during_rmapi_lock;
+    CHECK(read_volt() == -ENODATA && mock_volt_poll_calls == 0,
+          "admitted voltage read skips GMC RPC once hwmon_poll_ms flips to 0");
+    mock_set_hwmon_poll_ms(500);
+    CHECK(read_temp_max() == -ENODATA && mock_limits_retry_calls == 0,
+          "admitted thermal-limit retry skips GMC RPC once hwmon_poll_ms flips to 0");
+    mock_on_rmapi_trylock = NULL;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
 #else /* !IS_ENABLED(CONFIG_HWMON) */
@@ -1480,6 +1588,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_detach_rusd(77);
     nv_rs_hwmon_set_gmc(77, true);
     CHECK(!nv_rs_hwmon_poll_enabled(), "disabled poll_enabled returns false");
+    nv_rs_hwmon_init();
     nv_rs_hwmon_exit();
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");

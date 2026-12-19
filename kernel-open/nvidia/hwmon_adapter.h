@@ -84,7 +84,8 @@ void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc);
 /* Returns true when active hwmon polling (hwmon_poll_ms != 0) is enabled. */
 bool nv_rs_hwmon_poll_enabled(void);
 
-/* Stop and drain deferred hwmon parameter disarm work before rmapi_node teardown. */
+/* Enable/disable deferred hwmon parameter disarm work across module init/exit. */
+void nv_rs_hwmon_init(void);
 void nv_rs_hwmon_exit(void);
 
 #endif

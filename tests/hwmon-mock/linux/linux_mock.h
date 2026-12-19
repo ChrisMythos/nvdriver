@@ -101,6 +101,9 @@ static inline struct delayed_work *to_delayed_work(struct work_struct *w)
     return container_of(w, struct delayed_work, work);
 }
 
+#define DECLARE_DELAYED_WORK(name, fn) \
+    struct delayed_work name = { .work = { .func = (fn), .pending = 0 }, .pending = 0, .due_jiffies = 0 }
+
 #define INIT_DELAYED_WORK(dw, fn) do { \
     (dw)->work.func = (fn); \
     (dw)->pending = 0; \
@@ -192,6 +195,12 @@ struct device_attribute {
 #define ATTRIBUTE_GROUPS(_name) \
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
+
+static int mock_pr_warn_calls __attribute__((unused));
+#define pr_warn(fmt, ...) \
+    do { mock_pr_warn_calls++; if (0) printf((fmt), ##__VA_ARGS__); } while (0)
+#define pr_warn_ratelimited(fmt, ...) \
+    do { mock_pr_warn_calls++; if (0) printf((fmt), ##__VA_ARGS__); } while (0)
 
 #define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
 
