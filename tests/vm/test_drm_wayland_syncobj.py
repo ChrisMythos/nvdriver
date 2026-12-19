@@ -9433,20 +9433,37 @@ static int mock_dsc_teardown_calls = 0;
 static u32 mock_dsc_seen_sink_mask = 0U;
 static u32 mock_dsc_seen_fec_mask = 0U;
 static u32 mock_dsc_seen_fec_ready_mask = 0U;
-static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {
+#ifndef KMS_DSC_STEP_SINK
+#define KMS_DSC_STEP_SINK      (1U << 0)
+#define KMS_DSC_STEP_FEC       (1U << 1)
+#define KMS_DSC_STEP_FEC_READY (1U << 2)
+#define KMS_DSC_STEP_ALL       (KMS_DSC_STEP_SINK | KMS_DSC_STEP_FEC | KMS_DSC_STEP_FEC_READY)
+#endif
+static bool kms_dp_teardown_dsc_gsp_steps(struct nv_rs_kms_device *dev, u32 dpy_id, u32 step_mask) {
+    bool do_sink = (step_mask & KMS_DSC_STEP_SINK) != 0U && (dev->dsc_teardown_sink_mask & dpy_id) != 0U;
+    bool do_fec = (step_mask & KMS_DSC_STEP_FEC) != 0U && (dev->dsc_teardown_fec_mask & dpy_id) != 0U;
+    bool do_fec_ready = (step_mask & KMS_DSC_STEP_FEC_READY) != 0U && (dev->dsc_teardown_fec_ready_mask & dpy_id) != 0U;
+    if (!do_sink && !do_fec && !do_fec_ready)
+        return true;
     mock_exit_ev_record(EXIT_EV_DSC, dpy_id);
     mock_dsc_teardown_calls++;
-    mock_dsc_seen_sink_mask |= (dev->dsc_teardown_sink_mask & dpy_id);
-    mock_dsc_seen_fec_mask |= (dev->dsc_teardown_fec_mask & dpy_id);
-    mock_dsc_seen_fec_ready_mask |= (dev->dsc_teardown_fec_ready_mask & dpy_id);
+    if (do_sink)
+        mock_dsc_seen_sink_mask |= dpy_id;
+    if (do_fec)
+        mock_dsc_seen_fec_mask |= dpy_id;
+    if (do_fec_ready)
+        mock_dsc_seen_fec_ready_mask |= dpy_id;
     if (mock_fail_dsc_teardown) {
         if (mock_oom_on_dsc_fail)
             mock_oom = true;
         return false;
     }
-    dev->dsc_teardown_sink_mask &= ~dpy_id;
-    dev->dsc_teardown_fec_mask &= ~dpy_id;
-    dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
+    if (do_sink)
+        dev->dsc_teardown_sink_mask &= ~dpy_id;
+    if (do_fec)
+        dev->dsc_teardown_fec_mask &= ~dpy_id;
+    if (do_fec_ready)
+        dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
     return true;
 }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on) {

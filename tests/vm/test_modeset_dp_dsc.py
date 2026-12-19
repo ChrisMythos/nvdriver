@@ -2043,6 +2043,8 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
+            "#define KMS_DSC_STEP_SINK (1U << 0)\n#define KMS_DSC_STEP_FEC (1U << 1)\n#define KMS_DSC_STEP_FEC_READY (1U << 2)\n#define KMS_DSC_STEP_ALL (KMS_DSC_STEP_SINK | KMS_DSC_STEP_FEC | KMS_DSC_STEP_FEC_READY)\n"
+            + extract_function(source, "static bool kms_dp_teardown_dsc_gsp_steps(struct nv_rs_kms_device *dev, u32 dpy_id, u32 step_mask)\n{"),
             extract_function(source, "static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),

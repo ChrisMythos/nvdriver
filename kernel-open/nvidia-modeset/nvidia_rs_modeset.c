@@ -6741,11 +6741,17 @@ static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
-/* Cleanly disables Sink DPCD 0x00160 DSC decompression, GPU FEC (dp_connectorimpl.cpp:4941),
- * and Sink DPCD 0x00120 FEC_READY. Preserves per-displayId pending cleanup masks on failure
- * so unfinished steps are retried before reusing the link, on head disable retry, or on device
- * close until confirmed or a fresh disconnect probe retires them. */
-static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
+#define KMS_DSC_STEP_SINK      (1U << 0)
+#define KMS_DSC_STEP_FEC       (1U << 1)
+#define KMS_DSC_STEP_FEC_READY (1U << 2)
+#define KMS_DSC_STEP_ALL       (KMS_DSC_STEP_SINK | KMS_DSC_STEP_FEC | KMS_DSC_STEP_FEC_READY)
+
+/* Cleanly disables selected pending Sink DPCD 0x00160 DSC decompression, GPU FEC
+ * (dp_connectorimpl.cpp:4941), and Sink DPCD 0x00120 FEC_READY steps. Preserves
+ * per-displayId pending cleanup masks on failure so unfinished steps are retried
+ * before reusing the link, on head disable retry, or on device close until confirmed
+ * or a fresh disconnect probe retires them. */
+static bool kms_dp_teardown_dsc_gsp_steps(struct nv_rs_kms_device *dev, u32 dpy_id, u32 step_mask)
 {
 	bool sink_ok = true, fec_ok = true, fec_ready_ok = true;
 	bool need_sink, need_fec, need_fec_ready;
@@ -6754,9 +6760,12 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
 		return false;
 
 	mutex_lock(&nv_rs_kms_lock);
-	need_sink = (dev->dsc_teardown_sink_mask & dpy_id) != 0U;
-	need_fec = (dev->dsc_teardown_fec_mask & dpy_id) != 0U;
-	need_fec_ready = (dev->dsc_teardown_fec_ready_mask & dpy_id) != 0U;
+	need_sink = (step_mask & KMS_DSC_STEP_SINK) != 0U &&
+		    (dev->dsc_teardown_sink_mask & dpy_id) != 0U;
+	need_fec = (step_mask & KMS_DSC_STEP_FEC) != 0U &&
+		   (dev->dsc_teardown_fec_mask & dpy_id) != 0U;
+	need_fec_ready = (step_mask & KMS_DSC_STEP_FEC_READY) != 0U &&
+			 (dev->dsc_teardown_fec_ready_mask & dpy_id) != 0U;
 	mutex_unlock(&nv_rs_kms_lock);
 	if (!need_sink && !need_fec && !need_fec_ready)
 		return true;
@@ -6786,6 +6795,11 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
 		}
 	}
 	return sink_ok && fec_ok && fec_ready_ok;
+}
+
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	return kms_dp_teardown_dsc_gsp_steps(dev, dpy_id, KMS_DSC_STEP_ALL);
 }
 
 /* Issues NV0073_CTRL_CMD_DP_CTRL (0x00731343, 28 bytes, REA _nv000100kms / DPSerializerLinkTrain)
@@ -10038,6 +10052,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u16 prev_min_hz = hs->hw_vrr_min_hz;
 		struct nv_rs_kms_mode_timings prev_mode = hs->hw_mode;
 		bool same_dpy_vrr = prev_vrr && prev_dpy == commit->dpy_id;
+		int abort_rc = 0;
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc),
@@ -10266,9 +10281,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
 		}
 		if (!link_ok) {
-			bool keep_prev_active = hs->hw_active && prev_dpy != 0U &&
-						prev_dpy != commit->dpy_id;
-
 			if (adopted)
 				ca_restore_boot(dev, head, &boot);
 			/* Any prior active/pending-detach compressed head was already quiesced
@@ -10276,43 +10288,25 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 * and keep its bit armed in hw_pending_cleanup_dpy_mask if rollback fails
 			 * without clobbering any other display still queued on this head. */
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-			if (!keep_prev_active) {
-				hs->hw_active = false;
-				hs->hw_dsc_enabled = false;
-				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			}
-			return -EIO;
+			abort_rc = -EIO;
+			goto abort_enable;
 		}
 		if (!hs->pending_dsc_plan.dsc_enabled &&
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
-				bool keep_prev_active = hs->hw_active && prev_dpy != 0U &&
-							prev_dpy != commit->dpy_id;
-
 				hs->hw_pending_cleanup_dpy_mask |= commit->dpy_id;
-				if (!keep_prev_active) {
-					hs->hw_active = false;
-					hs->hw_dsc_enabled = false;
-					memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				}
-				return -EIO;
+				abort_rc = -EIO;
+				goto abort_enable;
 			}
 			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		}
 		if (!adopted && !nvdisp_pb_has_room(core_ctrl, dev->core_put,
 						    hs->pending_dsc_plan.dsc_enabled ? 752U : 432U,
 						    &core_wrap)) {
-			bool keep_prev_active = hs->hw_active && prev_dpy != 0U &&
-						prev_dpy != commit->dpy_id;
-
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-			if (!keep_prev_active) {
-				hs->hw_active = false;
-				hs->hw_dsc_enabled = false;
-				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			}
-			return -EBUSY;
+			abort_rc = -EBUSY;
+			goto abort_enable;
 		}
 		if (want_vrr) {
 			bool rb_failed = false;
@@ -10322,9 +10316,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				commit->vrr_min_hz, prev_min_hz, &rb_failed);
 
 			if (vrr_setup_rc != 0) {
-				bool keep_prev_active = hs->hw_active && prev_dpy != 0U &&
-							prev_dpy != commit->dpy_id;
-
 				if (adopted)
 					ca_restore_boot(dev, head, &boot);
 				if (same_dpy_vrr)
@@ -10335,21 +10326,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						sor_proto, m, false,
 						head);
 				kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-				if (!keep_prev_active) {
-					hs->hw_active = false;
-					hs->hw_dsc_enabled = false;
-					memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				}
-				return vrr_setup_rc;
+				abort_rc = vrr_setup_rc;
+				goto abort_enable;
 			}
 		}
 		if (commit->color && will_flip) {
 			int crc = kms_stage_color_locked(dev, hs, commit->color, color_lut_dst);
 
 			if (crc != 0) {
-				bool keep_prev_active = hs->hw_active && prev_dpy != 0U &&
-							prev_dpy != commit->dpy_id;
-
 				if (adopted)
 					ca_restore_boot(dev, head, &boot);
 				if (want_vrr) {
@@ -10367,12 +10351,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					}
 				}
 				kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-				if (!keep_prev_active) {
-					hs->hw_active = false;
-					hs->hw_dsc_enabled = false;
-					memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				}
-				return crc;
+				abort_rc = crc;
+				goto abort_enable;
 			}
 			color_staged = true;
 		}
@@ -10600,6 +10580,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_win_color_dirty = true;
 		kms_audio_enable_head(dev, head, hs, commit);
 		hw_submitted = true;
+		goto modeset_done;
+
+abort_enable:
+		if (!(hs->hw_active && prev_dpy != 0U && prev_dpy != commit->dpy_id)) {
+			/* Undetached same-display VRR head stays armed in Core hardware
+			 * even when hw_active is cleared on pre-submit failure; mark
+			 * hw_vrr_dirty so quiesce and final close detach Core before
+			 * tearing down RM/DP VRR. */
+			if (hs->hw_active && hs->hw_vrr_enabled)
+				hs->hw_vrr_dirty = true;
+			hs->hw_active = false;
+			hs->hw_dsc_enabled = false;
+			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+		}
+		return abort_rc;
+modeset_done:
+		;
 	} else {
 		if (vrr_changed) {
 			bool vrr_teardown_failed = false;
@@ -16483,15 +16480,28 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 				       ~attempted_fec_ready_mask);
 			for (bit = 0U; bit < 32U && dsc_pending != 0U; bit++) {
 				u32 dpy_bit = 1U << bit;
+				u32 step_mask = 0U;
 
 				if ((dsc_pending & dpy_bit) == 0U)
 					continue;
 				dsc_pending &= ~dpy_bit;
-				attempted_sink_mask |= tmp_dev->dsc_teardown_sink_mask & dpy_bit;
-				attempted_fec_mask |= tmp_dev->dsc_teardown_fec_mask & dpy_bit;
-				attempted_fec_ready_mask |=
-					tmp_dev->dsc_teardown_fec_ready_mask & dpy_bit;
-				kms_dp_teardown_dsc_gsp(tmp_dev, dpy_bit);
+				if (((tmp_dev->dsc_teardown_sink_mask & ~attempted_sink_mask) &
+				     dpy_bit) != 0U) {
+					step_mask |= KMS_DSC_STEP_SINK;
+					attempted_sink_mask |= dpy_bit;
+				}
+				if (((tmp_dev->dsc_teardown_fec_mask & ~attempted_fec_mask) &
+				     dpy_bit) != 0U) {
+					step_mask |= KMS_DSC_STEP_FEC;
+					attempted_fec_mask |= dpy_bit;
+				}
+				if (((tmp_dev->dsc_teardown_fec_ready_mask &
+				      ~attempted_fec_ready_mask) & dpy_bit) != 0U) {
+					step_mask |= KMS_DSC_STEP_FEC_READY;
+					attempted_fec_ready_mask |= dpy_bit;
+				}
+				if (step_mask != 0U)
+					kms_dp_teardown_dsc_gsp_steps(tmp_dev, dpy_bit, step_mask);
 			}
 
 			for (i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
