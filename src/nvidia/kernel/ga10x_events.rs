@@ -365,6 +365,11 @@ impl Events {
         }
     }
 
+    #[inline]
+    fn has_disp_vector(&self) -> bool {
+        self.vec[SLOT_DISP] != u32::MAX
+    }
+
     /// Recomputes unique `leaf[..nleaf]`, `top` subtree mask, and `leaf0` fast-path masks from `vec`.
     fn recompute_leaves(&mut self) {
         self.nleaf = 0;
@@ -1429,6 +1434,12 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 /// Returns true once `arm()` has successfully armed the GA10x+ hardware IRQ handler.
 pub(crate) fn is_armed(g: &Ga10xGpu) -> bool {
     g.ev.armed.load(Ordering::Acquire)
+}
+
+/// Returns true when the GA10x+ kernel interrupt table resolved a valid display stall vector
+/// (`SLOT_DISP`), so hardware display VBLANK interrupts can actually be unmasked and delivered.
+pub(crate) fn disp_vector_available(g: &Ga10xGpu) -> bool {
+    g.ev.has_disp_vector()
 }
 
 /// At teardown: the enables off, the handler and the vector freed.
@@ -2603,5 +2614,16 @@ mod tests {
         // Stale lower capture must never pull the floor backwards.
         advance_vblank_capture_floor_in(&floor, 0, 50);
         assert_eq!(floor[0].load(Ordering::Acquire), 1000);
+    }
+
+    #[test]
+    fn disp_vector_available_reflects_slot_disp_resolution() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a test-local `UnsafeCell<Events>` with no concurrent aliases.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = u32::MAX;
+        assert!(!e.has_disp_vector());
+        e.vec[SLOT_DISP] = 0x67;
+        assert!(e.has_disp_vector());
     }
 }

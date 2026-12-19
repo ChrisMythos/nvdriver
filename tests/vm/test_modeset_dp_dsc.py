@@ -4219,6 +4219,7 @@ struct nv_rs_kms_head_state {{
     int vblank_irq_slot;
     int vblank_work_lock;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u32 hw_win_iso0_hi, hw_win_iso0_lo;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
     atomic64_t hw_vblank_seq, hw_vblank_pending_seq;
@@ -4249,6 +4250,7 @@ struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
+    u64 primary_submit_seq, cursor_submit_seq;
     u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
@@ -7148,6 +7150,7 @@ struct nv_rs_kms_head_state {{
     int vblank_irq_slot;
     int vblank_work_lock;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u32 hw_win_iso0_hi, hw_win_iso0_lo;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
     atomic64_t hw_vblank_seq;
@@ -7176,6 +7179,7 @@ struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
+    u64 primary_submit_seq, cursor_submit_seq;
     u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;

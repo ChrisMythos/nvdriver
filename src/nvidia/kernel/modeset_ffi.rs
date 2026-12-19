@@ -430,9 +430,11 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             if let Some(g) = crate::ga10x::get(gpu_id) {
                 crate::ga10x_events::arm(g);
                 if ev == DispIrqEventKind::Vblank {
-                    if !crate::ga10x_events::is_armed(g) {
+                    if !crate::ga10x_events::is_armed(g)
+                        || !crate::ga10x_events::disp_vector_available(g)
+                    {
                         irqs_mut().unregister(slot as usize);
-                        return -19; // -ENODEV: hardware vblank IRQ unavailable (e.g. ga10x_events=0)
+                        return -19; // -ENODEV: hardware vblank IRQ unavailable (e.g. ga10x_events=0 or missing DISP vector)
                     }
                     crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
                 }

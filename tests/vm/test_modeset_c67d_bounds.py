@@ -148,6 +148,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u32 hw_win_iso0_hi, hw_win_iso0_lo;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     int vblank_irq_slot;
     u64 hw_cursor_handle_id;
@@ -176,6 +177,7 @@ struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
+    u64 primary_submit_seq, cursor_submit_seq;
     u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
@@ -1033,13 +1035,15 @@ static void mutex_unlock(int *m) {{ assert(*m == 1); (*m)--; }}
 struct nv_rs_kms_mode_timings {{ u32 pixel_clock_khz; }};
 struct nv_rs_kms_head_commit {{
     u32 head, dpy_id;
-    u8 enable;
+    u8 enable, primary_submitted, cursor_submitted;
+    u64 primary_submit_seq, cursor_submit_seq;
     struct nv_rs_kms_mode_timings mode;
 }};
 struct nv_rs_kms_head_state {{
     bool active, hw_active, hw_scanout_armed, hw_detach_pending, hw_disable_cleanup_pending;
     u32 dpy_id;
     u64 flip_seq;
+    u64 win_submit_seq, win_latched_seq, cur_submit_seq, cur_latched_seq;
     struct nv_rs_kms_mode_timings mode;
 }};
 struct nv_rs_kms_memory {{ u32 refcount; }};
@@ -1061,6 +1065,8 @@ struct nv_rs_kms_prime_pin {{
 struct nv_rs_kms_device {{
     u32 h_client, num_heads;
     u32 detached_heads_since_reclaim;
+    u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
+    u64 core_pb_lap, win_pb_lap[NV_RS_KMS_MAX_HEADS];
     int commit_lock;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
@@ -1081,6 +1087,8 @@ static struct sg_table *mock_last_freed_sgt = NULL;
 static struct device *mock_last_freed_dma_dev = NULL;
 static struct nv_rs_kms_prime_pin *mock_last_put_pin = NULL;
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
+static u64 kms_record_win_submit_locked(struct nv_rs_kms_device *d, u32 head) {{ return ++d->heads[head].win_submit_seq; }}
+static u64 kms_record_cur_submit_locked(struct nv_rs_kms_device *d, u32 head) {{ return ++d->heads[head].cur_submit_seq; }}
 static bool nvdisp_pb_wait_idle(void __iomem *c, u32 put) {{ (void)c; (void)put; return true; }}
 static int kms_hw_commit_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_commit *c,
                               void __iomem **out_wait_win_ctrl, u32 *out_wait_win_put) {{
@@ -1444,6 +1452,183 @@ int main(void) {{
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "scanout_backing_probe"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                           input=harness, text=True, check=True)
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_scanout_replacement_latch_evidence(self) -> None:
+        """Verify real KMS pushbuffer-GET + Window ARMED ISO0 latch evidence (C37E..C77E & C97E+, wrap, lost GPU, stop)."""
+        source = SOURCE.read_text()
+        stopped_fn = function(source, "static bool kms_head_scanout_confirmed_stopped_locked(")
+        pb_pos_fn = function(source, "static bool kms_pb_consumed_pos(")
+        poll_win_fn = function(source, "static void kms_poll_win_latch_locked(")
+        poll_cur_fn = function(source, "static void kms_poll_cur_latch_locked(")
+        rec_win_fn = function(source, "static u64 kms_record_win_submit_locked(")
+        rec_cur_fn = function(source, "static u64 kms_record_cur_submit_locked(")
+        latched_fn = function(source, "static bool kms_scanout_replacement_latched(")
+
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define __iomem
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_UDISP_CHANNEL_STRIDE 0x00001000U
+#define NVDISP_WIN_ARMED_BAR0_BASE 0x00010800U
+#define NVDISP_PB_RING_BYTES 0x00001000U
+#define NVDISP_WIN_SET_CTX_DMA_ISO0 0x0240U
+#define NVDISP_WIN_SET_OFFSET_ISO0  0x0260U
+#define NVDISP_WIN_SET_SURF_HI_ISO0 0x0658U
+#define NVDISP_WIN_SET_SURF_LO_ISO0 0x0670U
+#define NV_RS_KMS_LATCH_RING 16U
+
+static u8 bar0_mem[0x20000];
+static u32 readl(const void __iomem *p) {{
+    u32 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}}
+static void bar0_w32(u32 off, u32 v) {{
+    memcpy(bar0_mem + off, &v, sizeof(v));
+}}
+static void mutex_lock(int *m) {{ assert(*m == 0); (*m)++; }}
+static void mutex_unlock(int *m) {{ assert(*m == 1); (*m)--; }}
+
+struct nv_rs_kms_win_submit {{
+    u64 seq;
+    u64 pb_pos;
+    u32 iso0_hi;
+    u32 iso0_lo;
+}};
+struct nv_rs_kms_cur_submit {{
+    u64 seq;
+    u64 pb_pos;
+}};
+struct nv_rs_kms_head_state {{
+    bool hw_active, hw_scanout_armed, hw_detach_pending, hw_win_blanked;
+    u32 hw_win_iso0_hi, hw_win_iso0_lo;
+    u64 win_submit_seq, win_latched_seq;
+    struct nv_rs_kms_win_submit win_submits[NV_RS_KMS_LATCH_RING];
+    u64 cur_submit_seq, cur_latched_seq;
+    struct nv_rs_kms_cur_submit cur_submits[NV_RS_KMS_LATCH_RING];
+}};
+struct nv_rs_kms_device {{
+    u32 num_heads;
+    bool has_physical_connectors, hw_channels_ready;
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct {{ u32 window_channel_class; }} caps;
+    void __iomem *disp_bar0;
+    u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
+    u64 core_pb_lap, win_pb_lap[NV_RS_KMS_MAX_HEADS];
+    int commit_lock;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+
+{stopped_fn}
+{pb_pos_fn}
+{poll_win_fn}
+{poll_cur_fn}
+{rec_win_fn}
+{rec_cur_fn}
+{latched_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+    u64 seq1, seq2, seq3, cseq1;
+    const u32 win_ctrl_off = 0x10000U;
+    const u32 win_armed_off = NVDISP_WIN_ARMED_BAR0_BASE;
+
+    /* 1. Turing/Ampere/Ada (C57E): CTX_DMA_ISO0 + OFFSET_ISO0 */
+    memset(&dev, 0, sizeof(dev));
+    memset(bar0_mem, 0, sizeof(bar0_mem));
+    dev.num_heads = 1U;
+    dev.has_physical_connectors = true;
+    dev.hw_channels_ready = true;
+    dev.win_ready[0] = true;
+    dev.caps.window_channel_class = 0xc57eU;
+    dev.disp_bar0 = bar0_mem;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_scanout_armed = true;
+
+    /* Submit FB1 at win_put=0x100; latch it. */
+    dev.win_put[0] = 0x100U;
+    dev.heads[0].hw_win_iso0_hi = 0xc1d00001U;
+    dev.heads[0].hw_win_iso0_lo = 0x10U;
+    seq1 = kms_record_win_submit_locked(&dev, 0U);
+    bar0_w32(win_ctrl_off + 4U, 0x100U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_CTX_DMA_ISO0, 0xc1d00001U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_OFFSET_ISO0, 0x10U);
+    assert(kms_scanout_replacement_latched(&dev, 0U, 0U, seq1));
+
+    /* Submit FB2 at win_put=0x200; stall in pushbuffer (GET=0x100 < 0x200): MUST return false! */
+    dev.win_put[0] = 0x200U;
+    dev.heads[0].hw_win_iso0_hi = 0xc1d00002U;
+    dev.heads[0].hw_win_iso0_lo = 0x20U;
+    seq2 = kms_record_win_submit_locked(&dev, 0U);
+    assert(!kms_scanout_replacement_latched(&dev, 0U, 0U, seq2));
+
+    /* Window FE consumes into ASSY (GET=0x200 == PUT), BUT ARMED still shows FB1: MUST STILL return false! */
+    bar0_w32(win_ctrl_off + 4U, 0x200U);
+    assert(!kms_scanout_replacement_latched(&dev, 0U, 0U, seq2));
+
+    /* Even if ARMED somehow showed FB2 while GET=0x100 < 0x200: MUST return false! */
+    bar0_w32(win_ctrl_off + 4U, 0x100U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_CTX_DMA_ISO0, 0xc1d00002U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_OFFSET_ISO0, 0x20U);
+    assert(!kms_scanout_replacement_latched(&dev, 0U, 0U, seq2));
+
+    /* Both GET=0x200 AND ARMED==FB2: NOW confirmed latched! */
+    bar0_w32(win_ctrl_off + 4U, 0x200U);
+    assert(kms_scanout_replacement_latched(&dev, 0U, 0U, seq2));
+
+    /* 2. Ring wrap: lap advances 0 -> 1, win_put=0x80 while GET still on lap 0 at 0xf00 (> cur_put). */
+    dev.win_pb_lap[0] = 1ULL;
+    dev.win_put[0] = 0x80U;
+    dev.heads[0].hw_win_iso0_hi = 0xc1d00003U;
+    dev.heads[0].hw_win_iso0_lo = 0x30U;
+    seq3 = kms_record_win_submit_locked(&dev, 0U);
+    bar0_w32(win_ctrl_off + 4U, 0xf00U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_CTX_DMA_ISO0, 0xc1d00003U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_OFFSET_ISO0, 0x30U);
+    assert(!kms_scanout_replacement_latched(&dev, 0U, 0U, seq3));
+    /* GET wraps onto lap 1 at 0x80: NOW seq3 confirms! */
+    bar0_w32(win_ctrl_off + 4U, 0x80U);
+    assert(kms_scanout_replacement_latched(&dev, 0U, 0U, seq3));
+
+    /* 3. Blackwell C97E+: SURF_HI_ISO0 / SURF_LO_ISO0 + lost GPU (0xffffffff) fails closed. */
+    dev.caps.window_channel_class = 0xc97eU;
+    dev.win_put[0] = 0x180U;
+    dev.heads[0].hw_win_iso0_hi = 0x1U;
+    dev.heads[0].hw_win_iso0_lo = 0x40000005U;
+    seq3 = kms_record_win_submit_locked(&dev, 0U);
+    bar0_w32(win_ctrl_off + 4U, 0x180U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_SURF_HI_ISO0, 0xffffffffU);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_SURF_LO_ISO0, 0xffffffffU);
+    assert(!kms_scanout_replacement_latched(&dev, 0U, 0U, seq3));
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_SURF_HI_ISO0, 0x1U);
+    bar0_w32(win_armed_off + NVDISP_WIN_SET_SURF_LO_ISO0, 0x40000005U);
+    assert(kms_scanout_replacement_latched(&dev, 0U, 0U, seq3));
+
+    /* 4. Core cursor channel: stalled Core GET < core_put returns false; confirmed stop returns true. */
+    dev.core_put = 0x140U;
+    cseq1 = kms_record_cur_submit_locked(&dev, 0U);
+    bar0_w32(4U, 0x100U);
+    assert(!kms_scanout_replacement_latched(&dev, 0U, 1U, cseq1));
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_scanout_armed = false;
+    dev.heads[0].hw_detach_pending = false;
+    assert(kms_scanout_replacement_latched(&dev, 0U, 1U, cseq1));
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "scanout_latch_probe"
             subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input=harness, text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)

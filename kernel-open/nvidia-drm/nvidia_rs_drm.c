@@ -394,6 +394,8 @@ struct nv_rs_drm_fb_retire_slot {
 	struct list_head link;
 	struct drm_framebuffer *fb;
 	u64 retire_vblank;
+	u64 retire_submit_seq;
+	u8  plane_kind;
 	bool retained;
 	bool queued;
 	bool vblank_ref;
@@ -3960,6 +3962,7 @@ static void nv_rs_crtc_retain_one_fb_locked(struct nv_rs_drm_crtc *nv_crtc,
 			(*vblank_puts)++;
 		}
 		rslot->retire_vblank = 0ULL;
+		rslot->retire_submit_seq = 0ULL;
 		rslot->queued = false;
 		rslot->retained = true;
 		list_add_tail(&rslot->link, &nv_crtc->pending_quiesce_fbs[plane_kind]);
@@ -3970,6 +3973,8 @@ static void nv_rs_crtc_retain_one_fb_locked(struct nv_rs_drm_crtc *nv_crtc,
 	INIT_LIST_HEAD(&rslot->link);
 	rslot->fb = fb;
 	rslot->retire_vblank = 0ULL;
+	rslot->retire_submit_seq = 0ULL;
+	rslot->plane_kind = (u8)plane_kind;
 	rslot->retained = true;
 	rslot->queued = false;
 	rslot->vblank_ref = false;
@@ -4029,6 +4034,7 @@ static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 			put_vblank = rslot->vblank_ref;
 			rslot->fb = NULL;
 			rslot->retire_vblank = 0ULL;
+			rslot->retire_submit_seq = 0ULL;
 			rslot->retained = false;
 			rslot->queued = false;
 			rslot->vblank_ref = false;
@@ -4054,9 +4060,12 @@ static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 
 static void nv_rs_crtc_enqueue_retiring_list_locked(struct nv_rs_drm_crtc *nv_crtc,
 						    unsigned int plane_kind,
-						    struct drm_framebuffer *departing_fb,
+						    struct drm_framebuffer **departing_fb_io,
+						    u64 submit_seq,
 						    u64 submit_hw_vblank_seq)
 {
+	struct drm_framebuffer *departing_fb = departing_fb_io ? *departing_fb_io : NULL;
+
 	if (nv_crtc->head >= NV_RS_KMS_MAX_HEADS || plane_kind >= 2U)
 		return;
 	while (!list_empty(&nv_crtc->pending_quiesce_fbs[plane_kind])) {
@@ -4074,7 +4083,9 @@ static void nv_rs_crtc_enqueue_retiring_list_locked(struct nv_rs_drm_crtc *nv_cr
 		base_seq = nv_crtc->hw_vblank_seq;
 		if ((s64)(submit_hw_vblank_seq - base_seq) > 0)
 			base_seq = submit_hw_vblank_seq;
+		rslot->plane_kind = (u8)plane_kind;
 		rslot->retire_vblank = base_seq + NV_RS_FB_RETIRE_VBLANKS;
+		rslot->retire_submit_seq = submit_seq;
 		rslot->queued = true;
 		rslot->vblank_ref = got_vblank;
 		list_add_tail(&rslot->link, &nv_crtc->retiring_fbs);
@@ -4084,6 +4095,7 @@ static void nv_rs_crtc_enqueue_retiring_list_locked(struct nv_rs_drm_crtc *nv_cr
 		struct nv_rs_drm_fb_retire_slot *rslot =
 			&to_nv_fb(departing_fb)->retire[nv_crtc->head][plane_kind];
 		unsigned long flags;
+		bool need_enqueue = false;
 
 		spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
 		if (rslot->queued) {
@@ -4095,16 +4107,46 @@ static void nv_rs_crtc_enqueue_retiring_list_locked(struct nv_rs_drm_crtc *nv_cr
 			new_deadline = base_seq + NV_RS_FB_RETIRE_VBLANKS;
 			if ((s64)(new_deadline - rslot->retire_vblank) > 0)
 				rslot->retire_vblank = new_deadline;
+			if (submit_seq > rslot->retire_submit_seq)
+				rslot->retire_submit_seq = submit_seq;
+		} else if (!rslot->retained) {
+			need_enqueue = true;
 		}
 		spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
+
+		if (need_enqueue) {
+			bool got_vblank = (drm_crtc_vblank_get(&nv_crtc->base) == 0);
+			u64 base_seq;
+
+			/* Transfer hw_*_fb's existing reference directly onto retiring_fbs so
+			 * even a normal flip never drops the predecessor FB until hardware
+			 * confirms the replacement latched (or the head is confirmed stopped). */
+			spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
+			base_seq = nv_crtc->hw_vblank_seq;
+			if ((s64)(submit_hw_vblank_seq - base_seq) > 0)
+				base_seq = submit_hw_vblank_seq;
+			INIT_LIST_HEAD(&rslot->link);
+			rslot->fb = departing_fb;
+			rslot->plane_kind = (u8)plane_kind;
+			rslot->retire_vblank = base_seq + NV_RS_FB_RETIRE_VBLANKS;
+			rslot->retire_submit_seq = submit_seq;
+			rslot->retained = false;
+			rslot->queued = true;
+			rslot->vblank_ref = got_vblank;
+			list_add_tail(&rslot->link, &nv_crtc->retiring_fbs);
+			spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
+			*departing_fb_io = NULL;
+		}
 	}
 }
 
 static void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc,
 						   bool retire_primary,
-						   struct drm_framebuffer *departing_primary,
+						   struct drm_framebuffer **departing_primary_io,
+						   u64 primary_submit_seq,
 						   bool retire_cursor,
-						   struct drm_framebuffer *departing_cursor,
+						   struct drm_framebuffer **departing_cursor_io,
+						   u64 cursor_submit_seq,
 						   u64 submit_hw_vblank_seq)
 {
 	if (!nv_crtc->pending_quiesce_lock_init)
@@ -4112,11 +4154,13 @@ static void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *nv_crt
 	mutex_lock(&nv_crtc->pending_quiesce_lock);
 	if (retire_primary)
 		nv_rs_crtc_enqueue_retiring_list_locked(nv_crtc, 0U,
-							departing_primary,
+							departing_primary_io,
+							primary_submit_seq,
 							submit_hw_vblank_seq);
 	if (retire_cursor)
 		nv_rs_crtc_enqueue_retiring_list_locked(nv_crtc, 1U,
-							departing_cursor,
+							departing_cursor_io,
+							cursor_submit_seq,
 							submit_hw_vblank_seq);
 	mutex_unlock(&nv_crtc->pending_quiesce_lock);
 }
@@ -4172,39 +4216,84 @@ static void nv_rs_crtc_retire_work_fn(struct work_struct *work)
 		container_of(work, struct nv_rs_drm_crtc, retire_work);
 	struct drm_crtc *crtc = &nv_crtc->base;
 	struct drm_device *dev = crtc->dev;
+	struct nv_rs_drm_device *nv_dev = dev ? to_nv_drm_dev(dev) : NULL;
 	unsigned long flags;
+	unsigned int plane_kind;
 
 	if (nv_crtc->pending_quiesce_lock_init) {
-		for (;;) {
-			struct nv_rs_drm_fb_retire_slot *rslot;
-			struct drm_framebuffer *fb = NULL;
-			bool put_vblank = false;
-			u64 cur_hw_vblank;
+		for (plane_kind = 0U; plane_kind < 2U; plane_kind++) {
+			for (;;) {
+				struct nv_rs_drm_fb_retire_slot *rslot;
+				struct drm_framebuffer *fb = NULL;
+				bool found_due = false;
+				bool put_vblank = false;
+				bool latched;
+				u64 cur_hw_vblank;
+				u64 target_seq = 0ULL;
 
-			mutex_lock(&nv_crtc->pending_quiesce_lock);
-			spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
-			cur_hw_vblank = nv_crtc->hw_vblank_seq;
-			list_for_each_entry(rslot, &nv_crtc->retiring_fbs, link) {
-				if (rslot->vblank_ref &&
-				    (s64)(cur_hw_vblank - rslot->retire_vblank) >= 0) {
-					list_del_init(&rslot->link);
-					fb = rslot->fb;
-					put_vblank = rslot->vblank_ref;
-					rslot->fb = NULL;
-					rslot->retire_vblank = 0ULL;
-					rslot->queued = false;
-					rslot->vblank_ref = false;
-					break;
+				mutex_lock(&nv_crtc->pending_quiesce_lock);
+				spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
+				cur_hw_vblank = nv_crtc->hw_vblank_seq;
+				list_for_each_entry(rslot, &nv_crtc->retiring_fbs, link) {
+					if (rslot->plane_kind == plane_kind &&
+					    rslot->vblank_ref &&
+					    (s64)(cur_hw_vblank - rslot->retire_vblank) >= 0) {
+						if (!found_due ||
+						    rslot->retire_submit_seq < target_seq) {
+							target_seq = rslot->retire_submit_seq;
+							found_due = true;
+						}
+					}
 				}
-			}
-			spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
-			mutex_unlock(&nv_crtc->pending_quiesce_lock);
+				spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
+				mutex_unlock(&nv_crtc->pending_quiesce_lock);
 
-			if (!fb)
-				break;
-			if (put_vblank)
-				drm_crtc_vblank_put(crtc);
-			drm_framebuffer_put(fb);
+				if (!found_due)
+					break;
+				/* Query KMS outside CRTC locks (dev->commit_lock sits above
+				 * pending_quiesce_lock) and fail closed unless hardware confirms
+				 * the replacement at target_seq actually latched or the head stopped. */
+				if (nv_dev && nv_dev->kms_dev) {
+					latched = nv_kms.scanout_replacement_latched &&
+						  nv_kms.scanout_replacement_latched(
+							  nv_dev->kms_dev,
+							  nv_crtc->head,
+							  plane_kind,
+							  target_seq);
+				} else {
+					latched = true;
+				}
+				if (!latched)
+					break;
+
+				mutex_lock(&nv_crtc->pending_quiesce_lock);
+				spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
+				cur_hw_vblank = nv_crtc->hw_vblank_seq;
+				list_for_each_entry(rslot, &nv_crtc->retiring_fbs, link) {
+					if (rslot->plane_kind == plane_kind &&
+					    rslot->vblank_ref &&
+					    (s64)(cur_hw_vblank - rslot->retire_vblank) >= 0 &&
+					    rslot->retire_submit_seq <= target_seq) {
+						list_del_init(&rslot->link);
+						fb = rslot->fb;
+						put_vblank = rslot->vblank_ref;
+						rslot->fb = NULL;
+						rslot->retire_vblank = 0ULL;
+						rslot->retire_submit_seq = 0ULL;
+						rslot->queued = false;
+						rslot->vblank_ref = false;
+						break;
+					}
+				}
+				spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
+				mutex_unlock(&nv_crtc->pending_quiesce_lock);
+
+				if (!fb)
+					continue;
+				if (put_vblank)
+					drm_crtc_vblank_put(crtc);
+				drm_framebuffer_put(fb);
+			}
 		}
 	}
 
@@ -4259,6 +4348,8 @@ static int nv_rs_drm_commit_head_retry(struct nv_rs_drm_device *nv_dev,
 	int rc = 0, tries;
 	u8 primary_submitted = 0U;
 	u8 cursor_submitted = 0U;
+	u64 primary_submit_seq = 0ULL;
+	u64 cursor_submit_seq = 0ULL;
 
 	if (!nv_dev->kms_dev)
 		return 0;
@@ -4266,12 +4357,18 @@ static int nv_rs_drm_commit_head_retry(struct nv_rs_drm_device *nv_dev,
 		rc = nv_kms.commit_head(nv_dev->kms_dev, commit);
 		primary_submitted |= commit->primary_submitted;
 		cursor_submitted |= commit->cursor_submitted;
+		if (commit->primary_submit_seq > primary_submit_seq)
+			primary_submit_seq = commit->primary_submit_seq;
+		if (commit->cursor_submit_seq > cursor_submit_seq)
+			cursor_submit_seq = commit->cursor_submit_seq;
 		if (rc != -EBUSY)
 			break;
 		usleep_range(1000, 2000);
 	}
 	commit->primary_submitted = primary_submitted;
 	commit->cursor_submitted = cursor_submitted;
+	commit->primary_submit_seq = primary_submit_seq;
+	commit->cursor_submit_seq = cursor_submit_seq;
 	return rc;
 }
 
@@ -4638,16 +4735,18 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				if (commit.cursor_submitted != 0U)
 					nv_rs_crtc_swap_hw_fb(&nv_crtc->hw_cursor_fb,
 							      new_cursor, &put_cursor);
-				/* Allocation-free handoff: defer dropping retained prior scanout
-				 * FBs until a real hardware vblank confirms the replacement update
-				 * latched, and never retire a retained primary/cursor FB unless
-				 * KMS confirmed an update for that plane. */
+				/* Allocation-free handoff: defer dropping prior and departing
+				 * scanout FBs until both real hardware vblanks and KMS hardware
+				 * latch evidence confirm the replacement update latched (or the
+				 * head is confirmed stopped). */
 				nv_rs_crtc_schedule_retire_quiesce_fbs(
 					nv_crtc,
 					commit.primary_submitted != 0U,
-					put_primary,
+					&put_primary,
+					commit.primary_submit_seq,
 					commit.cursor_submitted != 0U,
-					put_cursor,
+					&put_cursor,
+					commit.cursor_submit_seq,
 					commit.hw_vblank_seq);
 			} else {
 				/* Force subsequent cursor moves through a full commit

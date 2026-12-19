@@ -882,6 +882,20 @@ struct ca_boot_state {
 	bool win_active;
 };
 
+#define NV_RS_KMS_LATCH_RING 16U
+
+struct nv_rs_kms_win_submit {
+	u64 seq;
+	u64 pb_pos;
+	u32 iso0_hi;
+	u32 iso0_lo;
+};
+
+struct nv_rs_kms_cur_submit {
+	u64 seq;
+	u64 pb_pos;
+};
+
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
@@ -943,6 +957,15 @@ struct nv_rs_kms_head_state {
 	u32  hw_audio_cleanup_mask;
 	u32  hw_audio_cleanup_dpy_id;
 	u32  hw_audio_cleanup_conn_type;
+	/* Replacement-tied hardware latch tracking for primary Window and Core cursor updates. */
+	u32  hw_win_iso0_hi;
+	u32  hw_win_iso0_lo;
+	u64  win_submit_seq;
+	u64  win_latched_seq;
+	struct nv_rs_kms_win_submit win_submits[NV_RS_KMS_LATCH_RING];
+	u64  cur_submit_seq;
+	u64  cur_latched_seq;
+	struct nv_rs_kms_cur_submit cur_submits[NV_RS_KMS_LATCH_RING];
 };
 
 /* Unconfirmed display session resources and unquiesced DSC cleanup bits
@@ -995,8 +1018,10 @@ struct nv_rs_kms_device {
 	void __iomem *disp_fe;
 	struct nv_rs_modeset_dma_buf core_pb;
 	u32 core_put;
+	u64 core_pb_lap;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	u32 win_put[NV_RS_KMS_MAX_HEADS];
+	u64 win_pb_lap[NV_RS_KMS_MAX_HEADS];
 	bool win_ready[NV_RS_KMS_MAX_HEADS];
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
 	u32 num_heads;
@@ -1877,6 +1902,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 								 * wrap before the first flip writes
 								 * from 0. */
 								dev->win_put[h] = 0;
+								dev->win_pb_lap[h] = 1ULL;
 								nvdisp_pb_kickoff(wc, 0);
 							}
 						}
@@ -7263,6 +7289,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	commit->primary_submitted = 0U;
 	commit->cursor_submitted = 0U;
 	commit->hw_vblank_seq = 0ULL;
+	commit->primary_submit_seq = 0ULL;
+	commit->cursor_submit_seq = 0ULL;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -7967,16 +7995,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_PLANAR_STRG0,
 				(commit->fb_pitch >> 6) & 0x1fffU);
-		if (dev->caps.window_channel_class >= 0xc97eU) {
-			/* Blackwell C9+ aperture: VIDMEM = 0x4, SYSMEM_COH = 0xc (nvdisp_pushbuf.rs). */
-			u32 aperture = is_vid ? 0x4U : 0xcU;
-			u32 lo = ((u32)(addr & ~0xfULL)) |
-				 (is_bl ? 0x2U : 0x0U) | aperture | 0x1U;
-			kms_hw_push_window_iso0(dev, head, (u32)(addr >> 32), lo);
-		} else {
-			kms_hw_push_window_iso0(dev, head,
-						commit->primary_mem->rm_ctxdma_handle,
-						(u32)(commit->fb_offset >> 8));
+		{
+			u32 iso0_hi, iso0_lo;
+
+			if (dev->caps.window_channel_class >= 0xc97eU) {
+				/* Blackwell C9+ aperture: VIDMEM = 0x4, SYSMEM_COH = 0xc (nvdisp_pushbuf.rs). */
+				u32 aperture = is_vid ? 0x4U : 0xcU;
+
+				iso0_hi = (u32)(addr >> 32);
+				iso0_lo = ((u32)(addr & ~0xfULL)) |
+					  (is_bl ? 0x2U : 0x0U) | aperture | 0x1U;
+			} else {
+				iso0_hi = commit->primary_mem->rm_ctxdma_handle;
+				iso0_lo = (u32)(commit->fb_offset >> 8);
+			}
+			kms_hw_push_window_iso0(dev, head, iso0_hi, iso0_lo);
+			hs->hw_win_iso0_hi = iso0_hi;
+			hs->hw_win_iso0_lo = iso0_lo;
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_POINT_IN0, crop_xy);
@@ -8086,6 +8121,195 @@ static void kms_collect_recovered_scanout_backing_locked(
 	}
 }
 
+static bool kms_pb_consumed_pos(void __iomem *ch_ctrl,
+				u64 cur_lap, u32 cur_put,
+				u64 *out_pos)
+{
+	u32 get;
+	u64 hw_lap;
+
+	if (!ch_ctrl || !out_pos)
+		return false;
+	get = readl(ch_ctrl + 0x004U);
+	if (get == 0xffffffffU || get >= NVDISP_PB_RING_BYTES || (get & 3U) != 0U)
+		return false;
+	if (get <= cur_put)
+		hw_lap = cur_lap;
+	else if (cur_lap > 0ULL)
+		hw_lap = cur_lap - 1ULL;
+	else
+		return false;
+	*out_pos = hw_lap * (u64)NVDISP_PB_RING_BYTES + (u64)get;
+	return true;
+}
+
+static void kms_poll_win_latch_locked(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	void __iomem *win_ctrl, *win_armed;
+	u64 hw_pb_pos, oldest_seq, s;
+	u32 armed_hi, armed_lo;
+	bool armed_blank;
+
+	if (hs->win_latched_seq >= hs->win_submit_seq)
+		return;
+	if (!dev->disp_bar0 || !dev->has_physical_connectors) {
+		hs->win_latched_seq = hs->win_submit_seq;
+		return;
+	}
+	if (kms_head_scanout_confirmed_stopped_locked(dev, head)) {
+		hs->win_latched_seq = hs->win_submit_seq;
+		return;
+	}
+	if (!dev->hw_channels_ready || !dev->win_ready[head])
+		return;
+	win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	if (!kms_pb_consumed_pos(win_ctrl, dev->win_pb_lap[head],
+				 dev->win_put[head], &hw_pb_pos))
+		return;
+	win_armed = dev->disp_bar0 + NVDISP_WIN_ARMED_BAR0_BASE +
+		    head * NV_UDISP_CHANNEL_STRIDE;
+	if (dev->caps.window_channel_class >= 0xc97eU) {
+		armed_hi = readl(win_armed + NVDISP_WIN_SET_SURF_HI_ISO0);
+		armed_lo = readl(win_armed + NVDISP_WIN_SET_SURF_LO_ISO0);
+		if (armed_hi == 0xffffffffU || armed_lo == 0xffffffffU)
+			return;
+		armed_blank = (armed_lo == 0U);
+	} else {
+		armed_hi = readl(win_armed + NVDISP_WIN_SET_CTX_DMA_ISO0);
+		armed_lo = readl(win_armed + NVDISP_WIN_SET_OFFSET_ISO0);
+		if (armed_hi == 0xffffffffU || armed_lo == 0xffffffffU)
+			return;
+		armed_blank = (armed_hi == 0U);
+	}
+	if (armed_blank && hs->hw_win_blanked) {
+		hs->win_latched_seq = hs->win_submit_seq;
+		return;
+	}
+	oldest_seq = hs->win_latched_seq + 1ULL;
+	if (hs->win_submit_seq >= (u64)NV_RS_KMS_LATCH_RING &&
+	    hs->win_submit_seq - (u64)NV_RS_KMS_LATCH_RING + 1ULL > oldest_seq)
+		oldest_seq = hs->win_submit_seq - (u64)NV_RS_KMS_LATCH_RING + 1ULL;
+	for (s = hs->win_submit_seq; s >= oldest_seq; s--) {
+		const struct nv_rs_kms_win_submit *e =
+			&hs->win_submits[s % NV_RS_KMS_LATCH_RING];
+
+		if (e->seq == s &&
+		    hw_pb_pos >= e->pb_pos &&
+		    armed_hi == e->iso0_hi && armed_lo == e->iso0_lo) {
+			hs->win_latched_seq = s;
+			return;
+		}
+		if (s == oldest_seq)
+			break;
+	}
+}
+
+static void kms_poll_cur_latch_locked(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	u64 hw_pb_pos, oldest_seq, s;
+
+	if (hs->cur_latched_seq >= hs->cur_submit_seq)
+		return;
+	if (!dev->disp_bar0 || !dev->has_physical_connectors) {
+		hs->cur_latched_seq = hs->cur_submit_seq;
+		return;
+	}
+	if (kms_head_scanout_confirmed_stopped_locked(dev, head)) {
+		hs->cur_latched_seq = hs->cur_submit_seq;
+		return;
+	}
+	if (!dev->hw_channels_ready)
+		return;
+	if (!kms_pb_consumed_pos(dev->disp_bar0, dev->core_pb_lap,
+				 dev->core_put, &hw_pb_pos))
+		return;
+	oldest_seq = hs->cur_latched_seq + 1ULL;
+	if (hs->cur_submit_seq >= (u64)NV_RS_KMS_LATCH_RING &&
+	    hs->cur_submit_seq - (u64)NV_RS_KMS_LATCH_RING + 1ULL > oldest_seq)
+		oldest_seq = hs->cur_submit_seq - (u64)NV_RS_KMS_LATCH_RING + 1ULL;
+	for (s = hs->cur_submit_seq; s >= oldest_seq; s--) {
+		const struct nv_rs_kms_cur_submit *e =
+			&hs->cur_submits[s % NV_RS_KMS_LATCH_RING];
+
+		if (e->seq == s && hw_pb_pos >= e->pb_pos) {
+			hs->cur_latched_seq = s;
+			return;
+		}
+		if (s == oldest_seq)
+			break;
+	}
+}
+
+static u64 kms_record_win_submit_locked(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	u64 seq;
+
+	if (hs->win_submit_seq - hs->win_latched_seq >= (u64)NV_RS_KMS_LATCH_RING)
+		kms_poll_win_latch_locked(dev, head);
+	seq = ++hs->win_submit_seq;
+	if (!dev->disp_bar0 || !dev->has_physical_connectors) {
+		hs->win_latched_seq = seq;
+		return seq;
+	}
+	hs->win_submits[seq % NV_RS_KMS_LATCH_RING] = (struct nv_rs_kms_win_submit){
+		.seq = seq,
+		.pb_pos = dev->win_pb_lap[head] * (u64)NVDISP_PB_RING_BYTES +
+			  (u64)dev->win_put[head],
+		.iso0_hi = hs->hw_win_iso0_hi,
+		.iso0_lo = hs->hw_win_iso0_lo,
+	};
+	return seq;
+}
+
+static u64 kms_record_cur_submit_locked(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	u64 seq;
+
+	if (hs->cur_submit_seq - hs->cur_latched_seq >= (u64)NV_RS_KMS_LATCH_RING)
+		kms_poll_cur_latch_locked(dev, head);
+	seq = ++hs->cur_submit_seq;
+	if (!dev->disp_bar0 || !dev->has_physical_connectors) {
+		hs->cur_latched_seq = seq;
+		return seq;
+	}
+	hs->cur_submits[seq % NV_RS_KMS_LATCH_RING] = (struct nv_rs_kms_cur_submit){
+		.seq = seq,
+		.pb_pos = dev->core_pb_lap * (u64)NVDISP_PB_RING_BYTES +
+			  (u64)dev->core_put,
+	};
+	return seq;
+}
+
+static bool kms_scanout_replacement_latched(struct nv_rs_kms_device *dev,
+					    u32 head, u32 plane_kind,
+					    u64 submit_seq)
+{
+	struct nv_rs_kms_head_state *hs;
+	bool latched = false;
+
+	if (!dev || head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS ||
+	    plane_kind >= 2U)
+		return false;
+	if (submit_seq == 0ULL)
+		return true;
+
+	mutex_lock(&dev->commit_lock);
+	hs = &dev->heads[head];
+	if (plane_kind == 0U) {
+		kms_poll_win_latch_locked(dev, head);
+		latched = (hs->win_latched_seq >= submit_seq);
+	} else {
+		kms_poll_cur_latch_locked(dev, head);
+		latched = (hs->cur_latched_seq >= submit_seq);
+	}
+	mutex_unlock(&dev->commit_lock);
+	return latched;
+}
+
 static int kms_commit_head(struct nv_rs_kms_device *dev,
 			   struct nv_rs_kms_head_commit *commit)
 {
@@ -8095,7 +8319,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_mem_entry *entry, *entry_tmp;
 	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
 	void __iomem *wait_win_ctrl = NULL;
-	u32 wait_win_put = 0;
+	u32 wait_win_put = 0, pre_core_put, pre_win_put[NV_RS_KMS_MAX_HEADS], h;
 	int ret;
 
 	if (!dev || !commit || commit->head >= dev->num_heads)
@@ -8108,7 +8332,29 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		kms_dp_adopt_retained_cleanups_locked(dev);
 		mutex_unlock(&nv_rs_kms_lock);
 	}
+	pre_core_put = dev->core_put;
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
+		pre_win_put[h] = dev->win_put[h];
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
+	if (dev->core_put < pre_core_put)
+		dev->core_pb_lap++;
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (dev->win_put[h] < pre_win_put[h])
+			dev->win_pb_lap[h]++;
+	}
+	if (ret == 0) {
+		if (!commit->enable) {
+			hs->win_latched_seq = hs->win_submit_seq;
+			hs->cur_latched_seq = hs->cur_submit_seq;
+		} else {
+			if (commit->primary_submitted != 0U)
+				commit->primary_submit_seq =
+					kms_record_win_submit_locked(dev, commit->head);
+			if (commit->cursor_submitted != 0U)
+				commit->cursor_submit_seq =
+					kms_record_cur_submit_locked(dev, commit->head);
+		}
+	}
 	mutex_lock(&nv_rs_kms_lock);
 	if (ret == 0) {
 		hs->active = commit->enable;
@@ -8817,6 +9063,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->put_prime_pin           = kms_prime_pin_put;
 	out_ops->retain_scanout_backing  = kms_retain_scanout_backing;
 	out_ops->commit_head             = kms_commit_head;
+	out_ops->scanout_replacement_latched = kms_scanout_replacement_latched;
 	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
 	out_ops->enable_vblank           = kms_enable_vblank;
@@ -10255,6 +10502,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			struct nv_rs_kms_head_commit c;
 			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
 			u32 head_stride = nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U;
+			u32 pre_core_put = kms_dev->core_put;
 
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
@@ -10270,6 +10518,8 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			if (kms_dev->core_put < pre_core_put)
+				kms_dev->core_pb_lap++;
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
 			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
@@ -10414,6 +10664,7 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	}
 	{
 		void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+		u32 pre_core_put = kms_dev->core_put;
 
 		if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
 					 &kms_dev->core_put, 8U)) {
@@ -10424,6 +10675,8 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 		nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+		if (kms_dev->core_put < pre_core_put)
+			kms_dev->core_pb_lap++;
 		mutex_lock(&nv_rs_kms_lock);
 		kms_dev->heads[req[2]].lut_seq++;
 		mutex_unlock(&nv_rs_kms_lock);

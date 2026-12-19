@@ -238,6 +238,8 @@ struct nv_rs_kms_head_commit {
 	u8  primary_submitted; /* Out: 1 iff KMS submitted a primary ISO0 replacement */
 	u8  cursor_submitted;  /* Out: 1 iff KMS submitted a Core cursor update */
 	u64 hw_vblank_seq;     /* Out: head's hardware vblank sequence at submission */
+	u64 primary_submit_seq;/* Out: monotonic Window replacement seq when primary_submitted != 0 */
+	u64 cursor_submit_seq; /* Out: monotonic Core replacement seq when cursor_submitted != 0 */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -329,6 +331,9 @@ struct nv_rs_kms_ops {
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   struct nv_rs_kms_head_commit *commit);
+	bool (*scanout_replacement_latched)(struct nv_rs_kms_device *dev,
+					    u32 head, u32 plane_kind,
+					    u64 submit_seq);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,

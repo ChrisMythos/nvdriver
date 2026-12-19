@@ -13,6 +13,7 @@ MOCK = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define NV_RS_KMS_MAX_HEADS 4U
@@ -305,6 +306,7 @@ class ImportedFramebufferTest(unittest.TestCase):
 typedef int32_t s32;
 typedef int64_t s64;
 typedef uint8_t u8;
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
@@ -433,6 +435,7 @@ struct nv_rs_kms_head_commit {
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
+    u64 primary_submit_seq, cursor_submit_seq;
     u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
@@ -477,6 +480,10 @@ static int vblank_refs_for(struct drm_crtc *crtc) {
     return vblank_refs_slot[vblank_slot_for(crtc)];
 }
 static u64 mock_hw_vblank_seq = 100ULL;
+static u64 mock_next_submit_seq[2] = { 1ULL, 1ULL };
+static bool mock_plane_latched[2] = { true, true };
+static u64 mock_latched_seq_limit[2] = { UINT64_MAX, UINT64_MAX };
+static int mock_latch_checks[2] = { 0, 0 };
 static int crtc_cleanup_calls = 0;
 static int commit_calls = 0;
 static u32 last_commit_enable = 0xffffffffU;
@@ -550,11 +557,17 @@ static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_
     c->primary_submitted = 0U;
     c->cursor_submitted = 0U;
     c->hw_vblank_seq = 0ULL;
+    c->primary_submit_seq = 0ULL;
+    c->cursor_submit_seq = 0ULL;
     if (mock_commit_rc == 0 && c->enable) {
         if ((c->primary_mem || c->primary_dma_addr != 0ULL) &&
-            c->fb_width > 0U && c->fb_height > 0U)
+            c->fb_width > 0U && c->fb_height > 0U) {
             c->primary_submitted = mock_commit_primary_submitted;
+            if (c->primary_submitted)
+                c->primary_submit_seq = mock_next_submit_seq[0]++;
+        }
         c->cursor_submitted = 1U;
+        c->cursor_submit_seq = mock_next_submit_seq[1]++;
         c->hw_vblank_seq = mock_hw_vblank_seq;
     } else if (mock_commit_rc == -ETIMEDOUT && c->enable && c->tearing) {
         if ((c->primary_mem || c->primary_dma_addr != 0ULL) &&
@@ -563,6 +576,17 @@ static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_
         c->cursor_submitted = mock_commit_cursor_submitted;
     }
     return mock_commit_rc;
+}
+static bool mock_scanout_replacement_latched(struct nv_rs_kms_device *dev,
+                                             u32 head, u32 plane_kind,
+                                             u64 submit_seq) {
+    (void)dev;
+    (void)head;
+    assert(plane_kind < 2U);
+    mock_latch_checks[plane_kind]++;
+    if (submit_seq == 0ULL)
+        return true;
+    return mock_plane_latched[plane_kind] && submit_seq <= mock_latched_seq_limit[plane_kind];
 }
 static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
                                         u32 head,
@@ -597,12 +621,14 @@ static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
 }
 static struct {
     int (*commit_head)(struct nv_rs_kms_device *, struct nv_rs_kms_head_commit *);
+    bool (*scanout_replacement_latched)(struct nv_rs_kms_device *, u32, u32, u64);
     void (*retain_scanout_backing)(struct nv_rs_kms_device *, u32,
                                    struct nv_rs_kms_memory *,
                                    struct nv_rs_kms_prime_pin *, struct sg_table **,
                                    struct device *);
 } nv_kms = {
     .commit_head = mock_commit_head,
+    .scanout_replacement_latched = mock_scanout_replacement_latched,
     .retain_scanout_backing = mock_retain_scanout_backing,
 };
 
@@ -837,6 +863,7 @@ int main(void) {
         nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
         fb1.base.refs = 1;
         fb2.base.refs = 1;
+        fb3.base.refs = 1;
         cur_fb.base.refs = 1;
         cur_fb2.base.refs = 1;
         new_ps.fb = &fb1.base;
@@ -1271,6 +1298,125 @@ int main(void) {
         nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
         fb1.base.refs = 1;
         fb2.base.refs = 1;
+        old_crtc_st.active = true;
+    }
+
+    /* 5h. Stalled non-tearing replacement (normal flip without prior failure):
+     * even when the already-running head keeps generating real hardware vblanks (2..10+),
+     * DRM MUST keep the departing FB pinned until KMS confirms the replacement latched
+     * (or head stop), must NOT starve cursor retirement on the same CRTC, and must
+     * transfer backing to KMS if teardown runs while still stalled! */
+    {
+        nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+        fb1.base.refs = 1;
+        fb2.base.refs = 1;
+        fb3.base.refs = 1;
+        cur_fb.base.refs = 1;
+        cur_fb2.base.refs = 1;
+        new_crtc_st.active = true;
+        new_crtc_st.async_flip = false;
+        new_ps.fb = &fb1.base;
+        new_cs.fb = &cur_fb.base;
+        new_cs.visible = true;
+        mock_commit_rc = 0;
+        mock_commit_primary_submitted = 1U;
+        mock_plane_latched[0] = true;
+        mock_plane_latched[1] = true;
+        mock_hw_vblank_seq = 700ULL;
+        nv_dev.crtcs[0].hw_vblank_seq = 700ULL;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb1.base && fb1.base.refs == 2);
+        assert(nv_dev.crtcs[0].hw_cursor_fb == &cur_fb.base && cur_fb.base.refs == 2);
+
+        /* Normal non-tearing flip fb1->fb2 and cur_fb->cur_fb2 succeeds at kickoff,
+         * but primary Window update stalls (mock_plane_latched[0] = false) while
+         * Core cursor latches normally (mock_plane_latched[1] = true). */
+        mock_plane_latched[0] = false;
+        mock_plane_latched[1] = true;
+        mock_latch_checks[0] = 0;
+        mock_latch_checks[1] = 0;
+        old_ps.fb = &fb1.base;
+        new_ps.fb = &fb2.base;
+        old_cs.fb = &cur_fb.base;
+        new_cs.fb = &cur_fb2.base;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        /* Caller drops its refs (simulating cleanup_planes after flip_done). */
+        drm_framebuffer_put(&fb1.base);
+        drm_framebuffer_put(&cur_fb.base);
+        assert(fb1.retire[0][0].queued && fb1.base.refs == 1);
+        assert(cur_fb.retire[0][1].queued && cur_fb.base.refs == 1);
+        assert(vblank_refs == 2);
+
+        /* 2 real HW vblanks pass: cursor retires cleanly, primary fb1 MUST stay pinned! */
+        mock_hw_vblank_seq = 702ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(mock_latch_checks[0] >= 1 && mock_latch_checks[1] >= 1);
+        assert(!cur_fb.retire[0][1].queued && cur_fb.base.refs == 0);
+        assert(fb1.retire[0][0].queued && fb1.base.refs == 1 && vblank_refs == 1);
+
+        /* 8 more real HW vblanks pass while Window stays stalled: fb1 STILL stays pinned! */
+        mock_hw_vblank_seq = 710ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(fb1.retire[0][0].queued && fb1.base.refs == 1 && vblank_refs == 1);
+
+        /* Once Window replacement finally latches, the next HW vblank retires fb1 cleanly! */
+        mock_plane_latched[0] = true;
+        mock_hw_vblank_seq = 711ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) &&
+               !fb1.retire[0][0].queued && fb1.base.refs == 0 && vblank_refs == 0);
+
+        /* Teardown while a PRIME FB replacement is STILL stalled (and disable fails -EBUSY)
+         * MUST transfer prime_pin to KMS BEFORE releasing the DRM FB wrapper! */
+        fb_prime.base.refs = 1;
+        new_ps.fb = &fb_prime.base;
+        new_cs.fb = NULL;
+        new_cs.visible = false;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        /* Retire fb2 cleanly first so only fb_prime is active. */
+        mock_hw_vblank_seq = 713ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(fb2.base.refs == 1 && cur_fb2.base.refs == 1 && vblank_refs == 0);
+
+        mock_plane_latched[0] = false;
+        old_ps.fb = &fb_prime.base;
+        new_ps.fb = &fb3.base;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        drm_framebuffer_put(&fb_prime.base);
+        mock_hw_vblank_seq = 720ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(fb_prime.retire[0][0].queued && fb_prime.base.refs == 1);
+
+        mock_commit_rc = -EBUSY;
+        retain_backing_calls = 0;
+        last_retained_prime = NULL;
+        op_log_len = 0;
+        tracked_prime_fb = &fb_prime.base;
+        nv_rs_drm_drain_pending_quiesce_fbs(&nv_dev);
+        tracked_prime_fb = NULL;
+        assert(last_retained_prime == &prime1 && retain_backing_calls >= 1);
+        assert(op_log_len >= 2 && op_log[0] == OP_TRANSFER && op_log[op_log_len - 1] == OP_FB_PUT);
+        assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb_prime.base.refs == 0 && vblank_refs == 0);
+        mock_plane_latched[0] = true;
+        mock_commit_rc = 0;
+        fb3.base.refs = 1;
+        cur_fb.base.refs = 1;
+        cur_fb2.base.refs = 1;
+        new_ps.fb = NULL;
+        new_cs.fb = NULL;
         old_crtc_st.active = true;
     }
 
