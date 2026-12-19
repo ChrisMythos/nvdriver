@@ -976,23 +976,34 @@ fn mm_pending_count() -> &'static mut u32 {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
 }
 
-/// Mapper slots (`nodes` false) or queued operation nodes (`nodes` true) that `uid` holds.
-/// Kernel (modeset) mappers are not counted. The key is the uid, not the file: one user who
-/// opens many files still gets one share.
-fn mm_uid_used(uid: u32, nodes: bool) -> usize {
-    mem_mappers()[..mem_mappers_hi()]
-        .iter()
-        .filter(|m| m.used && m.uid == uid && m.owner != KERNEL_MODESET_OWNER)
-        .map(|m| if nodes { m.queue.q_len as usize } else { 1 })
-        .sum()
+/// Returns `(uid_used, non_kernel_used)` for mapper slots (`nodes` false) or queued operation
+/// nodes (`nodes` true). Kernel (modeset) mappers are excluded from both counts. The key is the
+/// uid, not the file: one user who opens many files still gets one share.
+fn mm_non_kernel_usage(uid: u32, nodes: bool) -> (usize, usize) {
+    let mut uid_used = 0usize;
+    let mut non_kernel_used = 0usize;
+    for m in &mem_mappers()[..mem_mappers_hi()] {
+        if !m.used || m.owner == KERNEL_MODESET_OWNER {
+            continue;
+        }
+        let weight = if nodes { m.queue.q_len as usize } else { 1 };
+        non_kernel_used += weight;
+        if m.uid == uid {
+            uid_used += weight;
+        }
+    }
+    (uid_used, non_kernel_used)
 }
 
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
-    // One user may not take the whole global pool from the other tenants. The stored uid
-    // is used: the pump can run in another task's context.
+    // One user may not take more than its per-UID share, and all non-kernel users combined must
+    // leave kernel-modeset headroom in the global queue pool. The stored uid is used because the
+    // pump can run in another task's context.
     let (owner, uid) = (mem_mappers()[idx].owner, mem_mappers()[idx].uid);
+    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid, true);
     if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
-        mm_uid_used(uid, true),
+        uid_used,
+        non_kernel_used,
         MAX_MM_PENDING,
         owner == KERNEL_MODESET_OWNER,
     ) {
@@ -5948,8 +5959,10 @@ fn write_mem_mapper_status(
 }
 
 fn reserve_mem_mapper_slot(uid: u32, owner: u64) -> Option<usize> {
+    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid, false);
     if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
-        mm_uid_used(uid, false),
+        uid_used,
+        non_kernel_used,
         MAX_MEM_MAPPERS,
         owner == KERNEL_MODESET_OWNER,
     ) {
@@ -14656,6 +14669,9 @@ mod tests {
         }
 
         let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let _mm_guard = TEST_MEM_MAPPER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         struct CleanupGuard(u32);
         impl Drop for CleanupGuard {
             fn drop(&mut self) {
@@ -18604,20 +18620,33 @@ mod tests {
         let _mm_guard = TEST_MEM_MAPPER_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        struct MemMapperCleanup;
+        impl Drop for MemMapperCleanup {
+            fn drop(&mut self) {
+                clear_mem_mappers_for_test();
+            }
+        }
         clear_mem_mappers_for_test();
+        let _cleanup = MemMapperCleanup;
         assert!(
             core::mem::size_of::<MemMapper>() <= 128,
             "MemMapper grew unexpectedly ({} bytes); keep .bss bounded",
             core::mem::size_of::<MemMapper>()
         );
         let uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MEM_MAPPERS);
+        let shared_slot_cap = nv_rs_core::rmapi::memory::mem_mapper_non_kernel_cap(MAX_MEM_MAPPERS);
+        let q_uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MM_PENDING);
+        let q_shared_cap = nv_rs_core::rmapi::memory::mem_mapper_non_kernel_cap(MAX_MM_PENDING);
         assert_eq!(MAX_MEM_MAPPERS, 2048);
-        assert_eq!(uid_quota, 1984);
+        assert_eq!(uid_quota, 512);
+        assert_eq!(shared_slot_cap, 1984);
+        assert_eq!(q_uid_quota, 1024);
+        assert_eq!(q_shared_cap, 4032);
 
-        // Allocate > 128 and > 1024 mappers (all the way to 1984) under one non-kernel UID (CTS-1/CTS-2).
+        // 1. Single non-kernel UID scales past 128 mappers (up to 512, 16x old 32 cap).
         for n in 0..uid_quota {
             let idx = reserve_mem_mapper_slot(1000, 0x1000 + n as u64)
-                .expect("single UID must admit up to 1984 mappers");
+                .expect("single UID must admit up to 512 mappers");
             mem_mapper_set(
                 idx,
                 MemMapper {
@@ -18625,6 +18654,7 @@ mod tests {
                     uid: 1000,
                     owner: 0x1000 + n as u64,
                     client: 0xc1d0_0000 + n as u32,
+                    queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
                     ..EMPTY_MEM_MAPPER
                 },
             );
@@ -18632,24 +18662,71 @@ mod tests {
         assert_eq!(mem_mappers_hi(), uid_quota);
         assert_eq!(reserve_mem_mapper_slot(1000, 0x9999), None);
 
-        // Another tenant UID and the kernel owner remain unblocked.
-        let other = reserve_mem_mapper_slot(1001, 0x8000).expect("second UID unaffected");
-        assert_eq!(other, uid_quota);
+        // 2. Collective non-kernel admission stops at 1984 across multiple UIDs, keeping 64 slots
+        //    strictly reserved for KERNEL_MODESET_OWNER.
+        let mut total_non_kernel = uid_quota;
+        for uid in 1001u32..=1004 {
+            while total_non_kernel < shared_slot_cap {
+                let Some(idx) = reserve_mem_mapper_slot(uid, 0x2000 + total_non_kernel as u64)
+                else {
+                    break;
+                };
+                mem_mapper_set(
+                    idx,
+                    MemMapper {
+                        used: true,
+                        uid,
+                        owner: 0x2000 + total_non_kernel as u64,
+                        client: 0xc1d1_0000 + total_non_kernel as u32,
+                        queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                        ..EMPTY_MEM_MAPPER
+                    },
+                );
+                total_non_kernel += 1;
+            }
+        }
+        assert_eq!(total_non_kernel, shared_slot_cap);
+        assert_eq!(
+            reserve_mem_mapper_slot(2000, 0x9999),
+            None,
+            "5th non-kernel UID must not consume kernel-reserved mapper slots"
+        );
+        let kern_idx = reserve_mem_mapper_slot(1000, KERNEL_MODESET_OWNER)
+            .expect("kernel modeset owner retains its 64 reserved slots");
+        assert_eq!(kern_idx, shared_slot_cap);
         mem_mapper_set(
-            other,
+            kern_idx,
             MemMapper {
                 used: true,
-                uid: 1001,
-                owner: 0x8000,
-                client: 0xc1d1_0000,
+                uid: 0,
+                owner: KERNEL_MODESET_OWNER,
+                client: 0xc1df_0001,
+                queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
                 ..EMPTY_MEM_MAPPER
             },
         );
-        let kern = reserve_mem_mapper_slot(1000, KERNEL_MODESET_OWNER)
-            .expect("kernel modeset owner bypasses per-UID cap");
-        assert_eq!(kern, uid_quota + 1);
 
-        clear_mem_mappers_for_test();
+        // 3. Pending queue admission independently preserves 64 kernel-reserved nodes even when
+        //    multiple non-kernel UIDs fill the collective non-kernel queue cap (4032/4096).
+        let uid_slots = [0usize, uid_quota, uid_quota * 2, uid_quota * 3];
+        let mut pushed_non_kernel = 0usize;
+        for &slot in &uid_slots {
+            while pushed_non_kernel < q_shared_cap && mm_push(slot, MemMapperNode::EMPTY) {
+                pushed_non_kernel += 1;
+            }
+        }
+        assert_eq!(pushed_non_kernel, q_shared_cap);
+        assert!(
+            !mm_push(uid_slots[3], MemMapperNode::EMPTY),
+            "non-kernel UID must not consume kernel-reserved queue nodes"
+        );
+        assert!(
+            mm_push(kern_idx, MemMapperNode::EMPTY),
+            "kernel-owned mapper retains its 64 reserved queue nodes"
+        );
+
+        drop(_cleanup);
         assert_eq!(mem_mappers_hi(), 0);
+        assert_eq!(*mm_pending_count(), 0);
     }
 }
