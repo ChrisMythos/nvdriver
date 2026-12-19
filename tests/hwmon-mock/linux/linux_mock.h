@@ -165,14 +165,15 @@ static inline int param_get_uint(char *buf, const struct kernel_param *kp)
     return snprintf(buf, 32, "%u\n", *(unsigned int *)kp->arg);
 }
 #define module_param(name, type, perm) \
-    static void mock_set_##name(unsigned int v) { name = v; }
+    static inline void mock_set_##name(unsigned int v) { name = v; }
 #define module_param_cb(name, ops, parg, perm) \
-    static void mock_set_##name(unsigned int v) { \
+    static inline void mock_set_##name(unsigned int v) { \
         char _b[32]; struct kernel_param _kp = { .arg = (parg) }; \
         snprintf(_b, sizeof(_b), "%u", v); \
         (void)(ops)->set(_b, &_kp); \
     }
 #define MODULE_PARM_DESC(name, desc)
+static unsigned int mock_pin_guard_warns __attribute__((unused));
 
 struct pci_dev;
 
@@ -200,7 +201,7 @@ static int mock_pr_warn_calls __attribute__((unused));
 #define pr_warn(fmt, ...) \
     do { mock_pr_warn_calls++; if (0) printf((fmt), ##__VA_ARGS__); } while (0)
 #define pr_warn_ratelimited(fmt, ...) \
-    do { mock_pr_warn_calls++; if (0) printf((fmt), ##__VA_ARGS__); } while (0)
+    do { mock_pr_warn_calls++; mock_pin_guard_warns++; if (0) printf((fmt), ##__VA_ARGS__); } while (0)
 
 #define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
 
@@ -215,6 +216,10 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_in_label 2
+#define hwmon_curr_input 1
+#define hwmon_curr_crit 2
+#define hwmon_curr_label 3
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -225,6 +230,10 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_I_LABEL BIT(hwmon_in_label)
+#define HWMON_C_INPUT BIT(0)
+#define HWMON_C_CRIT BIT(1)
+#define HWMON_C_LABEL BIT(hwmon_curr_label)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }

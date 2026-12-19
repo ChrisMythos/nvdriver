@@ -121,9 +121,10 @@ pub const VALID_MEM_UTIL: u32 = 1 << 9;
 pub const VALID_PSTATE: u32 = 1 << 10;
 pub const VALID_TEMP_HOTSPOT: u32 = 1 << 11;
 pub const VALID_TEMP_MEM: u32 = 1 << 12;
+pub const VALID_PIN_TELEMETRY: u32 = 1 << 13;
 
 /// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
-/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h` (64 bytes).
+/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h` (120 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwmonSample {
@@ -141,8 +142,17 @@ pub struct HwmonSample {
     pub pstate: u32,
     pub temp_hotspot_mc: i32,
     pub temp_mem_mc: i32,
+    pub pin_valid_mask: u8,
+    pub pin_source: u8,
+    pub pin_guard_flags: u8,
+    pub _pin_pad: u8,
+    pub curr_pin_ma: [u32; super::hwmon_12vhpwr::PIN_COUNT],
+    pub in_pin_mv: [u32; super::hwmon_12vhpwr::PIN_COUNT],
+    /// Elapsed milliseconds between pin/rail acquisition and sample publication (`0` = now).
+    /// Allows `hwmon_adapter.c` to enforce the 2-second TTL from acquisition rather than publication.
+    pub pin_acq_age_ms: u32,
 }
-const _: () = assert!(core::mem::size_of::<HwmonSample>() == 64);
+const _: () = assert!(core::mem::size_of::<HwmonSample>() == 120);
 
 impl HwmonSample {
     /// Builds a field-masked snapshot containing ONLY measurements that actually
@@ -211,6 +221,28 @@ impl HwmonSample {
             self.valid_mask |= VALID_PSTATE;
         }
         self
+    }
+
+    /// Applies decoded per-pin 12VHPWR/12V-2x6 or multi-rail PMGR current/voltage telemetry.
+    pub fn apply_pin_telemetry(
+        &mut self,
+        snap: &super::hwmon_12vhpwr::PinTelemetrySnapshot,
+    ) -> bool {
+        let mask = snap.valid_mask & 0x3f;
+        if mask == 0 || snap.source == super::hwmon_12vhpwr::PIN_SOURCE_NONE {
+            return false;
+        }
+        self.pin_valid_mask = mask;
+        self.pin_source = snap.source;
+        self.pin_guard_flags = snap.guard_flags;
+        let mut i = 0usize;
+        while i < super::hwmon_12vhpwr::PIN_COUNT {
+            self.curr_pin_ma[i] = snap.curr_ma[i];
+            self.in_pin_mv[i] = snap.volt_mv[i];
+            i += 1;
+        }
+        self.valid_mask |= VALID_PIN_TELEMETRY;
+        true
     }
 }
 
@@ -811,8 +843,9 @@ fn decode_rusd_clk_mhz(target_mhz: u32, actual_khz: u32) -> Option<u32> {
 }
 
 /// Number of live hwmon channels matching `NV_RS_HWMON_LIVE_COUNT` in `hwmon_adapter.c`:
-/// `[TEMP, TEMP_HOTSPOT, TEMP_MEM, POWER, VOLT, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE]`.
-pub const RUSD_LIVE_STAMP_COUNT: usize = 10;
+/// `[TEMP, TEMP_HOTSPOT, TEMP_MEM, POWER, VOLT, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE,
+/// PIN_TELEMETRY]`.
+pub const RUSD_LIVE_STAMP_COUNT: usize = 11;
 
 /// Power source block tags returned by [`decode_rusd_620_hwmon_sample_with_stamps`] so the
 /// hwmon adapter resets its observation baseline if power falls back between RUSD blocks.
@@ -823,9 +856,10 @@ pub const RUSD_POWER_SRC_POLICY: u8 = 3;
 
 /// Lock-free decoder for 615/620/621 `NV00DE_SHARED_DATA` (`3184` B) into an [`HwmonSample`]
 /// plus per-channel producer `lastModifiedTimestamp` values (`[TEMP, 0 /*HOTSPOT*/, 0 /*MEM*/,
-/// POWER, 0 /*VOLT*/, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE]`), the selected power
-/// source block tag, and the `powerLimitGpu` producer timestamp so callers renew freshness and
-/// reclaim `power1_cap` ownership only when the GSP-RM producer block published a newer snapshot.
+/// POWER, 0 /*VOLT*/, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE, 0 /*PIN_TELEMETRY*/]`), the
+/// selected power source block tag, and the `powerLimitGpu` producer timestamp so callers renew
+/// freshness and reclaim `power1_cap` ownership only when the GSP-RM producer block published a
+/// newer snapshot.
 #[inline(never)]
 pub fn decode_rusd_620_hwmon_sample_with_stamps(
     load: impl Fn(usize) -> u64,
@@ -1045,6 +1079,20 @@ pub fn mirror_control_reply_with_channels(
     primary_volt_rail: Option<u8>,
     out: &mut HwmonSample,
 ) -> bool {
+    mirror_control_reply_with_rails(cmd, params, therm_map, primary_volt_rail, None, out)
+}
+
+/// Full zero-extra-RPC reply sniffer that additionally mirrors PMGR multi-rail current/voltage
+/// tuples from `0x2080_a613` replies when `pwr_rails` is provided.
+#[inline(never)]
+pub fn mirror_control_reply_with_rails(
+    cmd: u32,
+    params: &[u8],
+    therm_map: ThermalChannelMap,
+    primary_volt_rail: Option<u8>,
+    pwr_rails: Option<&super::hwmon_12vhpwr::PwrRailChannelMap>,
+    out: &mut HwmonSample,
+) -> bool {
     match cmd {
         CMD_THERMAL_CHANNEL_GET_STATUS => {
             if decode_thermal_channels_status(params, therm_map, out) {
@@ -1052,11 +1100,19 @@ pub fn mirror_control_reply_with_channels(
             }
         }
         CMD_PMGR_PWR_MONITOR_GET_STATUS => {
+            let mut hit = false;
             if let Some(uw) = decode_pwr_monitor_status(params) {
                 out.power_uw = uw;
                 out.valid_mask |= VALID_POWER;
-                return true;
+                hit = true;
             }
+            if let Some(map) = pwr_rails {
+                let snap = super::hwmon_12vhpwr::decode_pwr_monitor_rail_status(params, map);
+                if out.apply_pin_telemetry(&snap) {
+                    hit = true;
+                }
+            }
+            return hit;
         }
         CMD_PMGR_PWR_POLICY_LIMIT_GET => {
             if let Some(uw) = decode_pwr_policy_limit(params) {

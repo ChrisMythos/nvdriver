@@ -532,7 +532,7 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     unsafe { core::ptr::write(out, sample) };
     if !out_stamps.is_null() {
         for (i, &ts) in stamps.iter().enumerate().take(RUSD_LIVE_STAMP_COUNT) {
-            // SAFETY: caller provides `RUSD_LIVE_STAMP_COUNT` (10) aligned `u64` entries when non-null.
+            // SAFETY: caller provides `RUSD_LIVE_STAMP_COUNT` (11) aligned `u64` entries when non-null.
             unsafe { core::ptr::write(out_stamps.add(i), ts) };
         }
     }
@@ -615,7 +615,7 @@ mod hwmon_rusd_ffi_tests {
     #[test]
     fn hwmon_read_rusd_620_validates_args_and_decodes_aligned_buffer() {
         let mut out = HwmonSample::default();
-        let mut stamps = [0u64; 10];
+        let mut stamps = [0u64; nv_rs_core::gpu::hwmon_telemetry::RUSD_LIVE_STAMP_COUNT];
         let mut power_src = 0xffu8;
         let mut power_cap_ts = 0xffffu64;
         let mut buf = [0u64; SHARED_DATA_BYTES_620 / 8];
@@ -680,7 +680,10 @@ mod hwmon_rusd_ffi_tests {
             0
         );
         assert_eq!(out.valid_mask, 0);
-        assert_eq!(stamps, [0u64; 10]);
+        assert_eq!(
+            stamps,
+            [0u64; nv_rs_core::gpu::hwmon_telemetry::RUSD_LIVE_STAMP_COUNT]
+        );
         assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_NONE);
         assert_eq!(power_cap_ts, 0);
 
@@ -730,7 +733,7 @@ mod hwmon_rusd_ffi_tests {
         assert_eq!(out.gpu_util_pct, 37);
         assert_eq!(out.mem_util_pct, 19);
         assert_eq!(out.pstate, 8);
-        assert_eq!(stamps, [102, 0, 0, 204, 0, 306, 306, 408, 408, 510]);
+        assert_eq!(stamps, [102, 0, 0, 204, 0, 306, 306, 408, 408, 510, 0]);
         assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_AVG);
         assert_eq!(power_cap_ts, 206);
     }
