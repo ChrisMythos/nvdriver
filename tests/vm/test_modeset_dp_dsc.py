@@ -3199,6 +3199,8 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready;
     bool has_physical_connectors;
     bool connector_probe_ok;
+    u32 ca_boot_dpy;
+    u32 ca_boot_head;
     u32 num_heads;
     struct {{ u32 max_sors; }} caps;
     struct {{ int vblank_irq_slot; }} heads[NV_RS_KMS_MAX_HEADS];
@@ -3212,6 +3214,7 @@ struct nv_rs_kms_device {{
 }};
 
 static pthread_mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool ca_multi = false;
 static pthread_mutex_t *tracked_probe_lock = NULL;
 static pthread_mutex_t bar_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t bar_cv = PTHREAD_COND_INITIALIZER;
@@ -3411,6 +3414,26 @@ int main(void) {{
     count = 99U;
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     assert(conns[0].possible_heads == 0xdU); /* head 1 excluded */
+    /* PRRT_kwDOV-kH5s7GbsQb: with ca_multi=true and connected firmware boot display on head 1
+     * lacking a HW vblank IRQ, handoff MUST be refused (-EOPNOTSUPP), while an optional head
+     * failure or disconnected boot display preserves partial admission! */
+    mock_connected_mask = 0x2000U;
+    ca_multi = true;
+    dev.ca_boot_dpy = 0x2000U;
+    dev.ca_boot_head = 1U;
+    count = 99U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == -EOPNOTSUPP && count == 0U);
+    /* Optional head 1 failure when mandatory boot head is head 0 (valid IRQ) still succeeds. */
+    dev.ca_boot_head = 0U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U &&
+           conns[0].possible_heads == 0xdU);
+    /* Disconnected firmware boot display does not block partial admission either. */
+    mock_connected_mask = 0x0000U;
+    dev.ca_boot_head = 1U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U &&
+           conns[0].possible_heads == 0xdU);
+    ca_multi = false;
+    dev.ca_boot_dpy = 0U;
     dev.heads[0].vblank_irq_slot = -1;
     dev.heads[2].vblank_irq_slot = -1;
     dev.heads[3].vblank_irq_slot = -1;
@@ -6910,6 +6933,7 @@ static u32 cb_head_log[16];
 static u64 mock_capture_seq = 0ULL;
 
 static void (*inject_on_deliver_lock)(void) = NULL;
+static void (*inject_on_down_read)(void) = NULL;
 
 static void mutex_lock(int *m) {{
     if (m != &nv_rs_kms_lock && inject_on_deliver_lock) {{
@@ -6929,7 +6953,14 @@ static void spin_unlock_irqrestore(int *l, unsigned long f) {{
     assert(!vblank_lock_held); \\
     vblank_lock_held = true; \\
 }} while (0)
-static void down_read(int *r) {{ (void)r; }}
+static void down_read(int *r) {{
+    (void)r;
+    if (inject_on_down_read) {{
+        void (*fn)(void) = inject_on_down_read;
+        inject_on_down_read = NULL;
+        fn();
+    }}
+}}
 static void up_read(int *r) {{ (void)r; }}
 static void nv_rs_modeset_signal_unicast_file(struct file *f) {{ (void)f; signaled_waiters++; }}
 static void fput(struct file *f) {{ (void)f; fput_calls++; }}
@@ -7096,6 +7127,25 @@ int main(void) {{
     kms_vblank_irq_trampoline((unsigned long)&g_dev, 0U, 18ULL);
     kms_vblank_work_fn(&hs->vblank_work.work);
     assert(cb_count == 8U && cb_hw_log[7] == true && cb_seq_log[7] == 18ULL);
+
+    /* Case 6b (PRRT_kwDOV-kH5s7GbsQc): disable+re-enable racing inside down_read() right at
+     * the callback boundary MUST also suppress stale capture 19 while waking NVKMS waiter,
+     * and capture 20 in the new interval delivers normally! */
+    kms_vblank_irq_trampoline((unsigned long)&g_dev, 0U, 19ULL);
+    w10 = calloc(1, sizeof(*w10));
+    assert(w10 != NULL);
+    w10->ev_filp = &ev_file;
+    w10->arm_seq = 18ULL;
+    w10->is_hw = true;
+    list_add_tail(&w10->link, &hs->vblank_waiters);
+    atomic_set(&hs->vblank_waiters_count, 1);
+    inject_on_down_read = inject_disable_reenable;
+    kms_vblank_work_fn(&hs->vblank_work.work);
+    assert(cb_count == 8U); /* stale capture 19 suppressed at callback boundary! */
+    assert(signaled_waiters == 3U && fput_calls == 3U && atomic_read(&hs->vblank_waiters_count) == 0);
+    kms_vblank_irq_trampoline((unsigned long)&g_dev, 0U, 20ULL);
+    kms_vblank_work_fn(&hs->vblank_work.work);
+    assert(cb_count == 9U && cb_hw_log[8] == true && cb_seq_log[8] == 20ULL);
     return 0;
 }}
 """

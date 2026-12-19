@@ -1280,9 +1280,12 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	 * atomically under vblank_work_lock so producer sequence advancement, pending
 	 * publication, worker claim, and disable/re-enable interval changes are
 	 * strictly serialized: an older producer can never publish after a newer
-	 * capture has been claimed, and a capture claimed before disable+re-enable
-	 * cannot be delivered as a DRM vblank in the new interval. NVKMS waiters
-	 * still use the monotonic hardware sequence independently of DRM intervals. */
+	 * capture has been claimed, and re-checking vblank_enable_gen under
+	 * vblank_work_lock after acquiring nv_rs_drm_cbs_rwsem prevents a capture
+	 * claimed before disable+re-enable (including races during lock acquisition)
+	 * from reaching the DRM callback (at most one in-flight callback can race
+	 * after vblank_work_lock is released because the DRM callback may sleep).
+	 * NVKMS waiters still use the monotonic hardware sequence independently. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	pending_hw_seq = (u64)atomic64_read(&hs->hw_vblank_pending_seq);
 	atomic64_set(&hs->hw_vblank_pending_seq, 0);
@@ -1325,19 +1328,18 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	}
 	mutex_unlock(&hs->vblank_deliver_lock);
 
+	down_read(&nv_rs_drm_cbs_rwsem);
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	deliver_drm = claimed_enabled &&
 		      atomic_read(&hs->vblank_enabled) != 0 &&
 		      hs->vblank_enable_gen == claimed_gen;
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 
-	if (deliver_drm) {
+	if (deliver_drm && nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank) {
 		cb_hw_seq = hw_vblank ? pending_hw_seq : cur_hw_seq;
-		down_read(&nv_rs_drm_cbs_rwsem);
-		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
-			nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head, hw_vblank, cb_hw_seq);
-		up_read(&nv_rs_drm_cbs_rwsem);
+		nv_rs_drm_cbs.vblank(dev->gpu_id, hs->head, hw_vblank, cb_hw_seq);
 	}
+	up_read(&nv_rs_drm_cbs_rwsem);
 
 	if ((atomic_read(&hs->vblank_enabled) || need_virtual_rearm) && nv_rs_kms_wq) {
 		unsigned long delay = kms_vblank_delay_jiffies(hs);
@@ -3486,6 +3488,19 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			if (!conn_state_ok) {
 				*out_count = 0;
 				return -EIO;
+			}
+			/* When ca_multi firmware-route constraints apply to a connected boot
+			 * display, DRM requires that connector on its captured boot head;
+			 * refuse handoff before removing the firmware framebuffer if that
+			 * mandatory boot head lacks a HW vblank IRQ slot. */
+			if (dev->rm_open && ca_multi && dev->ca_boot_dpy != 0U &&
+			    (connected_mask & dev->ca_boot_dpy) != 0U &&
+			    (dev->ca_boot_head >= NV_RS_KMS_MAX_HEADS ||
+			     !(head_mask & BIT(dev->ca_boot_head)))) {
+				pr_warn("nvidia_rs_modeset: mandatory firmware boot head %u has no vblank IRQ on gpu_id=%u; refusing handoff\n",
+					dev->ca_boot_head, dev->gpu_id);
+				*out_count = 0;
+				return -EOPNOTSUPP;
 			}
 		}
 	}
