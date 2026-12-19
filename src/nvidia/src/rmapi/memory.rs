@@ -7621,18 +7621,34 @@ pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
     obj.gpu == gpu
 }
 
-/// The share of a global `NV_MEMORY_MAPPER` table (`total` entries: mapper slots or queued
-/// operation nodes) that one owner (the kernel glue keys it on the uid) may hold. Stock gives each
-/// mapper its own queue (`memmapperConstruct_IMPL`, mem_mgr/mem_mapper.c), so one tenant cannot
-/// starve another.
-/// ponytail: 1024 nodes and 32 mappers per uid, not measured against a real Vulkan client; set 2
-/// if a real client trips it.
-pub const MEM_MAPPER_OWNER_SHARE: usize = 4;
+/// Reserve a small tenant/kernel headroom (`1/16` of `total`, clamped to `[1, 64]`) instead of
+/// an artificial per-UID fraction (`1/4` or `1/2`). Stock gives each mapper its own dynamic queue
+/// (`memmapperConstruct_IMPL`, `mem_mgr/mem_mapper.c`), whereas `nvidia_rs` uses a bounded `.bss`
+/// pool; multi-queue `vkCreateDevice` across 8+ concurrent Vulkan/CTS processes + desktop needs
+/// one UID to hold most of the global table (`1984/2048`) while still preventing single-tenant
+/// starvation of kernel modeset or other UIDs.
+pub const MEM_MAPPER_RESERVE_DIV: usize = 16;
+pub const MEM_MAPPER_RESERVE_MAX: usize = 64;
+
+/// Maximum entries (mapper slots or queued ops) one non-kernel UID may hold in a table of size `total`.
+pub fn mem_mapper_owner_cap(total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let div = total / MEM_MAPPER_RESERVE_DIV;
+    let max_reserve = if total > 1 {
+        MEM_MAPPER_RESERVE_MAX.min(total - 1)
+    } else {
+        1
+    };
+    let reserve = div.clamp(1, max_reserve);
+    total.saturating_sub(reserve)
+}
 
 /// Whether an owner that already holds `owner_used` of `total` entries may take one more.
 /// The kernel's own owner (`kernel`) is not limited.
 pub fn mem_mapper_owner_may_take(owner_used: usize, total: usize, kernel: bool) -> bool {
-    kernel || owner_used < total / MEM_MAPPER_OWNER_SHARE
+    kernel || owner_used < mem_mapper_owner_cap(total)
 }
 
 #[cfg(test)]
@@ -9726,12 +9742,15 @@ mod tests {
         assert!(!usable_on_gpu(&duped, 1));
     }
 
-    /// One owner may hold at most 1/MEM_MAPPER_OWNER_SHARE of a mapper table; the kernel
-    /// owner is not limited.
+    /// One non-kernel UID may take up to `mem_mapper_owner_cap(total)` entries (leaving bounded
+    /// headroom for other UIDs and kernel modeset); kernel owners bypass the limit.
     #[test]
     fn mem_mapper_owner_quota() {
-        for total in [128usize, 4096] {
-            let cap = total / MEM_MAPPER_OWNER_SHARE;
+        assert!(!mem_mapper_owner_may_take(0, 0, false));
+        assert!(mem_mapper_owner_may_take(0, 0, true));
+        for total in [128usize, 1024, 2048, 4096] {
+            let cap = mem_mapper_owner_cap(total);
+            assert!(cap < total, "total {total}");
             assert!(mem_mapper_owner_may_take(0, total, false));
             assert!(mem_mapper_owner_may_take(cap - 1, total, false));
             assert!(
@@ -9741,6 +9760,13 @@ mod tests {
             assert!(!mem_mapper_owner_may_take(total, total, false));
             assert!(mem_mapper_owner_may_take(cap, total, true));
         }
+        // Regression for CTS-1/CTS-2: single UID on a 2048-slot table easily scales past 128/512
+        // (up to 1984 slots) while reserving 64 slots for other tenants / kernel modeset.
+        assert_eq!(mem_mapper_owner_cap(2048), 1984);
+        assert!(mem_mapper_owner_may_take(128, 2048, false));
+        assert!(mem_mapper_owner_may_take(1024, 2048, false));
+        assert!(mem_mapper_owner_may_take(1983, 2048, false));
+        assert!(!mem_mapper_owner_may_take(1984, 2048, false));
     }
 
     /// An OS side that counts page frees and user-page unlocks.
