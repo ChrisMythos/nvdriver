@@ -1457,19 +1457,10 @@ impl Ga10xGpu {
     }
 
     pub(crate) fn hwmon_shutdown_thermal_event_id(&self) -> u8 {
-        use nv_rs_core::gpu::chip_arch::ArchFamily;
-        let is_pre_ampere = matches!(
+        nv_rs_core::gpu::hwmon_telemetry::shutdown_thermal_event_id_for_arch(
+            self.gmc(),
             self.boot_id().arch_family(),
-            Some(
-                ArchFamily::Kepler
-                    | ArchFamily::Maxwell1
-                    | ArchFamily::Maxwell2
-                    | ArchFamily::Pascal
-                    | ArchFamily::Volta
-                    | ArchFamily::Turing
-            )
-        );
-        nv_rs_core::gpu::hwmon_telemetry::shutdown_thermal_event_id(self.gmc(), is_pre_ampere)
+        )
     }
 
     pub(crate) fn thermal_limits_pending(&self) -> bool {
@@ -2572,7 +2563,7 @@ impl Ga10xGpu {
                 Err(_) => return,
             }
         }
-        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (`0x16` Ampere+ 580, `0x03` pre-Ampere).
+        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (`0x16` Pascal+ 580, `0x03` pre-Pascal).
         let shutdown_ev = self.hwmon_shutdown_thermal_event_id();
         for ev in [0x0du8, shutdown_ev] {
             let b = &mut p.get()[..24];
