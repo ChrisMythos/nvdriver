@@ -1521,9 +1521,12 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  * Returns false ONLY for UVM ioctls that either:
  * (a) are strictly host VA-space metadata/query operations and never touch RM
  *     handles, GSP-RM, GPU teardown, page tables, or rmapi_node state (protected
- *     by nv_rs_uvm_lock alone, while drain_deferred_tlb_and_frees(false) skips
- *     ManagedWrite when nothing is pending and otherwise uses non-blocking
- *     flush_gpu_tlb_trylock to prevent lock-order inversion), or
+ *     by nv_rs_uvm_lock alone, while drain_deferred_tlb_or_escalate(false) skips
+ *     ManagedWrite when nothing is pending, tries non-blocking
+ *     flush_gpu_tlb_trylock otherwise, and returns 1 to escalate through the
+ *     two-phase RM-lock path if TLB_FLUSH_PENDING or TRACKED_TLB_FLUSH_PENDING
+ *     still could not be cleared so no UVM ioctl returns with stale GPU TLB
+ *     entries from a prior mmap/munmap), or
  * (b) use the two-phase try_ioctl_without_rm() fast path (0x1f, 0x22, 0x42),
  *     which completes RM-free cases (empty UVM_FREE after UVM_UNMAP_EXTERNAL,
  *     no-op/invalid UVM_UNMAP_EXTERNAL, migratable UVM_SET_RANGE_GROUP) under

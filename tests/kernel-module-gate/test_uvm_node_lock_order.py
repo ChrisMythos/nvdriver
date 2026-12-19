@@ -743,6 +743,19 @@ class TestNodeLockOrder(unittest.TestCase):
             free_slot.index("TLB_FLUSH_PENDING.store(true"),
             "slot.pending_free must be stored before releasing TLB_FLUSH_PENDING",
         )
+        helper = funcs["drain_deferred_tlb_or_escalate"]
+        self.assertRegex(
+            helper,
+            r"(?s)drain_deferred_tlb_and_frees\s*\(\s*rm_lock_held\s*\)\s*;.*?"
+            r"!rm_lock_held\s*&&\s*\(?\s*TLB_FLUSH_PENDING\.load\(",
+            "drain_deferred_tlb_or_escalate must check TLB_FLUSH_PENDING after trylock drain",
+        )
+        file_ioctl = funcs["nv_rs_uvm_file_ioctl"]
+        self.assertRegex(
+            file_ioctl,
+            r"(?s)if\s+drain_deferred_tlb_or_escalate\s*\(\s*rm_lock_held\s*\)\s*\{\s*return\s+1\s*;\s*\}.*?try_ioctl_without_rm",
+            "nv_rs_uvm_file_ioctl must escalate (return 1) before try_ioctl_without_rm when TLB_FLUSH_PENDING remains set",
+        )
 
     def test_kms_close_device_locked_open_lock_balance(self):
         modeset_path = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
