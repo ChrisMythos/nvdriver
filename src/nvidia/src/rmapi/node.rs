@@ -2717,7 +2717,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: false,
             mem_mapper_cleanup: true,
             dma_sparse: false,
-            detached_pending_drain: false,
+            cleanup_owner: 0,
         };
         let slot = self
             .classes
@@ -3258,7 +3258,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: engine.has_engine(),
             mem_mapper_cleanup: false,
             dma_sparse: plan.dma_sparse,
-            detached_pending_drain: false,
+            cleanup_owner: 0,
         }
     }
 
@@ -3339,7 +3339,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     hw_mapped: engine.has_engine(),
                     mem_mapper_cleanup: false,
                     dma_sparse: plan.dma_sparse,
-                    detached_pending_drain: false,
+                    cleanup_owner: 0,
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);

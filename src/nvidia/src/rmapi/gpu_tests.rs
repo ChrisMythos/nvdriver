@@ -21486,7 +21486,7 @@ mod pr10_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
-            detached_pending_drain: false,
+            cleanup_owner: 0,
         };
         // Unrelated GPU B records (both live client and detached client=0).
         node.classes
@@ -21656,7 +21656,7 @@ mod pr10_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: true,
-            detached_pending_drain: false,
+            cleanup_owner: 0,
         };
         node.classes.record_dma_map(active_rec).unwrap();
         let pending_before_sp = node.classes.pending_dma_map_count();
@@ -21675,6 +21675,117 @@ mod pr10_tests {
             pending_before_sp + 2,
             "both the active DMA mapping and last sparse reservation must be retained as pending cleanup"
         );
+        // PRRT_kwDOV-kH5s7Gbxl-: subsequent scoped drain for `(gpu_a, client_a)` recovers BOTH
+        // budget-exhausted records via preserved `cleanup_owner` without touching the unrelated
+        // anonymous (`client == 0, cleanup_owner == 0`) record at `0xa0fe_0000`!
+        eng.unmaps.clear();
+        let _ = node.detach_client_on_gpu(&mut os, &mut eng, gpu_a, client_a);
+        assert_eq!(
+            eng.unmaps.len(),
+            2,
+            "scoped retry must recover both retained records without touching anonymous records: {:?}",
+            eng.unmaps
+        );
+        assert!(eng
+            .unmaps
+            .iter()
+            .all(|(g, _, va, _)| *g == gpu_a && *va != 0xa0fe_0000));
+        assert_eq!(node.classes.pending_dma_map_count(), pending_before_sp);
+
+        // 7. PRRT_kwDOV-kH5s7Gbxl6: Cross-GPU system memory mapping on GPU B backed by a memory
+        //    object destroyed during GPU A's scoped detach MUST NOT unmap GPU B hardware or
+        //    consume GPU A's budget; GPU A's own mapping still drains, GPU B's mapping stays
+        //    retained with `cleanup_owner == client_a`, and GPU B's scoped detach retires it!
+        let (st, dev_x) =
+            alloc_with_eng(&mut node, &mut os, &mut eng, client_a, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
+        let (st, sys_mem) = alloc_with_eng(
+            &mut node,
+            &mut os,
+            &mut eng,
+            dev_x,
+            memory::CLASS_SYSTEM,
+            &sys_p,
+        );
+        assert_eq!(st, 0);
+        // Active mapping on GPU B referencing GPU A's `sys_mem` (inserted BEFORE GPU A's mapping
+        // to prove it neither touches GPU B nor consumes the 1 permitted attempt on GPU A!).
+        node.classes
+            .record_dma_map(DmaMapRecord {
+                client: client_a,
+                dma: 0xfeed_0002,
+                memory: sys_mem,
+                resolved_mem: sys_mem,
+                gpu: gpu_b,
+                space_pdb: 0x1000_0000 + u64::from(gpu_b),
+                space_id: 1,
+                va: 0xb777_0000,
+                size: 0x1000,
+                phys_gpu: gpu_a,
+                phys_size: 0x1000,
+                phys_backing: None,
+                pending_cleanup: false,
+                hw_mapped: true,
+                mem_mapper_cleanup: false,
+                dma_sparse: false,
+                cleanup_owner: 0,
+            })
+            .unwrap();
+        node.classes
+            .record_dma_map(DmaMapRecord {
+                client: client_a,
+                dma: 0xfeed_0001,
+                memory: sys_mem,
+                resolved_mem: sys_mem,
+                gpu: gpu_a,
+                space_pdb: 0x1000_0000 + u64::from(gpu_a),
+                space_id: 1,
+                va: 0xa777_0000,
+                size: 0x1000,
+                phys_gpu: gpu_a,
+                phys_size: 0x1000,
+                phys_backing: None,
+                pending_cleanup: false,
+                hw_mapped: true,
+                mem_mapper_cleanup: false,
+                dma_sparse: false,
+                cleanup_owner: 0,
+            })
+            .unwrap();
+        let pending_before_x = node.classes.pending_dma_map_count();
+        eng.unmaps.clear();
+        assert_eq!(
+            node.detach_client_on_gpu_budgeted(&mut os, &mut eng, gpu_a, client_a, Some(1)),
+            1
+        );
+        assert_eq!(
+            eng.unmaps.len(),
+            1,
+            "scoped GPU A detach must unmap ONLY GPU A (not GPU B): {:?}",
+            eng.unmaps
+        );
+        assert_eq!(eng.unmaps[0].0, gpu_a);
+        assert_eq!(eng.unmaps[0].2, 0xa777_0000);
+        assert_eq!(node.classes.pending_dma_map_count(), pending_before_x + 1);
+
+        // Scoped detach on GPU B retires ONLY `client_a`'s retained GPU B mapping (`0xb777_0000`)
+        // plus `client_a`'s earlier pending GPU B record (`0xb000_0000`), leaving anonymous/other
+        // GPU B records intact!
+        eng.unmaps.clear();
+        let _ = node.detach_client_on_gpu(&mut os, &mut eng, gpu_b, client_a);
+        assert!(
+            eng.unmaps
+                .iter()
+                .any(|(g, _, va, _)| *g == gpu_b && *va == 0xb777_0000),
+            "GPU B scoped detach must recover cross-GPU deferred mapping: {:?}",
+            eng.unmaps
+        );
+        assert!(eng.unmaps.iter().all(|(g, _, _, _)| *g == gpu_b));
+        assert_eq!(node.classes.pending_dma_map_count(), pending_before_x - 1);
     }
 
     #[test]
