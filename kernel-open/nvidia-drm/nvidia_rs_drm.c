@@ -4348,6 +4348,8 @@ static int nv_rs_drm_commit_head_retry(struct nv_rs_drm_device *nv_dev,
 	int rc = 0, tries;
 	u8 primary_submitted = 0U;
 	u8 cursor_submitted = 0U;
+	u8 virtual_scanout = 0U;
+	u64 hw_vblank_seq = 0ULL;
 	u64 primary_submit_seq = 0ULL;
 	u64 cursor_submit_seq = 0ULL;
 
@@ -4357,6 +4359,9 @@ static int nv_rs_drm_commit_head_retry(struct nv_rs_drm_device *nv_dev,
 		rc = nv_kms.commit_head(nv_dev->kms_dev, commit);
 		primary_submitted |= commit->primary_submitted;
 		cursor_submitted |= commit->cursor_submitted;
+		virtual_scanout |= commit->virtual_scanout;
+		if (commit->hw_vblank_seq > hw_vblank_seq)
+			hw_vblank_seq = commit->hw_vblank_seq;
 		if (commit->primary_submit_seq > primary_submit_seq)
 			primary_submit_seq = commit->primary_submit_seq;
 		if (commit->cursor_submit_seq > cursor_submit_seq)
@@ -4367,6 +4372,8 @@ static int nv_rs_drm_commit_head_retry(struct nv_rs_drm_device *nv_dev,
 	}
 	commit->primary_submitted = primary_submitted;
 	commit->cursor_submitted = cursor_submitted;
+	commit->virtual_scanout = virtual_scanout;
+	commit->hw_vblank_seq = hw_vblank_seq;
 	commit->primary_submit_seq = primary_submit_seq;
 	commit->cursor_submit_seq = cursor_submit_seq;
 	return rc;
@@ -4735,35 +4742,80 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				if (commit.cursor_submitted != 0U)
 					nv_rs_crtc_swap_hw_fb(&nv_crtc->hw_cursor_fb,
 							      new_cursor, &put_cursor);
-				/* Allocation-free handoff: defer dropping prior and departing
-				 * scanout FBs until both real hardware vblanks and KMS hardware
-				 * latch evidence confirm the replacement update latched (or the
-				 * head is confirmed stopped). */
-				nv_rs_crtc_schedule_retire_quiesce_fbs(
-					nv_crtc,
-					commit.primary_submitted != 0U,
-					&put_primary,
-					commit.primary_submit_seq,
-					commit.cursor_submitted != 0U,
-					&put_cursor,
-					commit.cursor_submit_seq,
-					commit.hw_vblank_seq);
+				if (commit.virtual_scanout != 0U) {
+					/* Virtual/headless KMS device has no hardware scanout
+					 * engine or hardware vblank callback: retire superseded
+					 * buffers immediately instead of parking on retiring_fbs. */
+					nv_rs_crtc_release_quiesce_fbs(nv_crtc);
+				} else {
+					/* Allocation-free handoff: defer dropping prior and
+					 * departing scanout FBs until both real hardware vblanks
+					 * and KMS hardware latch evidence confirm the replacement
+					 * update latched (or the head is confirmed stopped). */
+					nv_rs_crtc_schedule_retire_quiesce_fbs(
+						nv_crtc,
+						commit.primary_submitted != 0U,
+						&put_primary,
+						commit.primary_submit_seq,
+						commit.cursor_submitted != 0U,
+						&put_cursor,
+						commit.cursor_submit_seq,
+						commit.hw_vblank_seq);
+				}
 			} else {
 				/* Force subsequent cursor moves through a full commit
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 				{
-					/* Track hardware scanout candidates separately from
-					 * DRM plane->state so repeated pre-submission failures
-					 * never accumulate pins for unsubmitted buffers. */
-					struct drm_framebuffer *old_primary = nv_crtc->hw_primary_fb;
-					struct drm_framebuffer *old_cursor = nv_crtc->hw_cursor_fb;
-					struct drm_framebuffer *sub_primary =
-						(commit.primary_submitted != 0U) ?
-						new_primary : NULL;
-					struct drm_framebuffer *sub_cursor =
-						(commit.cursor_submitted != 0U) ?
-						new_cursor : NULL;
+					/* Pre-submission failures keep prior active FBs pinned
+					 * without pinning unsubmitted plane state. When KMS
+					 * recorded a replacement submit_seq before timing out
+					 * (e.g. tearing wait_idle -ETIMEDOUT), keep the submitted
+					 * buffer pinned as a possible scanout buffer while moving
+					 * predecessors onto retiring_fbs gated by that submit_seq
+					 * so a late hardware latch can still retire them. */
+					bool sub_pri_tracked = commit.virtual_scanout == 0U &&
+							       commit.primary_submitted != 0U &&
+							       commit.primary_submit_seq != 0ULL;
+					bool sub_cur_tracked = commit.virtual_scanout == 0U &&
+							       commit.cursor_submitted != 0U &&
+							       commit.cursor_submit_seq != 0ULL;
+					struct drm_framebuffer *old_primary = NULL;
+					struct drm_framebuffer *old_cursor = NULL;
+					struct drm_framebuffer *sub_primary = NULL;
+					struct drm_framebuffer *sub_cursor = NULL;
+
+					if (sub_pri_tracked) {
+						nv_rs_crtc_swap_hw_fb(&nv_crtc->hw_primary_fb,
+								      new_primary, &put_primary);
+						nv_rs_crtc_schedule_retire_quiesce_fbs(
+							nv_crtc,
+							true, &put_primary,
+							commit.primary_submit_seq,
+							false, NULL, 0ULL,
+							commit.hw_vblank_seq);
+						sub_primary = new_primary;
+					} else {
+						old_primary = nv_crtc->hw_primary_fb;
+						if (commit.primary_submitted != 0U)
+							sub_primary = new_primary;
+					}
+
+					if (sub_cur_tracked) {
+						nv_rs_crtc_swap_hw_fb(&nv_crtc->hw_cursor_fb,
+								      new_cursor, &put_cursor);
+						nv_rs_crtc_schedule_retire_quiesce_fbs(
+							nv_crtc,
+							false, NULL, 0ULL,
+							true, &put_cursor,
+							commit.cursor_submit_seq,
+							commit.hw_vblank_seq);
+						sub_cursor = new_cursor;
+					} else {
+						old_cursor = nv_crtc->hw_cursor_fb;
+						if (commit.cursor_submitted != 0U)
+							sub_cursor = new_cursor;
+					}
 
 					if (old_primary || sub_primary || old_cursor || sub_cursor)
 						nv_rs_crtc_retain_quiesce_fbs(

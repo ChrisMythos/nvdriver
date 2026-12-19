@@ -436,7 +436,7 @@ struct nv_rs_kms_head_commit {
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u64 primary_submit_seq, cursor_submit_seq;
-    u8 tearing, primary_submitted, cursor_submitted;
+    u8 tearing, primary_submitted, cursor_submitted, virtual_scanout;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -550,12 +550,16 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
     (void)nv_conn; (void)commit;
 }
 
+static bool mock_commit_virtual_scanout = false;
+static bool mock_commit_timeout_sets_submit_seq = false;
+
 static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_commit *c) {
     (void)dev;
     commit_calls++;
     last_commit_enable = c->enable;
     c->primary_submitted = 0U;
     c->cursor_submitted = 0U;
+    c->virtual_scanout = mock_commit_virtual_scanout ? 1U : 0U;
     c->hw_vblank_seq = 0ULL;
     c->primary_submit_seq = 0ULL;
     c->cursor_submit_seq = 0ULL;
@@ -563,17 +567,25 @@ static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_
         if ((c->primary_mem || c->primary_dma_addr != 0ULL) &&
             c->fb_width > 0U && c->fb_height > 0U) {
             c->primary_submitted = mock_commit_primary_submitted;
-            if (c->primary_submitted)
+            if (c->primary_submitted && !mock_commit_virtual_scanout)
                 c->primary_submit_seq = mock_next_submit_seq[0]++;
         }
         c->cursor_submitted = 1U;
-        c->cursor_submit_seq = mock_next_submit_seq[1]++;
+        if (!mock_commit_virtual_scanout)
+            c->cursor_submit_seq = mock_next_submit_seq[1]++;
         c->hw_vblank_seq = mock_hw_vblank_seq;
     } else if (mock_commit_rc == -ETIMEDOUT && c->enable && c->tearing) {
         if ((c->primary_mem || c->primary_dma_addr != 0ULL) &&
-            c->fb_width > 0U && c->fb_height > 0U)
+            c->fb_width > 0U && c->fb_height > 0U) {
             c->primary_submitted = mock_commit_primary_submitted;
+            if (c->primary_submitted && mock_commit_timeout_sets_submit_seq)
+                c->primary_submit_seq = mock_next_submit_seq[0]++;
+        }
         c->cursor_submitted = mock_commit_cursor_submitted;
+        if (c->cursor_submitted && mock_commit_timeout_sets_submit_seq)
+            c->cursor_submit_seq = mock_next_submit_seq[1]++;
+        if (mock_commit_timeout_sets_submit_seq)
+            c->hw_vblank_seq = mock_hw_vblank_seq;
     }
     return mock_commit_rc;
 }
@@ -1488,6 +1500,110 @@ int main(void) {
         assert(op_log_len >= 2 && op_log[0] == OP_TRANSFER && op_log[op_log_len - 1] == OP_FB_PUT);
         assert(fb1.base.refs == 0);
         nv_dev.pdev = NULL;
+    }
+
+    /* 5k. PRRT_kwDOV-kH5s7Gbdx1: Virtual/headless scanout (virtual_scanout==1) retires
+     * superseded buffers immediately without parking on retiring_fbs or waiting for HW vblank. */
+    {
+        fb1.base.refs = 1;
+        fb2.base.refs = 1;
+        nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+        new_crtc_st.active = true;
+        new_crtc_st.async_flip = false;
+        new_ps.fb = &fb1.base;
+        new_cs.fb = NULL;
+        new_cs.visible = false;
+        mock_commit_rc = 0;
+        mock_commit_primary_submitted = 1U;
+        mock_commit_virtual_scanout = true;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb1.base && fb1.base.refs == 2);
+        drm_framebuffer_put(&fb1.base); /* caller drops fb1 -> only hw_primary_fb holds ref */
+        assert(fb1.base.refs == 1);
+
+        old_crtc_st.active = true;
+        old_ps.fb = &fb1.base;
+        new_ps.fb = &fb2.base;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb2.base);
+        assert(fb1.base.refs == 0 && list_empty(&nv_dev.crtcs[0].retiring_fbs) &&
+               list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[0]) && vblank_refs == 0);
+        nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
+        assert(fb2.base.refs == 1);
+        mock_commit_virtual_scanout = false;
+    }
+
+    /* 5l. PRRT_kwDOV-kH5s7Gbdx4: Timed-out tearing flip with nonzero submit_seq moves
+     * predecessors onto retiring_fbs gated by that submit_seq while keeping the submitted FB
+     * pinned; predecessors stay pinned while stalled and retire once the replacement latches! */
+    {
+        u64 seq_fb2;
+        fb1.base.refs = 1;
+        fb2.base.refs = 1;
+        fb3.base.refs = 1;
+        nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+        new_crtc_st.active = true;
+        new_crtc_st.async_flip = false;
+        new_ps.fb = &fb1.base;
+        new_cs.fb = NULL;
+        new_cs.visible = false;
+        mock_commit_rc = 0;
+        mock_commit_primary_submitted = 1U;
+        mock_hw_vblank_seq = 700ULL;
+        nv_dev.crtcs[0].hw_vblank_seq = 700ULL;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        drm_framebuffer_put(&fb1.base); /* caller drops fb1 -> only hw_primary_fb holds ref */
+        assert(fb1.base.refs == 1 && nv_dev.crtcs[0].hw_primary_fb == &fb1.base);
+
+        /* Tearing flip fb1 -> fb2 times out AFTER Window kickoff (nonzero primary_submit_seq). */
+        old_crtc_st.active = true;
+        new_crtc_st.async_flip = true;
+        old_ps.fb = &fb1.base;
+        new_ps.fb = &fb2.base;
+        mock_commit_rc = -ETIMEDOUT;
+        mock_commit_primary_submitted = 1U;
+        mock_commit_cursor_submitted = 0U;
+        mock_commit_timeout_sets_submit_seq = true;
+        mock_plane_latched[0] = false;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        mock_commit_timeout_sets_submit_seq = false;
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb2.base);
+        assert(fb2.retire[0][0].retained && !fb2.retire[0][0].queued);
+        assert(fb1.retire[0][0].queued && !fb1.retire[0][0].retained);
+        seq_fb2 = fb1.retire[0][0].retire_submit_seq;
+        assert(seq_fb2 != 0ULL && fb1.base.refs == 1 && vblank_refs == 1);
+
+        /* Pre-submission failure to fb3 keeps fb2 pinned without pinning unsubmitted fb3! */
+        old_ps.fb = &fb2.base;
+        new_ps.fb = &fb3.base;
+        mock_commit_rc = -EBUSY;
+        mock_commit_primary_submitted = 0U;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(!fb3.retire[0][0].retained && fb3.base.refs == 1);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb2.base && fb2.retire[0][0].retained);
+
+        /* While timed-out fb2 has NOT latched, HW vblanks + retire_work must NOT retire fb1! */
+        mock_hw_vblank_seq = 705ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 1 && vblank_refs == 1);
+
+        /* Once timed-out fb2 later latches, predecessor fb1 retires cleanly while fb2 stays pinned! */
+        mock_plane_latched[0] = true;
+        mock_hw_vblank_seq = 706ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && vblank_refs == 0);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb2.base && fb2.base.refs >= 2);
+
+        mock_commit_rc = 0;
+        new_crtc_st.async_flip = false;
+        nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
+        assert(fb2.base.refs == 1 && fb3.base.refs == 1);
     }
 
     /* 7. Partially initialized CRTC (pending_quiesce_lock_init == false) skips private mutex

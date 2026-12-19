@@ -237,6 +237,7 @@ struct nv_rs_kms_head_commit {
 	u8  tearing;
 	u8  primary_submitted; /* Out: 1 iff KMS submitted a primary ISO0 replacement */
 	u8  cursor_submitted;  /* Out: 1 iff KMS submitted a Core cursor update */
+	u8  virtual_scanout;   /* Out: 1 iff device has no hardware scanout engine (virtual/headless) */
 	u64 hw_vblank_seq;     /* Out: head's hardware vblank sequence at submission */
 	u64 primary_submit_seq;/* Out: monotonic Window replacement seq when primary_submitted != 0 */
 	u64 cursor_submit_seq; /* Out: monotonic Core replacement seq when cursor_submitted != 0 */

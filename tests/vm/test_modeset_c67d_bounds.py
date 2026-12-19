@@ -97,6 +97,7 @@ u32 run_cursor(unsigned int core, unsigned int cursor_width, unsigned int *out_w
         ca_sec_tile_fn = function(source, "static int ca_secondary_tile(")
         ca_boot_idx = source.index("struct ca_boot_state {")
         ca_boot_struct = source[ca_boot_idx:source.index("};", ca_boot_idx) + 2]
+        ca_restore_win_fn = function(source, "static void ca_restore_boot_window_only(")
         ca_restore_fn = function(source, "static void ca_restore_boot(")
         iso0_fn = function(source, "static void kms_hw_push_window_iso0(")
         kick_fn = function(source, "static void kms_hw_kick_window_update(")
@@ -145,7 +146,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 {ca_boot_struct}
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_win_blank_submitted, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u32 hw_win_iso0_hi, hw_win_iso0_lo;
@@ -178,7 +179,7 @@ struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u64 primary_submit_seq, cursor_submit_seq;
-    u8 tearing, primary_submitted, cursor_submitted;
+    u8 tearing, primary_submitted, cursor_submitted, virtual_scanout;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -336,6 +337,7 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return 
 {ca_sec_tile_fn}
 {iso0_fn}
 {kick_fn}
+{ca_restore_win_fn}
 {ca_restore_fn}
 {hw_vblank_fn}
 {src_rect_fn}
@@ -498,6 +500,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active;
     bool hw_scanout_armed;
     bool hw_win_blanked;
+    bool hw_win_blank_submitted;
     u32  hw_sor;
     u32  hw_sor_proto;
     bool hw_sor_claimed;

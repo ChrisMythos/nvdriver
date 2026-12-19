@@ -2002,6 +2002,7 @@ struct nv_rs_kms_head_state {
     bool hw_detach_pending;
     bool hw_scanout_armed;
     bool hw_win_blanked;
+    bool hw_win_blank_submitted;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
@@ -2756,6 +2757,7 @@ struct nv_rs_kms_head_state {{
     bool hw_detach_pending;
     bool hw_scanout_armed;
     bool hw_win_blanked;
+    bool hw_win_blank_submitted;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
@@ -3398,7 +3400,8 @@ int main(void) {{
     assert(pthread_join(ta, NULL) == 0);
     assert(conn_sample_seq == 2U && dev.dsc_disconnected_mask == 0x2000U); /* A's newer RM disconnect wins! */
 
-    /* 6. Physical connector discovery refuses handoff (-EOPNOTSUPP) if any head lacks a HW vblank IRQ slot. */
+    /* 6. Physical connector discovery masks out heads lacking a HW vblank IRQ slot, and
+     * refuses handoff (-EOPNOTSUPP) only when ZERO heads have a HW vblank IRQ slot. */
     bar_mode = 0;
     dev.rm_open = true;
     dev.heads[0].vblank_irq_slot = 10;
@@ -3406,9 +3409,19 @@ int main(void) {{
     dev.heads[2].vblank_irq_slot = 12;
     dev.heads[3].vblank_irq_slot = 13;
     count = 99U;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == -EOPNOTSUPP && count == 0U);
-    dev.heads[1].vblank_irq_slot = 11;
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(conns[0].possible_heads == 0xdU); /* head 1 excluded */
+    dev.heads[0].vblank_irq_slot = -1;
+    dev.heads[2].vblank_irq_slot = -1;
+    dev.heads[3].vblank_irq_slot = -1;
+    count = 99U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == -EOPNOTSUPP && count == 0U);
+    dev.heads[0].vblank_irq_slot = 10;
+    dev.heads[1].vblank_irq_slot = 11;
+    dev.heads[2].vblank_irq_slot = 12;
+    dev.heads[3].vblank_irq_slot = 13;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U &&
+           conns[0].possible_heads == 0xfU);
     return 0;
 }}
 """
@@ -3564,6 +3577,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_device *dev;
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, hw_vblank_pending_seq, vblank_irq_slot;
+    u64 vblank_enable_gen;
     u32 vblank_seq;
     spinlock_t vblank_work_lock;
     mutex_t vblank_deliver_lock;
@@ -3640,6 +3654,7 @@ static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0;
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static bool mock_init_rm_ok = true;
 static int mock_fail_vblank_head = -1;
+static bool mock_fail_all_vblank_heads = false;
 static int mock_irq_next_slot = 10;
 static u32 mock_irq_unreg_calls = 0U;
 static bool mock_irq_slot_live[64];
@@ -3655,9 +3670,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
 static u64 nv_rs_modeset_hw_vblank_seq(u32 g, u32 h) {{ (void)g; (void)h; return 0ULL; }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
     (void)g; (void)z; (void)f; (void)a;
-    if (mock_fail_vblank_head >= 0) {{
+    if (mock_fail_vblank_head >= 0 || mock_fail_all_vblank_heads) {{
         int slot;
-        if (t == 2 && (int)h == mock_fail_vblank_head)
+        if (t == 2 && (mock_fail_all_vblank_heads || (int)h == mock_fail_vblank_head))
             return -22;
         slot = mock_irq_next_slot++;
         assert(slot >= 0 && slot < 64 && !mock_irq_slot_live[slot]);
@@ -4001,29 +4016,44 @@ int main(void) {{
         kms_close_device(live30);
     }}
 
-    /* Round-4/5 Finding 1 (PRRT_kwDOV-kH5s7DiqsH / PRRT_kwDOV-kH5s7Di89n): Physical display GPU
-     * open MUST refuse to publish when vblank IRQ registration fails for any head (even while
-     * has_physical_connectors is still false before kms_query_connectors()), and unregister
-     * already-registered slots! */
+    /* Minor Arch Finding: Separate device publication from per-head vblank IRQ admission:
+     * - Partial failure (head 0 succeeds, head 1 fails): device publishes with head 0 live
+     *   and head 1 marked < 0 (refused per-head in kms_enable_vblank / kms_hw_commit_head).
+     * - Total failure (ALL heads fail): device open refuses publication (-EOPNOTSUPP) and
+     *   cleanly unregisters the hotplug slot. */
     {{
         struct nv_rs_kms_device *phys_dev = NULL;
 
         mock_init_rm_ok = true;
         mock_display_present = 1U;
         mock_fail_vblank_head = 1; /* hotplug + head 0 succeed; head 1 fails */
+        mock_fail_all_vblank_heads = false;
         mock_irq_next_slot = 10;
         mock_irq_unreg_calls = 0U;
         mock_irq_reg_count = 0U;
         mock_irq_live_count = 0U;
         memset(mock_irq_slot_live, 0, sizeof(mock_irq_slot_live));
-        assert(kms_open_device(0x40U, &phys_dev) == -EOPNOTSUPP);
-        assert(phys_dev == NULL);
-        assert(mock_irq_reg_count == 2U);
-        assert(mock_irq_unreg_calls == 2U && mock_irq_live_count == 0U); /* head 0 + hotplug slots cleanly unregistered once each */
-        assert(!mock_irq_slot_live[mock_irq_reg_slots[0]] && !mock_irq_slot_live[mock_irq_reg_slots[1]]);
+        assert(kms_open_device(0x40U, &phys_dev) == 0 && phys_dev != NULL);
+        assert(phys_dev->hotplug_irq_slot >= 0);
+        assert(phys_dev->heads[0].vblank_irq_slot >= 0 && phys_dev->heads[1].vblank_irq_slot < 0);
+        assert(mock_irq_reg_count == 2U && mock_irq_live_count == 2U);
+        kms_close_device(phys_dev);
+        assert(mock_irq_unreg_calls == 2U && mock_irq_live_count == 0U);
+        assert(list_empty(&nv_rs_kms_devices));
+
+        /* Total failure across all heads MUST refuse publication and unregister hotplug! */
+        phys_dev = NULL;
+        mock_fail_vblank_head = -1;
+        mock_fail_all_vblank_heads = true;
+        mock_irq_unreg_calls = 0U;
+        mock_irq_reg_count = 0U;
+        assert(kms_open_device(0x40U, &phys_dev) == -EOPNOTSUPP && phys_dev == NULL);
+        assert(mock_irq_reg_count == 1U && mock_irq_unreg_calls == 1U && mock_irq_live_count == 0U);
+        assert(!mock_irq_slot_live[mock_irq_reg_slots[0]]);
         assert(list_empty(&nv_rs_kms_devices));
 
         /* Fresh open retries registration cleanly and publishes once all heads succeed! */
+        mock_fail_all_vblank_heads = false;
         mock_fail_vblank_head = 99; /* none fail */
         mock_irq_unreg_calls = 0U;
         mock_irq_reg_count = 0U;
@@ -4214,7 +4244,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 {extract_block(source, "struct ca_boot_state {", "};")}
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_win_blank_submitted, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     int vblank_irq_slot;
     int vblank_work_lock;
@@ -4251,7 +4281,7 @@ struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u64 primary_submit_seq, cursor_submit_seq;
-    u8 tearing, primary_submitted, cursor_submitted;
+    u8 tearing, primary_submitted, cursor_submitted, virtual_scanout;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -4474,6 +4504,7 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static int ca_check_route(")}
 {extract_function(source, "static bool ca_use_rgb8(")}
 {extract_function(source, "static int ca_secondary_tile(")}
+{extract_function(source, "static void ca_restore_boot_window_only(")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
 {commit_fn}
@@ -5763,6 +5794,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active;
     bool hw_scanout_armed;
     bool hw_win_blanked;
+    bool hw_win_blank_submitted;
     bool crc_notifier_ready;
     u32 hw_sor;
     u32 hw_sor_proto;
@@ -6763,6 +6795,7 @@ int main(void) {
         hw_seq_fn = extract_function(source, "static u64 kms_head_hw_vblank_seq(")
         tramp_fn = extract_function(source, "static void kms_vblank_irq_trampoline(")
         enable_fn = extract_function(source, "static int kms_enable_vblank(")
+        disable_fn = extract_function(source, "static void kms_disable_vblank(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -6850,6 +6883,7 @@ struct nv_rs_kms_head_state {{
     atomic_t vblank_waiters_count;
     atomic64_t hw_vblank_seq;
     atomic64_t hw_vblank_pending_seq;
+    u64 vblank_enable_gen;
     int vblank_work_lock;
     int vblank_deliver_lock;
 }};
@@ -6914,6 +6948,7 @@ static bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long de
     wq_mod_calls++;
     return true;
 }}
+static void cancel_delayed_work(struct delayed_work *d) {{ (void)d; }}
 static u64 nv_rs_modeset_hw_vblank_seq(u32 gpu_id, u32 head) {{
     (void)gpu_id; (void)head;
     return mock_capture_seq;
@@ -6932,10 +6967,15 @@ static struct {{ void (*vblank)(u32, u32, bool, u64); }} nv_rs_drm_cbs = {{ mock
 {hw_seq_fn}
 {tramp_fn}
 {enable_fn}
+{disable_fn}
 
 static struct nv_rs_kms_device g_dev;
 static void inject_capture_11(void) {{
     kms_vblank_irq_trampoline((unsigned long)&g_dev, 0U, 11ULL);
+}}
+static void inject_disable_reenable(void) {{
+    kms_disable_vblank(&g_dev, 0U);
+    assert(kms_enable_vblank(&g_dev, 0U) == 0);
 }}
 
 int main(void) {{
@@ -7036,6 +7076,26 @@ int main(void) {{
     assert(atomic64_read(&hs->hw_vblank_pending_seq) == 16);
     kms_vblank_work_fn(&hs->vblank_work.work);
     assert(cb_count == 7U && cb_hw_log[6] == true && cb_seq_log[6] == 16ULL);
+
+    /* Case 6 (PRRT_kwDOV-kH5s7Gbdx5): Worker claiming HW capture 17 before kms_disable_vblank +
+     * kms_enable_vblank MUST NOT deliver capture 17 to DRM in the new interval, while still
+     * waking an NVKMS waiter armed before 17 independently of DRM intervals! */
+    kms_vblank_irq_trampoline((unsigned long)&g_dev, 0U, 17ULL);
+    w10 = calloc(1, sizeof(*w10));
+    assert(w10 != NULL);
+    w10->ev_filp = &ev_file;
+    w10->arm_seq = 16ULL;
+    w10->is_hw = true;
+    list_add_tail(&w10->link, &hs->vblank_waiters);
+    atomic_set(&hs->vblank_waiters_count, 1);
+    inject_on_deliver_lock = inject_disable_reenable;
+    kms_vblank_work_fn(&hs->vblank_work.work);
+    assert(cb_count == 7U); /* stale capture 17 suppressed from DRM callback! */
+    assert(signaled_waiters == 2U && fput_calls == 2U && atomic_read(&hs->vblank_waiters_count) == 0);
+    /* Next fresh capture 18 in the new enable interval delivers normally. */
+    kms_vblank_irq_trampoline((unsigned long)&g_dev, 0U, 18ULL);
+    kms_vblank_work_fn(&hs->vblank_work.work);
+    assert(cb_count == 8U && cb_hw_log[7] == true && cb_seq_log[7] == 18ULL);
     return 0;
 }}
 """
@@ -7063,6 +7123,7 @@ int main(void) {{
         ca_rgb8_fn = extract_function(source, "static bool ca_use_rgb8(")
         ca_sec_tile_fn = extract_function(source, "static int ca_secondary_tile(")
         ca_boot_struct = extract_block(source, "struct ca_boot_state {", "};")
+        ca_restore_win_fn = extract_function(source, "static void ca_restore_boot_window_only(")
         ca_restore_fn = extract_function(source, "static void ca_restore_boot(")
         mark_fn = extract_function(
             source,
@@ -7145,7 +7206,7 @@ struct nv_rs_dp_link_prep {{ u32 dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 {ca_boot_struct}
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_win_blank_submitted, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     int vblank_irq_slot;
     int vblank_work_lock;
@@ -7180,7 +7241,7 @@ struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u64 primary_submit_seq, cursor_submit_seq;
-    u8 tearing, primary_submitted, cursor_submitted;
+    u8 tearing, primary_submitted, cursor_submitted, virtual_scanout;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -7220,6 +7281,10 @@ static bool core_kicked_since_upd = false;
 static bool mock_dp_prepare_ok = true;
 static bool mock_link_train_ok = true;
 static bool mock_fail_win_make_room = false;
+static u32 mock_fail_win_make_room_on_call = 0U;
+static u32 win_make_room_calls = 0U;
+static u32 mock_fail_win_idle_on_call = 0U;
+static u32 win_idle_calls = 0U;
 static u32 mock_fail_core_idle_on_call = 0U;
 static u32 core_idle_calls = 0U;
 static u32 mock_assigned_sor = 2U;
@@ -7243,8 +7308,13 @@ static u32 readl(const void *p) {{
 }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)put; (void)n;
-    if (pb->cpu_va == &win_pb_tag && mock_fail_win_make_room)
-        return false;
+    if (pb->cpu_va == &win_pb_tag) {{
+        win_make_room_calls++;
+        if (mock_fail_win_make_room ||
+            (mock_fail_win_make_room_on_call != 0U &&
+             win_make_room_calls == mock_fail_win_make_room_on_call))
+            return false;
+    }}
     return true;
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
@@ -7321,7 +7391,10 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     }}
     assert((u32)((off - 0x10000U) / NV_UDISP_CHANNEL_STRIDE) == last_win_kick_head &&
            put == last_win_kick_put);
+    win_idle_calls++;
     record_op(OP_WIN_IDLE, (u32)((off - 0x10000U) / NV_UDISP_CHANNEL_STRIDE), put);
+    if (mock_fail_win_idle_on_call != 0U && win_idle_calls == mock_fail_win_idle_on_call)
+        return false;
     return true;
 }}
 
@@ -7393,6 +7466,7 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *d, u32 dpy, 
 {ca_check_fn}
 {ca_rgb8_fn}
 {ca_sec_tile_fn}
+{ca_restore_win_fn}
 {ca_restore_fn}
 {src_rect_fn}
 {commit_fn}
@@ -7408,6 +7482,10 @@ static void setup_firmware_ca7d(struct nv_rs_kms_device *dev, struct nv_rs_kms_h
     memset(mock_bar0, 0, sizeof(mock_bar0));
     n_ops = 0U;
     core_idle_calls = 0U;
+    win_idle_calls = 0U;
+    win_make_room_calls = 0U;
+    mock_fail_win_make_room_on_call = 0U;
+    mock_fail_win_idle_on_call = 0U;
     mock_dp_prepare_ok = true;
     mock_link_train_ok = true;
     mock_fail_win_make_room = false;
@@ -7607,6 +7685,10 @@ int main(void) {{
     /* Second consecutive failed takeover retry on the same head even after dp_manual_enabled latches. */
     n_ops = 0U;
     core_idle_calls = 0U;
+    win_idle_calls = 0U;
+    win_make_room_calls = 0U;
+    mock_fail_win_make_room_on_call = 0U;
+    mock_fail_win_idle_on_call = 0U;
     dev.dp_manual_enabled = true;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
     assert_core_then_window_restored(head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
@@ -7616,6 +7698,10 @@ int main(void) {{
     /* Third attempt succeeds -> takeover clears saved firmware snapshot. */
     n_ops = 0U;
     core_idle_calls = 0U;
+    win_idle_calls = 0U;
+    win_make_room_calls = 0U;
+    mock_fail_win_make_room_on_call = 0U;
+    mock_fail_win_idle_on_call = 0U;
     mock_dp_prepare_ok = true;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.heads[head].hw_active && !dev.heads[head].hw_detach_pending &&
@@ -7629,6 +7715,41 @@ int main(void) {{
     c.enable = 0U;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(!dev.heads[head].ca_boot_saved_valid && !dev.heads[head].hw_detach_pending);
+
+    /* Case 9a (PRRT_kwDOV-kH5s7Gbdx6): Post-kickoff Window NULL blank timeout during ca_sst
+     * takeover restores the saved firmware Window ISO0 in Window channel order WITHOUT
+     * proceeding to Core detach! */
+    setup_firmware_ca7d(&dev, &c, head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
+    mock_fail_win_idle_on_call = 1U; /* blank kickoff runs, wait_idle times out */
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    assert(dev.heads[head].hw_detach_pending && !dev.heads[head].hw_win_blanked &&
+           !dev.heads[head].hw_win_blank_submitted);
+    assert(bar0_r32(armed_base + NVDISP_WIN_SET_SURF_HI_ISO0) == fw_hi &&
+           bar0_r32(armed_base + NVDISP_WIN_SET_SURF_LO_ISO0) == fw_lo);
+    {{
+        u32 i, win_kicks = 0U;
+        for (i = 0U; i < n_ops; i++) {{
+            assert(ops[i].kind != OP_CORE_KICK); /* Core detach MUST NOT have run! */
+            if (ops[i].kind == OP_WIN_KICK)
+                win_kicks++;
+        }}
+        assert(win_kicks == 2U); /* 1st = NULL blank kick, 2nd = firmware Window restore kick */
+    }}
+
+    /* Case 9b (PRRT_kwDOV-kH5s7Gbdx6): Pre-kickoff Window blank failure (make_room fails in
+     * kms_hw_blank_window_sync after adoption) emits ZERO Window kicks and leaves firmware live! */
+    setup_firmware_ca7d(&dev, &c, head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
+    mock_fail_win_make_room_on_call = 2U; /* call 1 = adoption reserve, call 2 = blank_window_sync */
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    assert(dev.heads[head].hw_detach_pending && !dev.heads[head].hw_win_blanked &&
+           !dev.heads[head].hw_win_blank_submitted);
+    assert(bar0_r32(armed_base + NVDISP_WIN_SET_SURF_HI_ISO0) == fw_hi &&
+           bar0_r32(armed_base + NVDISP_WIN_SET_SURF_LO_ISO0) == fw_lo);
+    {{
+        u32 i;
+        for (i = 0U; i < n_ops; i++)
+            assert(ops[i].kind != OP_WIN_KICK && ops[i].kind != OP_CORE_KICK);
+    }}
     return 0;
 }}
 """

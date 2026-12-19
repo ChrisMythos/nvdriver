@@ -916,6 +916,7 @@ struct nv_rs_kms_head_state {
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
 	atomic64_t hw_vblank_pending_seq;
+	u64 vblank_enable_gen;
 	spinlock_t vblank_work_lock;
 	struct mutex vblank_deliver_lock;
 	struct nv_rs_kms_mode_timings mode;
@@ -933,6 +934,7 @@ struct nv_rs_kms_head_state {
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
 	bool hw_scanout_armed;           /* Prior active Window/SOR scanout still armed on HW */
 	bool hw_win_blanked;             /* Window ISO0 blanked & ARMED==0 before Core detach */
+	bool hw_win_blank_submitted;     /* Window NULL blank kicked; restore firmware ISO0 on timeout */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
@@ -1264,8 +1266,9 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	struct nv_rs_kms_device *dev = hs->dev;
 	LIST_HEAD(pending);
 	struct nv_rs_vblank_waiter *w, *tmp;
-	u64 cur_hw_seq, pending_hw_seq, cb_hw_seq;
+	u64 cur_hw_seq, pending_hw_seq, cb_hw_seq, claimed_gen;
 	bool hw_vblank;
+	bool claimed_enabled, deliver_drm;
 	bool keep_running;
 	bool need_virtual_rearm = false;
 	unsigned long flags;
@@ -1273,14 +1276,18 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	if (!dev)
 		return;
 
-	/* Claim the pending hardware-vblank capture sequence under vblank_work_lock
-	 * so producer sequence advancement, pending publication, and worker claim are
+	/* Claim the pending hardware-vblank capture sequence and enable generation
+	 * atomically under vblank_work_lock so producer sequence advancement, pending
+	 * publication, worker claim, and disable/re-enable interval changes are
 	 * strictly serialized: an older producer can never publish after a newer
-	 * capture has already been claimed, while unconsumed captures still coalesce.
-	 * Synthetic delayed-work ticks see 0 and report hw_vblank == false. */
+	 * capture has been claimed, and a capture claimed before disable+re-enable
+	 * cannot be delivered as a DRM vblank in the new interval. NVKMS waiters
+	 * still use the monotonic hardware sequence independently of DRM intervals. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	pending_hw_seq = (u64)atomic64_read(&hs->hw_vblank_pending_seq);
 	atomic64_set(&hs->hw_vblank_pending_seq, 0);
+	claimed_gen = hs->vblank_enable_gen;
+	claimed_enabled = atomic_read(&hs->vblank_enabled) != 0;
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	hw_vblank = pending_hw_seq != 0ULL;
 
@@ -1318,7 +1325,13 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	}
 	mutex_unlock(&hs->vblank_deliver_lock);
 
-	if (keep_running) {
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	deliver_drm = claimed_enabled &&
+		      atomic_read(&hs->vblank_enabled) != 0 &&
+		      hs->vblank_enable_gen == claimed_gen;
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+
+	if (deliver_drm) {
 		cb_hw_seq = hw_vblank ? pending_hw_seq : cur_hw_seq;
 		down_read(&nv_rs_drm_cbs_rwsem);
 		if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.vblank)
@@ -1332,7 +1345,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		/* While real HW vblank IRQs keep arriving, back off the synthetic timer to a
 		 * watchdog interval; if HW IRQs stop and the watchdog expires, resume
 		 * mode-rate cadence immediately. */
-		if (!need_virtual_rearm && hw_vblank)
+		if (!need_virtual_rearm && hw_vblank && deliver_drm)
 			delay = max_t(unsigned long, delay * 4UL, msecs_to_jiffies(100));
 		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, delay);
 	}
@@ -2614,7 +2627,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * it; the mapping is idempotent and gated on its own pointers. */
 
 	if (dev->rm_open) {
-		bool vblank_irq_failed = false;
+		bool any_vblank_irq_ok = false;
 
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
@@ -2630,12 +2643,16 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				2, gpu_id, (u32)i, 0,
 				(unsigned long)kms_vblank_irq_trampoline,
 				(unsigned long)dev);
-			if ((dev->caps.display_present || dev->has_physical_connectors) &&
-			    dev->heads[i].vblank_irq_slot < 0)
-				vblank_irq_failed = true;
+			if (dev->heads[i].vblank_irq_slot >= 0) {
+				any_vblank_irq_ok = true;
+			} else if (dev->caps.display_present || dev->has_physical_connectors) {
+				pr_warn("nvidia_rs_modeset: vblank IRQ registration failed on gpu_id=%u head=%d; head scanout refused\n",
+					gpu_id, i);
+			}
 		}
-		if (vblank_irq_failed) {
-			pr_warn("nvidia_rs_modeset: vblank IRQ registration failed on physical gpu_id=%u; refusing to publish device\n",
+		if ((dev->caps.display_present || dev->has_physical_connectors) &&
+		    !any_vblank_irq_ok) {
+			pr_warn("nvidia_rs_modeset: no hardware vblank IRQ available on physical gpu_id=%u; refusing to publish device\n",
 				gpu_id);
 			kms_close_device_locked(dev);
 			mutex_unlock(&nv_rs_kms_open_lock);
@@ -3392,19 +3409,27 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			bool conn_state_ok = false;
 			u64 probe_gen;
 
-			/* Refuse physical-display handoff before DRM removes the firmware
-			 * framebuffer if any head lacks a registered HW vblank IRQ slot. */
+			/* Expose only heads backed by a registered HW vblank IRQ slot for
+			 * physical connectors; refuse physical-display handoff before DRM
+			 * removes the firmware framebuffer only when ZERO heads have one. */
 			if (dev->rm_open) {
-				u32 h;
+				u32 h, usable_mask = 0U;
 
 				for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
-					if (dev->heads[h].vblank_irq_slot < 0) {
-						pr_warn("nvidia_rs_modeset: physical connectors found on gpu_id=%u but head %u has no vblank IRQ slot\n",
+					if (dev->heads[h].vblank_irq_slot >= 0) {
+						usable_mask |= BIT(h);
+					} else {
+						pr_warn("nvidia_rs_modeset: physical connectors found on gpu_id=%u; excluding head %u (no vblank IRQ slot)\n",
 							dev->gpu_id, h);
-						*out_count = 0;
-						return -EOPNOTSUPP;
 					}
 				}
+				if (usable_mask == 0U) {
+					pr_warn("nvidia_rs_modeset: physical connectors found on gpu_id=%u but no head has a vblank IRQ slot\n",
+						dev->gpu_id);
+					*out_count = 0;
+					return -EOPNOTSUPP;
+				}
+				head_mask = usable_mask;
 			}
 
 			/* Record physical-connector presence as soon as GET_SUPPORTED reports
@@ -6564,6 +6589,7 @@ static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *dev, u32 head,
 	}
 	kms_hw_push_window_iso0(dev, head, 0U, 0U);
 	kms_hw_kick_window_update(dev, head, win_ctrl, 0U, 0U);
+	dev->heads[head].hw_win_blank_submitted = true;
 	idle_ok = nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 	if (!idle_ok) {
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u win blank idle timeout (win_get=0x%x win_put=0x%x)\n",
@@ -6582,6 +6608,7 @@ static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *dev, u32 head,
 			return false;
 		}
 	}
+	dev->heads[head].hw_win_blank_submitted = false;
 	return true;
 }
 
@@ -6694,6 +6721,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 		return false;
 	}
 	hs->hw_win_blanked = false;
+	hs->hw_win_blank_submitted = false;
 	hs->hw_scanout_armed = false;
 	hs->hw_sor_claimed = false;
 	if (head < NV_RS_KMS_MAX_HEADS)
@@ -6940,6 +6968,33 @@ void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 }
 EXPORT_SYMBOL(nv_rs_kms_boot_route);
 
+/* Restores the saved firmware Window ISO0 descriptor in Window channel order
+ * without touching Core (used both after Core re-attach in ca_restore_boot and
+ * when a takeover's Window NULL blank timed out after kickoff before Core detach). */
+static void ca_restore_boot_window_only(struct nv_rs_kms_device *dev, u32 head,
+					const struct ca_boot_state *boot)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U +
+				 head * NV_UDISP_CHANNEL_STRIDE;
+	bool has_win = dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL;
+
+	if (!boot->win_active || !has_win)
+		return;
+	if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 64U)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u window restore make_room timeout\n",
+				    head);
+		return;
+	}
+	kms_hw_push_window_iso0(dev, head, boot->win_iso0_hi, boot->win_iso0_lo);
+	kms_hw_kick_window_update(dev, head, win_ctrl, boot->win_present_ctrl, 0x1U);
+	hs->hw_win_blanked = false;
+	hs->hw_win_blank_submitted = false;
+	if (!nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u window restore timed out\n",
+				    head);
+}
+
 /* Best effort only. Restoring the old Core bindings cannot undo a lost
  * physical link. Keep the binding pending for detach on the next attempt.
  * Re-attach Core BEFORE restoring the saved firmware Window ISO0 descriptor
@@ -6950,8 +7005,6 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 {
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 	void __iomem *core_ctrl = dev->disp_bar0;
-	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U +
-				 head * NV_UDISP_CHANNEL_STRIDE;
 	u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
 	u32 sor = NVDISP_CORE_SOR_SET_CTRL_BASE + dev->ca_boot_sor * 0x20U;
 	bool has_win = dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL;
@@ -6977,19 +7030,7 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u restore timed out\n", head);
 		return;
 	}
-	if (!boot->win_active || !has_win)
-		return;
-	if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 64U)) {
-		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u window restore make_room timeout\n",
-				    head);
-		return;
-	}
-	kms_hw_push_window_iso0(dev, head, boot->win_iso0_hi, boot->win_iso0_lo);
-	kms_hw_kick_window_update(dev, head, win_ctrl, boot->win_present_ctrl, 0x1U);
-	hs->hw_win_blanked = false;
-	if (!nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
-		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u window restore timed out\n",
-				    head);
+	ca_restore_boot_window_only(dev, head, boot);
 }
 
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
@@ -7288,6 +7329,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 	commit->primary_submitted = 0U;
 	commit->cursor_submitted = 0U;
+	commit->virtual_scanout = 0U;
 	commit->hw_vblank_seq = 0ULL;
 	commit->primary_submit_seq = 0ULL;
 	commit->cursor_submit_seq = 0ULL;
@@ -7295,6 +7337,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
 	if (!dev->disp_bar0 || !dev->has_physical_connectors) {
+		commit->virtual_scanout = 1U;
 		if (commit->enable) {
 			commit->cursor_submitted = 1U;
 			if ((commit->primary_mem || commit->primary_dma_addr != 0ULL) &&
@@ -7396,6 +7439,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending = false;
 			hs->hw_scanout_armed = false;
 			hs->hw_win_blanked = false;
+			hs->hw_win_blank_submitted = false;
 			hs->hw_disable_cleanup_pending = false;
 			hs->hw_dpy_id = 0;
 			hs->hw_sor = 0;
@@ -7630,8 +7674,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				return secondary_tile;
 		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id)) {
-			if (adopted && !hs->hw_detach_pending)
-				ca_restore_boot(dev, head, &boot);
+			if (adopted) {
+				if (!hs->hw_detach_pending)
+					ca_restore_boot(dev, head, &boot);
+				else if (hs->hw_win_blank_submitted)
+					ca_restore_boot_window_only(dev, head, &boot);
+			}
 			return -EBUSY;
 		}
 		if (!adopted && hs->ca_boot_saved_valid) {
@@ -8394,6 +8442,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 		return -EOPNOTSUPP;
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	if (atomic_read(&hs->vblank_enabled) == 0) {
+		hs->vblank_enable_gen++;
 		atomic64_set(&hs->hw_vblank_pending_seq, 0);
 		smp_mb();
 		atomic_set(&hs->vblank_enabled, 1);
@@ -8422,6 +8471,7 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	 * disable_vblank from its softirq vblank-disable timer with IRQs disabled. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->vblank_enabled, 0);
+	hs->vblank_enable_gen++;
 	if (atomic_read(&hs->vblank_waiters_count) == 0)
 		cancel_delayed_work(&hs->vblank_work);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
