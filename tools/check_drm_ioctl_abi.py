@@ -35,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -440,30 +441,43 @@ def build_drm_probe_body(specs=DRM_IOCTL_SPECS) -> str:
     return "\n".join(lines) + "\n"
 
 
-def rs_drm_probe_source(specs=DRM_IOCTL_SPECS) -> str:
-    """C probe source: the UAPI block of nvidia_rs_drm.c compiled against kernel <drm/drm.h>."""
+def _rs_drm_uapi_preamble(source_text: str, drm_header: str = "drm/drm.h") -> str:
+    """Common C preamble and extracted UAPI definitions from nvidia_rs_drm.c."""
     return (
         "#include <stdio.h>\n"
         "#include <stdint.h>\n"
         "#include <stddef.h>\n"
-        "#include <drm/drm.h>\n\n"
+        f"#include <{drm_header}>\n\n"
         "typedef uint8_t  u8;\n"
         "typedef uint16_t u16;\n"
         "typedef uint32_t u32;\n"
         "typedef uint64_t u64;\n"
         "typedef int32_t  s32;\n\n"
-        + extract_rs_drm_uapi_section(RS_DRM_C.read_text(encoding="utf-8"))
+        + extract_rs_drm_uapi_section(source_text)
         + "\n"
+    )
+
+
+def rs_drm_probe_source(specs=DRM_IOCTL_SPECS, drm_header: str = "drm/drm.h") -> str:
+    """C probe source: the UAPI block of nvidia_rs_drm.c compiled against kernel DRM UAPI headers."""
+    return (
+        _rs_drm_uapi_preamble(RS_DRM_C.read_text(encoding="utf-8"), drm_header=drm_header)
         + build_drm_probe_body(specs)
     )
 
 
-def compile_and_run_c(source: str, extra_args: list[str], label: str) -> dict:
+def compile_and_run_c(
+    source: str,
+    extra_args: list[str],
+    label: str,
+    compiler: list[str] | None = None,
+) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"nvrs-abi-{label}-") as td:
         src_path = Path(td) / f"{label}.c"
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
-        cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, str(src_path), "-o", str(exe_path)]
+        cc = list(compiler) if compiler else (shlex.split(os.environ.get("CC", "gcc")) or ["gcc"])
+        cmd = [*cc, "-O2", "-Wall", "-Wextra", *extra_args, str(src_path), "-o", str(exe_path)]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(
@@ -500,23 +514,17 @@ def extract_rs_drm_ioctl_table(source_text: str) -> str:
     return m.group(0)
 
 
-def probe_rs_drm_ioctl_table_suffixes(source_text: str) -> set[str]:
+def probe_rs_drm_ioctl_table_suffixes(
+    source_text: str,
+    extra_args: list[str] | None = None,
+    drm_header: str = "drm/drm.h",
+    compiler: list[str] | None = None,
+) -> set[str]:
     """Compile nv_rs_drm_ioctls[] against the UAPI block and return active NVIDIA_* suffixes."""
-    rs_uapi_snippet = extract_rs_drm_uapi_section(source_text)
     table_src = extract_rs_drm_ioctl_table(source_text)
     probe_src = (
-        "#include <stdio.h>\n"
-        "#include <stddef.h>\n"
-        "#include <stdint.h>\n"
-        "#include <drm/drm.h>\n\n"
-        "typedef uint8_t  u8;\n"
-        "typedef uint16_t u16;\n"
-        "typedef uint32_t u32;\n"
-        "typedef uint64_t u64;\n"
-        "typedef int32_t  s32;\n\n"
-        + rs_uapi_snippet
-        + "\n"
-        "#ifndef DRM_RENDER_ALLOW\n"
+        _rs_drm_uapi_preamble(source_text, drm_header=drm_header)
+        + "#ifndef DRM_RENDER_ALLOW\n"
         "#define DRM_RENDER_ALLOW 1\n"
         "#endif\n"
         "#ifndef DRM_MASTER\n"
@@ -547,7 +555,12 @@ def probe_rs_drm_ioctl_table_suffixes(source_text: str) -> set[str]:
         "    return 0;\n"
         "}\n"
     )
-    names = compile_and_run_c(probe_src, [], "rs_drm_ioctl_table")
+    names = compile_and_run_c(
+        probe_src,
+        list(extra_args) if extra_args else [],
+        "rs_drm_ioctl_table",
+        compiler=compiler,
+    )
     suffixes: set[str] = set()
     for name in names:
         if name.startswith("NVIDIA_"):

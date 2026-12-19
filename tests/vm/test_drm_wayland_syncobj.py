@@ -2594,12 +2594,31 @@ int main(void) {
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
+        drm_cflags, drm_h, _ = _discover_drm_uapi_compile_args()
+        compiler = cc_cmd()
         rs_text = DRM_SOURCE.read_text(encoding="utf-8")
         expected = {s for s, _, _, _ in mod.DRM_IOCTL_SPECS} | {
             s for s, _, _, _ in mod.DRM_IOCTL_SPECS_620
         }
-        active = mod.probe_rs_drm_ioctl_table_suffixes(rs_text)
+        active = mod.probe_rs_drm_ioctl_table_suffixes(
+            rs_text,
+            extra_args=drm_cflags,
+            drm_header=drm_h,
+            compiler=compiler,
+        )
         self.assertEqual(active, expected)
+
+        # Verify rs_drm_probe_source shares the same discovered DRM header & compiler contract.
+        uapi_probe = mod.compile_and_run_c(
+            mod.rs_drm_probe_source(
+                mod.DRM_IOCTL_SPECS + mod.DRM_IOCTL_SPECS_620,
+                drm_header=drm_h,
+            ),
+            drm_cflags,
+            "rs_drm_uapi",
+            compiler=compiler,
+        )
+        self.assertEqual(set(uapi_probe["ioctls"].keys()), expected)
 
         # Commenting out an R620 dispatch entry must remove it from the compiled table check.
         commented = rs_text.replace(
@@ -2610,7 +2629,12 @@ int main(void) {
             1,
         )
         self.assertNotEqual(commented, rs_text)
-        active_commented = mod.probe_rs_drm_ioctl_table_suffixes(commented)
+        active_commented = mod.probe_rs_drm_ioctl_table_suffixes(
+            commented,
+            extra_args=drm_cflags,
+            drm_header=drm_h,
+            compiler=compiler,
+        )
         self.assertNotIn("SYNCOBJ_GET_SYNCFD", active_commented)
         self.assertEqual(expected - active_commented, {"SYNCOBJ_GET_SYNCFD"})
 
