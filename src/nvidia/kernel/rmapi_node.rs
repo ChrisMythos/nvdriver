@@ -46,7 +46,7 @@ pub(crate) const RETAINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 1;
 /// Synthetic `owner` for clients whose GPU was removed with unresolved `dma_quarantined`:
 /// permanently skipped by reclamation so DMA pages are never freed while hardware may write them.
 #[cfg(not(nv_rs_edu_guest))]
-const QUARANTINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 2;
+pub(crate) const QUARANTINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 2;
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
@@ -8758,8 +8758,9 @@ fn reclaim_retained_unconfirmed_clients_for_gpu(
 ) {
     promote_quarantined_retained_clients(node);
     crate::gsp_route::retry_retained_clients_on_gpu(
-        &mut node.gpu_nice,
-        Some(&mut node.classes.events),
+        node,
+        os,
+        engine,
         RETAINED_UNCONFIRMED_OWNER,
         gpu_id,
     );
@@ -8784,8 +8785,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
         let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
         promote_quarantined_retained_clients(node);
         let next_ms = crate::gsp_route::step_retained_clients_async(
-            &mut node.gpu_nice,
-            Some(&mut node.classes.events),
+            node,
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             RETAINED_UNCONFIRMED_OWNER,
         );
         // Leave RUSD reconciliation pending (`false`) so the background retained-root worker
@@ -8845,27 +8847,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // blocking unrelated file closes on another hung GPU under the shared RMAPI mutex).
             {
                 let node_ref = &mut *node;
-                let gpu_nice = &mut node_ref.gpu_nice;
-                let events = &mut node_ref.classes.events;
-                let server = &mut node_ref.server;
                 crate::gsp_route::close(
-                    gpu_nice,
-                    Some(events),
+                    node_ref,
+                    &mut KernelOs,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     owner,
                     RETAINED_UNCONFIRMED_OWNER,
-                    |ev, client| {
-                        let target_owner = if crate::gsp_route::has_quarantined_client_root(client)
-                        {
-                            crate::gsp_route::clear_quarantined_client_roots(client);
-                            QUARANTINED_UNCONFIRMED_OWNER
-                        } else {
-                            RETAINED_UNCONFIRMED_OWNER
-                        };
-                        if let Some(ev) = ev {
-                            let _ = Node::retain_client_owner_parts(ev, server, client, target_owner);
-                        }
-                    },
                 );
+                let events = &mut node_ref.classes.events;
+                let server = &mut node_ref.server;
                 // Also park any client still owned by `owner` whose only remaining unconfirmed
                 // mirror was already transferred to `RETAINED_UNCONFIRMED_OWNER` as a skipped
                 // bystander during an earlier final GPU detach, so `close_full` never releases

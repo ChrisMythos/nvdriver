@@ -6996,9 +6996,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         os: &mut dyn OsMemory,
         engine: &mut dyn Engine,
         gpu_id: u32,
-        mut should_skip_client: F,
+        should_skip_client: F,
     ) -> usize {
         self.gpu_nice.remove_gpu(gpu_id);
+        self.detach_matching_on_gpu(os, engine, gpu_id, should_skip_client)
+    }
+
+    /// Retires only `client`'s native devices and GPU-bound class objects on `gpu_id`
+    /// without disturbing other clients on `gpu_id` or `client`'s healthy sibling GPUs.
+    pub fn detach_client_on_gpu(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        client: u32,
+    ) -> usize {
+        self.detach_matching_on_gpu(os, engine, gpu_id, |c, _| c != client)
+    }
+
+    fn detach_matching_on_gpu<F: FnMut(u32, Option<u64>) -> bool>(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        mut should_skip_client: F,
+    ) -> usize {
         let mut freed = 0;
         loop {
             let server = &self.server;

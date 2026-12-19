@@ -1908,8 +1908,14 @@ fn drop_subtree_with<A, F>(
             if e.used
                 && e.dying
                 && !is_gsp_channel_class(e.class)
-                && !matches!(e.class, 0x9067 | 0xa06c)
+                && !matches!(e.class, 0x9067 | 0xa06c | 0x0080)
             {
+                on_release_fw(g.as_deref_mut(), e.object, e.class);
+            }
+        }
+        for i in 0..hi {
+            let e = table()[i];
+            if e.used && e.dying && e.class == 0x0080 {
                 on_release_fw(g.as_deref_mut(), e.object, e.class);
             }
         }
@@ -2687,7 +2693,7 @@ pub(crate) fn is_client_teardown_only(node: &Node, client: u32) -> bool {
 }
 
 fn mem_mapper_teardown_paused(node: &Node, mm: &MemMapper) -> bool {
-    is_client_teardown_only(node, mm.client)
+    is_client_teardown_only(node, mm.client) || is_client_unconfirmed_on_gpu(mm.gpu, mm.client)
 }
 
 fn is_gsp_rpc_timeout(r: Result<u32, i32>) -> bool {
@@ -10256,6 +10262,23 @@ pub(crate) fn is_client_unconfirmed_on_gpu(gpu: u32, client: u32) -> bool {
     })
 }
 
+/// Returns `true` if `client` has a `CLASS_ROOT` mirror on `gpu` parked as a skipped bystander
+/// (`unconfirmed && bystander_detached`).
+fn is_bystander_unconfirmed_on_gpu(gpu: u32, client: u32) -> bool {
+    if !has_any_unconfirmed_root() {
+        return false;
+    }
+    let hi = mirror_hi();
+    table()[..hi].iter().any(|m| {
+        m.used
+            && m.class == CLASS_ROOT
+            && m.gpu == gpu
+            && m.client == client
+            && m.unconfirmed
+            && m.bystander_detached
+    })
+}
+
 /// Marks `client`'s `CLASS_ROOT` mirror on `gpu` as `unconfirmed`. Returns `true` when found.
 fn mark_client_unconfirmed_on_gpu(gpu: u32, client: u32) -> bool {
     let hi = mirror_hi();
@@ -11247,6 +11270,7 @@ where
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn close_and_retry_events_with_budget<A, T, F, G, R>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -11342,30 +11366,55 @@ fn close_and_retry_with_budget<T, F, G, R>(
 /// same `retire_budget`, so unrelated file closes never synchronously probe a hung GPU or consume
 /// extra local teardown budgets under the shared RMAPI mutex.
 #[inline(never)]
-pub(crate) fn close<A, G>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+pub(crate) fn close(
+    node: &mut Node,
+    os: &mut dyn OsMemory,
+    engine: &mut dyn Engine,
     owner: u64,
     retained_owner: u64,
-    on_unconfirmed: G,
-) where
-    A: nv_rs_core::rmapi::slab::RmAlloc,
-    G: FnMut(Option<&mut nv_rs_core::rmapi::event::Table<A>>, u32),
-{
+) {
     let mut retire_budget =
         objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
-    close_and_retry_events_with_budget(
-        gpu_nice,
-        events,
-        owner,
-        retained_owner,
-        RETRY_COOLDOWN_NS,
-        &mut retire_budget,
-        crate::ga10x_gsp::now_ns,
-        free_client_root_on_gpu_raw_mode,
-        on_unconfirmed,
-        retry_retained_clients_on_gpu_with_budget,
-    );
+    let (confirmed_gpus, confirmed_len) = {
+        let gpu_nice = &mut node.gpu_nice;
+        let events = &mut node.classes.events;
+        let server = &mut node.server;
+        close_raw_events_with(
+            gpu_nice,
+            Some(events),
+            owner,
+            retained_owner,
+            RETRY_COOLDOWN_NS,
+            crate::ga10x_gsp::now_ns,
+            |gpu, client, defer_local_retire| {
+                free_client_root_on_gpu_raw_mode(gpu, client, defer_local_retire, &mut retire_budget)
+            },
+            |ev, client| {
+                let target_owner = if has_quarantined_client_root(client) {
+                    clear_quarantined_client_roots(client);
+                    crate::rmapi_node::QUARANTINED_UNCONFIRMED_OWNER
+                } else {
+                    retained_owner
+                };
+                if let Some(ev) = ev {
+                    let _ = Node::retain_client_owner_parts(ev, server, client, target_owner);
+                }
+            },
+        )
+    };
+    for &gpu in &confirmed_gpus[..confirmed_len] {
+        if retire_budget.is_exhausted() {
+            break;
+        }
+        retry_retained_clients_on_gpu_with_budget(
+            node,
+            os,
+            engine,
+            retained_owner,
+            gpu,
+            &mut retire_budget,
+        );
+    }
 }
 
 fn record_gpu_unique(list: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, gpu: u32) {
@@ -11398,17 +11447,67 @@ fn collect_retained_gpus(
     (gpus, len)
 }
 
+trait RetainedDropTarget {
+    fn release_gpu_client_events(&mut self, client: u32, gpu: u32);
+    fn retire_bystander_native(&mut self, gpu: u32, client: u32);
+    fn finish_reclaimed_client(&mut self, client: u32);
+}
+
+struct NodeRetainedDropTarget<'a> {
+    node: &'a mut Node,
+    os: &'a mut dyn OsMemory,
+    engine: &'a mut dyn Engine,
+}
+
+impl RetainedDropTarget for NodeRetainedDropTarget<'_> {
+    fn release_gpu_client_events(&mut self, client: u32, gpu: u32) {
+        release_confirmed_gpu_client_events(Some(&mut self.node.classes.events), client, &[gpu]);
+    }
+
+    fn retire_bystander_native(&mut self, gpu: u32, client: u32) {
+        // Retire ONLY this bystander's skipped native devices and GPU-bound objects on `gpu`
+        // while `is_client_unconfirmed_on_gpu(gpu, client)` is still armed, preserving the
+        // live client and its healthy sibling GPU subtrees.
+        let _ = self.node.detach_client_on_gpu(self.os, self.engine, gpu, client);
+        self.node.server.clear_gpu_dep_matching(gpu, |c, owner| {
+            c == client && owner != crate::rmapi_node::QUARANTINED_UNCONFIRMED_OWNER
+        });
+    }
+
+    fn finish_reclaimed_client(&mut self, client: u32) {
+        finish_reclaimed_client(&mut self.node.gpu_nice, client);
+    }
+}
+
+#[cfg(test)]
+struct PartsRetainedDropTarget<'a, A: nv_rs_core::rmapi::slab::RmAlloc> {
+    gpu_nice: &'a mut nv_rs_core::gpu_nice::GpuNiceTable,
+    events: Option<&'a mut nv_rs_core::rmapi::event::Table<A>>,
+}
+
+#[cfg(test)]
+impl<A: nv_rs_core::rmapi::slab::RmAlloc> RetainedDropTarget for PartsRetainedDropTarget<'_, A> {
+    fn release_gpu_client_events(&mut self, client: u32, gpu: u32) {
+        release_confirmed_gpu_client_events(self.events.as_deref_mut(), client, &[gpu]);
+    }
+
+    fn retire_bystander_native(&mut self, _gpu: u32, _client: u32) {}
+
+    fn finish_reclaimed_client(&mut self, client: u32) {
+        finish_reclaimed_client(self.gpu_nice, client);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn retry_retained_clients_for_gpu_events_with<A, T, F>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+fn retry_retained_clients_for_gpu_target_with<D, T, F>(
+    target: &mut D,
     retained_owner: u64,
     only_gpu: Option<u32>,
     cooldown_ns: u64,
     mut now_fn: T,
     mut rm_free_root: F,
 ) where
-    A: nv_rs_core::rmapi::slab::RmAlloc,
+    D: RetainedDropTarget,
     T: FnMut() -> u64,
     F: FnMut(u32, u32, bool) -> Result<u32, i32>,
 {
@@ -11449,18 +11548,12 @@ fn retry_retained_clients_for_gpu_events_with<A, T, F>(
             let client = e.client;
             match rm_free_root(gpu, client, false) {
                 Ok(0) => {
-                    finish_retained_root_drop(
-                        gpu_nice,
-                        events.as_deref_mut(),
-                        gpu,
-                        client,
-                        BackoffClear::Keep,
-                    );
+                    finish_retained_root_drop(target, gpu, client, BackoffClear::Keep);
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
                 {
-                    release_confirmed_gpu_client_events(events.as_deref_mut(), client, &[gpu]);
+                    target.release_gpu_client_events(client, gpu);
                     record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                     break;
                 }
@@ -11506,19 +11599,13 @@ fn retry_retained_clients_for_gpu_events_with<A, T, F>(
             let defer_local_retire = vas_retried_gpus[..vas_retried_len].contains(&gpu);
             match rm_free_root(gpu, client, defer_local_retire) {
                 Ok(0) => {
-                    finish_retained_root_drop(
-                        gpu_nice,
-                        events.as_deref_mut(),
-                        gpu,
-                        client,
-                        BackoffClear::ClearAll,
-                    );
+                    finish_retained_root_drop(target, gpu, client, BackoffClear::ClearAll);
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
                 {
                     clear_gpu_retry_backoff(gpu);
-                    release_confirmed_gpu_client_events(events.as_deref_mut(), client, &[gpu]);
+                    target.release_gpu_client_events(client, gpu);
                     record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                 }
                 res => {
@@ -11530,6 +11617,32 @@ fn retry_retained_clients_for_gpu_events_with<A, T, F>(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn retry_retained_clients_for_gpu_events_with<A, T, F>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    retained_owner: u64,
+    only_gpu: Option<u32>,
+    cooldown_ns: u64,
+    now_fn: T,
+    rm_free_root: F,
+) where
+    A: nv_rs_core::rmapi::slab::RmAlloc,
+    T: FnMut() -> u64,
+    F: FnMut(u32, u32, bool) -> Result<u32, i32>,
+{
+    let mut target = PartsRetainedDropTarget { gpu_nice, events };
+    retry_retained_clients_for_gpu_target_with(
+        &mut target,
+        retained_owner,
+        only_gpu,
+        cooldown_ns,
+        now_fn,
+        rm_free_root,
+    );
 }
 
 #[cfg(test)]
@@ -11612,9 +11725,8 @@ enum BackoffClear {
     ClearIfUnchanged(u64),
 }
 
-fn finish_retained_root_drop<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+fn finish_retained_root_drop<D: RetainedDropTarget>(
+    target: &mut D,
     gpu: u32,
     client: u32,
     backoff_clear: BackoffClear,
@@ -11626,8 +11738,12 @@ fn finish_retained_root_drop<A: nv_rs_core::rmapi::slab::RmAlloc>(
             clear_gpu_retry_backoff_if_unchanged(gpu, armed_gen);
         }
     }
-    release_confirmed_gpu_client_events(events, client, &[gpu]);
+    let was_bystander = is_bystander_unconfirmed_on_gpu(gpu, client);
+    target.release_gpu_client_events(client, gpu);
     drop_mem_mapper_gpu_client(gpu, client);
+    if was_bystander {
+        target.retire_bystander_native(gpu, client);
+    }
     drop_client(gpu, client);
     if !table()[..mirror_hi()]
         .iter()
@@ -11636,7 +11752,7 @@ fn finish_retained_root_drop<A: nv_rs_core::rmapi::slab::RmAlloc>(
         clear_gpu_retire_cursor(gpu);
     }
     if !has_client_root(client) {
-        finish_reclaimed_client(gpu_nice, client);
+        target.finish_reclaimed_client(client);
     }
 }
 
@@ -11661,9 +11777,8 @@ fn is_active_retained_root(gpu: u32, client: u32, retained_owner: u64) -> bool {
 /// in flight or another due/confirmed root remains, remaining cooldown while waiting, or `0` when
 /// no non-quarantined retained roots remain).
 #[allow(clippy::too_many_arguments)]
-fn step_retained_clients_async_budgeted_events_with<A, T, S, P, C>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+fn step_retained_clients_async_budgeted_target_with<D, T, S, P, C>(
+    target: &mut D,
     retained_owner: u64,
     only_gpu: Option<u32>,
     cooldown_ns: u64,
@@ -11675,7 +11790,7 @@ fn step_retained_clients_async_budgeted_events_with<A, T, S, P, C>(
     mut cancel_probe: C,
 ) -> u32
 where
-    A: nv_rs_core::rmapi::slab::RmAlloc,
+    D: RetainedDropTarget,
     T: FnMut() -> u64,
     S: FnMut(u32, u32, &mut objs::ClientRetireBudget) -> Result<Option<u32>, i32>,
     P: FnMut(u32, u32, u32, &mut objs::ClientRetireBudget) -> crate::ga10x_gsp::AsyncFreePoll,
@@ -11705,8 +11820,7 @@ where
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
                 // Do not clear a newer cooldown armed after this probe started.
                 finish_retained_root_drop(
-                    gpu_nice,
-                    events.as_deref_mut(),
+                    target,
                     p.gpu,
                     p.client,
                     BackoffClear::ClearIfUnchanged(p.backoff_gen),
@@ -11718,7 +11832,7 @@ where
                 // notifications on this confirmed GPU now while keeping the root parked (backing
                 // stays pinned) to advance local retirement next tick.
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
-                release_confirmed_gpu_client_events(events.as_deref_mut(), p.client, &[p.gpu]);
+                target.release_gpu_client_events(p.client, p.gpu);
                 record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, p.gpu);
             }
             AsyncFreePoll::Ready(res) => {
@@ -11779,13 +11893,7 @@ where
                     let client = e.client;
                     match start_probe(gpu, client, retire_budget) {
                         Ok(None) => {
-                            finish_retained_root_drop(
-                                gpu_nice,
-                                events.as_deref_mut(),
-                                gpu,
-                                client,
-                                BackoffClear::Keep,
-                            );
+                            finish_retained_root_drop(target, gpu, client, BackoffClear::Keep);
                         }
                         Err(err) if err == crate::ga10x_gsp::EBUSY => {
                             record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
@@ -11843,8 +11951,7 @@ where
                     Ok(None) => {
                         // GPU already cleanly gone (not quarantined): drop root.
                         finish_retained_root_drop(
-                            gpu_nice,
-                            events.as_deref_mut(),
+                            target,
                             gpu,
                             client,
                             BackoffClear::ClearIfUnchanged(backoff_gen),
@@ -11856,8 +11963,7 @@ where
                         match poll_probe(gpu, client, seq, retire_budget) {
                             AsyncFreePoll::Ready(Ok(0)) => {
                                 finish_retained_root_drop(
-                                    gpu_nice,
-                                    events.as_deref_mut(),
+                                    target,
                                     gpu,
                                     client,
                                     BackoffClear::ClearIfUnchanged(backoff_gen),
@@ -11867,11 +11973,7 @@ where
                                 // Bounded VAS TLB retirement did not finish within the shared pass
                                 // budget: stop kernel nonstall notifications on this confirmed GPU
                                 // now while keeping the root parked (backing pinned) for next tick.
-                                release_confirmed_gpu_client_events(
-                                    events.as_deref_mut(),
-                                    client,
-                                    &[gpu],
-                                );
+                                target.release_gpu_client_events(client, gpu);
                                 record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                             }
                             AsyncFreePoll::Ready(res) => {
@@ -11918,6 +12020,43 @@ where
     }
 
     next_retained_retry_delay_ms_with(retained_owner, now, &submitted_gpus[..submitted_len])
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn step_retained_clients_async_budgeted_events_with<A, T, S, P, C>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    retained_owner: u64,
+    only_gpu: Option<u32>,
+    cooldown_ns: u64,
+    probe_timeout_ns: u64,
+    retire_budget: &mut objs::ClientRetireBudget,
+    now_fn: T,
+    start_probe: S,
+    poll_probe: P,
+    cancel_probe: C,
+) -> u32
+where
+    A: nv_rs_core::rmapi::slab::RmAlloc,
+    T: FnMut() -> u64,
+    S: FnMut(u32, u32, &mut objs::ClientRetireBudget) -> Result<Option<u32>, i32>,
+    P: FnMut(u32, u32, u32, &mut objs::ClientRetireBudget) -> crate::ga10x_gsp::AsyncFreePoll,
+    C: FnMut(u32, u32),
+{
+    let mut target = PartsRetainedDropTarget { gpu_nice, events };
+    step_retained_clients_async_budgeted_target_with(
+        &mut target,
+        retained_owner,
+        only_gpu,
+        cooldown_ns,
+        probe_timeout_ns,
+        retire_budget,
+        now_fn,
+        start_probe,
+        poll_probe,
+        cancel_probe,
+    )
 }
 
 #[cfg(test)]
@@ -11992,17 +12131,15 @@ where
     )
 }
 
-fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+fn step_retained_clients_async_with_budget(
+    target: &mut NodeRetainedDropTarget<'_>,
     retained_owner: u64,
     only_gpu: Option<u32>,
     retire_budget: &mut objs::ClientRetireBudget,
 ) -> u32 {
     use crate::ga10x_gsp::AsyncFreePoll;
-    step_retained_clients_async_budgeted_events_with(
-        gpu_nice,
-        events,
+    step_retained_clients_async_budgeted_target_with(
+        target,
         retained_owner,
         only_gpu,
         RETRY_COOLDOWN_NS,
@@ -12048,9 +12185,10 @@ fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
     )
 }
 
-fn step_retained_clients_async_inner<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+fn step_retained_clients_async_inner(
+    node: &mut Node,
+    os: &mut dyn OsMemory,
+    engine: &mut dyn Engine,
     retained_owner: u64,
     only_gpu: Option<u32>,
 ) -> u32 {
@@ -12058,9 +12196,9 @@ fn step_retained_clients_async_inner<A: nv_rs_core::rmapi::slab::RmAlloc>(
         ASYNC_RETAINED_TLB_TIMEOUT_US,
         Some(objs::BOUNDED_FREE_TREE_NODES),
     );
+    let mut target = NodeRetainedDropTarget { node, os, engine };
     step_retained_clients_async_with_budget(
-        gpu_nice,
-        events,
+        &mut target,
         retained_owner,
         only_gpu,
         &mut retire_budget,
@@ -12069,34 +12207,35 @@ fn step_retained_clients_async_inner<A: nv_rs_core::rmapi::slab::RmAlloc>(
 
 /// Production non-blocking step invoked by `nv_rs_rmapi_retry_retained` under `nv_rs_rmapi_lock`.
 #[inline(never)]
-pub(crate) fn step_retained_clients_async<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+pub(crate) fn step_retained_clients_async(
+    node: &mut Node,
+    os: &mut dyn OsMemory,
+    engine: &mut dyn Engine,
     retained_owner: u64,
 ) -> u32 {
-    step_retained_clients_async_inner(gpu_nice, events, retained_owner, None)
+    step_retained_clients_async_inner(node, os, engine, retained_owner, None)
 }
 
-fn retry_retained_clients_on_gpu_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+fn retry_retained_clients_on_gpu_with_budget(
+    node: &mut Node,
+    os: &mut dyn OsMemory,
+    engine: &mut dyn Engine,
     retained_owner: u64,
     gpu_id: u32,
     retire_budget: &mut objs::ClientRetireBudget,
 ) {
+    let mut target = NodeRetainedDropTarget { node, os, engine };
     if has_pending_retained_probe(gpu_id) {
         let _ = step_retained_clients_async_with_budget(
-            gpu_nice,
-            events,
+            &mut target,
             retained_owner,
             Some(gpu_id),
             retire_budget,
         );
         return;
     }
-    retry_retained_clients_for_gpu_events_with(
-        gpu_nice,
-        events,
+    retry_retained_clients_for_gpu_target_with(
+        &mut target,
         retained_owner,
         Some(gpu_id),
         RETRY_COOLDOWN_NS,
@@ -12112,21 +12251,23 @@ fn retry_retained_clients_on_gpu_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc
 /// already has a pending async probe in flight, polls that probe non-blockingly instead of
 /// sending a duplicate synchronous `FREE`.
 #[inline(never)]
-pub(crate) fn retry_retained_clients_on_gpu<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+pub(crate) fn retry_retained_clients_on_gpu(
+    node: &mut Node,
+    os: &mut dyn OsMemory,
+    engine: &mut dyn Engine,
     retained_owner: u64,
     gpu_id: u32,
 ) {
     if has_pending_retained_probe(gpu_id) {
-        let _ = step_retained_clients_async_inner(gpu_nice, events, retained_owner, Some(gpu_id));
+        let _ = step_retained_clients_async_inner(node, os, engine, retained_owner, Some(gpu_id));
         return;
     }
     let mut retire_budget =
         objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
     retry_retained_clients_on_gpu_with_budget(
-        gpu_nice,
-        events,
+        node,
+        os,
+        engine,
         retained_owner,
         gpu_id,
         &mut retire_budget,
@@ -12647,14 +12788,6 @@ trait FastSemSurfMem {
         expected: u64,
         desired: u64,
     ) -> Result<u64, nv_rs_abi::NvStatus>;
-    fn cmpxchg_u32(
-        &mut self,
-        gpu: u32,
-        pages: u64,
-        offset: u64,
-        expected: u32,
-        desired: u32,
-    ) -> Result<u32, nv_rs_abi::NvStatus>;
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)>;
 }
 
@@ -12698,16 +12831,6 @@ impl FastSemSurfMem for AllocLockedSemMem {
     ) -> Result<u64, nv_rs_abi::NvStatus> {
         crate::rmapi_node::memory_os::alloc_locked_cmpxchg_u64(gpu, pages, offset, expected, desired)
     }
-    fn cmpxchg_u32(
-        &mut self,
-        gpu: u32,
-        pages: u64,
-        offset: u64,
-        expected: u32,
-        desired: u32,
-    ) -> Result<u32, nv_rs_abi::NvStatus> {
-        crate::rmapi_node::memory_os::alloc_locked_cmpxchg_u32(gpu, pages, offset, expected, desired)
-    }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
         crate::rmapi_node::memory_os::read_kernel_callback_ex_ptr(addr)
     }
@@ -12741,6 +12864,13 @@ fn register_fast_semsurf(node: &Node, client: u32, handle: u32) {
     let Some(rec) = node.classes.find_semsurf(entry.instance) else {
         return;
     };
+    // Split 32-bit semaphore surfaces store `sem32` and 64-bit `maxSubmitted` at separate
+    // offsets/allocations, so no single hardware CAS can guard both words against a concurrent
+    // epoch-advancing `SET_VALUE` (`2^32 + low`); keep split surfaces on the locked RM path
+    // and retain the lockless 64-bit CAS fast path for 64-bit / non-split surfaces.
+    if !rec.is_64bit && (rec.same_as_sem || rec.max_pin != 0) {
+        return;
+    }
     let Some(sem_mem) = node.classes.memory.find(0, rec.sem_pin) else {
         return;
     };
@@ -12820,8 +12950,16 @@ fn publish_fast_semsurf_entry(new_rec: &FastSemSurf) -> bool {
     publish_fast_semsurf_entry_ex(new_rec).0
 }
 
+#[inline(always)]
+fn is_split_semsurf(rec: &FastSemSurf) -> bool {
+    !rec.is_64bit && (rec.same_as_sem || rec.max_pages != 0)
+}
+
 #[inline(never)]
 fn publish_fast_semsurf_entry_ex(new_rec: &FastSemSurf) -> (bool, bool) {
+    if is_split_semsurf(new_rec) {
+        return (false, false);
+    }
     let _guard = FastSemSurfLockGuard::acquire();
     let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURFS) };
     let mut free_slot: Option<usize> = None;
@@ -13187,50 +13325,9 @@ fn raise_fast_semsurf_value(
     if rec.is_64bit || (!rec.same_as_sem && rec.max_pages == 0) {
         return atomic_raise_u64(rec.gpu, rec.sem_pages, off, target, os);
     }
-    let (max_pages, max_size) = if rec.same_as_sem {
-        (rec.sem_pages, rec.sem_size)
-    } else {
-        (rec.max_pages, rec.max_size)
-    };
-    if max_pages == 0
-        || off
-            .checked_add(FAST_SEMSURF_STRIDE)
-            .is_none_or(|end| end > max_size)
-    {
-        return Err(ST_INVALID_STATE);
-    }
-    // Atomically raise 64-bit `maxSubmitted` first so concurrent writers never move it backwards.
-    let max_raised = atomic_raise_u64(
-        rec.gpu,
-        max_pages,
-        off + FAST_SEMSURF_MAX_SUBMITTED_OFF,
-        target,
-        os,
-    )?;
-    let mut iter = 0u32;
-    while iter < 16 {
-        let sem32 = u64::from(
-            os.read_u32(rec.gpu, rec.sem_pages, off)
-                .map_err(map_fast_semsurf_status)?,
-        );
-        let mut max_sub = os
-            .read_u64(rec.gpu, max_pages, off + FAST_SEMSURF_MAX_SUBMITTED_OFF)
-            .map_err(map_fast_semsurf_status)?;
-        if (max_sub & 0xffff_ffff) < sem32 {
-            max_sub = max_sub.wrapping_sub(0x1_0000_0000);
-        }
-        let cur = (max_sub & 0xffff_ffff_0000_0000) | sem32;
-        if cur >= target {
-            // The high word alone can advance the reconstructed value.
-            return Ok(max_raised);
-        }
-        match os.cmpxchg_u32(rec.gpu, rec.sem_pages, off, sem32 as u32, target as u32) {
-            Ok(prev) if prev == sem32 as u32 => return Ok(true),
-            Ok(_) => iter += 1,
-            Err(st) => return Err(map_fast_semsurf_status(st)),
-        }
-    }
-    Err(ST_BUSY_RETRY)
+    // Split 32-bit surfaces cannot atomically guard both `sem32` and `maxSubmitted` with a
+    // 32-bit CAS against a concurrent epoch advance (`2^32 + low`); stay off this fast path.
+    Err(ST_NOT_SUPPORTED)
 }
 
 /// Exact 580.178.04 `_semsurfSetValue` (`0x2697e0`) operating on pinned sysmem tokens
@@ -17179,6 +17276,7 @@ mod tests {
 
     #[test]
     fn cuda_limit_disable_p2_ignores_device_control_without_refcount_or_forward() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::status;
 
@@ -18263,40 +18361,6 @@ mod tests {
             }
             Ok(prev)
         }
-        fn cmpxchg_u32(
-            &mut self,
-            _: u32,
-            pages: u64,
-            offset: u64,
-            expected: u32,
-            desired: u32,
-        ) -> Result<u32, nv_rs_abi::NvStatus> {
-            if let Some(hook) = self.on_write_once.take() {
-                hook();
-            }
-            if let Some(hook) = self.on_cmpxchg_mut_once.take() {
-                hook(&mut self.mem, &mut self.max_mem);
-            }
-            if let Some(st) = self.fail_next_cmpxchg.take() {
-                return Err(st);
-            }
-            if self.fail_next_write {
-                self.fail_next_write = false;
-                return Err(nv_rs_core::rmapi::status::BUSY_RETRY);
-            }
-            let Some(s) = self.slice_mut(pages) else {
-                return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
-            };
-            let off = offset as usize;
-            if off + 4 > s.len() {
-                return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
-            }
-            let prev = u32::from_le_bytes(s[off..off + 4].try_into().unwrap());
-            if prev == expected {
-                s[off..off + 4].copy_from_slice(&desired.to_le_bytes());
-            }
-            Ok(prev)
-        }
         fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
             if addr == 0 {
                 return None;
@@ -18577,7 +18641,8 @@ mod tests {
             None
         );
 
-        // 7. 32-bit split maxSubmitted wraparound parity (_semsurfGetValue / _semsurfSetValue).
+        // 7. Split 32-bit surfaces stay off the lockless fast path (falling back to locked RM)
+        //    so `sem32` + `maxSubmitted` updates cannot race across epochs.
         let entry32 = FastSemSurf {
             active: true,
             same_as_sem: false,
@@ -18596,14 +18661,11 @@ mod tests {
             max_size: 256,
             slots: 8,
         };
-        assert!(publish_fast_semsurf_entry(&entry32));
-        os.wr64(0x1002, 24, 0x0000_0002_0000_0003); // maxSubmitted = 2<<32 | 3
-        os.wr32(0x1001, 0, 0xffff_fffe); // wrapped behind low32 -> upper epoch is 1
+        assert!(!publish_fast_semsurf_entry(&entry32));
         assert_eq!(
             fast_semsurf_read_with(0xc1d0_0002, 0x000b_0002, 0, &mut os),
-            Some(Ok(0x0000_0001_ffff_fffe))
+            None
         );
-        set_p[8..16].copy_from_slice(&0x0000_0002_0000_0009u64.to_le_bytes());
         assert_eq!(
             fast_semsurf_control_with(
                 0xc1d0_0002,
@@ -18613,14 +18675,8 @@ mod tests {
                 true,
                 &mut os
             ),
-            Some(0)
+            None
         );
-        assert_eq!(os.rd64(0x1002, 24), 0x0000_0002_0000_0009);
-        assert_eq!(
-            fast_semsurf_read_with(0xc1d0_0002, 0x000b_0002, 0, &mut os),
-            Some(Ok(0x0000_0002_0000_0009))
-        );
-        unpublish_fast_semsurf_client(0xc1d0_0002);
         assert_eq!(FAST_SEMSURF_COUNT.load(Ordering::Acquire), 0);
     }
 
@@ -19137,6 +19193,9 @@ mod tests {
 
         // 2. Same non-regression guarantee in 32-bit split mode (sem32 + maxSubmitted):
         //    neither maxSubmitted nor sem32 can move backwards when a concurrent writer raises to 20.
+        // 2. Split 32-bit surfaces are kept off the lockless fast path and rejected by
+        //    `raise_fast_semsurf_value` so an epoch-advancing `2^32 + low` update can never be
+        //    overwritten backwards by a low-word 32-bit CAS; 64-bit surfaces preserve `2^32 + 5`.
         let entry32 = FastSemSurf {
             active: true,
             same_as_sem: false,
@@ -19155,64 +19214,31 @@ mod tests {
             max_size: 256,
             slots: 8,
         };
-        assert!(publish_fast_semsurf_entry(&entry32));
+        assert!(!publish_fast_semsurf_entry(&entry32));
         let off1 = FAST_SEMSURF_STRIDE as usize;
         let max1 = off1 + FAST_SEMSURF_MAX_SUBMITTED_OFF as usize;
-        os.wr32(0x1001, off1, 1);
-        os.wr64(0x1002, max1, 1);
-        reg[0..8].copy_from_slice(&1u64.to_le_bytes());
-        reg[8..16].copy_from_slice(&5u64.to_le_bytes());
-        reg[16..24].copy_from_slice(&10u64.to_le_bytes());
-        assert_eq!(
-            fast_semsurf_control_with(
-                0xc1d4_0002,
-                0x000b_0402,
-                0x00da_0003,
-                &mut reg,
-                true,
-                &mut os
-            ),
-            Some(0)
-        );
         os.wr32(0x1001, off1, 5);
-        os.wr64(0x1002, max1, 5);
-        os.on_cmpxchg_mut_once = Some(|mem, max| {
-            let o1 = FAST_SEMSURF_STRIDE as usize;
-            let m1 = o1 + FAST_SEMSURF_MAX_SUBMITTED_OFF as usize;
-            max[m1..m1 + 8].copy_from_slice(&20u64.to_le_bytes());
-            mem[o1..o1 + 4].copy_from_slice(&20u32.to_le_bytes());
-        });
-        assert!(pump_fast_semsurf_waiters_inner(
-            Some(0x204),
-            Some(905),
-            true,
-            true,
-            &mut os
-        ));
-        assert_eq!(os.rd64(0x1002, max1), 20);
+        os.wr64(0x1002, max1, (1u64 << 32) + 5);
+        assert_eq!(
+            raise_fast_semsurf_value(&entry32, 1, 10, &mut os),
+            Err(ST_NOT_SUPPORTED)
+        );
+        assert_eq!(os.rd64(0x1002, max1), (1u64 << 32) + 5);
         assert_eq!(
             u32::from_le_bytes(os.mem[off1..off1 + 4].try_into().unwrap()),
-            20
+            5
         );
-
-        // A whole 32-bit epoch changes only maxSubmitted. The ready
-        // advance must still wake the waiter at the lower threshold.
-        let hits = HITS.load(Ordering::Acquire);
-        let mut wrap = [0u8; 32];
-        wrap[..8].copy_from_slice(&2u64.to_le_bytes());
-        wrap[8..16].copy_from_slice(&1u64.to_le_bytes());
-        wrap[24..].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
+        // 64-bit CAS path protects against a concurrent epoch advance (`2^32 + 5`) with matching low 32 bits.
+        os.wr64(0x1001, off1, 5);
+        os.on_cmpxchg_mut_once = Some(|mem, _max| {
+            let o1 = FAST_SEMSURF_STRIDE as usize;
+            mem[o1..o1 + 8].copy_from_slice(&((1u64 << 32) + 5).to_le_bytes());
+        });
         assert_eq!(
-            fast_semsurf_control_with(entry32.client, entry32.handle, 0x00da_0003, &mut wrap, true, &mut os),
-            Some(0)
+            raise_fast_semsurf_value(&entry, 1, 10, &mut os),
+            Ok(false)
         );
-        wrap[8..].fill(0);
-        wrap[16..24].copy_from_slice(&(1u64 << 32).to_le_bytes());
-        assert_eq!(
-            fast_semsurf_control_with(entry32.client, entry32.handle, 0x00da_0003, &mut wrap, true, &mut os),
-            Some(0)
-        );
-        assert_eq!(HITS.load(Ordering::Acquire), hits + 1);
+        assert_eq!(os.rd64(0x1001, off1), (1u64 << 32) + 5);
 
         // 3. NOT_SUPPORTED on cmpxchg falls back to RM (None) on REGISTER_WAITER immediate-hit
         //    and 32-bit SET_VALUE without corrupting semaphore values.
@@ -20217,6 +20243,7 @@ mod tests {
 
     #[test]
     fn set_error_notifier_notifies_ctxdma_index0_listeners_only_on_success() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_KERNEL_CALLBACK_EX, CLASS_OS_EVENT};
 
@@ -20942,17 +20969,13 @@ mod tests {
             |_, obj, class| released.push((obj, class)),
         );
 
-        // Strict bottom-up order: channel -> share -> TSG -> VAS/device.
+        // Strict bottom-up order: channel -> share -> TSG -> VAS -> device.
         assert_eq!(released.len(), 5);
         assert_eq!(released[0], (0xbeec_0104, 0xc56f));
         assert_eq!(released[1], (0xcef8_0010, 0x9067));
         assert_eq!(released[2], (0xcef8_0003, 0xa06c));
-        assert!(
-            released[3..]
-                .iter()
-                .all(|&(_, cls)| cls == 0x90f1 || cls == 0x0080),
-            "VAS and device must release last, got {released:?}"
-        );
+        assert_eq!(released[3], (0xbeef_0300, 0x90f1));
+        assert_eq!(released[4], (0xbeef_0003, 0x0080));
 
         assert!(find(cl, 0xbeef_0003).is_none());
         assert!(find(cl, 0xbeef_0300).is_none());
@@ -27467,6 +27490,7 @@ mod tests {
 
     #[test]
     fn roots_index_and_per_client_zbc_tracking_o3_o6a() {
+        let _guard = lock_mirror();
         // Use high synthetic client/gpu handles isolated from any other test.
         let gpu = 0x7777_0001u32;
         let c1 = 0xc1e1_0001u32;
@@ -27614,6 +27638,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_zbc_free_keeps_root_eviction_pending() {
+        let _guard = lock_mirror();
         let gpu = 0x7777_0002u32;
         let c1 = 0xc1e2_0001u32;
         let c2 = 0xc1e2_0002u32;
@@ -28500,23 +28525,60 @@ mod tests {
         );
         assert_eq!(crate::uvm_node::test_tree_ensure_ready(gpu1, cl_b), Ok(()));
 
+        // Queued mapper work on unsettled gpu0 is paused, while healthy sibling gpu1 stays runnable.
+        let mm_b0 = MemMapper {
+            used: true,
+            gpu: gpu0,
+            client: cl_b,
+            ..EMPTY_MEM_MAPPER
+        };
+        let mm_b1 = MemMapper {
+            used: true,
+            gpu: gpu1,
+            client: cl_b,
+            ..EMPTY_MEM_MAPPER
+        };
+        assert!(mem_mapper_teardown_paused(&node, &mm_b0));
+        assert!(!mem_mapper_teardown_paused(&node, &mm_b1));
+        assert!(node.classes.find(cl_b, dev_b0).is_some());
+        assert!(node.classes.find(cl_b, dev_b1).is_some());
+
         // 2. Transport recovers after cooldown -> background retained retry worker automatically
-        //    settles cl_b's gpu0 root WITHOUT cl_b closing its live FD on gpu1!
+        //    retires cl_b's stale native gpu0 subtree BEFORE lifting the gpu0 fence, WITHOUT
+        //    disturbing cl_b's live client or healthy gpu1 subtree!
         now_ns += RETRY_COOLDOWN_NS + 1;
         let mut probed = Vec::new();
-        retry_retained_clients_for_gpu_raw_with(
-            &mut node.gpu_nice,
-            retained,
-            Some(gpu0),
-            RETRY_COOLDOWN_NS,
-            || now_ns,
-            |gpu, cl, _defer| {
-                probed.push((gpu, cl));
-                Ok(0)
-            },
-        );
+        let mut no_os = nv_rs_core::rmapi::memory::NoOs;
+        let mut no_eng = NoEngine;
+        {
+            let mut target = NodeRetainedDropTarget {
+                node: &mut node,
+                os: &mut no_os,
+                engine: &mut no_eng,
+            };
+            retry_retained_clients_for_gpu_target_with(
+                &mut target,
+                retained,
+                Some(gpu0),
+                RETRY_COOLDOWN_NS,
+                || now_ns,
+                |gpu, cl, _defer| {
+                    probed.push((gpu, cl));
+                    Ok(0)
+                },
+            );
+        }
         assert_eq!(probed, vec![(gpu0, cl_b)]);
         assert!(!is_client_unconfirmed_on_gpu(gpu0, cl_b));
+        assert!(
+            node.classes.find(cl_b, dev_b0).is_none(),
+            "recovered bystander gpu0 native device must be retired before lifting fence"
+        );
+        assert!(
+            node.classes.find(cl_b, dev_b1).is_some(),
+            "healthy sibling gpu1 native device must stay intact"
+        );
+        assert_eq!(node.server.client_owner(cl_b), Some(owner_b));
         assert_eq!(crate::uvm_node::test_tree_ensure_ready(gpu0, cl_b), Ok(()));
         assert!(
             find_root(gpu1, cl_b).is_some_and(|r| r.owner == owner_b),
@@ -28749,6 +28811,7 @@ mod tests {
 
     #[test]
     fn clock_lock_206f_returns_gsp_rm_status_and_copyback_without_local_fallback() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
         use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
