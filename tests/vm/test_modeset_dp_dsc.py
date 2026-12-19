@@ -7600,9 +7600,10 @@ int main(void) {{
     assert_core_then_window_restored(head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
     assert(dev.heads[head].ca_boot_saved_valid && dev.heads[head].hw_detach_pending);
 
-    /* Second consecutive failed takeover retry on the same head. */
+    /* Second consecutive failed takeover retry on the same head even after dp_manual_enabled latches. */
     n_ops = 0U;
     core_idle_calls = 0U;
+    dev.dp_manual_enabled = true;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
     assert_core_then_window_restored(head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
     assert(dev.heads[head].ca_boot_saved_valid && dev.heads[head].hw_detach_pending &&

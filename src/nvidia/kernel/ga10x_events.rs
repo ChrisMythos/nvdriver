@@ -339,16 +339,6 @@ fn advance_vblank_capture_floor_in(
     }
 }
 
-/// Returns the monotonic per-head vblank capture floor across GPU incarnations.
-pub(crate) fn vblank_capture_floor(head: u32) -> u64 {
-    let idx = head as usize;
-    if idx < MAX_DISP_HEADS as usize {
-        VBLANK_CAPTURE_FLOOR[idx].load(Ordering::Acquire)
-    } else {
-        0
-    }
-}
-
 impl Events {
     fn leaf_bits(&self, leaf: u32) -> u32 {
         let mut en = 0u32;

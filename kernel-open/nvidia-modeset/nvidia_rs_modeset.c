@@ -7520,8 +7520,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			return -EINVAL;
 		if (dev->ca_boot_dpy && commit->connector_type == NV_RS_KMS_CONN_DP &&
 		    commit->dpy_id == dev->ca_boot_dpy && head == dev->ca_boot_head &&
-		    !dev->dp_manual_enabled && !hs->hw_active &&
-		    dev->ca_boot_sor < max_sors) {
+		    !hs->hw_active && dev->ca_boot_sor < max_sors) {
 			bool has_win = dev->win_ready[head] &&
 				       dev->win_pb[head].cpu_va != NULL;
 
@@ -7537,7 +7536,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					return -EBUSY;
 				boot = hs->ca_boot_saved;
 				adopted = true;
-			} else if (!hs->hw_dpy_id && !hs->hw_detach_pending) {
+			} else if (!dev->dp_manual_enabled && !hs->hw_dpy_id &&
+				   !hs->hw_detach_pending) {
 				u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
 				u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
 						 dev->ca_boot_sor * 0x20U);
