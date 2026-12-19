@@ -6,8 +6,9 @@
 //! then is it marked `ACTIVE` with release ordering; readers load the state with acquire ordering and see a slot
 //! only once it is complete. Teardown marks the slot `ENDING` first. Everything else (RPCs, the kernel-side
 //! memory, the object tables) runs under the RM API node's lock, or in the boot before the slot is published.
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::ga10x_events::Events;
@@ -41,6 +42,28 @@ struct GspClkSnapshot {
     mem_map: [u8; 256],
     max_map: [u8; 256],
 }
+
+#[cfg(not(any(test, feature = "host")))]
+#[repr(C)]
+struct LaptopTgpSnapshot {
+    gen_id: u32,
+    target_mw: u32,
+    failclosed_epoch: u32,
+    budget_gen: u32,
+    allow_override: u8,
+    _pad: [u8; 3],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum LaptopTgpSyncOutcome {
+    Settled = 0,
+    RetryApply = 1,
+    RetryApplyFresh = 2,
+    RetryRestore = 3,
+}
+
+const LAPTOP_TGP_APPLY_RETRY_MAX: u8 = 5;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
@@ -87,6 +110,74 @@ unsafe extern "C" {
     fn nv_rs_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gsp_clk_override_schedule_retry();
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_laptop_tgp_override_gen() -> u32;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_laptop_tgp_snapshot(out: *mut LaptopTgpSnapshot);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_laptop_tgp_schedule_retry(reset_delay: bool);
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_acpi_is_ac_online() -> bool;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpu_module_init_committed() -> bool;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpu_module_get() -> bool;
+    #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_gpu_module_put();
+}
+
+#[inline]
+fn read_laptop_tgp_override_gen() -> u32 {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_laptop_tgp_override_gen` performs an atomic read of the module counter.
+        unsafe { nv_rs_laptop_tgp_override_gen() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn read_laptop_tgp_snapshot() -> (u32, bool, u32, u32, u32) {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        let mut snap = LaptopTgpSnapshot {
+            gen_id: 0,
+            target_mw: 0,
+            failclosed_epoch: 0,
+            budget_gen: 0,
+            allow_override: 0,
+            _pad: [0; 3],
+        };
+        // SAFETY: `snap` is a valid writable stack local of `LaptopTgpSnapshot` matching C layout.
+        unsafe { nv_rs_laptop_tgp_snapshot(&mut snap) };
+        (
+            snap.gen_id,
+            snap.allow_override != 0,
+            snap.target_mw,
+            snap.failclosed_epoch,
+            snap.budget_gen,
+        )
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        (0, false, 0, 0, 0)
+    }
+}
+
+#[inline]
+fn acpi_is_ac_online() -> bool {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: `nv_rs_acpi_is_ac_online` evaluates ACPI `_PSR` and fails closed to `false`.
+        unsafe { nv_rs_acpi_is_ac_online() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        false
+    }
 }
 
 #[inline]
@@ -257,6 +348,359 @@ const EMPTY: Slot = Slot {
     pending_hbm_baseline: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+
+/// Permanent physical GPU identity for opt-in laptop TGP rollback records.
+/// Prefers the 128-bit silicon GPU UUID from `GET_GSP_STATIC_INFO` (present even on DSN-less
+/// laptop GPUs, surviving PCI unbind/rebind, suspend/resume, and bus renumbering), with PCIe DSN
+/// as fallback. Never keys by PCI BDF or retiring `struct nv_rs_pci *` pointer.
+#[derive(Clone, Copy)]
+enum PendingTgpKey {
+    Uuid([u8; 16]),
+    Dsn(u64),
+}
+
+const PENDING_TGP_KEY_EMPTY: u8 = 0;
+const PENDING_TGP_KEY_UUID: u8 = 1;
+const PENDING_TGP_KEY_DSN: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct PendingTgpEntry {
+    key_kind: u8,
+    eff_policy_plus_1: u8,
+    module_pinned: bool,
+    ext_ambiguous: bool,
+    ext_policy: u8,
+    uuid: [u8; 16],
+    dsn: u64,
+    restore_mw: u32,
+    ext_gen: u32,
+    ext_mw: u32,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+}
+
+const EMPTY_PENDING_TGP_ENTRY: PendingTgpEntry = PendingTgpEntry {
+    key_kind: PENDING_TGP_KEY_EMPTY,
+    eff_policy_plus_1: 0,
+    module_pinned: false,
+    ext_ambiguous: false,
+    ext_policy: 0,
+    uuid: [0u8; 16],
+    dsn: 0,
+    restore_mw: 0,
+    ext_gen: 0,
+    ext_mw: 0,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty(),
+};
+
+impl PendingTgpEntry {
+    #[inline]
+    fn is_occupied(&self) -> bool {
+        self.key_kind != PENDING_TGP_KEY_EMPTY && self.restore_mw != 0
+    }
+
+    #[inline]
+    fn matches(&self, key: PendingTgpKey) -> bool {
+        match (self.key_kind, key) {
+            (PENDING_TGP_KEY_UUID, PendingTgpKey::Uuid(u)) => {
+                nv_rs_core::le::idx::eq(&self.uuid, &u)
+            }
+            (PENDING_TGP_KEY_DSN, PendingTgpKey::Dsn(d)) => d != 0 && self.dsn == d,
+            _ => false,
+        }
+    }
+
+    fn set(
+        &mut self,
+        key: PendingTgpKey,
+        eff_policy_plus_1: u8,
+        restore_mw: u32,
+        guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+        pinned: bool,
+    ) {
+        match key {
+            PendingTgpKey::Uuid(u) => {
+                self.key_kind = PENDING_TGP_KEY_UUID;
+                nv_rs_core::le::idx::copy(&mut self.uuid, &u);
+                self.dsn = 0;
+            }
+            PendingTgpKey::Dsn(d) => {
+                self.key_kind = PENDING_TGP_KEY_DSN;
+                nv_rs_core::le::idx::zero(&mut self.uuid);
+                self.dsn = d;
+            }
+        }
+        self.eff_policy_plus_1 = eff_policy_plus_1;
+        self.restore_mw = restore_mw;
+        self.guard_snapshot = guard_snapshot;
+        self.ext_ambiguous = false;
+        self.ext_policy = 0;
+        self.ext_gen = 0;
+        self.ext_mw = 0;
+        self.module_pinned = pinned;
+    }
+
+    fn clear(&mut self) -> bool {
+        let was_pinned = self.module_pinned;
+        self.key_kind = PENDING_TGP_KEY_EMPTY;
+        self.eff_policy_plus_1 = 0;
+        self.module_pinned = false;
+        self.ext_ambiguous = false;
+        self.ext_policy = 0;
+        nv_rs_core::le::idx::zero(&mut self.uuid);
+        self.dsn = 0;
+        self.restore_mw = 0;
+        self.ext_gen = 0;
+        self.ext_mw = 0;
+        self.guard_snapshot = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
+        was_pinned
+    }
+}
+
+/// Static inline recovery table (`MAX_GPUS` slots) serialized strictly under `nv_rs_rmapi_node_lock`.
+struct PendingTgpTable(UnsafeCell<[PendingTgpEntry; MAX_GPUS]>);
+// SAFETY: every access to `PENDING_TGP_RESTORE` runs under `nv_rs_rmapi_node_lock`.
+unsafe impl Sync for PendingTgpTable {}
+
+/// Heap-allocated overflow entry used when all [`MAX_GPUS`] static slots are occupied.
+/// Pre-reserved BEFORE sending the first override `SET`, holding one `THIS_MODULE` pin until
+/// restoration is confirmed, so teardown never allocates or evicts another GPU's baseline.
+struct PendingTgpOverflowNode {
+    next: Option<NonNull<PendingTgpOverflowNode>>,
+    entry: PendingTgpEntry,
+}
+
+static PENDING_TGP_RESTORE: PendingTgpTable =
+    PendingTgpTable(UnsafeCell::new([EMPTY_PENDING_TGP_ENTRY; MAX_GPUS]));
+static PENDING_TGP_OVERFLOW: AtomicPtr<PendingTgpOverflowNode> = AtomicPtr::new(ptr::null_mut());
+
+#[cfg(any(test, feature = "host"))]
+static TEST_TGP_MODULE_PINS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn tgp_module_get() -> bool {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: refuses TGP override activation before module init commits or during unload,
+        // and acquires one `THIS_MODULE` ref preventing `rmmod` from discarding an unconfirmed
+        // rollback baseline (matching `gpu.rs` GV100 P0/VOLT retention).
+        unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        TEST_TGP_MODULE_PINS.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+}
+
+#[inline]
+fn tgp_module_put() {
+    #[cfg(not(any(test, feature = "host")))]
+    {
+        // SAFETY: releases the matching `THIS_MODULE` reference acquired in `tgp_module_get()`.
+        unsafe { nv_rs_gpu_module_put() };
+    }
+    #[cfg(any(test, feature = "host"))]
+    {
+        TEST_TGP_MODULE_PINS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Pre-reserves a recovery record and `THIS_MODULE` pin for `key` BEFORE applying an override.
+/// Never evicts an existing GPU's unresolved baseline: returns `false` on overflow OOM or when
+/// module pinning is unavailable, causing the caller to refuse the override `SET`.
+fn reserve_pending_tgp_restore(
+    key: PendingTgpKey,
+    eff_policy_plus_1: u8,
+    restore_mw: u32,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+) -> bool {
+    if restore_mw == 0 {
+        return false;
+    }
+    // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
+    let slots = unsafe { &mut *PENDING_TGP_RESTORE.0.get() };
+    let mut free_idx: Option<usize> = None;
+    for (idx, s) in slots.iter_mut().enumerate() {
+        if s.is_occupied() {
+            if s.matches(key) {
+                if s.eff_policy_plus_1 == 0 {
+                    s.eff_policy_plus_1 = eff_policy_plus_1;
+                }
+                s.guard_snapshot = guard_snapshot;
+                return true;
+            }
+        } else if free_idx.is_none() {
+            free_idx = Some(idx);
+        }
+    }
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    while let Some(mut node_ptr) = cur {
+        // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`;
+        // every node on the list came from `Heap::<PendingTgpOverflowNode>::zeroed()`.
+        let node = unsafe { node_ptr.as_mut() };
+        if node.entry.is_occupied() && node.entry.matches(key) {
+            if node.entry.eff_policy_plus_1 == 0 {
+                node.entry.eff_policy_plus_1 = eff_policy_plus_1;
+            }
+            node.entry.guard_snapshot = guard_snapshot;
+            return true;
+        }
+        cur = node.next;
+    }
+    if let Some(idx) = free_idx {
+        if !tgp_module_get() {
+            return false;
+        }
+        slots[idx].set(key, eff_policy_plus_1, restore_mw, guard_snapshot, true);
+        return true;
+    }
+    // Allocate overflow storage BEFORE acquiring `THIS_MODULE` pin so OOM never leaks a pin
+    // and never evicts another GPU's unresolved recovery record.
+    // SAFETY: `PendingTgpOverflowNode` contains only `Option<NonNull<_>>` (all-zero = `None`)
+    // and primitive fields, so the all-zero bit pattern is valid.
+    let Some(mut node) = (unsafe { Heap::<PendingTgpOverflowNode>::zeroed() }) else {
+        return false;
+    };
+    if !tgp_module_get() {
+        return false;
+    }
+    let head = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    let n = node.get();
+    n.next = head;
+    n.entry
+        .set(key, eff_policy_plus_1, restore_mw, guard_snapshot, true);
+    PENDING_TGP_OVERFLOW.store(node.into_raw(), Ordering::Release);
+    true
+}
+
+/// Updates the pinned recovery record's guard snapshot and unresolved external-write metadata
+/// so a subsequent restart preserves exact driver candidates and external reconciliation state.
+fn sync_pending_tgp_state(
+    key: PendingTgpKey,
+    guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+    ext_ambiguous: bool,
+    ext_policy: u8,
+    ext_gen: u32,
+    ext_mw: u32,
+) {
+    // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
+    let slots = unsafe { &mut *PENDING_TGP_RESTORE.0.get() };
+    for s in slots.iter_mut() {
+        if s.is_occupied() && s.matches(key) {
+            s.guard_snapshot = guard_snapshot;
+            s.ext_ambiguous = ext_ambiguous;
+            s.ext_policy = ext_policy;
+            s.ext_gen = ext_gen;
+            s.ext_mw = ext_mw;
+            return;
+        }
+    }
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    while let Some(mut node_ptr) = cur {
+        // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
+        let node = unsafe { node_ptr.as_mut() };
+        if node.entry.is_occupied() && node.entry.matches(key) {
+            node.entry.guard_snapshot = guard_snapshot;
+            node.entry.ext_ambiguous = ext_ambiguous;
+            node.entry.ext_policy = ext_policy;
+            node.entry.ext_gen = ext_gen;
+            node.entry.ext_mw = ext_mw;
+            return;
+        }
+        cur = node.next;
+    }
+}
+
+/// Returns the persisted recovery entry for `key` WITHOUT removing the entry or releasing
+/// its `THIS_MODULE` pin; the obligation stays live until restoration is confirmed.
+fn peek_pending_tgp_restore(key: PendingTgpKey) -> Option<PendingTgpEntry> {
+    // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
+    let slots = unsafe { &*PENDING_TGP_RESTORE.0.get() };
+    for s in slots.iter() {
+        if s.is_occupied() && s.matches(key) {
+            return Some(*s);
+        }
+    }
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    while let Some(node_ptr) = cur {
+        // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
+        let node = unsafe { node_ptr.as_ref() };
+        if node.entry.is_occupied() && node.entry.matches(key) {
+            return Some(node.entry);
+        }
+        cur = node.next;
+    }
+    None
+}
+
+/// Retires the recovery record for `key` and releases its `THIS_MODULE` pin.
+/// Called ONLY after confirmed restore, confirmed external takeover, or an unsent/rejected
+/// initial apply that left no override active.
+fn release_pending_tgp_restore(key: PendingTgpKey) {
+    // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
+    let slots = unsafe { &mut *PENDING_TGP_RESTORE.0.get() };
+    for s in slots.iter_mut() {
+        if s.is_occupied() && s.matches(key) && s.clear() {
+            tgp_module_put();
+        }
+    }
+    let mut prev: Option<NonNull<PendingTgpOverflowNode>> = None;
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    while let Some(mut node_ptr) = cur {
+        // SAFETY: `nv_rs_rmapi_node_lock` serializes all list traversals and mutations.
+        let (next, matched) = unsafe {
+            let n = node_ptr.as_ref();
+            (n.next, n.entry.is_occupied() && n.entry.matches(key))
+        };
+        if matched {
+            if let Some(mut p) = prev {
+                // SAFETY: `p` is a live `NonNull` predecessor in `PENDING_TGP_OVERFLOW` under lock.
+                unsafe { p.as_mut().next = next };
+            } else {
+                PENDING_TGP_OVERFLOW.store(
+                    next.map_or(ptr::null_mut(), NonNull::as_ptr),
+                    Ordering::Release,
+                );
+            }
+            // SAFETY: `node_ptr` was unlinked above and is exclusively owned here.
+            let was_pinned = unsafe { node_ptr.as_mut().entry.clear() };
+            // SAFETY: `node_ptr` came from `Heap::into_raw` and is no longer referenced.
+            drop(unsafe { Heap::from_raw(node_ptr.as_ptr()) });
+            if was_pinned {
+                tgp_module_put();
+            }
+        } else {
+            prev = Some(node_ptr);
+        }
+        cur = next;
+    }
+}
+
+/// Test-only helper clearing static and overflow pending laptop TGP records between unit tests.
+#[cfg(test)]
+fn cleanup_pending_tgp_restores_for_test() {
+    // SAFETY: unit tests hold `test_quarantine_lock()`.
+    let slots = unsafe { &mut *PENDING_TGP_RESTORE.0.get() };
+    for s in slots.iter_mut() {
+        if s.clear() {
+            tgp_module_put();
+        }
+    }
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.swap(ptr::null_mut(), Ordering::AcqRel));
+    while let Some(mut node_ptr) = cur {
+        // SAFETY: detached exclusively from `PENDING_TGP_OVERFLOW` in test cleanup.
+        let (next, was_pinned) = unsafe {
+            let n = node_ptr.as_mut();
+            (n.next, n.entry.clear())
+        };
+        // SAFETY: `node_ptr` came from `Heap::into_raw`.
+        drop(unsafe { Heap::from_raw(node_ptr.as_ptr()) });
+        if was_pinned {
+            tgp_module_put();
+        }
+        cur = next;
+    }
+}
 impl Slot {
     fn same_device(&self, pci: usize, dsn: u64) -> bool {
         let token = self.pci_token.load(Ordering::Relaxed);
@@ -542,6 +986,28 @@ pub(crate) struct Ga10xGpu {
     pub zbc_mutated: bool,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
+    /// Opt-in laptop OEM TGP override safety guard and discovered VBIOS envelope (all-zero valid).
+    laptop_tgp_guard: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+    laptop_tgp_env: nv_rs_core::gpu::nvpcf::TgpPolicyEnvelope,
+    laptop_tgp_env_state: u8,
+    /// Accepted PMGR policy index encoded as `idx + 1` (`0` = unset).
+    laptop_tgp_eff_policy_idx: u8,
+    laptop_tgp_gen_synced: u32,
+    laptop_tgp_acked_failclosed_epoch: u32,
+    laptop_tgp_apply_retry_gen: u32,
+    laptop_tgp_apply_retries: u8,
+    laptop_tgp_initialized: bool,
+    /// Disables further TGP override applications after permanent SET/GET rejection without blocking rollback.
+    laptop_tgp_apply_blocked: bool,
+    /// Records an external admin `0x2080_e61e` takeover `(valid, sysfs_gen, policy_idx)` (all-zero valid).
+    laptop_tgp_yielded_valid: bool,
+    laptop_tgp_yielded_policy: u8,
+    laptop_tgp_yielded_gen: u32,
+    /// Pending reconciliation for a published external `0x2080_e61e` write whose reply was lost.
+    laptop_tgp_ext_ambiguous: bool,
+    laptop_tgp_ext_ambiguous_policy: u8,
+    laptop_tgp_ext_ambiguous_gen: u32,
+    laptop_tgp_ext_ambiguous_mw: u32,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -3846,11 +4312,682 @@ impl Ga10xGpu {
         )
     }
 
+    #[inline(never)]
+    fn probe_laptop_tgp_envelope_locked(&mut self) -> Result<bool, ()> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::gpu::nvpcf;
+
+        if self.laptop_tgp_env_state == ht::PROBE_READY {
+            return Ok(true);
+        }
+        if self.laptop_tgp_env_state == ht::PROBE_UNSUPPORTED {
+            return Ok(false);
+        }
+        if self.gmc() {
+            self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+            return Ok(false);
+        }
+        let (envs, count) = match self.scratch_subdev_control_status(
+            nvpcf::CMD_PMGR_PWR_POLICY_GET_INFO,
+            nvpcf::LEN_PMGR_PWR_POLICY_GET_INFO,
+            |_| {},
+        ) {
+            Ok(rsp) => nvpcf::parse_tgp_policy_envelopes(rsp),
+            Err(SubdevCtrlErr::RmPermanent) => {
+                self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+                return Ok(false);
+            }
+            Err(SubdevCtrlErr::RmTransient | SubdevCtrlErr::Transport) => return Err(()),
+        };
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        let mut i = 0usize;
+        while i < count {
+            let env = envs[i];
+            let mut get_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+            let _ = nvpcf::encode_arb_input_get_req(&mut get_buf, env.arb_policy_idx);
+            match self.rm_control_with_copyback_staged(
+                client,
+                subdev,
+                nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_GET,
+                &mut get_buf,
+            ) {
+                Ok((0, true)) => {
+                    if nvpcf::decode_arb_input_mw(&get_buf).is_some() {
+                        self.laptop_tgp_env = env;
+                        self.laptop_tgp_eff_policy_idx = env.arb_policy_idx.saturating_add(1);
+                        self.laptop_tgp_env_state = ht::PROBE_READY;
+                        return Ok(true);
+                    }
+                }
+                Ok((st, _)) if ht::is_permanent_unsupported_rm_status(st) => {}
+                _ => return Err(()),
+            }
+            i += 1;
+        }
+        self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+        Ok(false)
+    }
+
+    /// Sends a 12-byte PMGR arbiter control (`0x2080_a61d` or `0x2080_e61e`) strictly to the
+    /// verified VBIOS-backed TGP policy index paired with `self.laptop_tgp_env` (or carried over
+    /// from an unconfirmed teardown baseline).
+    #[inline(never)]
+    fn send_laptop_tgp_arb_cmd(
+        &mut self,
+        cmd: u32,
+        buf: &mut [u8; 12],
+    ) -> Result<(u32, bool), (i32, bool)> {
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        let eff_policy = self
+            .effective_laptop_tgp_policy_idx()
+            .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
+        buf[0] = eff_policy;
+        self.rm_control_with_copyback_staged(client, subdev, cmd, buf)
+    }
+
+    /// Returns the concrete PMGR arbiter policy index used by this GPU's laptop TGP override, if known.
+    fn effective_laptop_tgp_policy_idx(&self) -> Option<u8> {
+        if self.laptop_tgp_eff_policy_idx > 0 {
+            Some(self.laptop_tgp_eff_policy_idx - 1)
+        } else if self.laptop_tgp_env_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY {
+            Some(self.laptop_tgp_env.arb_policy_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Returns a permanent hardware key for this GPU (128-bit silicon UUID from GSP-RM static
+    /// info, falling back to PCIe DSN). Returns `None` if neither permanent identity exists.
+    fn tgp_device_key(&self) -> Option<PendingTgpKey> {
+        if let Some(uuid) = self.mem.info.uuid {
+            if !nv_rs_core::le::idx::eq(&uuid, &[0u8; 16]) {
+                return Some(PendingTgpKey::Uuid(uuid));
+            }
+        }
+        let dsn = if self.pci.is_null() {
+            0
+        } else {
+            // SAFETY: `self.pci` is a live `struct nv_rs_pci *` for the lifetime of `Ga10xGpu`.
+            unsafe { nv_rs_pci_dsn(self.pci) }
+        };
+        if dsn != 0 {
+            Some(PendingTgpKey::Dsn(dsn))
+        } else {
+            None
+        }
+    }
+
+    /// Captures the current sysfs laptop TGP override generation before issuing an external
+    /// `0x2080_e61e` RPC so concurrent sysfs writes during the RPC are not swallowed.
+    #[inline]
+    pub(crate) fn laptop_tgp_override_gen(&self) -> u32 {
+        read_laptop_tgp_override_gen()
+    }
+
+    /// Adopts any unconfirmed teardown TGP baseline (including any unresolved external write
+    /// that must be reconciled before restoring) carried over from a previous instance of this
+    /// physical GPU without releasing its `THIS_MODULE` pin until restoration is confirmed.
+    /// Called before publishing the slot `ACTIVE` so no worker can race ahead of it.
+    fn adopt_pending_tgp_restore_locked(&mut self) {
+        if let Some(key) = self.tgp_device_key() {
+            if let Some(entry) = peek_pending_tgp_restore(key) {
+                self.laptop_tgp_guard = entry.guard_snapshot;
+                self.laptop_tgp_guard
+                    .restore_carried_baseline(entry.restore_mw);
+                if entry.eff_policy_plus_1 > 0 {
+                    self.laptop_tgp_eff_policy_idx = entry.eff_policy_plus_1;
+                }
+                self.laptop_tgp_ext_ambiguous = entry.ext_ambiguous;
+                self.laptop_tgp_ext_ambiguous_policy = entry.ext_policy;
+                self.laptop_tgp_ext_ambiguous_gen = entry.ext_gen;
+                self.laptop_tgp_ext_ambiguous_mw = entry.ext_mw;
+            }
+        }
+    }
+
+    fn sync_pending_tgp_record_locked(&self) {
+        if let Some(key) = self.tgp_device_key() {
+            sync_pending_tgp_state(
+                key,
+                self.laptop_tgp_guard,
+                self.laptop_tgp_ext_ambiguous,
+                self.laptop_tgp_ext_ambiguous_policy,
+                self.laptop_tgp_ext_ambiguous_gen,
+                self.laptop_tgp_ext_ambiguous_mw,
+            );
+        }
+    }
+
+    /// Queries live PMGR arbiter input (`0x2080_a61d`) to determine whether a previously
+    /// ambiguous published external `0x2080_e61e` write provably took effect in firmware.
+    /// Returns `Ok(true)` ONLY when the readback matches the external request AND is distinct
+    /// from every value this driver could have programmed (`applied_mw`, `restore_target_mw`, and
+    /// all unconfirmed driver candidates), in which case our override/pin is retired without
+    /// overwriting firmware. Returns `Ok(false)` when the writers cannot be distinguished or our
+    /// override is still intact (retaining the rollback baseline), or `Err(())` on transient GET
+    /// failure.
+    #[inline(never)]
+    fn reconcile_external_power_limit_locked(&mut self) -> Result<bool, ()> {
+        use nv_rs_core::gpu::nvpcf;
+
+        if !self.laptop_tgp_ext_ambiguous {
+            return Ok(false);
+        }
+        if !self.laptop_tgp_guard.is_active() {
+            self.laptop_tgp_ext_ambiguous = false;
+            return Ok(false);
+        }
+        let eff_policy = self
+            .effective_laptop_tgp_policy_idx()
+            .unwrap_or(self.laptop_tgp_ext_ambiguous_policy);
+        let mut get_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+        let _ = nvpcf::encode_arb_input_get_req(&mut get_buf, eff_policy);
+        match self.send_laptop_tgp_arb_cmd(
+            nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_GET,
+            &mut get_buf,
+        ) {
+            Ok((0, true)) => {
+                let Some(cur_mw) = nvpcf::decode_arb_input_mw(&get_buf) else {
+                    return Err(());
+                };
+                self.laptop_tgp_ext_ambiguous = false;
+                if self.laptop_tgp_guard.readback_proves_external_takeover(
+                    cur_mw,
+                    self.laptop_tgp_ext_ambiguous_mw,
+                    self.laptop_tgp_env.limit_rated_mw,
+                ) {
+                    self.laptop_tgp_guard.on_restore_ok();
+                    if let Some(key) = self.tgp_device_key() {
+                        release_pending_tgp_restore(key);
+                    }
+                    self.laptop_tgp_yielded_valid = true;
+                    self.laptop_tgp_yielded_gen = self.laptop_tgp_ext_ambiguous_gen;
+                    self.laptop_tgp_yielded_policy = self.laptop_tgp_ext_ambiguous_policy;
+                    Ok(true)
+                } else {
+                    self.sync_pending_tgp_record_locked();
+                    Ok(false)
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn bump_laptop_tgp_apply_retry(&mut self, fresh: bool) -> LaptopTgpSyncOutcome {
+        self.laptop_tgp_apply_retries = self.laptop_tgp_apply_retries.saturating_add(1);
+        if self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX {
+            LaptopTgpSyncOutcome::Settled
+        } else if fresh {
+            LaptopTgpSyncOutcome::RetryApplyFresh
+        } else {
+            LaptopTgpSyncOutcome::RetryApply
+        }
+    }
+
+    /// Enforces the opt-in AC-only VBIOS-clamped laptop TGP override (or restores the original
+    /// saved arbiter limit on DC unplug, clear to `0`, opt-in off, or pending fail-closed `_PSR`
+    /// rollback). Distinguishes per-GPU bounded apply retries from unbounded rollback retries so
+    /// an active override is never abandoned on battery or clear-to-zero, while a GPU whose apply
+    /// fails stops issuing RPCs after its per-GPU cap even when another GPU is retrying restore.
+    #[inline(never)]
+    pub(crate) fn sync_laptop_tgp_override_locked(
+        &mut self,
+        ac_online_override: Option<bool>,
+    ) -> LaptopTgpSyncOutcome {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::gpu::nvpcf::{self, LaptopTgpAction};
+
+        if !self.mem.info.is_mobile {
+            return LaptopTgpSyncOutcome::Settled;
+        }
+        if self.laptop_tgp_ext_ambiguous && self.reconcile_external_power_limit_locked().is_err() {
+            return LaptopTgpSyncOutcome::RetryRestore;
+        }
+        let mut restored_this_call = false;
+        // Up to two passes: if a carried teardown baseline or per-GPU fail-closed `_PSR` epoch
+        // settles cleanly on pass 0 while live `_PSR` reports AC with a nonzero target, pass 1
+        // immediately applies the configured target without blocking healthy peers.
+        for _ in 0..2 {
+            let (gen_id, allow_override, raw_target_mw, failclosed_epoch, budget_gen) =
+                read_laptop_tgp_snapshot();
+            if self.laptop_tgp_apply_retry_gen != budget_gen {
+                self.laptop_tgp_apply_retry_gen = budget_gen;
+                self.laptop_tgp_apply_retries = 0;
+            }
+            let epoch_unacked = self.laptop_tgp_acked_failclosed_epoch != failclosed_epoch;
+            if self.laptop_tgp_yielded_valid && self.laptop_tgp_yielded_gen != gen_id {
+                self.laptop_tgp_yielded_valid = false;
+            }
+            if !allow_override && !self.laptop_tgp_guard.is_active() {
+                self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
+                return LaptopTgpSyncOutcome::Settled;
+            }
+            if ac_online_override.is_none()
+                && !epoch_unacked
+                && self.laptop_tgp_initialized
+                && gen_id == self.laptop_tgp_gen_synced
+                && !self.laptop_tgp_guard.is_active()
+                && raw_target_mw == 0
+            {
+                return LaptopTgpSyncOutcome::Settled;
+            }
+            let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+            if client == 0 || subdev == 0 {
+                return LaptopTgpSyncOutcome::Settled;
+            }
+            let ac_online = if epoch_unacked {
+                false
+            } else {
+                ac_online_override.unwrap_or_else(acpi_is_ac_online)
+            };
+            let restore_needed = self.laptop_tgp_guard.is_active()
+                && (self.laptop_tgp_guard.has_carried_restore()
+                    || !allow_override
+                    || !ac_online
+                    || raw_target_mw == 0);
+            let apply_wanted = allow_override
+                && ac_online
+                && raw_target_mw > 0
+                && !self.laptop_tgp_guard.has_carried_restore();
+            // Skip probing when restoring with a known policy index, or when neither apply nor
+            // restore is needed (e.g., idle on battery, zero target, or fail-closed epoch ack pass).
+            let need_probe = if restore_needed {
+                self.effective_laptop_tgp_policy_idx().is_none()
+            } else {
+                apply_wanted
+            };
+            let mut force_restore_no_env = false;
+            if need_probe {
+                if !restore_needed && self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX {
+                    return LaptopTgpSyncOutcome::Settled;
+                }
+                match self.probe_laptop_tgp_envelope_locked() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if !self.laptop_tgp_guard.is_active() {
+                            self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
+                            self.laptop_tgp_initialized = true;
+                            self.laptop_tgp_gen_synced = gen_id;
+                            return LaptopTgpSyncOutcome::Settled;
+                        }
+                        if self.effective_laptop_tgp_policy_idx().is_none() {
+                            return LaptopTgpSyncOutcome::RetryRestore;
+                        }
+                        // No valid VBIOS envelope for apply: block applies and force rollback.
+                        self.laptop_tgp_apply_blocked = true;
+                        force_restore_no_env = true;
+                    }
+                    Err(()) => {
+                        return if restore_needed {
+                            LaptopTgpSyncOutcome::RetryRestore
+                        } else {
+                            self.bump_laptop_tgp_apply_retry(restored_this_call)
+                        };
+                    }
+                }
+            }
+            let eff_policy = self
+                .effective_laptop_tgp_policy_idx()
+                .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
+            let yielded_to_external = self.laptop_tgp_yielded_valid
+                && self.laptop_tgp_yielded_gen == gen_id
+                && self.laptop_tgp_yielded_policy == eff_policy;
+            let target_mw = if yielded_to_external || force_restore_no_env {
+                0
+            } else {
+                raw_target_mw
+            };
+            let action = self.laptop_tgp_guard.plan(
+                allow_override,
+                self.mem.info.is_mobile,
+                ac_online,
+                target_mw,
+                self.laptop_tgp_env,
+            );
+            match action {
+                LaptopTgpAction::Noop => {
+                    self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
+                    self.laptop_tgp_initialized = true;
+                    self.laptop_tgp_gen_synced = gen_id;
+                    if epoch_unacked
+                        && ac_online_override != Some(false)
+                        && allow_override
+                        && target_mw > 0
+                    {
+                        continue;
+                    }
+                    return LaptopTgpSyncOutcome::Settled;
+                }
+                LaptopTgpAction::Apply { target_mw: clamped } => {
+                    if self.laptop_tgp_apply_blocked {
+                        self.laptop_tgp_initialized = true;
+                        self.laptop_tgp_gen_synced = gen_id;
+                        return LaptopTgpSyncOutcome::Settled;
+                    }
+                    let Some(device_key) = self.tgp_device_key() else {
+                        // Refuse applying an override on a device with no permanent hardware UUID/DSN.
+                        self.laptop_tgp_apply_blocked = true;
+                        self.laptop_tgp_initialized = true;
+                        self.laptop_tgp_gen_synced = gen_id;
+                        return LaptopTgpSyncOutcome::Settled;
+                    };
+                    if self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX {
+                        return LaptopTgpSyncOutcome::Settled;
+                    }
+                    if !self.laptop_tgp_guard.has_saved_orig() {
+                        let mut get_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+                        let _ = nvpcf::encode_arb_input_get_req(&mut get_buf, eff_policy);
+                        match self.send_laptop_tgp_arb_cmd(
+                            nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_GET,
+                            &mut get_buf,
+                        ) {
+                            Ok((0, true)) => {
+                                let Some(orig) = nvpcf::decode_arb_input_mw(&get_buf) else {
+                                    // Never fabricate a restore baseline when the original limit cannot be decoded.
+                                    self.laptop_tgp_apply_blocked = true;
+                                    self.laptop_tgp_initialized = true;
+                                    self.laptop_tgp_gen_synced = gen_id;
+                                    return LaptopTgpSyncOutcome::Settled;
+                                };
+                                self.laptop_tgp_guard.record_orig_limit(orig);
+                            }
+                            Ok((st, _)) if ht::is_permanent_unsupported_rm_status(st) => {
+                                // Cannot read the original arbiter baseline: refuse override application.
+                                self.laptop_tgp_apply_blocked = true;
+                                self.laptop_tgp_initialized = true;
+                                self.laptop_tgp_gen_synced = gen_id;
+                                return LaptopTgpSyncOutcome::Settled;
+                            }
+                            _ => return self.bump_laptop_tgp_apply_retry(restored_this_call),
+                        }
+                    }
+                    // Pre-reserve recovery storage and a `THIS_MODULE` pin BEFORE the final
+                    // `_PSR`/snapshot check and `SET` so teardown can never suffer OOM, evict
+                    // another GPU, or discard an unconfirmed restore on unload.
+                    let reserved_fresh = !self.laptop_tgp_guard.is_active();
+                    let restore_mw = self.laptop_tgp_guard.restore_target_mw();
+                    if !reserve_pending_tgp_restore(
+                        device_key,
+                        eff_policy.saturating_add(1),
+                        restore_mw,
+                        self.laptop_tgp_guard,
+                    ) {
+                        self.laptop_tgp_guard.clear_unused_orig();
+                        return self.bump_laptop_tgp_apply_retry(restored_this_call);
+                    }
+                    // Immediately before sending `SET` (and after reservation/allocation), recheck
+                    // live fail-closed ACPI `_PSR` FIRST and then the parameter snapshot AFTER
+                    // `_PSR` returns so any AC->DC unplug, `_PSR` read failure, clear-to-zero, or
+                    // target update arriving during probe, GET, reservation, or ACPI evaluation
+                    // aborts before issuing the override SET.
+                    let ac_now = ac_online_override.unwrap_or_else(acpi_is_ac_online);
+                    let (gen_now, allow_now, target_now, epoch_now, _) = read_laptop_tgp_snapshot();
+                    let epoch_changed = epoch_now != self.laptop_tgp_acked_failclosed_epoch;
+                    if !ac_now || epoch_changed || !allow_now || target_now == 0 || gen_now != gen_id
+                    {
+                        self.laptop_tgp_guard.clear_unused_orig();
+                        if reserved_fresh && !self.laptop_tgp_guard.is_active() {
+                            release_pending_tgp_restore(device_key);
+                        }
+                        if !ac_now || !allow_now || target_now == 0 {
+                            return if self.laptop_tgp_guard.is_active() {
+                                LaptopTgpSyncOutcome::RetryRestore
+                            } else {
+                                LaptopTgpSyncOutcome::Settled
+                            };
+                        }
+                        if epoch_changed && self.laptop_tgp_guard.is_active() {
+                            return LaptopTgpSyncOutcome::RetryRestore;
+                        }
+                        return LaptopTgpSyncOutcome::RetryApplyFresh;
+                    }
+                    let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+                    let _ = nvpcf::encode_arb_input_set_req(&mut set_buf, eff_policy, clamped);
+                    let res = self.send_laptop_tgp_arb_cmd(
+                        nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_SET,
+                        &mut set_buf,
+                    );
+                    let st = match res {
+                        Ok((0, _)) => {
+                            self.laptop_tgp_guard.on_apply_ok(clamped);
+                            self.sync_pending_tgp_record_locked();
+                            self.laptop_tgp_apply_retries = 0;
+                            self.laptop_tgp_initialized = true;
+                            self.laptop_tgp_gen_synced = gen_id;
+                            self.poll_telemetry_locked(false);
+                            ga10x_gsp::note(
+                                self.pci,
+                                b"laptop TGP override applied (target_mw, min_mw, max_mw, status)\0",
+                                u64::from(clamped),
+                                u64::from(self.laptop_tgp_env.limit_min_mw),
+                                u64::from(self.laptop_tgp_env.limit_max_mw),
+                                0,
+                            );
+                            return LaptopTgpSyncOutcome::Settled;
+                        }
+                        Ok((0x65, _)) | Err((_, true)) => {
+                            self.laptop_tgp_guard.on_ambiguous_apply(clamped);
+                            self.sync_pending_tgp_record_locked();
+                            return self.bump_laptop_tgp_apply_retry(restored_this_call);
+                        }
+                        Ok((s, _)) if ht::is_permanent_unsupported_rm_status(s) => {
+                            // Disable further applications without making rollback of an active override unreachable.
+                            self.laptop_tgp_apply_blocked = true;
+                            self.laptop_tgp_guard.clear_unused_orig();
+                            if reserved_fresh && !self.laptop_tgp_guard.is_active() {
+                                release_pending_tgp_restore(device_key);
+                            }
+                            if !self.laptop_tgp_guard.is_active() {
+                                self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+                            }
+                            self.laptop_tgp_initialized = true;
+                            self.laptop_tgp_gen_synced = gen_id;
+                            return LaptopTgpSyncOutcome::Settled;
+                        }
+                        Ok((s, _)) => u64::from(s),
+                        Err((e, _)) => e as u64,
+                    };
+                    self.laptop_tgp_guard.clear_unused_orig();
+                    if reserved_fresh && !self.laptop_tgp_guard.is_active() {
+                        release_pending_tgp_restore(device_key);
+                    }
+                    ga10x_gsp::note(
+                        self.pci,
+                        b"laptop TGP override deferred (target_mw, ac_online, status)\0",
+                        u64::from(clamped),
+                        u64::from(ac_online),
+                        st,
+                        0,
+                    );
+                    return self.bump_laptop_tgp_apply_retry(restored_this_call);
+                }
+                LaptopTgpAction::Restore { restore_mw } => {
+                    let was_carried = self.laptop_tgp_guard.has_carried_restore();
+                    let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+                    let _ = nvpcf::encode_arb_input_set_req(&mut set_buf, eff_policy, restore_mw);
+                    let res = self.send_laptop_tgp_arb_cmd(
+                        nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_SET,
+                        &mut set_buf,
+                    );
+                    match res {
+                        Ok((0, _)) => {
+                            self.laptop_tgp_guard.on_restore_ok();
+                            self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
+                            self.laptop_tgp_apply_retries = 0;
+                            restored_this_call = true;
+                            if let Some(key) = self.tgp_device_key() {
+                                release_pending_tgp_restore(key);
+                            }
+                            self.laptop_tgp_initialized = true;
+                            self.laptop_tgp_gen_synced = gen_id;
+                            self.poll_telemetry_locked(false);
+                            ga10x_gsp::note(
+                                self.pci,
+                                b"laptop TGP override restored (restore_mw, ac_online, status)\0",
+                                u64::from(restore_mw),
+                                u64::from(ac_online),
+                                0,
+                                0,
+                            );
+                            if (was_carried || epoch_unacked)
+                                && ac_online_override != Some(false)
+                                && allow_override
+                                && target_mw > 0
+                            {
+                                continue;
+                            }
+                            return LaptopTgpSyncOutcome::Settled;
+                        }
+                        Ok((0x65, _)) | Err((_, true)) => {
+                            self.laptop_tgp_guard.on_ambiguous_write();
+                            return LaptopTgpSyncOutcome::RetryRestore;
+                        }
+                        Ok((s, _)) => {
+                            // Never discard the saved baseline on a rejected restore (including 0x56).
+                            ga10x_gsp::note(
+                                self.pci,
+                                b"laptop TGP override restore rejected (restore_mw, ac_online, status)\0",
+                                u64::from(restore_mw),
+                                u64::from(ac_online),
+                                u64::from(s),
+                                0,
+                            );
+                            return LaptopTgpSyncOutcome::RetryRestore;
+                        }
+                        Err(_) => return LaptopTgpSyncOutcome::RetryRestore,
+                    }
+                }
+            }
+        }
+        LaptopTgpSyncOutcome::Settled
+    }
+
+    /// Reconciles or yields laptop TGP override ownership when an external RMAPI/NVML write
+    /// (`0x2080_e61e`) targets our exact `(policy_idx, RM client)` input. Confirmed writes yield
+    /// immediately and release our `THIS_MODULE` pin; ambiguous published writes probe live PMGR
+    /// state via `0x2080_a61d` before any future rollback so an administrator's change is never
+    /// overwritten.
+    pub(crate) fn on_external_power_limit_set(
+        &mut self,
+        eff_policy_idx: u8,
+        client_idx: u8,
+        gen_before: u32,
+        confirmed: bool,
+        requested_mw: u32,
+    ) {
+        if client_idx != nv_rs_core::gpu::nvpcf::PMGR_LIMIT_CLIENT_IDX_RM {
+            return;
+        }
+        if let Some(our_idx) = self.effective_laptop_tgp_policy_idx() {
+            if eff_policy_idx != our_idx {
+                return;
+            }
+        } else if self.laptop_tgp_guard.is_active() {
+            return;
+        }
+        if confirmed {
+            self.laptop_tgp_ext_ambiguous = false;
+            if self.effective_laptop_tgp_policy_idx().is_some() {
+                self.laptop_tgp_guard.on_restore_ok();
+                if let Some(key) = self.tgp_device_key() {
+                    release_pending_tgp_restore(key);
+                }
+            }
+            self.laptop_tgp_yielded_valid = true;
+            self.laptop_tgp_yielded_gen = gen_before;
+            self.laptop_tgp_yielded_policy = eff_policy_idx;
+        } else if self.laptop_tgp_guard.is_active() {
+            self.laptop_tgp_ext_ambiguous = true;
+            self.laptop_tgp_ext_ambiguous_policy = eff_policy_idx;
+            self.laptop_tgp_ext_ambiguous_gen = gen_before;
+            self.laptop_tgp_ext_ambiguous_mw = requested_mw;
+            if self.reconcile_external_power_limit_locked().is_err() {
+                self.sync_pending_tgp_record_locked();
+                #[cfg(not(any(test, feature = "host")))]
+                {
+                    // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only
+                    // `kernel_param_lock(THIS_MODULE)` (leaf lock below `rmapi_node_lock`) to
+                    // schedule delayed reconciliation without altering the external RM status.
+                    unsafe { nv_rs_laptop_tgp_schedule_retry(false) };
+                }
+            }
+        }
+    }
+
+    /// Restores any active opt-in laptop TGP override before GSP-RM tears down (suspend, RTD3,
+    /// or remove). Because the recovery record and its `THIS_MODULE` pin were pre-reserved before
+    /// the first override `SET`, a failed teardown restore keeps both intact without allocating
+    /// or evicting any peer GPU's baseline.
+    #[inline(never)]
+    fn restore_laptop_tgp_override_locked(&mut self) {
+        use nv_rs_core::gpu::nvpcf::{self, LaptopTgpAction};
+
+        let LaptopTgpAction::Restore { restore_mw } = self.laptop_tgp_guard.plan_teardown() else {
+            return;
+        };
+        let eff_policy = self
+            .effective_laptop_tgp_policy_idx()
+            .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
+        // SAFETY: `self.pci` is a live `struct nv_rs_pci *` or null; both helpers accept null.
+        let transport_dead = unsafe {
+            nv_rs_pci_is_suspend_dma_revoked(self.pci) || nv_rs_pci_is_removed(self.pci)
+        };
+        if self.mem.info.client == 0
+            || self.mem.info.subdevice == 0
+            || self.gsp.is_null()
+            || transport_dead
+        {
+            // Persist latest guard candidates and any unresolved external write with the
+            // pre-reserved UUID/DSN recovery entry and `THIS_MODULE` pin.
+            self.sync_pending_tgp_record_locked();
+            return;
+        }
+        if self.laptop_tgp_ext_ambiguous {
+            match self.reconcile_external_power_limit_locked() {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(()) => {
+                    // Could not confirm whether admin's write landed; carry unresolved external
+                    // reconciliation state across restart with the pre-reserved pin armed.
+                    self.sync_pending_tgp_record_locked();
+                    return;
+                }
+            }
+        }
+        let mut set_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
+        let _ = nvpcf::encode_arb_input_set_req(&mut set_buf, eff_policy, restore_mw);
+        let res = self.send_laptop_tgp_arb_cmd(
+            nvpcf::CMD_PMGR_PWR_POLICY_LIMIT_ARB_INPUT_SET,
+            &mut set_buf,
+        );
+        if matches!(res, Ok((0, _))) {
+            self.laptop_tgp_guard.on_restore_ok();
+            if let Some(key) = self.tgp_device_key() {
+                release_pending_tgp_restore(key);
+            }
+        } else {
+            self.sync_pending_tgp_record_locked();
+        }
+        let st = match res {
+            Ok((s, _)) => u64::from(s),
+            Err((e, _)) => e as u64,
+        };
+        ga10x_gsp::note(
+            self.pci,
+            b"laptop TGP override teardown restore (restore_mw, status)\0",
+            u64::from(restore_mw),
+            st,
+            0,
+            0,
+        );
+    }
+
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
     /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        self.restore_laptop_tgp_override_locked();
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -3940,6 +5077,7 @@ impl Ga10xGpu {
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
+        self.restore_laptop_tgp_override_locked();
         crate::ga10x_events::stop(self, false);
         let gpu_id = self.gpu_id;
         unsafe {
@@ -4141,8 +5279,54 @@ pub(crate) fn set_power_source(
     let Some(g) = get(gpu_id) else {
         return ENODEV;
     };
-    let res = g.set_power_source_locked(on_battery != 0);
+    let on_batt = on_battery != 0;
+    let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
+    if on_batt {
+        // Immediately roll back any active laptop TGP override before transitioning to battery.
+        tgp_outcome = g.sync_laptop_tgp_override_locked(Some(false));
+    }
+    let res = g.set_power_source_locked(on_batt);
+    if !on_batt {
+        // Re-sample live fail-closed ACPI _PSR instead of trusting a potentially stale AC event.
+        tgp_outcome = g.sync_laptop_tgp_override_locked(None);
+    }
+    #[cfg(not(any(test, feature = "host")))]
+    if tgp_outcome != LaptopTgpSyncOutcome::Settled {
+        // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only `kernel_param_lock(THIS_MODULE)`
+        // (leaf lock below `psr_state_lock -> rmapi_node_lock`) to enqueue delayed retry.
+        unsafe {
+            nv_rs_laptop_tgp_schedule_retry(tgp_outcome == LaptopTgpSyncOutcome::RetryApplyFresh)
+        };
+    }
+    #[cfg(any(test, feature = "host"))]
+    let _ = tgp_outcome;
+    // Keep PMU power-source delivery status and auxiliary callback independent from TGP rollback
+    // retries (handled by the dedicated laptop TGP worker).
     finish_power_control(res, out_aux_state, out_has_aux)
+}
+
+/// Synchronizes live sysfs laptop TGP override target onto all active mobile GA10x+ GPUs.
+/// Returns `0` when settled, `1` for bounded apply retry, `2` for fresh apply retry (resets
+/// backoff delay after a clean restore), or `3` for unbounded restore retry.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn sync_laptop_tgp_overrides() -> u32 {
+    let mut worst = LaptopTgpSyncOutcome::Settled as u32;
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ACTIVE {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: caller holds `nv_rs_rmapi_node_lock`, matching `get()`, so the
+                // ACTIVE slot's `Ga10xGpu` remains live and exclusively accessed.
+                let g = unsafe { &mut *p };
+                let o = g.sync_laptop_tgp_override_locked(None) as u32;
+                if o > worst {
+                    worst = o;
+                }
+            }
+        }
+    }
+    worst
 }
 
 /// Applies ACPI D-notifier aux power state (`0x2080_2092`, `0..=4 = P0..=P4`) on an active GA10x+
@@ -4377,6 +5561,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 return Err(e);
             }
             let booted_ver = unsafe { (*h.get().gsp).booted_driver_version() };
+            // Adopt any unconfirmed teardown baseline before publishing ACTIVE so no queued
+            // laptop TGP worker can inspect the GPU before its carried baseline is installed.
+            h.get().adopt_pending_tgp_restore_locked();
             if !slot.publish_booted(h.get(), pci, cur_dsn, suspend_gen) {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
@@ -4552,9 +5739,11 @@ fn publish_facts(gpu_id: u32) {
     unsafe { nv_rs_rmapi_node_lock() };
     let bar1_state = publish_heap_locked(gpu_id);
     let mut clk_sync_ok = true;
+    let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
         clk_sync_ok = g.sync_clock_overrides_locked();
+        tgp_outcome = g.sync_laptop_tgp_override_locked(None);
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
@@ -4566,6 +5755,15 @@ fn publish_facts(gpu_id: u32) {
     }
     #[cfg(any(test, feature = "host"))]
     let _ = clk_sync_ok;
+    #[cfg(not(any(test, feature = "host")))]
+    if tgp_outcome != LaptopTgpSyncOutcome::Settled {
+        // SAFETY: `nv_rs_rmapi_node_lock` is released; schedules delayed retry under param lock.
+        unsafe {
+            nv_rs_laptop_tgp_schedule_retry(tgp_outcome == LaptopTgpSyncOutcome::RetryApplyFresh)
+        };
+    }
+    #[cfg(any(test, feature = "host"))]
+    let _ = tgp_outcome;
     if let Some((dyn_active, static_end)) = bar1_state {
         if dyn_active {
             // SAFETY: `nv_rs_rmapi_node_lock` is released; `g.dyn_bar1` is active and live.
@@ -4977,6 +6175,7 @@ pub(crate) fn reset_slots_for_test() {
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
     }
+    cleanup_pending_tgp_restores_for_test();
 }
 
 #[cfg(test)]
@@ -5261,5 +6460,96 @@ mod tests {
 
         reset_slots_for_test();
         reset_native_quarantine_for_test();
+    }
+
+    #[test]
+    fn pending_tgp_restore_overflows_without_evicting_slots() {
+        let _guard = test_quarantine_lock();
+        reset_slots_for_test();
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), 0);
+        let empty_guard = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
+
+        // Fill all MAX_GPUS static slots with 128-bit UUID keys (surviving DSN-less PCI unbind/rebind)
+        // plus 2 heap overflow entries (1 UUID, 1 DSN fallback).
+        for i in 0..MAX_GPUS {
+            let mut uuid = [0u8; 16];
+            uuid[0] = (i as u8) + 1;
+            uuid[15] = 0xa5;
+            assert!(reserve_pending_tgp_restore(
+                PendingTgpKey::Uuid(uuid),
+                (i as u8) + 1,
+                100_000 + (i as u32) * 1000,
+                empty_guard,
+            ));
+        }
+        let mut overflow_uuid = [0u8; 16];
+        overflow_uuid[0] = 0x99;
+        assert!(reserve_pending_tgp_restore(
+            PendingTgpKey::Uuid(overflow_uuid),
+            5,
+            135_000,
+            empty_guard,
+        ));
+        assert!(reserve_pending_tgp_restore(
+            PendingTgpKey::Dsn(0x3000_0001),
+            6,
+            140_000,
+            empty_guard,
+        ));
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
+
+        // Persist unresolved external write metadata and verify restart peek retains it.
+        let mut active_guard = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
+        active_guard.record_orig_limit(135_000);
+        active_guard.on_apply_ok(145_000);
+        sync_pending_tgp_state(
+            PendingTgpKey::Uuid(overflow_uuid),
+            active_guard,
+            true,
+            4,
+            7,
+            150_000,
+        );
+
+        // Re-reserving an existing key is idempotent (preserves baseline and pin count).
+        assert!(reserve_pending_tgp_restore(
+            PendingTgpKey::Uuid(overflow_uuid),
+            9,
+            199_000,
+            active_guard,
+        ));
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
+
+        // Peeking keeps the record, external reconciliation metadata, and module pin alive until release.
+        let peeked = peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)).unwrap();
+        assert_eq!((peeked.eff_policy_plus_1, peeked.restore_mw), (5, 135_000));
+        assert!(peeked.ext_ambiguous);
+        assert_eq!((peeked.ext_policy, peeked.ext_gen, peeked.ext_mw), (4, 7, 150_000));
+        assert_eq!(peeked.guard_snapshot.applied_mw(), 145_000);
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
+
+        release_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid));
+        assert!(peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)).is_none());
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 1);
+        release_pending_tgp_restore(PendingTgpKey::Dsn(0x3000_0001));
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS);
+
+        // Every one of the MAX_GPUS static slots survived without eviction.
+        for i in 0..MAX_GPUS {
+            let mut uuid = [0u8; 16];
+            uuid[0] = (i as u8) + 1;
+            uuid[15] = 0xa5;
+            let e = peek_pending_tgp_restore(PendingTgpKey::Uuid(uuid)).unwrap();
+            assert_eq!(
+                (e.eff_policy_plus_1, e.restore_mw),
+                ((i as u8) + 1, 100_000 + (i as u32) * 1000)
+            );
+            assert!(!e.ext_ambiguous);
+            release_pending_tgp_restore(PendingTgpKey::Uuid(uuid));
+        }
+        assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), 0);
+        assert!(PENDING_TGP_OVERFLOW.load(Ordering::Acquire).is_null());
+
+        reset_slots_for_test();
     }
 }
