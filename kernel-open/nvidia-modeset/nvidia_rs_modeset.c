@@ -10141,8 +10141,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					if (owner == 1 || dsc_busy ||
 					    (owner == 0 &&
 					     kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0)) {
-						(void)kms_vrr_record_pending_power_off(
-							dev, prev_dpy, head);
+						(void)kms_vrr_record_pending_power_off_mode(
+							dev, prev_dpy, head, false);
 					}
 				}
 			}
@@ -16142,11 +16142,14 @@ static int __init nv_rs_modeset_init(void)
 	return 0;
 }
 
-static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
-			      struct nv_rs_kms_vrr_cleanup *slot)
+static bool kms_vrr_prepare_park_rec(u32 gpu_id, u32 h_client,
+				     struct nv_rs_kms_vrr_cleanup *slot,
+				     struct nv_rs_modeset_parked_vrr **out_rec)
 {
 	struct nv_rs_modeset_parked_vrr *rec;
 
+	if (out_rec)
+		*out_rec = NULL;
 	if (!slot)
 		return true;
 	rec = slot->park;
@@ -16174,8 +16177,17 @@ static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 	rec->power_off_pending = slot->power_off_pending ? 1U : 0U;
 	rec->has_vrr_head = slot->has_vrr_head ? 1U : 0U;
 	rec->mode = slot->mode;
-	nv_rs_modeset_vrr_park_rec(rec);
+	if (out_rec)
+		*out_rec = rec;
+	else
+		nv_rs_modeset_vrr_park_rec(rec);
 	return true;
+}
+
+static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
+			      struct nv_rs_kms_vrr_cleanup *slot)
+{
+	return kms_vrr_prepare_park_rec(gpu_id, h_client, slot, NULL);
 }
 
 static void kms_park_dsc_power_off_masks(u32 gpu_id, u32 h_client,
@@ -16404,43 +16416,42 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 	}
 	tmp_dev->rm_disp_ready = true;
 
-	/* Adopt retained DSC/FEC teardown prerequisites and any core records that
-	 * nv_rs_modeset_dma_reclaim() just made ready BEFORE draining VRR slots.
-	 * Without separate sink-continuity evidence, core-reclaimed records retire
-	 * sink-side AUX/DSC-sink/power-off while retaining GPU/RM-side cleanup. */
-	mutex_lock(&nv_rs_kms_lock);
-	kms_dp_adopt_retained_cleanups_locked(tmp_dev);
-	kms_vrr_reclaim_parked_locked(tmp_dev, gpu_id);
-	mutex_unlock(&nv_rs_kms_lock);
-
-	/* Attempt ready DSC/FEC teardown before the VRR drain so a successful
-	 * teardown clears the pending bits and lets the drain power off the display;
-	 * any failed teardown leaves the bits set for the parking path below. */
+	/* Adopt retained DSC/FEC teardown prerequisites and drain both modeset-local
+	 * retention slots and ready core records in batches as temporary slots become
+	 * free. Failed VRR records stay on a local list until the loop completes so
+	 * refilling from core can never retry them indefinitely during this unload. */
 	{
-		u32 dsc_pending = kms_dp_pending_dsc_mask(tmp_dev);
-		u32 bit;
-
-		for (bit = 0U; bit < 32U && dsc_pending != 0U; bit++) {
-			u32 dpy_bit = 1U << bit;
-
-			if ((dsc_pending & dpy_bit) == 0U)
-				continue;
-			dsc_pending &= ~dpy_bit;
-			kms_dp_teardown_dsc_gsp(tmp_dev, dpy_bit);
-		}
-	}
-
-	{
+		LIST_HEAD(failed_vrr_parks);
+		struct nv_rs_modeset_parked_vrr *park_rec, *park_tmp;
+		u32 attempted_dsc_mask = 0U;
 		u32 failed_vrr_dpy_mask = 0U;
 		u32 parked_vrr_pwr_mask = 0U;
 
 		for (;;) {
+			u32 dsc_pending;
 			u32 adopted = 0U;
-			u32 i;
+			u32 bit, i;
 
 			mutex_lock(&nv_rs_kms_lock);
+			kms_dp_adopt_retained_cleanups_locked(tmp_dev);
 			kms_vrr_adopt_retained_cleanups_locked(tmp_dev);
+			kms_vrr_reclaim_parked_locked(tmp_dev, gpu_id);
 			mutex_unlock(&nv_rs_kms_lock);
+
+			/* Attempt newly adopted/reclaimed ready DSC/FEC teardown once
+			 * before the VRR drain so cleared bits allow power-off; any
+			 * failed teardown stays set for the parking path below. */
+			dsc_pending = kms_dp_pending_dsc_mask(tmp_dev) & ~attempted_dsc_mask;
+			for (bit = 0U; bit < 32U && dsc_pending != 0U; bit++) {
+				u32 dpy_bit = 1U << bit;
+
+				if ((dsc_pending & dpy_bit) == 0U)
+					continue;
+				dsc_pending &= ~dpy_bit;
+				attempted_dsc_mask |= dpy_bit;
+				kms_dp_teardown_dsc_gsp(tmp_dev, dpy_bit);
+			}
+
 			for (i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
 				if (kms_vrr_slot_in_use(&tmp_dev->vrr_pending_cleanups[i]))
 					adopted++;
@@ -16454,13 +16465,16 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 					&tmp_dev->vrr_pending_cleanups[i];
 
 				if (kms_vrr_slot_in_use(slot)) {
+					struct nv_rs_modeset_parked_vrr *rec = NULL;
+
 					if (slot->vrr_pending)
 						failed_vrr_dpy_mask |= slot->dpy_id;
-					if (kms_vrr_park_slot(gpu_id, 0U, slot)) {
+					if (kms_vrr_prepare_park_rec(gpu_id, 0U, slot, &rec)) {
 						if (slot->power_off_pending)
 							parked_vrr_pwr_mask |= slot->dpy_id;
-						if (parked_out)
-							(*parked_out)++;
+						if (rec)
+							list_add_tail(&rec->link,
+								      &failed_vrr_parks);
 					} else if (dropped_out) {
 						(*dropped_out)++;
 					}
@@ -16469,6 +16483,13 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 				}
 				memset(slot, 0, sizeof(*slot));
 			}
+		}
+
+		list_for_each_entry_safe(park_rec, park_tmp, &failed_vrr_parks, link) {
+			list_del_init(&park_rec->link);
+			nv_rs_modeset_vrr_park_rec(park_rec);
+			if (parked_out)
+				(*parked_out)++;
 		}
 
 		/* Also adopt and drain any retained quiesced DSC/overflow monitor power-off

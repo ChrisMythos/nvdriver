@@ -4833,6 +4833,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	bool color_requested = false;
 	bool color_prepared_under_head = false;
 	bool color_applied_with_head = false;
+	bool color_tied_to_fb = false;
 	bool flip_failed = false;
 	struct nv_rs_kms_color_state staged_color;
 	struct drm_pending_vblank_event *settled_flip = NULL;
@@ -4974,6 +4975,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					int brc = nv_rs_crtc_build_color_req(
 						nv_crtc, crtc_state, &staged_color);
 
+					if (!nv_crtc->hw_scanout_fb ||
+					    new_fb != nv_crtc->hw_scanout_fb)
+						color_tied_to_fb = true;
 					if (brc == 0) {
 						commit.color = &staged_color;
 					} else {
@@ -5108,7 +5112,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			}
 		}
 		color_requested = nv_crtc->color_dirty;
-		if (color_requested && (head_applied || head_commit_rc == -EBUSY)) {
+		if (color_requested &&
+		    (head_applied || (head_commit_rc == -EBUSY && !color_tied_to_fb))) {
 			color_rc = head_applied
 				? nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state)
 				: -EBUSY;

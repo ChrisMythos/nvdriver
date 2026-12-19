@@ -2165,11 +2165,14 @@ int main(void) {
                    nv_crtc.ctm_csc[2][2] == 0x08000);
             assert(nv_crtc.hw_scanout_fb == &fb_a.base);
 
-            /* PRRT_kwDOV-kH5s7FXjbp + PRRT_kwDOV-kH5s7FXjbX: if commit_head returns -EBUSY
-             * pre-submit on a combined FB + DIFFERENT CTM update, leave hw_scanout_fb, cached CTM
-             * coefficients, and color_seq unchanged, keep color_dirty set, do NOT call set_lut
-             * synchronously, and queue bounded color_retry_work (without stealing the event) so
-             * the dirty color state still converges on an idle desktop! */
+            /* PRRT_kwDOV-kH5s7GazqL: if commit_head returns -EBUSY pre-submit on a
+             * combined NEW FB + DIFFERENT CTM update while fb_a is still scanning out,
+             * leave hw_scanout_fb, cached CTM coefficients, and color_seq unchanged,
+             * keep color_dirty set for a later combined submission, and do NOT queue
+             * standalone color_retry_work (which would apply fb_b's CTM onto fb_a).
+             * A subsequent combined commit submits fb_b + CTM B together, while a
+             * color-only -EBUSY on the already-scanning FB still queues standalone
+             * color_retry_work! */
             {
                 struct drm_color_ctm atomic_ctm_b = { .matrix = {
                     2ULL << 32, 0, 0,
@@ -2204,12 +2207,21 @@ int main(void) {
                 assert(set_lut_calls == lut_before);
                 assert(nv_crtc.color_seq == seq_before &&
                        nv_crtc.ctm_csc[0][0] == c00_before);
-                assert(nv_crtc.pending_color_valid && nv_crtc.pending_color_event == NULL);
+                assert(!nv_crtc.pending_color_valid && nv_crtc.pending_color_event == NULL);
+                assert(color_dwork_queued == 0 && last_queued_color_dwork == NULL);
                 assert(event_canceled_calls == cancel_before_b + 1);
+
+                /* A color-only -EBUSY on the ALREADY scanning-out fb_a still queues
+                 * standalone color_retry_work and applies CTM B via set_lut(). */
+                ps_a.fb = &fb_a.base;
+                st.crtc_state.color_mgmt_changed = false;
+                st.crtc_state.event = NULL;
+                nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                assert(nv_crtc.hw_scanout_fb == &fb_a.base);
+                assert(nv_crtc.color_dirty && nv_crtc.pending_color_valid);
                 assert(color_dwork_queued == 1 &&
                        last_queued_color_dwork == &nv_crtc.color_retry_work &&
                        last_queued_color_wq == nv_rs_fence_wq);
-                /* Queued retry worker applies the new CTM cleanly. */
                 mock_set_lut_rc = 0;
                 last_queued_color_dwork->work.func(&last_queued_color_dwork->work);
                 assert(!nv_crtc.pending_color_valid && !nv_crtc.color_dirty);
@@ -8827,6 +8839,7 @@ int main(void) {
                 extract_function(modeset_src, "static bool kms_park_vram_slot("),
                 extract_function(modeset_src, "static void kms_free_retained_luts("),
                 extract_function(modeset_src, "static void kms_retire_retained_luts("),
+                extract_function(modeset_src, "static bool kms_vrr_prepare_park_rec("),
                 extract_function(modeset_src, "static bool kms_vrr_park_slot("),
                 extract_function(modeset_src, "static void kms_park_dsc_power_off_masks("),
                 extract_function(modeset_src, "static void kms_release_sysmem_pages("),
@@ -11049,6 +11062,63 @@ int main(void) {
             free(tmp_v);
         }
         mock_open_gpu_rc = 0;
+    }
+
+    /* 14. PRRT_kwDOV-kH5s7GazqR: 17 ready core records on one GPU while all 32 local
+     * retention slots belong to other GPUs MUST refill tmp_dev from core in batches so
+     * record #17 is attempted; a failed record is kept out of the current pass (never
+     * retried indefinitely) and re-parked cleanly once the drain finishes. */
+    {
+        u32 idx;
+        int rm_calls_before = mock_vrr_teardown_calls;
+
+        memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+        for (idx = 0U; idx < NV_RS_KMS_MAX_RETAINED_VRR; idx++) {
+            nv_rs_retained_vrr_cleanups[idx].active = true;
+            nv_rs_retained_vrr_cleanups[idx].gpu_id = 0x790U;
+            nv_rs_retained_vrr_cleanups[idx].entry.dpy_id = 1U << (idx & 15U);
+            nv_rs_retained_vrr_cleanups[idx].entry.vrr_pending = true;
+            nv_rs_retained_vrr_cleanups[idx].entry.vrr_steps = KMS_VRR_STEP_RM;
+            nv_rs_retained_vrr_cleanups[idx].entry.park = make_mock_vrr_park();
+        }
+        for (idx = 0U; idx < 17U; idx++) {
+            struct nv_rs_modeset_parked_vrr *rec = make_mock_vrr_park();
+            rec->gpu_id = 0x740U;
+            rec->h_client = 0U;
+            rec->dpy_id = 1U << idx;
+            rec->vrr_pending = 1U;
+            rec->vrr_steps = KMS_VRR_STEP_RM;
+            nv_rs_modeset_vrr_park_rec(rec);
+        }
+        assert(count_core_parked(0x740U) == 17U);
+
+        /* Fail only dpy_id == BIT(0) so batch 1 fails 1 record + drains 15, batch 2
+         * refills from core and drains record #17 (BIT(16)) without retrying BIT(0). */
+        mock_fail_vrr_dpy = 1U << 0;
+        mock_open_gpu_rc = 0;
+        {
+            u32 parked = 0U, dropped = 0U;
+            kms_vrr_exit_drain_gpu(0x740U, &parked, &dropped);
+            assert(parked == 1U && dropped == 0U);
+        }
+        mock_fail_vrr_dpy = 0U;
+        assert(mock_vrr_teardown_calls == rm_calls_before + 17);
+        assert(count_core_parked(0x740U) == 1U);
+        assert(nv_rs_modeset_vrr_has_parked_dpy(0x740U, 1U << 0));
+        assert(!nv_rs_modeset_vrr_has_parked_dpy(0x740U, 1U << 16));
+
+        /* Clean up test state. */
+        {
+            struct nv_rs_modeset_parked_vrr *tmp_v = NULL;
+            assert(nv_rs_modeset_vrr_take_one_ready(0x740U, &tmp_v) && tmp_v != NULL);
+            assert(tmp_v->dpy_id == (1U << 0));
+            free(tmp_v);
+        }
+        for (idx = 0U; idx < NV_RS_KMS_MAX_RETAINED_VRR; idx++) {
+            free(nv_rs_retained_vrr_cleanups[idx].entry.park);
+            memset(&nv_rs_retained_vrr_cleanups[idx], 0,
+                   sizeof(nv_rs_retained_vrr_cleanups[idx]));
+        }
     }
     return 0;
 }
