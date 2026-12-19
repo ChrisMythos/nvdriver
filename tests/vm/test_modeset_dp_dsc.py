@@ -2274,6 +2274,29 @@ int main(void) {{
     assert(kickoff_calls == 4U && teardown_calls == 3U && pwr_off_calls == 3U);
     assert(kms_dp_pending_dsc_mask(&dev) == 0U && dev.heads[0].hw_detach_pending);
 
+    /* 4c (PRRT_kwDOV-kH5s7GZsV5): Switch-pending fixed-rate head whose disable Core detach
+     * times out MUST defer monitor power-off until Core confirms detach (across both the
+     * initial timeout and any subsequent detach retry), then power off once confirmed. */
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_dpy_id = 0x4000U;
+    dev.heads[0].hw_dsc_enabled = false;
+    dev.heads[0].hw_detach_pending = false;
+    dev.heads[0].hw_switch_pending = true;
+    dev.heads[0].hw_detach_power_off_pending = true;
+    dev.heads[0].hw_disable_cleanup_pending = false;
+    mock_idle_ok = false;
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(pwr_off_calls == 3U && dev.heads[0].hw_detach_pending &&
+           !dev.heads[0].hw_switch_pending && dev.heads[0].hw_detach_power_off_pending);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(pwr_off_calls == 3U && dev.heads[0].hw_detach_pending &&
+           dev.heads[0].hw_detach_power_off_pending);
+    mock_idle_ok = true;
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == 0);
+    assert(pwr_off_calls == 4U && !dev.heads[0].hw_detach_pending &&
+           !dev.heads[0].hw_detach_power_off_pending && dev.heads[0].hw_dpy_id == 0U);
+    kickoff_calls = 4U;
+
     /* 5. Enable takeover (different display) & uncompressed switch (same display) require Core
      * detach confirmation first before any link control mutation. */
     dev.heads[0].hw_active = true;
@@ -2621,9 +2644,11 @@ struct nv_rs_kms_retained_session {{
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
     u32 unquiesced_power_off_mask;
+    u32 quiesced_vrr_dpy_mask;
     u32 unquiesced_vrr_count;
     struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_modeset_parked_vrr *dsc_park;
+    struct nv_rs_modeset_parked_root *root_park;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -3520,9 +3545,11 @@ struct nv_rs_kms_retained_session {{
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
     u32 unquiesced_power_off_mask;
+    u32 quiesced_vrr_dpy_mask;
     u32 unquiesced_vrr_count;
     struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_modeset_parked_vrr *dsc_park;
+    struct nv_rs_modeset_parked_root *root_park;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];

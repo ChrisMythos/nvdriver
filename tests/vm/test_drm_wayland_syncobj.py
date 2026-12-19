@@ -3557,7 +3557,9 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
          pos = container_of(pos->member.next, __typeof__(*pos), member))
 
 static int nv_rs_kms_lock = 0;
-#define mutex_lock(m) do { (*(m))++; } while (0)
+static int nv_rs_kms_open_lock = 0;
+static int open_lock_acquires = 0;
+#define mutex_lock(m) do { if ((m) == &nv_rs_kms_open_lock) open_lock_acquires++; (*(m))++; } while (0)
 #define mutex_unlock(m) do { assert(*(m) > 0); (*(m))--; } while (0)
 
 struct nv_rs_kms_lut_entry { u16 red, green, blue, reserved; };
@@ -3588,6 +3590,7 @@ struct nv_rs_kms_mem_entry {
 };
 struct nv_rs_kms_head_state {
     bool hw_active;
+    bool hw_switch_pending;
     struct nv_rs_modeset_dma_buf lut_buf;
     struct nv_rs_kms_memory *lut_mem;
     void *lut_bar1_va;
@@ -3686,21 +3689,32 @@ int main(void) {
 
     /* 1. Dynamic-only revocation (suspend/resume) leaves static LUT BAR1 mapping intact. */
     kms_revoke_bar1(0x200U, false);
-    assert(iounmap_calls == 0);
+    assert(iounmap_calls == 0 && open_lock_acquires == 0);
     assert(dev.heads[0].lut_bar1_va == lut_bar1_buf && dev.heads[0].lut_ready);
     assert(dev.refcount == 1U && nv_rs_kms_lock == 0 && dev.commit_lock == 0);
     col.head = 0U;
+    /* PRRT_kwDOV-kH5s7GZsV_: switch-pending physical head must return -EBUSY before staging color,
+     * while virtual heads and confirmed active/inactive physical heads still succeed. */
+    dev.heads[0].hw_switch_pending = true;
+    assert(kms_set_lut(&dev, &col) == -EBUSY && bar1_touch_calls == 0);
+    dev.has_physical_connectors = false;
+    dev.is_placeholder = true;
     assert(kms_set_lut(&dev, &col) == 0 && bar1_touch_calls == 1);
+    dev.is_placeholder = false;
+    dev.has_physical_connectors = true;
+    dev.heads[0].hw_switch_pending = false;
+    assert(kms_set_lut(&dev, &col) == 0 && bar1_touch_calls == 2);
 
-    /* 2. Permanent GPU removal (`include_static == true`) unmaps & clears lut_bar1_va under
-     * dev->commit_lock (with nv_rs_kms_lock dropped), and subsequent kms_set_lut fails closed
-     * with -EOPNOTSUPP without touching BAR1! */
+    /* 2. Permanent GPU removal (`include_static == true`) drains nv_rs_kms_open_lock, unmaps & clears
+     * lut_bar1_va under dev->commit_lock (with nv_rs_kms_lock dropped), and subsequent kms_set_lut
+     * fails closed with -EOPNOTSUPP without touching BAR1! */
     kms_revoke_bar1(0x200U, true);
+    assert(open_lock_acquires == 1 && nv_rs_kms_open_lock == 0);
     assert(iounmap_calls == 1 && last_iounmap_va == lut_bar1_buf);
     assert(iounmap_commit_lock_held == 1 && iounmap_kms_lock_held == 0);
     assert(dev.heads[0].lut_bar1_va == NULL && !dev.heads[0].lut_ready && dev.heads[0].lut_bar1_revoked);
     assert(dev.refcount == 1U && nv_rs_kms_lock == 0 && dev.commit_lock == 0);
-    assert(kms_set_lut(&dev, &col) == -EOPNOTSUPP && bar1_touch_calls == 1);
+    assert(kms_set_lut(&dev, &col) == -EOPNOTSUPP && bar1_touch_calls == 2);
 
     /* 3. Second permanent revoke is a safe no-op (no double-iounmap). */
     kms_revoke_bar1(0x200U, true);
@@ -3873,6 +3887,7 @@ static inline void list_del_init(struct list_head *e) {
          n = container_of(pos->member.next, __typeof__(*pos), member); \
          &pos->member != (head); \
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
+static inline bool list_empty(const struct list_head *h) { return h->next == h; }
 static inline void kfree(void *p) { free(p); }
 #define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
@@ -4079,15 +4094,18 @@ struct nv_rs_kms_retained_vrr_cleanup {
     u32 gpu_id;
     struct nv_rs_kms_vrr_cleanup entry;
 };
+struct nv_rs_modeset_parked_root;
 struct nv_rs_kms_retained_session {
     struct list_head link;
     bool retiring;
     u32 gpu_id;
     u32 h_client;
     u32 unquiesced_sink_mask, unquiesced_fec_mask, unquiesced_fec_ready_mask, unquiesced_power_off_mask;
+    u32 quiesced_vrr_dpy_mask;
     u32 unquiesced_vrr_count;
     struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_modeset_parked_vrr *dsc_park;
+    struct nv_rs_modeset_parked_root *root_park;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -6973,6 +6991,7 @@ int main(void) {
                 extract_function(source, "static void kms_release_retained_sessions_for_root("),
                 extract_function(source, "static void kms_retire_retained_luts("),
                 extract_function(source, "static void kms_retire_retained_sessions("),
+                extract_function(source, "static bool kms_has_unquiesced_retained_session_locked("),
                 extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static int kms_open_device("),
                 extract_function(source, "static void kms_close_device("),
@@ -7150,6 +7169,7 @@ struct nv_rs_kms_head_state {
     u32 hw_sor_proto;
     struct nv_rs_kms_mode_timings hw_mode;
 };
+struct nv_rs_modeset_parked_root;
 struct nv_rs_kms_retained_session {
     struct list_head link;
     struct list_head retiring_link;
@@ -7162,9 +7182,11 @@ struct nv_rs_kms_retained_session {
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
     u32 unquiesced_power_off_mask;
+    u32 quiesced_vrr_dpy_mask;
     u32 unquiesced_vrr_count;
     struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_modeset_parked_vrr *dsc_park;
+    struct nv_rs_modeset_parked_root *root_park;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -7286,7 +7308,7 @@ static void kms_dp_retain_masks_locked(u32 g, u32 a, u32 b, u32 c, u32 d,
 static void kms_retire_retained_sessions(u32 g, bool f);
 static bool kms_has_retiring_session(u32 g) { (void)g; return false; }
 static bool kms_has_retiring_session_locked(u32 g) { (void)g; return false; }
-static bool kms_has_unquiesced_retained_session_locked(u32 g) { (void)g; return false; }
+static bool kms_has_unquiesced_retained_session_locked(u32 g);
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static bool kms_vrr_is_aux_retired(const struct nv_rs_kms_device *d, u32 id) {
     return ((d->dsc_disconnected_mask | d->vrr_aux_retired_mask) & id) != 0U;
@@ -8140,6 +8162,163 @@ int main(void) {
         }
     }
 
+    /* PRRT_kwDOV-kH5s7GZsVx: Root allocated, Device alloc failed (no buffers/LUTs/channels),
+     * close root FREE fails -> retain unconfirmed root on nv_rs_retained_session_list without
+     * blocking reopen, and retire it cleanly once RM later confirms root FREE. */
+    {
+        struct nv_rs_kms_device *d_root = calloc(1, sizeof(*d_root));
+        struct nv_rs_kms_retained_session *s_root;
+
+        INIT_LIST_HEAD(&d_root->link);
+        INIT_LIST_HEAD(&d_root->closing_link);
+        INIT_LIST_HEAD(&d_root->mem_list);
+        INIT_LIST_HEAD(&d_root->retained_vram_list);
+        INIT_LIST_HEAD(&d_root->retained_mem_list);
+        pthread_mutex_init(&d_root->conn_probe_lock, NULL);
+        pthread_mutex_init(&d_root->retained_mem_lock, NULL);
+        pthread_mutex_init(&d_root->scanout_bind_lock, NULL);
+        pthread_mutex_init(&d_root->commit_lock, NULL);
+        d_root->refcount = 1U;
+        d_root->gpu_id = 0x108U;
+        d_root->h_client = 0xc1d09901U;
+        d_root->num_heads = 1U;
+        d_root->session_retention = calloc(1, sizeof(*d_root->session_retention));
+        d_root->session_retention->dsc_park = calloc(1, 64);
+        d_root->root_park = calloc(1, sizeof(*d_root->root_park));
+        list_add_tail(&d_root->link, &nv_rs_kms_devices);
+
+        mock_root_free_status = 0x65U;
+        kms_close_device(d_root);
+        assert(!list_empty(&nv_rs_retained_session_list));
+        s_root = container_of(nv_rs_retained_session_list.next,
+                              struct nv_rs_kms_retained_session, link);
+        assert(s_root->gpu_id == 0x108U && s_root->h_client == 0xc1d09901U &&
+               s_root->root_park != NULL);
+        assert(!kms_has_unquiesced_retained_session_locked(0x108U));
+
+        mock_root_free_status = 0U;
+        kms_retire_retained_sessions(0x108U, true);
+        assert(list_empty(&nv_rs_retained_session_list));
+    }
+
+    /* PRRT_kwDOV-kH5s7GZsV1: Quiesced VRR overflow (NvDisplay FREE confirmed, local retention
+     * table full, root FREE failed) must NOT block reopen and MUST be adoptable by a successor
+     * while keeping h_client + DMA pinned; genuinely unquiesced VRR overflow still blocks. */
+    {
+        struct nv_rs_kms_device *d_q = calloc(1, sizeof(*d_q));
+        struct nv_rs_kms_device succ;
+        struct nv_rs_kms_retained_session *s_q;
+        u32 slot_i;
+
+        for (slot_i = 0; slot_i < NV_RS_KMS_MAX_RETAINED_VRR; slot_i++) {
+            nv_rs_retained_vrr_cleanups[slot_i].active = true;
+            nv_rs_retained_vrr_cleanups[slot_i].gpu_id = 0x999U;
+            nv_rs_retained_vrr_cleanups[slot_i].entry.dpy_id = (1U << (slot_i & 15U));
+            nv_rs_retained_vrr_cleanups[slot_i].entry.vrr_pending = true;
+        }
+        INIT_LIST_HEAD(&d_q->link);
+        INIT_LIST_HEAD(&d_q->closing_link);
+        INIT_LIST_HEAD(&d_q->mem_list);
+        INIT_LIST_HEAD(&d_q->retained_vram_list);
+        INIT_LIST_HEAD(&d_q->retained_mem_list);
+        pthread_mutex_init(&d_q->conn_probe_lock, NULL);
+        pthread_mutex_init(&d_q->retained_mem_lock, NULL);
+        pthread_mutex_init(&d_q->scanout_bind_lock, NULL);
+        pthread_mutex_init(&d_q->commit_lock, NULL);
+        d_q->refcount = 1U;
+        d_q->gpu_id = 0x109U;
+        d_q->rm_open = true;
+        d_q->rm_disp_ready = true;
+        d_q->h_client = 0xc1d09902U;
+        d_q->num_heads = 1U;
+        d_q->hw_channels_ready = true;
+        d_q->caps.disp_class = 0xc770U;
+        d_q->core_pb.os_handle = (void *)(uintptr_t)0x9902ULL;
+        d_q->vrr_pending_cleanups[0].dpy_id = 0x400U;
+        d_q->vrr_pending_cleanups[0].vrr_pending = true;
+        d_q->vrr_pending_cleanups[0].vrr_steps = KMS_VRR_STEP_ALL;
+        d_q->session_retention = calloc(1, sizeof(*d_q->session_retention));
+        d_q->session_retention->dsc_park = calloc(1, 64);
+        d_q->root_park = calloc(1, sizeof(*d_q->root_park));
+        list_add_tail(&d_q->link, &nv_rs_kms_devices);
+
+        mock_nvdisp_free_status = 0U; /* NvDisplay FREE confirmed -> VRR slot quiesced */
+        mock_root_free_status = 0x65U;
+        kms_close_device(d_q);
+        assert(!list_empty(&nv_rs_retained_session_list));
+        s_q = container_of(nv_rs_retained_session_list.next,
+                           struct nv_rs_kms_retained_session, link);
+        assert(s_q->gpu_id == 0x109U && s_q->h_client == 0xc1d09902U &&
+               s_q->unquiesced_vrr_count == 1U &&
+               (s_q->quiesced_vrr_dpy_mask & 0x400U) != 0U);
+        assert(!kms_has_unquiesced_retained_session_locked(0x109U));
+
+        memset(&succ, 0, sizeof(succ));
+        succ.gpu_id = 0x109U;
+        succ.num_heads = 1U;
+        kms_vrr_adopt_retained_cleanups_locked(&succ);
+        assert(succ.vrr_pending_cleanups[0].dpy_id == 0x400U &&
+               succ.vrr_pending_cleanups[0].vrr_pending);
+        assert(s_q->unquiesced_vrr_count == 0U && s_q->h_client == 0xc1d09902U &&
+               s_q->core_pb.os_handle == (void *)(uintptr_t)0x9902ULL);
+        assert(!list_empty(&nv_rs_retained_session_list));
+
+        /* Genuinely unquiesced VRR overflow still blocks reopen and refuses adoption. */
+        {
+            struct nv_rs_kms_device *d_u = calloc(1, sizeof(*d_u));
+            struct nv_rs_kms_device succ_u;
+            static u8 fake_bar0_u[64];
+
+            INIT_LIST_HEAD(&d_u->link);
+            INIT_LIST_HEAD(&d_u->closing_link);
+            INIT_LIST_HEAD(&d_u->mem_list);
+            INIT_LIST_HEAD(&d_u->retained_vram_list);
+            INIT_LIST_HEAD(&d_u->retained_mem_list);
+            pthread_mutex_init(&d_u->conn_probe_lock, NULL);
+            pthread_mutex_init(&d_u->retained_mem_lock, NULL);
+            pthread_mutex_init(&d_u->scanout_bind_lock, NULL);
+            pthread_mutex_init(&d_u->commit_lock, NULL);
+            d_u->refcount = 1U;
+            d_u->gpu_id = 0x10aU;
+            d_u->rm_open = true;
+            d_u->rm_disp_ready = true;
+            d_u->h_client = 0xc1d09903U;
+            d_u->num_heads = 1U;
+            d_u->hw_channels_ready = true;
+            d_u->caps.disp_class = 0xc770U;
+            d_u->disp_bar0 = fake_bar0_u;
+            d_u->core_pb.cpu_va = fake_bar0_u;
+            d_u->heads[0].hw_vrr_dirty = true;
+            d_u->heads[0].hw_dpy_id = 0x800U;
+            d_u->vrr_pending_cleanups[0].dpy_id = 0x800U;
+            d_u->vrr_pending_cleanups[0].vrr_pending = true;
+            d_u->vrr_pending_cleanups[0].vrr_steps = KMS_VRR_STEP_ALL;
+            d_u->session_retention = calloc(1, sizeof(*d_u->session_retention));
+            d_u->session_retention->dsc_park = calloc(1, 64);
+            d_u->root_park = calloc(1, sizeof(*d_u->root_park));
+            list_add_tail(&d_u->link, &nv_rs_kms_devices);
+
+            mock_nvdisp_free_status = 0x65U;
+            mock_close_wait_idle_ok = false;
+            kms_close_device(d_u);
+            mock_close_wait_idle_ok = true;
+            mock_nvdisp_free_status = 0U;
+            assert(kms_has_unquiesced_retained_session_locked(0x10aU));
+
+            memset(&succ_u, 0, sizeof(succ_u));
+            succ_u.gpu_id = 0x10aU;
+            succ_u.num_heads = 1U;
+            kms_vrr_adopt_retained_cleanups_locked(&succ_u);
+            assert(succ_u.vrr_pending_cleanups[0].dpy_id == 0U);
+        }
+
+        mock_root_free_status = 0U;
+        memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+        kms_retire_retained_sessions(0x109U, true);
+        kms_retire_retained_sessions(0x10aU, true);
+        assert(list_empty(&nv_rs_retained_session_list));
+    }
+
     return 0;
 }
 """
@@ -8837,9 +9016,11 @@ struct nv_rs_kms_retained_session {
     bool retiring;
     u32 gpu_id, h_client;
     u32 unquiesced_sink_mask, unquiesced_fec_mask, unquiesced_fec_ready_mask, unquiesced_power_off_mask;
+    u32 quiesced_vrr_dpy_mask;
     u32 unquiesced_vrr_count;
     struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_modeset_parked_vrr *dsc_park;
+    struct nv_rs_modeset_parked_root *root_park;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];

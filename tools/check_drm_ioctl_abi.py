@@ -812,6 +812,8 @@ def verify_drm_ioctl_abi() -> dict:
     return {
         "passed": len(diffs) == 0,
         "ioctl_count": len(ioctl_results),
+        "stock_620_compared": stock_620_data is not None,
+        "stock_620_header": str(STOCK_620_DRM_IOCTL_H) if stock_620_data is not None else None,
         "ioctls": ioctl_results,
         "helper_structs": helper_results,
         "constants": const_results,
@@ -1078,6 +1080,13 @@ def main() -> int:
         return 0 if overall_passed else 1
 
     print("[1/3] DRM UAPI: kernel-open/nvidia-drm/nvidia_rs_drm.c vs stock nvidia-drm-ioctl.h")
+    if drm_res["stock_620_compared"]:
+        print(f"  [INFO] R620 explicit-sync ioctls compared against stock header: {drm_res['stock_620_header']}")
+    else:
+        print(
+            "  [INFO] R620 explicit-sync ioctls checked against fixed R620 expectations only "
+            "(stock R620 header comparison skipped; set STOCK_620_NVIDIA_SRC to enable)"
+        )
     for entry in drm_res["ioctls"]:
         tag = "PASS" if entry["passed"] else "FAIL"
         st_desc = (
@@ -1128,10 +1137,15 @@ def main() -> int:
     total_drm_fields = sum(e["field_count"] for e in drm_res["ioctls"]) + sum(
         h["field_count"] for h in drm_res["helper_structs"]
     )
+    r620_note = (
+        "stock R620 header compared"
+        if drm_res["stock_620_compared"]
+        else "stock R620 header skipped"
+    )
     print(
         f"\nSUMMARY: {'PASS' if overall_passed else 'FAIL'} "
         f"({drm_res['ioctl_count']}/{drm_res['ioctl_count']} DRM ioctls, {total_drm_fields} DRM fields, "
-        f"NVKMS ioctl + 3 fields, NvRsKmsGpuCaps + {caps_res['field_count']} C/Rust fields)"
+        f"{r620_note}, NVKMS ioctl + 3 fields, NvRsKmsGpuCaps + {caps_res['field_count']} C/Rust fields)"
     )
     return 0 if overall_passed else 1
 
