@@ -466,6 +466,75 @@ def rs_drm_probe_source(specs=DRM_IOCTL_SPECS, drm_header: str = "drm/drm.h") ->
     )
 
 
+def default_c_compiler(compiler: list[str] | None = None) -> list[str]:
+    """Resolve the C compiler command from an explicit override, CC env, or gcc."""
+    if compiler:
+        return list(compiler)
+    return shlex.split(os.environ.get("CC", "gcc")) or ["gcc"]
+
+
+def discover_drm_uapi_compile_args(
+    compiler: list[str] | None = None,
+) -> tuple[list[str], str, str]:
+    """Locate DRM UAPI headers portably across default paths, KDIR, and libdrm.
+
+    Returns `(extra_cflags, drm_header, drm_mode_header)`.
+    """
+    cc = default_c_compiler(compiler)
+
+    def _probe(flags: list[str], drm_h: str, mode_h: str) -> bool:
+        probe = f"#include <{drm_h}>\n#include <{mode_h}>\nint main(void) {{ return 0; }}\n"
+        res = subprocess.run(
+            [*cc, "-std=gnu11", "-Wall", "-Werror", *flags, "-fsyntax-only", "-x", "c", "-"],
+            input=probe,
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode == 0
+
+    if _probe([], "drm/drm.h", "drm/drm_mode.h"):
+        return [], "drm/drm.h", "drm/drm_mode.h"
+    if _probe([], "drm.h", "drm_mode.h"):
+        return [], "drm.h", "drm_mode.h"
+
+    namespaced: list[tuple[list[str], str, str]] = []
+    flat: list[tuple[list[str], str, str]] = []
+    try:
+        pkg = subprocess.run(
+            ["pkg-config", "--cflags", "libdrm"],
+            capture_output=True,
+            text=True,
+        )
+        if pkg.returncode == 0 and pkg.stdout.strip():
+            flags = shlex.split(pkg.stdout)
+            namespaced.append((flags, "drm/drm.h", "drm/drm_mode.h"))
+            flat.append((flags, "drm.h", "drm_mode.h"))
+    except FileNotFoundError:
+        pass
+    kdir = os.environ.get("KDIR")
+    if kdir:
+        for sub in (Path(kdir) / "include" / "uapi", Path(kdir) / "include"):
+            if sub.is_dir():
+                namespaced.append(([f"-I{sub}"], "drm/drm.h", "drm/drm_mode.h"))
+    try:
+        rel = os.uname().release
+        uapi = Path(f"/lib/modules/{rel}/build/include/uapi")
+        if uapi.is_dir():
+            namespaced.append(([f"-I{uapi}"], "drm/drm.h", "drm/drm_mode.h"))
+    except OSError:
+        pass
+    if Path("/usr/include/libdrm/drm.h").is_file():
+        flat.append((["-I/usr/include/libdrm"], "drm.h", "drm_mode.h"))
+    for flags, drm_h, mode_h in (*namespaced, *flat):
+        if _probe(flags, drm_h, mode_h):
+            return flags, drm_h, mode_h
+    raise RuntimeError(
+        "Unable to locate DRM UAPI headers (<drm/drm.h> / <drm/drm_mode.h>). "
+        "Install libdrm-dev (with pkg-config) or set KDIR to a `make headers_install` "
+        "output prefix containing include/drm/drm.h."
+    )
+
+
 def compile_and_run_c(
     source: str,
     extra_args: list[str],
@@ -476,7 +545,7 @@ def compile_and_run_c(
         src_path = Path(td) / f"{label}.c"
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
-        cc = list(compiler) if compiler else (shlex.split(os.environ.get("CC", "gcc")) or ["gcc"])
+        cc = default_c_compiler(compiler)
         cmd = [*cc, "-O2", "-Wall", "-Wextra", *extra_args, str(src_path), "-o", str(exe_path)]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
@@ -574,6 +643,8 @@ def verify_drm_ioctl_abi() -> dict:
     stock_text = STOCK_DRM_IOCTL_H.read_text(encoding="utf-8")
     rs_text = RS_DRM_C.read_text(encoding="utf-8")
     rs_uapi_snippet = extract_rs_drm_uapi_section(rs_text)
+    drm_compiler = default_c_compiler()
+    drm_extra_args, drm_header, _ = discover_drm_uapi_compile_args(compiler=drm_compiler)
 
     # Completeness checks against stock header & compiled nvidia_rs_drm.c ioctl dispatch table.
     spec_suffixes = {s for s, _, _, _ in DRM_IOCTL_SPECS}
@@ -586,7 +657,12 @@ def verify_drm_ioctl_abi() -> dict:
     spec_structs = {st for _, _, st, _ in DRM_IOCTL_SPECS if st is not None} | {
         st for st, _ in DRM_HELPER_STRUCTS
     }
-    rs_table_suffixes = probe_rs_drm_ioctl_table_suffixes(rs_text)
+    rs_table_suffixes = probe_rs_drm_ioctl_table_suffixes(
+        rs_text,
+        extra_args=drm_extra_args,
+        drm_header=drm_header,
+        compiler=drm_compiler,
+    )
 
     completeness_diffs: list[dict] = []
     if stock_cmd_suffixes != spec_suffixes:
@@ -680,14 +756,20 @@ def verify_drm_ioctl_abi() -> dict:
         '#include "nvidia-drm-ioctl.h"\n\n'
         + stock_probe_body
     )
-    rs_probe_src = rs_drm_probe_source(all_rs_specs)
+    rs_probe_src = rs_drm_probe_source(all_rs_specs, drm_header=drm_header)
 
     stock_data = compile_and_run_c(
         stock_probe_src,
-        ["-DNV_LINUX", f"-I{STOCK_DRM_IOCTL_H.parent}"],
+        ["-DNV_LINUX", f"-I{STOCK_DRM_IOCTL_H.parent}", *drm_extra_args],
         "stock_drm_ioctl",
+        compiler=drm_compiler,
     )
-    rs_data = compile_and_run_c(rs_probe_src, [], "rs_drm_ioctl")
+    rs_data = compile_and_run_c(
+        rs_probe_src,
+        drm_extra_args,
+        "rs_drm_ioctl",
+        compiler=drm_compiler,
+    )
 
     stock_620_data = None
     if STOCK_620_DRM_IOCTL_H is not None:
@@ -704,8 +786,9 @@ def verify_drm_ioctl_abi() -> dict:
         )
         stock_620_data = compile_and_run_c(
             stock_620_probe_src,
-            ["-DNV_LINUX", f"-I{STOCK_620_DRM_IOCTL_H.parent}"],
+            ["-DNV_LINUX", f"-I{STOCK_620_DRM_IOCTL_H.parent}", *drm_extra_args],
             "stock_620_drm_ioctl",
+            compiler=drm_compiler,
         )
 
     diffs: list[dict] = list(completeness_diffs)

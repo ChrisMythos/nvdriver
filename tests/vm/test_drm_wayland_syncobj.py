@@ -2244,61 +2244,19 @@ int main(void) {
 """
 
 
+def _load_abi_checker():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_drm_ioctl_abi", ABI_CHECKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _discover_drm_uapi_compile_args() -> tuple[list[str], str, str]:
-    """Locate DRM UAPI headers portably across default paths, libdrm (Debian/Ubuntu),
-    and `make headers_install` output prefixes (`KDIR/include/drm/drm.h`).
-    Returns `(extra_cflags, drm_header, drm_mode_header)`."""
-    def _probe(flags: list[str], drm_h: str, mode_h: str) -> bool:
-        probe = f"#include <{drm_h}>\n#include <{mode_h}>\nint main(void) {{ return 0; }}\n"
-        res = subprocess.run(
-            [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", *flags, "-fsyntax-only", "-x", "c", "-"],
-            input=probe,
-            capture_output=True,
-            text=True,
-        )
-        return res.returncode == 0
-
-    # Try default compiler search path first before invoking optional tools like pkg-config.
-    if _probe([], "drm/drm.h", "drm/drm_mode.h"):
-        return [], "drm/drm.h", "drm/drm_mode.h"
-    if _probe([], "drm.h", "drm_mode.h"):
-        return [], "drm.h", "drm_mode.h"
-
-    candidates: list[tuple[list[str], str, str]] = []
-    try:
-        pkg = subprocess.run(
-            ["pkg-config", "--cflags", "libdrm"],
-            capture_output=True,
-            text=True,
-        )
-        if pkg.returncode == 0 and pkg.stdout.strip():
-            flags = shlex.split(pkg.stdout)
-            candidates.append((flags, "drm/drm.h", "drm/drm_mode.h"))
-            candidates.append((flags, "drm.h", "drm_mode.h"))
-    except FileNotFoundError:
-        pass
-    if Path("/usr/include/libdrm/drm.h").is_file():
-        candidates.append((["-I/usr/include/libdrm"], "drm.h", "drm_mode.h"))
-    kdir = os.environ.get("KDIR")
-    if kdir:
-        for sub in (Path(kdir) / "include" / "uapi", Path(kdir) / "include"):
-            if sub.is_dir():
-                candidates.append(([f"-I{sub}"], "drm/drm.h", "drm/drm_mode.h"))
-    try:
-        rel = os.uname().release
-        uapi = Path(f"/lib/modules/{rel}/build/include/uapi")
-        if uapi.is_dir():
-            candidates.append(([f"-I{uapi}"], "drm/drm.h", "drm/drm_mode.h"))
-    except OSError:
-        pass
-    for flags, drm_h, mode_h in candidates:
-        if _probe(flags, drm_h, mode_h):
-            return flags, drm_h, mode_h
-    raise RuntimeError(
-        "Unable to locate DRM UAPI headers (<drm/drm.h> / <drm/drm_mode.h>). "
-        "Install libdrm-dev (with pkg-config) or set KDIR to a `make headers_install` "
-        "output prefix containing include/drm/drm.h."
-    )
+    """Delegate DRM UAPI header discovery to check_drm_ioctl_abi using cc_cmd()."""
+    return _load_abi_checker().discover_drm_uapi_compile_args(compiler=cc_cmd())
 
 
 class DrmWaylandSyncobjTests(unittest.TestCase):
@@ -2587,12 +2545,7 @@ int main(void) {
         self.assertIn("nv_drm_common_ioctl.h", proc.stderr)
 
     def test_check_drm_ioctl_abi_compiled_dispatch_table_ignores_commented_entries(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("check_drm_ioctl_abi", ABI_CHECKER)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _load_abi_checker()
 
         drm_cflags, drm_h, _ = _discover_drm_uapi_compile_args()
         compiler = cc_cmd()
