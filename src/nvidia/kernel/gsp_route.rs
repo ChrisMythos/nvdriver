@@ -14168,6 +14168,7 @@ mod tests {
 
     #[test]
     fn freed_event_and_client_drop_their_queued_gsp_posts() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
         let gpu = 0x0007_0008u32;
         let owner = 0x7778u64;
@@ -14237,6 +14238,7 @@ mod tests {
 
     #[test]
     fn gsp_posts_wake_only_events_on_the_posting_gpu() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
         unsafe extern "C" {
             fn nv_rs_test_fast_nonstall_clear_posts();
@@ -14569,6 +14571,7 @@ mod tests {
 
     #[test]
     fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::memory::NoOs;
 
