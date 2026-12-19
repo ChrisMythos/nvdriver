@@ -13166,8 +13166,6 @@ mod tests {
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
-    static TEST_MEM_MAPPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn clear_mem_mappers_for_test() {
         for i in 0..MAX_MEM_MAPPERS {
             if mem_mappers()[i].used {
@@ -13179,9 +13177,7 @@ mod tests {
 
     #[test]
     fn mapper_rejects_reused_operands_and_notifies_without_another_submit() {
-        let _mm_guard = TEST_MEM_MAPPER_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         clear_mem_mappers_for_test();
         use nv_rs_core::rmapi::{
             server::{Alloc, Caller, NoObjects},
@@ -14668,9 +14664,6 @@ mod tests {
         }
 
         let _lock = crate::rmapi_node::lock_test_engine_pool();
-        let _mm_guard = TEST_MEM_MAPPER_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         struct CleanupGuard(u32);
         impl Drop for CleanupGuard {
             fn drop(&mut self) {
@@ -16442,6 +16435,7 @@ mod tests {
 
     #[test]
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use core::sync::atomic::Ordering;
         use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
         use nv_rs_core::rmapi::client::UserWrites;
@@ -18616,9 +18610,7 @@ mod tests {
 
     #[test]
     fn mem_mapper_table_scales_past_128_per_uid_with_bounded_bss() {
-        let _mm_guard = TEST_MEM_MAPPER_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         struct MemMapperCleanup;
         impl Drop for MemMapperCleanup {
             fn drop(&mut self) {
