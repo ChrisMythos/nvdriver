@@ -1992,6 +1992,11 @@ struct nv_rs_kms_mode_timings { u32 dummy; };
 struct nv_rs_kms_memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
+struct ca_boot_state {
+    u32 sor, window, display, cursor;
+    u32 win_iso0_hi, win_iso0_lo, win_present_ctrl;
+    bool win_active;
+};
 struct nv_rs_kms_head_state {
     bool hw_active;
     bool hw_detach_pending;
@@ -2010,6 +2015,8 @@ struct nv_rs_kms_head_state {
     u32  hw_fb_format;
     struct nv_rs_kms_mode_timings hw_mode;
     bool crc_notifier_ready;
+    struct ca_boot_state ca_boot_saved;
+    bool ca_boot_saved_valid;
 };
 struct nv_rs_kms_device {
     bool hw_channels_ready;
@@ -3645,6 +3652,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
         d->h_client = 0xc1d00001U;
     /* Production leaves has_physical_connectors == false until kms_query_connectors() runs after open. */
 }}
+static u64 nv_rs_modeset_hw_vblank_seq(u32 g, u32 h) {{ (void)g; (void)h; return 0ULL; }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
     (void)g; (void)z; (void)f; (void)a;
     if (mock_fail_vblank_head >= 0) {{
@@ -4204,6 +4212,7 @@ struct nv_rs_dp_link_prep {{ u32 dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+{extract_block(source, "struct ca_boot_state {", "};")}
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
@@ -4218,6 +4227,8 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
+    struct ca_boot_state ca_boot_saved;
+    bool ca_boot_saved_valid;
 }};
 struct nv_rs_kms_device {{
     u32 gpu_id;
@@ -4461,7 +4472,6 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static int ca_check_route(")}
 {extract_function(source, "static bool ca_use_rgb8(")}
 {extract_function(source, "static int ca_secondary_tile(")}
-{extract_block(source, "struct ca_boot_state {", "};")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
 {commit_fn}
@@ -7131,6 +7141,7 @@ struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_o
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_dp_link_prep {{ u32 dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+{ca_boot_struct}
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
@@ -7143,6 +7154,8 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
+    struct ca_boot_state ca_boot_saved;
+    bool ca_boot_saved_valid;
 }};
 struct nv_rs_kms_device {{
     u32 gpu_id;
@@ -7376,7 +7389,6 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *d, u32 dpy, 
 {ca_check_fn}
 {ca_rgb8_fn}
 {ca_sec_tile_fn}
-{ca_boot_struct}
 {ca_restore_fn}
 {src_rect_fn}
 {commit_fn}
@@ -7579,6 +7591,39 @@ int main(void) {{
         for (i = 0U; i < n_ops; i++)
             assert(ops[i].kind == OP_WIN_ARMED_READ);
     }}
+
+    /* Case 7: Second failed takeover MUST reuse preserved per-head firmware snapshot
+     * to restore Core-before-Window; subsequent successful takeover discards snapshot! */
+    setup_firmware_ca7d(&dev, &c, head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
+    mock_dp_prepare_ok = false;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert_core_then_window_restored(head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
+    assert(dev.heads[head].ca_boot_saved_valid && dev.heads[head].hw_detach_pending);
+
+    /* Second consecutive failed takeover retry on the same head. */
+    n_ops = 0U;
+    core_idle_calls = 0U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert_core_then_window_restored(head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
+    assert(dev.heads[head].ca_boot_saved_valid && dev.heads[head].hw_detach_pending &&
+           !dev.heads[head].hw_win_blanked);
+
+    /* Third attempt succeeds -> takeover clears saved firmware snapshot. */
+    n_ops = 0U;
+    core_idle_calls = 0U;
+    mock_dp_prepare_ok = true;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+    assert(dev.heads[head].hw_active && !dev.heads[head].hw_detach_pending &&
+           !dev.heads[head].ca_boot_saved_valid);
+
+    /* Case 8: Explicit head disable after failed takeover discards preserved snapshot! */
+    setup_firmware_ca7d(&dev, &c, head, sor, dpy, fw_hi, fw_lo, fw_ctrl);
+    mock_dp_prepare_ok = false;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(dev.heads[head].ca_boot_saved_valid && dev.heads[head].hw_detach_pending);
+    c.enable = 0U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+    assert(!dev.heads[head].ca_boot_saved_valid && !dev.heads[head].hw_detach_pending);
     return 0;
 }}
 """

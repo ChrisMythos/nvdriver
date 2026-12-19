@@ -876,6 +876,12 @@ struct nv_rs_vblank_waiter {
 #define NV_KMS_AUDIO_CLEANUP_MUTE       (1U << 1)
 #define NV_KMS_AUDIO_CLEANUP_DP_DISABLE (1U << 2)
 
+struct ca_boot_state {
+	u32 sor, window, display, cursor;
+	u32 win_iso0_hi, win_iso0_lo, win_present_ctrl;
+	bool win_active;
+};
+
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
@@ -919,6 +925,10 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_dp_dsc_plan hw_dsc_plan;
 	struct nv_rs_dp_dsc_plan pending_dsc_plan;
 	struct nv_rs_dp_link_prep pending_dp_prep;
+	/* Saved firmware boot takeover snapshot retained across failed retries until
+	 * takeover succeeds or explicit head disable discards it. */
+	struct ca_boot_state ca_boot_saved;
+	bool ca_boot_saved_valid;
 	/* Per-head NVDisplay CRC32 DMA notifier (clc37dcrcnotif.h / nvkms-dma.c). */
 	struct nv_rs_modeset_dma_buf crc_notifier_buf;
 	u32 crc_notifier_ctxdma;
@@ -2585,6 +2595,11 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			(unsigned long)kms_hotplug_irq_trampoline,
 			(unsigned long)dev);
 		for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+			/* Seed per-head sequence floor from core before registering the
+			 * IRQ callback so a predecessor GPU's stale deferred dispatch
+			 * cannot establish a floor ahead of genuine successor captures. */
+			atomic64_set(&dev->heads[i].hw_vblank_seq,
+				     (s64)nv_rs_modeset_hw_vblank_seq(gpu_id, (u32)i));
 			dev->heads[i].vblank_irq_slot = nv_rs_modeset_register_irq_callback(
 				2, gpu_id, (u32)i, 0,
 				(unsigned long)kms_vblank_irq_trampoline,
@@ -5932,8 +5947,8 @@ static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			if (plan_rc != 0 ||
 			    !out_plan->dsc_enabled || out_plan->link_bw > prep->eff_max_bw ||
 			    out_plan->lane_count > prep->eff_max_lanes) {
-				memset(out_plan, 0, sizeof(*out_plan));
 				if (allow_rm_nominal_sst) {
+					memset(out_plan, 0, sizeof(*out_plan));
 					prep->legacy_fallback = true;
 					goto prep_uncomp_sst;
 				}
@@ -5945,6 +5960,7 @@ static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					prep->dpcd_60[0], prep->dpcd_60[1], prep->dpcd_60[2],
 					prep->dpcd_60[3], prep->dpcd_60[4], prep->dpcd_60[5],
 					prep->dpcd_60[6], prep->dpcd_60[7]);
+				memset(out_plan, 0, sizeof(*out_plan));
 				return false;
 			}
 		}
@@ -6742,6 +6758,10 @@ static bool kms_hw_quiesce_one_head(struct nv_rs_kms_device *dev, u32 h,
 	}
 	oh->hw_active = false;
 	oh->hw_detach_pending = false;
+	if (h != caller_head && oh->ca_boot_saved_valid) {
+		oh->ca_boot_saved_valid = false;
+		memset(&oh->ca_boot_saved, 0, sizeof(oh->ca_boot_saved));
+	}
 	if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0) {
 		kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
 					oh->hw_dpy_id,
@@ -6893,12 +6913,6 @@ void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 		     ~BIT(*head);
 }
 EXPORT_SYMBOL(nv_rs_kms_boot_route);
-
-struct ca_boot_state {
-	u32 sor, window, display, cursor;
-	u32 win_iso0_hi, win_iso0_lo, win_present_ctrl;
-	bool win_active;
-};
 
 /* Best effort only. Restoring the old Core bindings cannot undo a lost
  * physical link. Keep the binding pending for detach on the next attempt.
@@ -7277,6 +7291,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		bool prev_dsc = hs->hw_dsc_enabled;
 		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
 
+		/* Explicit head disable discards any retained firmware takeover snapshot. */
+		hs->ca_boot_saved_valid = false;
+		memset(&hs->ca_boot_saved, 0, sizeof(hs->ca_boot_saved));
+
 		if (!hs->hw_active && !hs->hw_scanout_armed && !hs->hw_detach_pending &&
 		    prev_dpy == 0U && hs->hw_pending_cleanup_dpy_mask != 0U) {
 			/* Failed first enable never started active scanout: retry pending audio
@@ -7502,63 +7520,80 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			return -EINVAL;
 		if (dev->ca_boot_dpy && commit->connector_type == NV_RS_KMS_CONN_DP &&
 		    commit->dpy_id == dev->ca_boot_dpy && head == dev->ca_boot_head &&
-		    !dev->dp_manual_enabled && !hs->hw_active && !hs->hw_dpy_id &&
-		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
-			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
-			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
-					 dev->ca_boot_sor * 0x20U);
-			u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U);
+		    !dev->dp_manual_enabled && !hs->hw_active &&
+		    dev->ca_boot_sor < max_sors) {
+			bool has_win = dev->win_ready[head] &&
+				       dev->win_pb[head].cpu_va != NULL;
 
-			/* Recheck ownership immediately before the first detach. */
-			if ((!boot_id || boot_id == commit->dpy_id) &&
-			    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
-				bool has_win = dev->win_ready[head] &&
-					       dev->win_pb[head].cpu_va != NULL;
-				u32 win_hi = 0U, win_lo = 0U, win_ctrl_val = 0U;
-				bool win_active = false;
-
-				if (has_win) {
-					void __iomem *win_armed =
-						dev->disp_bar0 + NVDISP_WIN_ARMED_BAR0_BASE +
-						head * NV_UDISP_CHANNEL_STRIDE;
-
-					if (dev->caps.window_channel_class >= 0xc97eU) {
-						win_hi = readl(win_armed + NVDISP_WIN_SET_SURF_HI_ISO0);
-						win_lo = readl(win_armed + NVDISP_WIN_SET_SURF_LO_ISO0);
-						win_active = (win_lo != 0U && win_lo != 0xffffffffU &&
-							      win_hi != 0xffffffffU);
-					} else {
-						win_hi = readl(win_armed + NVDISP_WIN_SET_CTX_DMA_ISO0);
-						win_lo = readl(win_armed + NVDISP_WIN_SET_OFFSET_ISO0);
-						win_active = (win_hi != 0U && win_hi != 0xffffffffU &&
-							      win_lo != 0xffffffffU);
-					}
-					win_ctrl_val = readl(win_armed + NVDISP_WIN_SET_CONTROL);
-					if (win_ctrl_val == 0xffffffffU)
-						win_ctrl_val = NVDISP_WIN_PRESENT_CTRL_NON_TEARING;
-				}
-				/* Reserve detach plus the largest follow-up (Core + Window)
-				 * before blanking so rollback cannot fail on ring space. */
+			if (hs->ca_boot_saved_valid && hs->hw_detach_pending &&
+			    hs->hw_dpy_id == commit->dpy_id) {
+				/* Reuse the preserved firmware snapshot across takeover retries:
+				 * reserve detach + rollback ring space before blanking. */
 				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
 					return -EBUSY;
 				if (has_win &&
 				    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head],
 							 &dev->win_put[head], 192U))
 					return -EBUSY;
-				boot.sor = ctrl;
-				boot.window = owner;
-				boot.display = boot_id;
-				boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
-				boot.win_iso0_hi = win_hi;
-				boot.win_iso0_lo = win_lo;
-				boot.win_present_ctrl = win_ctrl_val;
-				boot.win_active = win_active;
-				hs->hw_sor = dev->ca_boot_sor;
-				hs->hw_sor_claimed = true;
-				hs->hw_scanout_armed = true;
-				hs->hw_dpy_id = commit->dpy_id;
-				hs->hw_detach_pending = true;
+				boot = hs->ca_boot_saved;
 				adopted = true;
+			} else if (!hs->hw_dpy_id && !hs->hw_detach_pending) {
+				u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
+				u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
+						 dev->ca_boot_sor * 0x20U);
+				u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U);
+
+				/* Recheck ownership immediately before the first detach. */
+				if ((!boot_id || boot_id == commit->dpy_id) &&
+				    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
+					u32 win_hi = 0U, win_lo = 0U, win_ctrl_val = 0U;
+					bool win_active = false;
+
+					if (has_win) {
+						void __iomem *win_armed =
+							dev->disp_bar0 + NVDISP_WIN_ARMED_BAR0_BASE +
+							head * NV_UDISP_CHANNEL_STRIDE;
+
+						if (dev->caps.window_channel_class >= 0xc97eU) {
+							win_hi = readl(win_armed + NVDISP_WIN_SET_SURF_HI_ISO0);
+							win_lo = readl(win_armed + NVDISP_WIN_SET_SURF_LO_ISO0);
+							win_active = (win_lo != 0U && win_lo != 0xffffffffU &&
+								      win_hi != 0xffffffffU);
+						} else {
+							win_hi = readl(win_armed + NVDISP_WIN_SET_CTX_DMA_ISO0);
+							win_lo = readl(win_armed + NVDISP_WIN_SET_OFFSET_ISO0);
+							win_active = (win_hi != 0U && win_hi != 0xffffffffU &&
+								      win_lo != 0xffffffffU);
+						}
+						win_ctrl_val = readl(win_armed + NVDISP_WIN_SET_CONTROL);
+						if (win_ctrl_val == 0xffffffffU)
+							win_ctrl_val = NVDISP_WIN_PRESENT_CTRL_NON_TEARING;
+					}
+					/* Reserve detach plus the largest follow-up (Core + Window)
+					 * before blanking so rollback cannot fail on ring space. */
+					if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
+						return -EBUSY;
+					if (has_win &&
+					    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head],
+								 &dev->win_put[head], 192U))
+						return -EBUSY;
+					boot.sor = ctrl;
+					boot.window = owner;
+					boot.display = boot_id;
+					boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
+					boot.win_iso0_hi = win_hi;
+					boot.win_iso0_lo = win_lo;
+					boot.win_present_ctrl = win_ctrl_val;
+					boot.win_active = win_active;
+					hs->ca_boot_saved = boot;
+					hs->ca_boot_saved_valid = true;
+					hs->hw_sor = dev->ca_boot_sor;
+					hs->hw_sor_claimed = true;
+					hs->hw_scanout_armed = true;
+					hs->hw_dpy_id = commit->dpy_id;
+					hs->hw_detach_pending = true;
+					adopted = true;
+				}
 			}
 		}
 		if (ca_multi && dev->ca_boot_dpy && head != dev->ca_boot_head) {
@@ -7570,6 +7605,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (adopted && !hs->hw_detach_pending)
 				ca_restore_boot(dev, head, &boot);
 			return -EBUSY;
+		}
+		if (!adopted && hs->ca_boot_saved_valid) {
+			hs->ca_boot_saved_valid = false;
+			memset(&hs->ca_boot_saved, 0, sizeof(hs->ca_boot_saved));
 		}
 		/* GET catching PUT only confirms consumption of the boot detach. */
 		if (adopted)
@@ -7826,6 +7865,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
+		hs->ca_boot_saved_valid = false;
+		memset(&hs->ca_boot_saved, 0, sizeof(hs->ca_boot_saved));
 		hs->hw_scanout_armed = true;
 		hs->hw_win_blanked = false;
 		hs->hw_disable_cleanup_pending = false;

@@ -313,6 +313,42 @@ const MAX_DISP_HEADS: u32 = 4;
 const VBLANK_PENDING_CLAIMED_BIT: u64 = 1u64 << 63;
 const VBLANK_SEQ_MASK: u64 = u64::MAX >> 1;
 
+/// Monotonic per-head vblank capture floor across GPU teardowns/reboots so a
+/// predecessor's deferred modeset dispatch can never sit ahead of a successor
+/// GPU incarnation's `vblank_capture_seq` and suppress genuine successor vblanks.
+static VBLANK_CAPTURE_FLOOR: [AtomicU64; MAX_DISP_HEADS as usize] =
+    [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize];
+
+fn advance_vblank_capture_floor_in(
+    floor: &[AtomicU64; MAX_DISP_HEADS as usize],
+    head: usize,
+    seq: u64,
+) {
+    if head >= MAX_DISP_HEADS as usize || seq == 0 {
+        return;
+    }
+    let mut cur = floor[head].load(Ordering::Acquire);
+    while cur == 0 || {
+        let diff = seq.wrapping_sub(cur) & VBLANK_SEQ_MASK;
+        diff != 0 && diff <= (VBLANK_SEQ_MASK >> 1)
+    } {
+        match floor[head].compare_exchange_weak(cur, seq, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Returns the monotonic per-head vblank capture floor across GPU incarnations.
+pub(crate) fn vblank_capture_floor(head: u32) -> u64 {
+    let idx = head as usize;
+    if idx < MAX_DISP_HEADS as usize {
+        VBLANK_CAPTURE_FLOOR[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
 impl Events {
     fn leaf_bits(&self, leaf: u32) -> u32 {
         let mut en = 0u32;
@@ -405,7 +441,22 @@ impl Events {
             }
         };
         self.vblank_pending_seq[head].store(next, Ordering::Release);
+        advance_vblank_capture_floor_in(&VBLANK_CAPTURE_FLOOR, head, next);
         next
+    }
+
+    /// Seeds per-head capture sequences from a monotonic floor table so a newly
+    /// booted GPU incarnation continues strictly above any predecessor captures.
+    fn seed_vblank_capture_from_floor_table(
+        &self,
+        floor: &[AtomicU64; MAX_DISP_HEADS as usize],
+    ) {
+        let mut head = 0usize;
+        while head < MAX_DISP_HEADS as usize {
+            let f = floor[head].load(Ordering::Acquire);
+            self.vblank_capture_seq[head].store(f, Ordering::Release);
+            head += 1;
+        }
     }
 
     /// Atomically steals pending modeset IRQ state for this GPU, claiming each
@@ -1242,6 +1293,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     for seq in e.vblank_pending_seq.iter() {
         seq.store(0, Ordering::Release);
     }
+    e.seed_vblank_capture_from_floor_table(&VBLANK_CAPTURE_FLOOR);
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -1710,9 +1762,7 @@ pub(crate) fn setup_and_arm_gsp(
         for seq in e.vblank_pending_seq.iter() {
             seq.store(0, Ordering::Release);
         }
-        for seq in e.vblank_capture_seq.iter() {
-            seq.store(0, Ordering::Release);
-        }
+        e.seed_vblank_capture_from_floor_table(&VBLANK_CAPTURE_FLOOR);
         e.irqs.store(0, Ordering::Relaxed);
         e.posts.store(0, Ordering::Relaxed);
         e.busy.store(0, Ordering::Relaxed);
@@ -2540,5 +2590,28 @@ mod tests {
             order.borrow().as_slice(),
             &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
         );
+    }
+
+    #[test]
+    fn vblank_capture_floor_monotonic_across_reboots() {
+        let floor: [AtomicU64; MAX_DISP_HEADS as usize] =
+            [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize];
+        let pred_cell = GSP_EVENT_EMPTY;
+        let pred = unsafe { &*pred_cell.get() };
+        pred.vblank_capture_seq[0].store(999, Ordering::Release);
+        let pred_seq = pred.record_vblank_capture(0);
+        assert_eq!(pred_seq, 1000);
+        advance_vblank_capture_floor_in(&floor, 0, pred_seq);
+        assert_eq!(floor[0].load(Ordering::Acquire), 1000);
+
+        // Successor GPU seeds from the floor so its very first real vblank is 1001 > 1000.
+        let succ_cell = GSP_EVENT_EMPTY;
+        let succ = unsafe { &*succ_cell.get() };
+        succ.seed_vblank_capture_from_floor_table(&floor);
+        assert_eq!(succ.vblank_capture_seq(0), 1000);
+        assert_eq!(succ.record_vblank_capture(0), 1001);
+        // Stale lower capture must never pull the floor backwards.
+        advance_vblank_capture_floor_in(&floor, 0, 50);
+        assert_eq!(floor[0].load(Ordering::Acquire), 1000);
     }
 }

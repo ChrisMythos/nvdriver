@@ -143,6 +143,7 @@ struct nv_rs_dp_link_prep {{ u32 dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+{ca_boot_struct}
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
@@ -154,6 +155,8 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
+    struct ca_boot_state ca_boot_saved;
+    bool ca_boot_saved_valid;
 }};
 struct nv_rs_kms_device {{
     u32 gpu_id;
@@ -321,7 +324,6 @@ static bool kms_sor_has_other_claimant(const struct nv_rs_kms_device *d, u32 hea
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
-{ca_boot_struct}
 
 {c9_plus_fn}
 {ca_indep_fn}

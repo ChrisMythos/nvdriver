@@ -488,10 +488,13 @@ pub unsafe extern "C" fn nv_rs_modeset_hw_vblank_seq(gpu_id: u32, head: u32) -> 
         if let Some(g) = crate::ga10x::get(gpu_id) {
             return g.ev.vblank_capture_seq(head);
         }
+        return crate::ga10x_events::vblank_capture_floor(head);
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = (gpu_id, head);
-    0
+    {
+        let _ = (gpu_id, head);
+        0
+    }
 }
 
 #[inline(never)]
