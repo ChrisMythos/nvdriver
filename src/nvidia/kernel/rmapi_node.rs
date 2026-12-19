@@ -40,6 +40,10 @@ const EBUSY: i32 = -16;
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
+#[cfg(test)]
+static TEST_VERSION_LOCK_HELD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 pub(crate) struct VersionLockGuard;
 
 impl VersionLockGuard {
@@ -52,6 +56,11 @@ impl VersionLockGuard {
             }
             nv_rs_version_lock();
         }
+        #[cfg(test)]
+        assert!(
+            !TEST_VERSION_LOCK_HELD.swap(true, core::sync::atomic::Ordering::AcqRel),
+            "VersionLockGuard must not be acquired recursively"
+        );
         Self
     }
 }
@@ -66,6 +75,11 @@ impl Drop for VersionLockGuard {
             }
             nv_rs_version_unlock();
         }
+        #[cfg(test)]
+        assert!(
+            TEST_VERSION_LOCK_HELD.swap(false, core::sync::atomic::Ordering::AcqRel),
+            "VersionLockGuard dropped without matching acquire"
+        );
     }
 }
 
@@ -8933,9 +8947,23 @@ pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
 unsafe extern "C" {
     fn nv_rs_firmware_installed(name: *const u8) -> bool;
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+static TEST_FIRMWARE_PROBES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+unsafe fn nv_rs_firmware_installed(_name: *const u8) -> bool {
+    assert!(
+        !TEST_VERSION_LOCK_HELD.load(core::sync::atomic::Ordering::Acquire),
+        "nv_rs_firmware_installed must not run while nv_rs_version_lock_mtx is held"
+    );
+    TEST_FIRMWARE_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    false
 }
 
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
@@ -9063,9 +9091,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
                 && raw[1] == b'u'
                 && raw[2] == b't'
                 && raw[3] == b'o');
+        // Resolve auto default version (which probes firmware paths / sysfs
+        // `firmware_class.path`) strictly outside `nv_rs_version_lock_mtx` so the
+        // version mutex remains a zero-inner-lock leaf and cannot form a lockdep
+        // cycle with `seq_file` / `kernfs` locks.
+        let default_ver = is_auto.then(auto_default_version_for_abi);
         let _ver_guard = VersionLockGuard::acquire();
-        if is_auto {
-            let default_ver = auto_default_version_for_abi();
+        if let Some(default_ver) = default_ver {
             nv_rs_core::rmapi::client::set_auto_driver_version(true);
             nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
             nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
@@ -9090,10 +9122,17 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
         match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
             Some(abi) => {
                 crate::gsp_bringup::set_gsp_abi(abi);
-                let _ver_guard = VersionLockGuard::acquire();
-                if nv_rs_core::rmapi::client::is_auto_driver_version() {
+                let need_auto = {
+                    let _ver_guard = VersionLockGuard::acquire();
+                    nv_rs_core::rmapi::client::is_auto_driver_version()
+                };
+                if need_auto {
+                    // Resolve outside `nv_rs_version_lock_mtx` (zero inner locks invariant).
                     let default_ver = auto_default_version_for_abi();
-                    nv_rs_core::rmapi::client::sync_auto_booted_driver_version(default_ver);
+                    let _ver_guard = VersionLockGuard::acquire();
+                    if nv_rs_core::rmapi::client::is_auto_driver_version() {
+                        nv_rs_core::rmapi::client::sync_auto_booted_driver_version(default_ver);
+                    }
                 }
                 true
             }
@@ -10251,5 +10290,46 @@ mod dmabuf_hybrid_bar1_tests {
         ops.unmap_dyn(c1);
         assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
         ops.hw.clear_and_free();
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod version_lock_tests {
+    use super::*;
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn set_driver_version_and_gsp_abi_probe_firmware_outside_version_lock() {
+        TEST_FIRMWARE_PROBES.store(0, Ordering::Relaxed);
+        assert!(nv_rs_rmapi_set_gsp_abi(580));
+
+        // Explicit version does not probe firmware and leaves auto mode off.
+        let explicit = b"580.178.04";
+        unsafe { nv_rs_rmapi_set_driver_version(explicit.as_ptr(), explicit.len()) };
+        assert_eq!(TEST_FIRMWARE_PROBES.load(Ordering::Relaxed), 0);
+        assert!(!TEST_VERSION_LOCK_HELD.load(Ordering::Acquire));
+
+        // Auto mode probes firmware (asserting inside nv_rs_firmware_installed that
+        // VersionLockGuard is NOT held), then writes the resolved default under lock.
+        let auto = b"auto";
+        unsafe { nv_rs_rmapi_set_driver_version(auto.as_ptr(), auto.len()) };
+        let after_auto = TEST_FIRMWARE_PROBES.load(Ordering::Relaxed);
+        assert!(after_auto > 0, "auto driver_version should probe firmware");
+        assert!(!TEST_VERSION_LOCK_HELD.load(Ordering::Acquire));
+
+        // Reconfiguring GSP ABI in auto mode also probes firmware outside VersionLockGuard.
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        assert!(
+            TEST_FIRMWARE_PROBES.load(Ordering::Relaxed) > after_auto,
+            "set_gsp_abi in auto mode should re-probe firmware outside version lock"
+        );
+        assert!(!TEST_VERSION_LOCK_HELD.load(Ordering::Acquire));
+
+        let mut ver = [0u8; 64];
+        let n = unsafe { nv_rs_rmapi_get_driver_version(ver.as_mut_ptr(), ver.len()) };
+        assert_eq!(&ver[..n], b"580.178.04");
+
+        // Restore explicit default cleanly for subsequent tests.
+        unsafe { nv_rs_rmapi_set_driver_version(explicit.as_ptr(), explicit.len()) };
     }
 }
