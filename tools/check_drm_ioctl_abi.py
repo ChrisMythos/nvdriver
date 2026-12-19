@@ -488,12 +488,81 @@ def compile_and_run_rust(source: str, label: str) -> dict:
         return json.loads(out)
 
 
+def extract_rs_drm_ioctl_table(source_text: str) -> str:
+    """Extract the `static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = { ... };` table."""
+    m = re.search(
+        r"static\s+const\s+struct\s+drm_ioctl_desc\s+nv_rs_drm_ioctls\s*\[\s*\]\s*=\s*\{.*?\}\s*;",
+        source_text,
+        re.DOTALL,
+    )
+    if m is None:
+        raise ValueError("Could not find 'nv_rs_drm_ioctls[]' table in nvidia_rs_drm.c")
+    return m.group(0)
+
+
+def probe_rs_drm_ioctl_table_suffixes(source_text: str) -> set[str]:
+    """Compile nv_rs_drm_ioctls[] against the UAPI block and return active NVIDIA_* suffixes."""
+    rs_uapi_snippet = extract_rs_drm_uapi_section(source_text)
+    table_src = extract_rs_drm_ioctl_table(source_text)
+    probe_src = (
+        "#include <stdio.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <drm/drm.h>\n\n"
+        "typedef uint8_t  u8;\n"
+        "typedef uint16_t u16;\n"
+        "typedef uint32_t u32;\n"
+        "typedef uint64_t u64;\n"
+        "typedef int32_t  s32;\n\n"
+        + rs_uapi_snippet
+        + "\n"
+        "#ifndef DRM_RENDER_ALLOW\n"
+        "#define DRM_RENDER_ALLOW 1\n"
+        "#endif\n"
+        "#ifndef DRM_MASTER\n"
+        "#define DRM_MASTER 2\n"
+        "#endif\n"
+        "struct drm_ioctl_desc {\n"
+        "    unsigned int cmd;\n"
+        "    const char *name;\n"
+        "    const char *func;\n"
+        "    unsigned int flags;\n"
+        "};\n"
+        "#define DRM_IOCTL_DEF_DRV(ioctl, _func, _flags) \\\n"
+        "    [DRM_##ioctl] = { .cmd = (unsigned int)(DRM_IOCTL_##ioctl), "
+        ".name = #ioctl, .func = #_func, .flags = (_flags) }\n\n"
+        + table_src
+        + "\n"
+        "int main(void) {\n"
+        "    size_t i, n = sizeof(nv_rs_drm_ioctls) / sizeof(nv_rs_drm_ioctls[0]);\n"
+        "    int first = 1;\n"
+        '    printf("[");\n'
+        "    for (i = 0; i < n; i++) {\n"
+        "        if (!nv_rs_drm_ioctls[i].name || !nv_rs_drm_ioctls[i].cmd)\n"
+        "            continue;\n"
+        '        printf("%s\\"%s\\"", first ? "" : ",", nv_rs_drm_ioctls[i].name);\n'
+        "        first = 0;\n"
+        "    }\n"
+        '    printf("]\\n");\n'
+        "    return 0;\n"
+        "}\n"
+    )
+    names = compile_and_run_c(probe_src, [], "rs_drm_ioctl_table")
+    suffixes: set[str] = set()
+    for name in names:
+        if name.startswith("NVIDIA_"):
+            suffixes.add(name[len("NVIDIA_") :])
+        else:
+            suffixes.add(name)
+    return suffixes
+
+
 def verify_drm_ioctl_abi() -> dict:
     stock_text = STOCK_DRM_IOCTL_H.read_text(encoding="utf-8")
     rs_text = RS_DRM_C.read_text(encoding="utf-8")
     rs_uapi_snippet = extract_rs_drm_uapi_section(rs_text)
 
-    # Completeness checks against stock header & nvidia_rs_drm.c ioctl dispatch table.
+    # Completeness checks against stock header & compiled nvidia_rs_drm.c ioctl dispatch table.
     spec_suffixes = {s for s, _, _, _ in DRM_IOCTL_SPECS}
     rs_spec_suffixes = spec_suffixes | {s for s, _, _, _ in DRM_IOCTL_SPECS_620}
     stock_cmd_suffixes = set(re.findall(r"^\s*#\s*define\s+DRM_NVIDIA_([A-Z0-9_]+)\b", stock_text, re.M))
@@ -504,9 +573,7 @@ def verify_drm_ioctl_abi() -> dict:
     spec_structs = {st for _, _, st, _ in DRM_IOCTL_SPECS if st is not None} | {
         st for st, _ in DRM_HELPER_STRUCTS
     }
-    rs_table_suffixes = set(
-        re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", rs_text)
-    )
+    rs_table_suffixes = probe_rs_drm_ioctl_table_suffixes(rs_text)
 
     completeness_diffs: list[dict] = []
     if stock_cmd_suffixes != spec_suffixes:
@@ -1137,6 +1204,7 @@ def main() -> int:
     total_drm_fields = sum(e["field_count"] for e in drm_res["ioctls"]) + sum(
         h["field_count"] for h in drm_res["helper_structs"]
     )
+    passed_ioctls = sum(1 for e in drm_res["ioctls"] if e["passed"])
     r620_note = (
         "stock R620 header compared"
         if drm_res["stock_620_compared"]
@@ -1144,7 +1212,7 @@ def main() -> int:
     )
     print(
         f"\nSUMMARY: {'PASS' if overall_passed else 'FAIL'} "
-        f"({drm_res['ioctl_count']}/{drm_res['ioctl_count']} DRM ioctls, {total_drm_fields} DRM fields, "
+        f"({passed_ioctls}/{drm_res['ioctl_count']} DRM ioctls, {total_drm_fields} DRM fields, "
         f"{r620_note}, NVKMS ioctl + 3 fields, NvRsKmsGpuCaps + {caps_res['field_count']} C/Rust fields)"
     )
     return 0 if overall_passed else 1

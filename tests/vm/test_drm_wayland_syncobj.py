@@ -2586,6 +2586,34 @@ int main(void) {
         self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
         self.assertIn("nv_drm_common_ioctl.h", proc.stderr)
 
+    def test_check_drm_ioctl_abi_compiled_dispatch_table_ignores_commented_entries(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("check_drm_ioctl_abi", ABI_CHECKER)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        rs_text = DRM_SOURCE.read_text(encoding="utf-8")
+        expected = {s for s, _, _, _ in mod.DRM_IOCTL_SPECS} | {
+            s for s, _, _, _ in mod.DRM_IOCTL_SPECS_620
+        }
+        active = mod.probe_rs_drm_ioctl_table_suffixes(rs_text)
+        self.assertEqual(active, expected)
+
+        # Commenting out an R620 dispatch entry must remove it from the compiled table check.
+        commented = rs_text.replace(
+            "\tDRM_IOCTL_DEF_DRV(NVIDIA_SYNCOBJ_GET_SYNCFD,\n"
+            "\t\t\t  nv_rs_ioctl_syncobj_get_syncfd, DRM_RENDER_ALLOW),",
+            "\t/* DRM_IOCTL_DEF_DRV(NVIDIA_SYNCOBJ_GET_SYNCFD,\n"
+            "\t\t\t  nv_rs_ioctl_syncobj_get_syncfd, DRM_RENDER_ALLOW), */",
+            1,
+        )
+        self.assertNotEqual(commented, rs_text)
+        active_commented = mod.probe_rs_drm_ioctl_table_suffixes(commented)
+        self.assertNotIn("SYNCOBJ_GET_SYNCFD", active_commented)
+        self.assertEqual(expected - active_commented, {"SYNCOBJ_GET_SYNCFD"})
+
     def test_modeset_rm_backed_semsurf_observes_gpu_memory_and_fires_waiters(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
@@ -3559,8 +3587,19 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static int nv_rs_kms_lock = 0;
 static int nv_rs_kms_open_lock = 0;
 static int open_lock_acquires = 0;
-#define mutex_lock(m) do { if ((m) == &nv_rs_kms_open_lock) open_lock_acquires++; (*(m))++; } while (0)
-#define mutex_unlock(m) do { assert(*(m) > 0); (*(m))--; } while (0)
+static int lock_event_log[32];
+static int lock_event_n = 0;
+/* Event codes: 1 = open_lock unlock, 2 = kms_lock lock */
+#define mutex_lock(m) do { \
+    if ((m) == &nv_rs_kms_open_lock) open_lock_acquires++; \
+    if ((m) == &nv_rs_kms_lock && lock_event_n < 32) lock_event_log[lock_event_n++] = 2; \
+    (*(m))++; \
+} while (0)
+#define mutex_unlock(m) do { \
+    assert(*(m) > 0); \
+    if ((m) == &nv_rs_kms_open_lock && lock_event_n < 32) lock_event_log[lock_event_n++] = 1; \
+    (*(m))--; \
+} while (0)
 
 struct nv_rs_kms_lut_entry { u16 red, green, blue, reserved; };
 struct nv_rs_kms_color_state {
@@ -3705,11 +3744,13 @@ int main(void) {
     dev.heads[0].hw_switch_pending = false;
     assert(kms_set_lut(&dev, &col) == 0 && bar1_touch_calls == 2);
 
-    /* 2. Permanent GPU removal (`include_static == true`) drains nv_rs_kms_open_lock, unmaps & clears
-     * lut_bar1_va under dev->commit_lock (with nv_rs_kms_lock dropped), and subsequent kms_set_lut
-     * fails closed with -EOPNOTSUPP without touching BAR1! */
+    /* 2. Permanent GPU removal (`include_static == true`) drains nv_rs_kms_open_lock BEFORE the
+     * first nv_rs_kms_lock device scan, unmaps & clears lut_bar1_va under dev->commit_lock (with
+     * nv_rs_kms_lock dropped), and subsequent kms_set_lut fails closed with -EOPNOTSUPP! */
+    lock_event_n = 0;
     kms_revoke_bar1(0x200U, true);
     assert(open_lock_acquires == 1 && nv_rs_kms_open_lock == 0);
+    assert(lock_event_n >= 2 && lock_event_log[0] == 1 && lock_event_log[1] == 2);
     assert(iounmap_calls == 1 && last_iounmap_va == lut_bar1_buf);
     assert(iounmap_commit_lock_held == 1 && iounmap_kms_lock_held == 0);
     assert(dev.heads[0].lut_bar1_va == NULL && !dev.heads[0].lut_ready && dev.heads[0].lut_bar1_revoked);
@@ -8164,10 +8205,12 @@ int main(void) {
 
     /* PRRT_kwDOV-kH5s7GZsVx: Root allocated, Device alloc failed (no buffers/LUTs/channels),
      * close root FREE fails -> retain unconfirmed root on nv_rs_retained_session_list without
-     * blocking reopen, and retire it cleanly once RM later confirms root FREE. */
+     * blocking kms_open_device(), keep it linked on 0x65 retry, and retire only on confirmed FREE. */
     {
         struct nv_rs_kms_device *d_root = calloc(1, sizeof(*d_root));
+        struct nv_rs_kms_device *reopen_root = NULL;
         struct nv_rs_kms_retained_session *s_root;
+        int free_before;
 
         INIT_LIST_HEAD(&d_root->link);
         INIT_LIST_HEAD(&d_root->closing_link);
@@ -8196,19 +8239,46 @@ int main(void) {
                s_root->root_park != NULL);
         assert(!kms_has_unquiesced_retained_session_locked(0x108U));
 
+        /* Retry while RM still returns 0x65: FREE (client, 0, client) sent and record stays linked. */
+        rm_free_n = 0;
+        free_before = rm_free_n;
+        kms_retire_retained_sessions(0x108U, true);
+        assert(rm_free_n > free_before &&
+               rm_free_roots[free_before] == 0xc1d09901U &&
+               rm_free_parents[free_before] == 0U &&
+               rm_free_handles[free_before] == 0xc1d09901U);
+        assert(!list_empty(&nv_rs_retained_session_list));
+        assert(container_of(nv_rs_retained_session_list.next,
+                            struct nv_rs_kms_retained_session, link) == s_root);
+
+        /* Reopen through kms_open_device() succeeds while root-only record is still unconfirmed. */
+        assert(kms_open_device(0x108U, &reopen_root) == 0 && reopen_root != NULL);
+        kms_close_device(reopen_root);
+
+        /* Confirm FREE: FREE (client, 0, client) sent and record is removed. */
+        rm_free_n = 0;
         mock_root_free_status = 0U;
         kms_retire_retained_sessions(0x108U, true);
+        assert(rm_free_n >= 1 &&
+               rm_free_roots[0] == 0xc1d09901U &&
+               rm_free_parents[0] == 0U &&
+               rm_free_handles[0] == 0xc1d09901U);
         assert(list_empty(&nv_rs_retained_session_list));
     }
 
-    /* PRRT_kwDOV-kH5s7GZsV1: Quiesced VRR overflow (NvDisplay FREE confirmed, local retention
-     * table full, root FREE failed) must NOT block reopen and MUST be adoptable by a successor
-     * while keeping h_client + DMA pinned; genuinely unquiesced VRR overflow still blocks. */
+    /* PRRT_kwDOV-kH5s7GZsV1: Quiesced VRR overflow (Core idle timed out, NvDisplay FREE confirmed,
+     * local retention table full, root FREE failed) must NOT block kms_open_device() and MUST be
+     * adopted by the successor while keeping h_client + DMA pinned; genuinely unquiesced VRR
+     * overflow (NvDisplay FREE failed too) still returns -EBUSY on kms_open_device() and refuses
+     * adoption. */
     {
         struct nv_rs_kms_device *d_q = calloc(1, sizeof(*d_q));
-        struct nv_rs_kms_device succ;
+        struct nv_rs_kms_device *reopen_q = NULL;
         struct nv_rs_kms_retained_session *s_q;
+        static u8 fake_bar0_q[64];
+        bool saw_nvdisp_free = false;
         u32 slot_i;
+        int fi;
 
         for (slot_i = 0; slot_i < NV_RS_KMS_MAX_RETAINED_VRR; slot_i++) {
             nv_rs_retained_vrr_cleanups[slot_i].active = true;
@@ -8233,7 +8303,11 @@ int main(void) {
         d_q->num_heads = 1U;
         d_q->hw_channels_ready = true;
         d_q->caps.disp_class = 0xc770U;
+        d_q->disp_bar0 = fake_bar0_q;
+        d_q->core_pb.cpu_va = fake_bar0_q;
         d_q->core_pb.os_handle = (void *)(uintptr_t)0x9902ULL;
+        d_q->heads[0].hw_vrr_dirty = true;
+        d_q->heads[0].hw_dpy_id = 0x400U;
         d_q->vrr_pending_cleanups[0].dpy_id = 0x400U;
         d_q->vrr_pending_cleanups[0].vrr_pending = true;
         d_q->vrr_pending_cleanups[0].vrr_steps = KMS_VRR_STEP_ALL;
@@ -8242,9 +8316,19 @@ int main(void) {
         d_q->root_park = calloc(1, sizeof(*d_q->root_park));
         list_add_tail(&d_q->link, &nv_rs_kms_devices);
 
-        mock_nvdisp_free_status = 0U; /* NvDisplay FREE confirmed -> VRR slot quiesced */
+        /* Core idle times out, NvDisplay FREE succeeds -> quiesced solely via NvDisplay FREE! */
+        rm_free_n = 0;
+        mock_close_wait_idle_ok = false;
+        mock_nvdisp_free_status = 0U;
         mock_root_free_status = 0x65U;
         kms_close_device(d_q);
+        mock_close_wait_idle_ok = true;
+        for (fi = 0; fi < rm_free_n; fi++) {
+            if (rm_free_roots[fi] == 0xc1d09902U &&
+                rm_free_handles[fi] == NV_KMS_H_NVDISPLAY)
+                saw_nvdisp_free = true;
+        }
+        assert(saw_nvdisp_free);
         assert(!list_empty(&nv_rs_retained_session_list));
         s_q = container_of(nv_rs_retained_session_list.next,
                            struct nv_rs_kms_retained_session, link);
@@ -8253,19 +8337,22 @@ int main(void) {
                (s_q->quiesced_vrr_dpy_mask & 0x400U) != 0U);
         assert(!kms_has_unquiesced_retained_session_locked(0x109U));
 
-        memset(&succ, 0, sizeof(succ));
-        succ.gpu_id = 0x109U;
-        succ.num_heads = 1U;
-        kms_vrr_adopt_retained_cleanups_locked(&succ);
-        assert(succ.vrr_pending_cleanups[0].dpy_id == 0x400U &&
-               succ.vrr_pending_cleanups[0].vrr_pending);
+        /* Reopen through kms_open_device() succeeds while root FREE still fails, adopting 0x400U
+         * while keeping s_q->h_client and s_q->core_pb pinned on nv_rs_retained_session_list! */
+        assert(kms_open_device(0x109U, &reopen_q) == 0 && reopen_q != NULL);
+        assert(reopen_q->vrr_pending_cleanups[0].dpy_id == 0x400U &&
+               reopen_q->vrr_pending_cleanups[0].vrr_pending);
         assert(s_q->unquiesced_vrr_count == 0U && s_q->h_client == 0xc1d09902U &&
                s_q->core_pb.os_handle == (void *)(uintptr_t)0x9902ULL);
         assert(!list_empty(&nv_rs_retained_session_list));
+        reopen_q->vrr_pending_cleanups[0].vrr_pending = false;
+        reopen_q->vrr_pending_cleanups[0].dpy_id = 0U;
+        kms_close_device(reopen_q);
 
-        /* Genuinely unquiesced VRR overflow still blocks reopen and refuses adoption. */
+        /* Genuinely unquiesced VRR overflow still blocks kms_open_device() with -EBUSY and refuses adoption. */
         {
             struct nv_rs_kms_device *d_u = calloc(1, sizeof(*d_u));
+            struct nv_rs_kms_device *reopen_u = NULL;
             struct nv_rs_kms_device succ_u;
             static u8 fake_bar0_u[64];
 
@@ -8304,6 +8391,7 @@ int main(void) {
             mock_close_wait_idle_ok = true;
             mock_nvdisp_free_status = 0U;
             assert(kms_has_unquiesced_retained_session_locked(0x10aU));
+            assert(kms_open_device(0x10aU, &reopen_u) == -EBUSY && reopen_u == NULL);
 
             memset(&succ_u, 0, sizeof(succ_u));
             succ_u.gpu_id = 0x10aU;
