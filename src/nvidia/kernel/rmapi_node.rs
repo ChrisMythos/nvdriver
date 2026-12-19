@@ -428,6 +428,21 @@ pub(crate) unsafe fn ga10x_rusd_arm_hwmon(
     }
 }
 
+/// Clears the kernel `POLL_HWMON` RUSD request on a GMCAPI GPU while preserving client-owned
+/// RUSD masks. Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_rusd_disarm_hwmon(g: &mut crate::ga10x::Ga10xGpu) -> i32 {
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock`, giving exclusive access to `RMAPI_NODE_PTR`
+    // when initialized.
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if node_ptr.is_null() {
+            return -19;
+        }
+        crate::gsp_route::rusd_disarm_hwmon(&mut *node_ptr, g)
+    }
+}
+
 // hwmon and RM API power-cap publication (`kernel-open/nvidia`): one declaration for every caller in this module.
 unsafe extern "C" {
     fn nv_rs_hwmon_update_sample(

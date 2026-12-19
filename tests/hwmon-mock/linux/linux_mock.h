@@ -117,8 +117,38 @@ static inline bool cancel_delayed_work_sync(struct delayed_work *dw)
     return was;
 }
 
+#include <errno.h>
+#include <stdlib.h>
+
+struct kernel_param { void *arg; };
+struct kernel_param_ops {
+    int (*set)(const char *val, const struct kernel_param *kp);
+    int (*get)(char *buf, const struct kernel_param *kp);
+};
+static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res)
+{
+    char *end = NULL;
+    unsigned long v;
+    if (!s || !*s)
+        return -EINVAL;
+    v = strtoul(s, &end, (int)base);
+    if (!end || (*end != '\0' && *end != '\n'))
+        return -EINVAL;
+    *res = (unsigned int)v;
+    return 0;
+}
+static inline int param_get_uint(char *buf, const struct kernel_param *kp)
+{
+    return snprintf(buf, 32, "%u\n", *(unsigned int *)kp->arg);
+}
 #define module_param(name, type, perm) \
     static void mock_set_##name(unsigned int v) { name = v; }
+#define module_param_cb(name, ops, parg, perm) \
+    static void mock_set_##name(unsigned int v) { \
+        char _b[32]; struct kernel_param _kp = { .arg = (parg) }; \
+        snprintf(_b, sizeof(_b), "%u", v); \
+        (void)(ops)->set(_b, &_kp); \
+    }
 #define MODULE_PARM_DESC(name, desc)
 
 struct pci_dev;

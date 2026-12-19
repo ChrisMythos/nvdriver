@@ -3031,6 +3031,21 @@ pub(crate) fn hwmon_retry_limits(gpu_id: u32) -> i32 {
     g.retry_hwmon_limits_gmc()
 }
 
+/// Releases the kernel hwmon RUSD polling request (`POLL_HWMON`) on a GMCAPI GSP-RM GPU when
+/// `hwmon_poll_ms` is switched to `0` (passive mirror only), preserving client-owned RUSD masks.
+/// Caller holds `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn hwmon_disarm_rusd(gpu_id: u32) -> i32 {
+    let Some(g) = get(gpu_id) else {
+        return -19; // -ENODEV
+    };
+    if !g.gmc() || !g.rusd_linked || !g.transport_running() {
+        return 0;
+    }
+    // SAFETY: caller holds `nv_rs_rmapi_node_lock`, giving exclusive access to `RMAPI_NODE_PTR`.
+    unsafe { crate::rmapi_node::ga10x_rusd_disarm_hwmon(g) }
+}
+
 #[inline(never)]
 fn finish_power_control(
     res: Result<(u32, Option<u32>), i32>,

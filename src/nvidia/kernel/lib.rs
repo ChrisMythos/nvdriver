@@ -472,10 +472,27 @@ pub extern "C" fn nv_rs_ga10x_hwmon_retry_limits(gpu_id: u32) -> i32 {
     }
 }
 
+/// Clears the kernel `POLL_HWMON` RUSD request on a GMCAPI GPU when `hwmon_poll_ms` is switched
+/// to `0`, reconciling the firmware polling mask while preserving client-owned RUSD masks.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_hwmon_disarm_rusd(gpu_id: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::hwmon_disarm_rusd(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        -19
+    }
+}
+
 /// Lock-free seqlock reader decoding a 615/620/621 DMA-coherent `NV00DE_SHARED_DATA` buffer
 /// into an `HwmonSample` (and optionally writing the 10 per-channel producer `lastModifiedTimestamp`
-/// values to `out_stamps` when non-null) without holding `nv_rs_rmapi_node_lock` or issuing any
-/// GSP RPC.
+/// values to `out_stamps`, the selected power source tag to `out_power_src`, and the `powerLimitGpu`
+/// producer timestamp to `out_power_cap_ts` when non-null) without holding `nv_rs_rmapi_node_lock`
+/// or issuing any GSP RPC.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     kaddr: *const core::ffi::c_void,
@@ -483,6 +500,7 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     out_stamps: *mut u64,
     out_power_src: *mut u8,
+    out_power_cap_ts: *mut u64,
 ) -> i32 {
     use nv_rs_core::gpu::hwmon_telemetry::{
         decode_rusd_620_hwmon_sample_with_stamps, RUSD_LIVE_STAMP_COUNT,
@@ -497,10 +515,11 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
         || limit < SHARED_DATA_BYTES_620
         || (!out_stamps.is_null() && !valid(out_stamps))
         || (!out_power_src.is_null() && !valid(out_power_src))
+        || (!out_power_cap_ts.is_null() && !valid(out_power_cap_ts))
     {
         return -22; // -EINVAL
     }
-    let (sample, stamps, power_src) = decode_rusd_620_hwmon_sample_with_stamps(|off| {
+    let (sample, stamps, power_src, power_cap_ts) = decode_rusd_620_hwmon_sample_with_stamps(|off| {
         if off > limit - 8 || (off & 7) != 0 {
             return 0;
         }
@@ -520,6 +539,10 @@ pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     if !out_power_src.is_null() {
         // SAFETY: `out_power_src` passed `valid(out_power_src)` above.
         unsafe { core::ptr::write(out_power_src, power_src) };
+    }
+    if !out_power_cap_ts.is_null() {
+        // SAFETY: `out_power_cap_ts` passed `valid(out_power_cap_ts)` above.
+        unsafe { core::ptr::write(out_power_cap_ts, power_cap_ts) };
     }
     0
 }
@@ -594,6 +617,7 @@ mod hwmon_rusd_ffi_tests {
         let mut out = HwmonSample::default();
         let mut stamps = [0u64; 10];
         let mut power_src = 0xffu8;
+        let mut power_cap_ts = 0xffffu64;
         let mut buf = [0u64; SHARED_DATA_BYTES_620 / 8];
         let ptr = buf.as_ptr() as *const c_void;
 
@@ -604,6 +628,7 @@ mod hwmon_rusd_ffi_tests {
                 &mut out,
                 stamps.as_mut_ptr(),
                 &mut power_src,
+                &mut power_cap_ts,
             ),
             -22
         );
@@ -614,6 +639,7 @@ mod hwmon_rusd_ffi_tests {
                 core::ptr::null_mut(),
                 stamps.as_mut_ptr(),
                 &mut power_src,
+                &mut power_cap_ts,
             ),
             -22
         );
@@ -625,6 +651,7 @@ mod hwmon_rusd_ffi_tests {
                 &mut out,
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
+                core::ptr::null_mut(),
             ),
             -22
         );
@@ -633,6 +660,7 @@ mod hwmon_rusd_ffi_tests {
                 ptr,
                 (SHARED_DATA_BYTES_620 - 8) as u32,
                 &mut out,
+                core::ptr::null_mut(),
                 core::ptr::null_mut(),
                 core::ptr::null_mut(),
             ),
@@ -647,12 +675,14 @@ mod hwmon_rusd_ffi_tests {
                 &mut out,
                 stamps.as_mut_ptr(),
                 &mut power_src,
+                &mut power_cap_ts,
             ),
             0
         );
         assert_eq!(out.valid_mask, 0);
         assert_eq!(stamps, [0u64; 10]);
         assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_NONE);
+        assert_eq!(power_cap_ts, 0);
 
         // Populate all 8 live RUSD channels with distinct committed sequence numbers / timestamps.
         write_u64(&mut buf, OFF_620_TEMP_GPU, 102);
@@ -677,6 +707,7 @@ mod hwmon_rusd_ffi_tests {
                 &mut out,
                 stamps.as_mut_ptr(),
                 &mut power_src,
+                &mut power_cap_ts,
             ),
             0
         );
@@ -701,5 +732,6 @@ mod hwmon_rusd_ffi_tests {
         assert_eq!(out.pstate, 8);
         assert_eq!(stamps, [102, 0, 0, 204, 0, 306, 306, 408, 408, 510]);
         assert_eq!(power_src, nv_rs_core::gpu::hwmon_telemetry::RUSD_POWER_SRC_AVG);
+        assert_eq!(power_cap_ts, 206);
     }
 }

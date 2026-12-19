@@ -823,17 +823,18 @@ pub const RUSD_POWER_SRC_POLICY: u8 = 3;
 
 /// Lock-free decoder for 615/620/621 `NV00DE_SHARED_DATA` (`3184` B) into an [`HwmonSample`]
 /// plus per-channel producer `lastModifiedTimestamp` values (`[TEMP, 0 /*HOTSPOT*/, 0 /*MEM*/,
-/// POWER, 0 /*VOLT*/, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE]`) and the selected power
-/// source block tag so callers renew freshness only when the same GSP-RM producer block published
-/// a newer snapshot.
+/// POWER, 0 /*VOLT*/, GPC_CLK, MEM_CLK, GPU_UTIL, MEM_UTIL, PSTATE]`), the selected power
+/// source block tag, and the `powerLimitGpu` producer timestamp so callers renew freshness and
+/// reclaim `power1_cap` ownership only when the GSP-RM producer block published a newer snapshot.
 #[inline(never)]
 pub fn decode_rusd_620_hwmon_sample_with_stamps(
     load: impl Fn(usize) -> u64,
-) -> (HwmonSample, [u64; RUSD_LIVE_STAMP_COUNT], u8) {
+) -> (HwmonSample, [u64; RUSD_LIVE_STAMP_COUNT], u8, u64) {
     use crate::rmapi::rusd;
     let mut s = HwmonSample::default();
     let mut stamps = [0u64; RUSD_LIVE_STAMP_COUNT];
     let mut power_src = RUSD_POWER_SRC_NONE;
+    let mut power_cap_ts = 0u64;
 
     // temperatures[RUSD_TEMPERATURE_TYPE_GPU]: +8 = NvTemp (S24.8 C) -> millidegrees C.
     if let Some((ts, [w0])) = rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_TEMP_GPU) {
@@ -872,7 +873,7 @@ pub fn decode_rusd_620_hwmon_sample_with_stamps(
     }
 
     // powerLimitGpu: +8 = requestedmW, +12 = enforcedmW. Prefer enforced active TGP limit.
-    if let Some([w0]) = rusd::read_block_words::<1>(&load, rusd::OFF_620_POWER_LIMIT_GPU) {
+    if let Some((ts, [w0])) = rusd::read_block_words_ts::<1>(&load, rusd::OFF_620_POWER_LIMIT_GPU) {
         let req_mw = w0 as u32;
         let enf_mw = (w0 >> 32) as u32;
         if let Some(uw) =
@@ -880,6 +881,7 @@ pub fn decode_rusd_620_hwmon_sample_with_stamps(
         {
             s.power_cap_uw = uw;
             s.valid_mask |= VALID_POWER_CAP;
+            power_cap_ts = ts;
         }
     }
 
@@ -926,7 +928,7 @@ pub fn decode_rusd_620_hwmon_sample_with_stamps(
         }
     }
 
-    (s, stamps, power_src)
+    (s, stamps, power_src, power_cap_ts)
 }
 
 /// Lock-free decoder for 615/620/621 `NV00DE_SHARED_DATA` (`3184` B) into an [`HwmonSample`].
@@ -1820,13 +1822,14 @@ mod tests {
         rusd_write_u64(&mut buf, rusd::OFF_620_TEMP_GPU, ts);
         rusd_write_u64(&mut buf, rusd::OFF_620_TEMP_GPU + 8, 1_099_520_000u64);
 
-        let (s, _, psrc1) =
+        let (s, _, psrc1, cap_ts1) =
             decode_rusd_620_hwmon_sample_with_stamps(|off| rusd_read_u64(&buf, off));
         assert_eq!(
             s.valid_mask,
             VALID_POWER | VALID_POWER_CAP | VALID_GPC_CLK | VALID_MEM_UTIL
         );
         assert_eq!(psrc1, RUSD_POWER_SRC_INST);
+        assert_eq!(cap_ts1, ts);
         assert_eq!(s.power_uw, 22_500_000);
         assert_eq!(s.power_cap_uw, 300_000_000);
         assert_eq!(s.gpc_mhz, 210);
@@ -1838,9 +1841,10 @@ mod tests {
         rusd_write_u64(&mut buf, rusd::OFF_620_POWER_POLICY_STATUS + 8, 31_400);
         // Multi-bit pstate mask 0x3 and out-of-range 1<<16 rejected; P0 (1) accepted
         rusd_write_u64(&mut buf, rusd::OFF_620_PERF_CURRENT_PSTATE + 8, 0x3);
-        let (s2, _, psrc2) =
+        let (s2, _, psrc2, cap_ts2) =
             decode_rusd_620_hwmon_sample_with_stamps(|off| rusd_read_u64(&buf, off));
         assert_eq!(psrc2, RUSD_POWER_SRC_POLICY);
+        assert_eq!(cap_ts2, ts);
         assert_eq!(s2.power_uw, 31_400_000);
         assert_eq!(s2.valid_mask & VALID_PSTATE, 0);
 

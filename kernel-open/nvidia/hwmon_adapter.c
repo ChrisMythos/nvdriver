@@ -92,9 +92,6 @@ static_assert(NV_RS_HWMON_LIVE_COUNT == 10,
 #if IS_ENABLED(CONFIG_HWMON)
 
 static unsigned int hwmon_poll_ms = 500;
-module_param(hwmon_poll_ms, uint, 0644);
-MODULE_PARM_DESC(hwmon_poll_ms,
-                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap)");
 
 extern void nv_rs_rmapi_node_lock(void);
 extern int nv_rs_rmapi_node_trylock(void);
@@ -102,10 +99,12 @@ extern void nv_rs_rmapi_node_unlock(void);
 extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
 extern int nv_rs_ga10x_hwmon_poll_volt(u32 gpu_id, u32 *volt_mv_out);
 extern int nv_rs_ga10x_hwmon_retry_limits(u32 gpu_id);
+extern int nv_rs_ga10x_hwmon_disarm_rusd(u32 gpu_id);
 extern int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len,
                                      struct nv_rs_hwmon_sample *out,
                                      u64 *stamps_out,
-                                     u8 *power_src_out);
+                                     u8 *power_src_out,
+                                     u64 *power_cap_ts_out);
 
 struct nv_rs_hwmon_slot {
     bool in_use;
@@ -123,6 +122,10 @@ struct nv_rs_hwmon_slot {
     const void *rusd_kaddr;
     u32 rusd_len;
     u64 rusd_gen;
+    /* True once GMCAPI firmware (615/620/621) links RUSD on this GPU so
+     * unattached in0_input reads use nonblocking lazy RUSD arming instead of
+     * the legacy 580 blocking refresh path. */
+    bool is_gmc;
     /* Live temp1 channel label (see nv_rs_hwmon_label): static string
      * literal, never freed. */
     const char *label;
@@ -154,6 +157,8 @@ struct nv_rs_hwmon_slot {
     bool rusd_obs_valid[NV_RS_HWMON_LIVE_COUNT];
     u8 rusd_power_src;
     bool power_cap_from_rusd;
+    u64 rusd_power_cap_ts;
+    bool rusd_power_cap_ts_valid;
     u64 power_cap_pub_seq;
     u64 pub_seq[NV_RS_HWMON_LIVE_COUNT];
     atomic_t valid_mask;
@@ -327,6 +332,7 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
     u32 rusd_len = 0;
     u64 rusd_gen = 0;
     u8 power_src = 0;
+    u64 power_cap_ts = 0;
     int rc = -ENODEV;
     int i;
 
@@ -366,7 +372,7 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
 
     memset(rusd_ts, 0, sizeof(rusd_ts));
     rc = nv_rs_hwmon_read_rusd_620(rusd_kaddr, rusd_len, &sample, rusd_ts,
-                                   &power_src);
+                                   &power_src, &power_cap_ts);
     obs_end = jiffies;
     max_age = msecs_to_jiffies(NV_RS_HWMON_ACTIVE_MAX_AGE_MS);
 
@@ -443,24 +449,59 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
             }
             if (rc == 0) {
                 struct nv_rs_hwmon_sample s = sample;
+                bool have_rusd_cap = (sample.valid_mask & NV_RS_HWMON_VALID_POWER_CAP) != 0 &&
+                                     power_cap_ts != 0;
+                bool cap_mirror_active = !slot->power_cap_from_rusd &&
+                                         ((atomic_read(&slot->valid_mask) &
+                                           NV_RS_HWMON_VALID_POWER_CAP) != 0);
 
                 s.valid_mask &= (NV_RS_HWMON_VALID_TEMP_MAX |
                                  NV_RS_HWMON_VALID_TEMP_CRIT |
                                  NV_RS_HWMON_VALID_POWER_CAP);
                 if (slot->power_cap_pub_seq != cap_seq_before) {
-                    /* Preserve a newer cap reply mirrored concurrently during read. */
+                    /* Preserve a newer cap reply mirrored concurrently during read,
+                     * and baseline this RUSD cap timestamp so subsequent reads of the
+                     * unchanged block cannot restore the older RUSD cap. */
                     s.valid_mask &= ~NV_RS_HWMON_VALID_POWER_CAP;
-                } else if (sample.valid_mask & NV_RS_HWMON_VALID_POWER_CAP) {
-                    slot->power_cap_from_rusd = true;
-                } else if (slot->power_cap_from_rusd) {
-                    atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
-                    slot->power_cap_from_rusd = false;
+                    if (have_rusd_cap) {
+                        slot->rusd_power_cap_ts = power_cap_ts;
+                        slot->rusd_power_cap_ts_valid = true;
+                    }
+                } else if (have_rusd_cap) {
+                    if (cap_mirror_active) {
+                        /* Keep the newer mirrored cap until the RUSD cap block's
+                         * producer timestamp advances past the recorded baseline. */
+                        if (!slot->rusd_power_cap_ts_valid ||
+                            power_cap_ts == slot->rusd_power_cap_ts) {
+                            s.valid_mask &= ~NV_RS_HWMON_VALID_POWER_CAP;
+                            slot->rusd_power_cap_ts = power_cap_ts;
+                            slot->rusd_power_cap_ts_valid = true;
+                        } else {
+                            slot->rusd_power_cap_ts = power_cap_ts;
+                            slot->rusd_power_cap_ts_valid = true;
+                            slot->power_cap_from_rusd = true;
+                        }
+                    } else {
+                        slot->rusd_power_cap_ts = power_cap_ts;
+                        slot->rusd_power_cap_ts_valid = true;
+                        slot->power_cap_from_rusd = true;
+                    }
+                } else {
+                    s.valid_mask &= ~NV_RS_HWMON_VALID_POWER_CAP;
+                    if (slot->power_cap_from_rusd) {
+                        atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
+                        slot->power_cap_from_rusd = false;
+                    }
+                    slot->rusd_power_cap_ts = 0;
+                    slot->rusd_power_cap_ts_valid = false;
                 }
                 nv_rs_hwmon_apply_sample(slot, &s);
             } else if (slot->power_cap_pub_seq == cap_seq_before &&
                        slot->power_cap_from_rusd) {
                 atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
                 slot->power_cap_from_rusd = false;
+                slot->rusd_power_cap_ts = 0;
+                slot->rusd_power_cap_ts_valid = false;
             }
         }
         WRITE_ONCE(slot->last_poll_jiffies, obs_end);
@@ -885,7 +926,8 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     u32 mask;
     long value = 0;
 
-    if (idx == NV_RS_HWMON_LIVE_VOLT && !slot->poll_fn) {
+    if (idx == NV_RS_HWMON_LIVE_VOLT && !slot->poll_fn &&
+        (nv_rs_hwmon_has_rusd(slot) || READ_ONCE(slot->is_gmc))) {
         if (!nv_rs_hwmon_has_rusd(slot))
             nv_rs_hwmon_maybe_refresh_mode(slot, true);
         if (nv_rs_hwmon_has_rusd(slot))
@@ -1220,6 +1262,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     WRITE_ONCE(slot->rusd_kaddr, NULL);
     slot->rusd_len = 0;
     slot->rusd_gen = 0;
+    WRITE_ONCE(slot->is_gmc, false);
     slot->label = nv_rs_hwmon_label(dev);
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
@@ -1237,6 +1280,8 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
     slot->rusd_power_src = 0;
     slot->power_cap_from_rusd = false;
+    slot->rusd_power_cap_ts = 0;
+    slot->rusd_power_cap_ts_valid = false;
     slot->power_cap_pub_seq = 0;
     memset(slot->pub_seq, 0, sizeof(slot->pub_seq));
     atomic_set(&slot->valid_mask, 0);
@@ -1468,10 +1513,13 @@ void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits
         WRITE_ONCE(slot->rusd_kaddr, kaddr);
         slot->rusd_len = len;
         slot->rusd_gen++;
+        WRITE_ONCE(slot->is_gmc, true);
         memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
         memset(slot->rusd_obs_jiffies, 0, sizeof(slot->rusd_obs_jiffies));
         memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
         slot->rusd_power_src = 0;
+        slot->rusd_power_cap_ts = 0;
+        slot->rusd_power_cap_ts_valid = false;
         WRITE_ONCE(slot->attempted, false);
         WRITE_ONCE(slot->volt_attempted, false);
         WRITE_ONCE(slot->limits_settled, limits_settled);
@@ -1503,6 +1551,8 @@ void nv_rs_hwmon_detach_rusd(u32 gpu_id)
         memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
         slot->rusd_power_src = 0;
         slot->power_cap_from_rusd = false;
+        slot->rusd_power_cap_ts = 0;
+        slot->rusd_power_cap_ts_valid = false;
         WRITE_ONCE(slot->limits_settled, false);
         WRITE_ONCE(slot->limits_attempted, false);
         for (i = 0; i < NV_RS_HWMON_LIVE_COUNT; i++) {
@@ -1520,6 +1570,63 @@ void nv_rs_hwmon_detach_rusd(u32 gpu_id)
      * poll_lock or rmapi_node_lock), so synchronous cancel here is deadlock-free. */
     cancel_delayed_work_sync(&slot->rusd_obs_work);
 }
+
+void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc)
+{
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_find_slot(gpu_id);
+
+    if (!slot)
+        return;
+    WRITE_ONCE(slot->is_gmc, is_gmc);
+}
+
+/* Reconcile firmware POLL_HWMON to 0 on GMC GPUs when hwmon_poll_ms switches to 0
+ * (passive mirror only), preserving client-owned RUSD polling masks and letting
+ * a later re-enable restore POLL_HWMON on the next read. */
+static int nv_rs_hwmon_poll_ms_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int next = 0;
+    u32 gpus[NV_RS_HWMON_MAX_GPUS];
+    int n = 0;
+    int i;
+    int rc;
+
+    rc = kstrtouint(val, 0, &next);
+    if (rc)
+        return rc;
+    WRITE_ONCE(*(unsigned int *)kp->arg, next);
+    if (next != 0)
+        return 0;
+
+    mutex_lock(&nv_rs_hwmon_lock);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *s = &nv_rs_hwmon_slots[i];
+
+        if (s->in_use && !READ_ONCE(s->removing) && !s->poll_fn &&
+            (READ_ONCE(s->rusd_kaddr) != NULL || READ_ONCE(s->is_gmc)))
+            gpus[n++] = READ_ONCE(s->gpu_id);
+    }
+    mutex_unlock(&nv_rs_hwmon_lock);
+
+    for (i = 0; i < n; i++) {
+        nv_rs_rmapi_node_lock();
+        if (READ_ONCE(hwmon_poll_ms) == 0) {
+            (void)nv_rs_ga10x_hwmon_disarm_rusd(gpus[i]);
+            nv_rs_hwmon_detach_rusd(gpus[i]);
+        }
+        nv_rs_rmapi_node_unlock();
+    }
+    return 0;
+}
+
+static const struct kernel_param_ops nv_rs_hwmon_poll_ms_ops = {
+    .set = nv_rs_hwmon_poll_ms_set,
+    .get = param_get_uint,
+};
+
+module_param_cb(hwmon_poll_ms, &nv_rs_hwmon_poll_ms_ops, &hwmon_poll_ms, 0644);
+MODULE_PARM_DESC(hwmon_poll_ms,
+                 "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap)");
 
 bool nv_rs_hwmon_poll_enabled(void)
 {
@@ -1616,6 +1723,11 @@ void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits
 void nv_rs_hwmon_detach_rusd(u32 gpu_id)
 {
     (void)gpu_id;
+}
+
+void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc)
+{
+    (void)gpu_id; (void)is_gmc;
 }
 
 bool nv_rs_hwmon_poll_enabled(void)

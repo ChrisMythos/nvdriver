@@ -68,6 +68,8 @@ unsafe extern "C" {
         limits_settled: bool,
     );
     #[cfg(not(any(test, feature = "host")))]
+    fn nv_rs_hwmon_set_gmc(gpu_id: u32, is_gmc: bool);
+    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_hwmon_poll_enabled() -> bool;
     #[cfg(not(test))]
     fn nv_rs_unlock_nvenc_sessions() -> bool;
@@ -12888,6 +12890,11 @@ pub(crate) fn rusd_link(
     if !g.rusd_linked {
         return;
     }
+    #[cfg(not(any(test, feature = "host")))]
+    // SAFETY: `nv_rs_hwmon_set_gmc` updates the GPU's hwmon slot profile bit under `nv_rs_hwmon_lock`.
+    unsafe {
+        nv_rs_hwmon_set_gmc(gpu, g.gmc());
+    }
     let hwmon_rusd = g.gmc() && hwmon_poll_enabled();
     node.classes.rusd.set_kernel_mask_pending(
         gpu,
@@ -13000,6 +13007,27 @@ pub(crate) fn rusd_arm_hwmon(
     if !out.is_null() && (out as usize).is_multiple_of(core::mem::align_of::<nv_rs_core::gpu::hwmon_telemetry::HwmonSample>()) {
         // SAFETY: `out` is non-null and aligned for `HwmonSample`, provided by `nv_rs_ga10x_hwmon_poll`.
         unsafe { core::ptr::write(out, nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default()) };
+    }
+    0
+}
+
+/// Releases the kernel hwmon RUSD polling bit (`POLL_HWMON`) on a GMCAPI GPU when `hwmon_poll_ms`
+/// is switched to `0`, preserving any client-owned RUSD masks. Caller holds `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn rusd_disarm_hwmon(node: &mut Node, g: &mut Ga10xGpu) -> i32 {
+    let gpu = g.gpu_id;
+    let Some(b) = node.classes.rusd.buffer(gpu).filter(|b| !b.shadow) else {
+        return 0;
+    };
+    let next = b.kernel_mask & !rusd::POLL_HWMON;
+    if b.kernel_mask != next || node.classes.rusd.kernel_mask_confirmed(gpu, rusd::POLL_HWMON) {
+        let st = node
+            .classes
+            .rusd
+            .set_kernel_mask(gpu, next, |_, req| rusd_send_on(g, req, true));
+        if st != nv_rs_core::rmapi::status::OK {
+            return if g.transport_running() { -61 } else { -19 };
+        }
     }
     0
 }
