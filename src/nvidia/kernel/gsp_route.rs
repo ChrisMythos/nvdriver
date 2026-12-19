@@ -1327,7 +1327,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     notification_pending: false,
     queue: MemMapperQueue::EMPTY,
 };
-const MAX_MEM_MAPPERS: usize = 512;
+const MAX_MEM_MAPPERS: usize = 1024;
 const MAX_MM_PENDING: usize = 4096;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
@@ -1450,7 +1450,7 @@ fn drop_mem_mapper_client(client: u32, owner: u64) {
 }
 
 fn drop_mem_mapper_gpu_client(gpu: u32, client: u32) {
-    for i in 0..MAX_MEM_MAPPERS {
+    for i in 0..mem_mappers_hi() {
         let mm = mem_mappers()[i];
         if mm.used && mm.gpu == gpu && mm.client == client {
             mm_clear_queue(i);
@@ -6284,14 +6284,7 @@ fn post_alloc_mem_mapper(
     // One user may not take every mapper slot from the other tenants. The alloc runs in
     // the caller's ioctl, so the current uid is the caller's.
     let uid = unsafe { nv_rs_current_uid() };
-    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
-        mm_uid_used(uid, false),
-        MAX_MEM_MAPPERS,
-        owner == KERNEL_MODESET_OWNER,
-    ) {
-        return Some(ST_NO_MEMORY);
-    }
-    let Some(idx) = mem_mappers().iter().position(|m| !m.used) else {
+    let Some(idx) = reserve_mem_mapper_slot(uid, owner) else {
         return Some(ST_NO_MEMORY);
     };
     mem_mapper_set(
@@ -6787,6 +6780,17 @@ fn write_mem_mapper_status(
     }
 }
 
+fn reserve_mem_mapper_slot(uid: u32, owner: u64) -> Option<usize> {
+    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
+        mm_uid_used(uid, false),
+        MAX_MEM_MAPPERS,
+        owner == KERNEL_MODESET_OWNER,
+    ) {
+        return None;
+    }
+    mem_mappers().iter().position(|m| !m.used)
+}
+
 /// Pumps all `NV_MEMORY_MAPPER` instances with queued operations. Returns `(signaled_any, any_pending)`.
 #[inline(never)]
 fn pump_all_mem_mappers(
@@ -6795,6 +6799,9 @@ fn pump_all_mem_mappers(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
+    if mem_mappers_hi() == 0 {
+        return (false, false);
+    }
     let mut next_slot = match gpu_filter {
         Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
         None => unsafe { MM_PUMP_CURSOR },
@@ -14605,7 +14612,7 @@ fn poll_semsurf_waiters_and_queue(
 #[inline(never)]
 fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
     let mut pending = false;
-    for i in 0..MAX_MEM_MAPPERS {
+    for i in 0..mem_mappers_hi() {
         let mm = mem_mappers()[i];
         if !mm.used
             || (mm.queue.q_head == 0 && !mm.notification_pending)
@@ -29000,5 +29007,68 @@ mod tests {
         });
 
         clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn mem_mapper_table_scales_past_128_per_uid_with_bounded_bss() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        for i in 0..MAX_MEM_MAPPERS {
+            if mem_mappers()[i].used {
+                mm_clear_queue(i);
+                mem_mapper_clear(i);
+            }
+        }
+        assert!(
+            core::mem::size_of::<MemMapper>() <= 128,
+            "MemMapper grew unexpectedly ({} bytes); keep .bss bounded",
+            core::mem::size_of::<MemMapper>()
+        );
+        let uid_quota = MAX_MEM_MAPPERS / nv_rs_core::rmapi::memory::MEM_MAPPER_OWNER_SHARE;
+        assert_eq!(MAX_MEM_MAPPERS, 1024);
+        assert_eq!(uid_quota, 512);
+
+        // Allocate > 128 mappers (all the way to 512) under one non-kernel UID (CTS-2).
+        for n in 0..uid_quota {
+            let idx = reserve_mem_mapper_slot(1000, 0x1000 + n as u64)
+                .expect("single UID must admit up to 512 mappers");
+            mem_mapper_set(
+                idx,
+                MemMapper {
+                    used: true,
+                    uid: 1000,
+                    owner: 0x1000 + n as u64,
+                    client: 0xc1d0_0000 + n as u32,
+                    ..EMPTY_MEM_MAPPER
+                },
+            );
+        }
+        assert_eq!(mem_mappers_hi(), uid_quota);
+        assert_eq!(reserve_mem_mapper_slot(1000, 0x9999), None);
+
+        // Another tenant UID and the kernel owner remain unblocked.
+        let other = reserve_mem_mapper_slot(1001, 0x8000).expect("second UID unaffected");
+        assert_eq!(other, uid_quota);
+        mem_mapper_set(
+            other,
+            MemMapper {
+                used: true,
+                uid: 1001,
+                owner: 0x8000,
+                client: 0xc1d1_0000,
+                ..EMPTY_MEM_MAPPER
+            },
+        );
+        let kern = reserve_mem_mapper_slot(1000, KERNEL_MODESET_OWNER)
+            .expect("kernel modeset owner bypasses per-UID cap");
+        assert_eq!(kern, uid_quota + 1);
+
+        for i in 0..mem_mappers_hi() {
+            if mem_mappers()[i].used {
+                mm_clear_queue(i);
+                mem_mapper_clear(i);
+            }
+        }
+        assert_eq!(mem_mappers_hi(), 0);
     }
 }
