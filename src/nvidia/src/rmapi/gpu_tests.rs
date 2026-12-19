@@ -21728,6 +21728,40 @@ mod pr10_tests {
         assert_eq!(eng.unmaps[0].2, 0xa222_0000);
         assert!(!node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
 
+        // 6c. PRRT_kwDOV-kH5s7GceMq: `commit_unconfirmed_dma_map` for a failed non-sparse Memory
+        //     Mapper MAP preserves `cleanup_owner` so scoped `(gpu_a, client_a)` cleanup sees and
+        //     reclaims it!
+        let mm_slot = node
+            .classes
+            .reserve_unconfirmed_dma_map(DmaMapRecord {
+                client: client_a,
+                dma: 0xbeef_0010,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: gpu_a,
+                space_pdb: 0x1000_0000 + u64::from(gpu_a),
+                space_id: 1,
+                va: 0xa223_0000,
+                size: 0x1000,
+                phys_gpu: gpu_a,
+                phys_size: 0x1000,
+                phys_backing: None,
+                pending_cleanup: true,
+                hw_mapped: false,
+                mem_mapper_cleanup: true,
+                dma_sparse: false,
+                cleanup_owner: 0,
+            })
+            .unwrap();
+        node.classes
+            .commit_unconfirmed_dma_map(mm_slot, 0x1000, false);
+        assert!(node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
+        eng.unmaps.clear();
+        let _ = node.detach_client_on_gpu(&mut os, &mut eng, gpu_a, client_a);
+        assert_eq!(eng.unmaps.len(), 1);
+        assert_eq!(eng.unmaps[0].2, 0xa223_0000);
+        assert!(!node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
+
         // 7. PRRT_kwDOV-kH5s7Gbxl6: Cross-GPU system memory mapping on GPU B backed by a memory
         //    object destroyed during GPU A's scoped detach MUST NOT unmap GPU B hardware or
         //    consume GPU A's budget; GPU A's own mapping still drains, GPU B's mapping stays

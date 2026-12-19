@@ -5695,6 +5695,19 @@ pub struct DmaMapRecord {
     pub cleanup_owner: u32,
 }
 
+impl DmaMapRecord {
+    /// Clears live `(client, dma)` handle identity while preserving `cleanup_owner` so scoped
+    /// `(gpu, client)` retries can still reclaim the pending record without retaining reusable
+    /// handles or admitting unrelated anonymous records.
+    pub(super) fn detach_client_preserving_owner(&mut self) {
+        if self.cleanup_owner == 0 && self.client != 0 {
+            self.cleanup_owner = self.client;
+        }
+        self.client = 0;
+        self.dma = 0;
+    }
+}
+
 /// Returns `true` if `rec` belongs to the same hardware address space as `(gpu, space_pdb, space_id)`.
 /// On GV100's shared default root (`space_pdb == 0`), all clients on the same GPU share one
 /// physical page directory; for explicit/SplitVAS roots (`space_pdb != 0`), distinct nonzero
@@ -8782,11 +8795,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 existing.memory = 0;
                 existing.resolved_mem = 0;
                 if !existing.dma_sparse {
-                    if existing.cleanup_owner == 0 && existing.client != 0 {
-                        existing.cleanup_owner = existing.client;
-                    }
-                    existing.client = 0;
-                    existing.dma = 0;
+                    existing.detach_client_preserving_owner();
                 }
                 self.dma_map_set(idx, existing);
             }
@@ -8823,11 +8832,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     rec.size = rec.size.max(full_span);
                     rec.hw_mapped |= hw_mapped;
                     if !rec.dma_sparse {
-                        if rec.cleanup_owner == 0 && rec.client != 0 {
-                            rec.cleanup_owner = rec.client;
-                        }
-                        rec.client = 0;
-                        rec.dma = 0;
+                        rec.detach_client_preserving_owner();
                     }
                     self.dma_map_set(idx, rec);
                     return true;
@@ -8974,8 +8979,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub(super) fn commit_unconfirmed_dma_map(&mut self, slot: usize, size: u64, dma_sparse: bool) {
         let mut record = self.dma_maps[slot].expect("reserved Memory Mapper MAP");
         if !dma_sparse {
-            record.client = 0;
-            record.dma = 0;
+            record.detach_client_preserving_owner();
         }
         record.size = size;
         record.hw_mapped = true;
@@ -11067,11 +11071,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     rec.dma_sparse = true;
                     rec.cleanup_owner = 0;
                 } else {
-                    if rec.cleanup_owner == 0 {
-                        rec.cleanup_owner = rec.client;
-                    }
-                    rec.client = 0;
-                    rec.dma = 0;
+                    rec.detach_client_preserving_owner();
                     rec.dma_sparse = false;
                 }
                 changed = true;
@@ -11084,11 +11084,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     && rec.va < ext_end
                     && rec.va.saturating_add(rec.size) > ext.base
                 {
-                    if rec.cleanup_owner == 0 && rec.client != 0 {
-                        rec.cleanup_owner = rec.client;
-                    }
-                    rec.client = 0;
-                    rec.dma = 0;
+                    rec.detach_client_preserving_owner();
                     rec.dma_sparse = false;
                     changed = true;
                 }
