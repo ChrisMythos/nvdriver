@@ -57,6 +57,7 @@ static inline int mutex_trylock(struct mutex *m)
 }
 
 typedef struct { int locked; } spinlock_t;
+#define DEFINE_SPINLOCK(name) spinlock_t name = { 0 }
 #define spin_lock_init(l) do { (l)->locked = 0; } while (0)
 #define spin_lock_irqsave(l, f) do { assert(!(l)->locked); (l)->locked = 1; (void)(f); } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((l)->locked); (l)->locked = 0; (void)(f); } while (0)
@@ -68,7 +69,26 @@ typedef struct { int locked; } spinlock_t;
 
 struct work_struct {
     void (*func)(struct work_struct *);
+    int pending;
 };
+
+#define DECLARE_WORK(name, fn) struct work_struct name = { .func = (fn), .pending = 0 }
+
+static inline bool queue_work(void *wq, struct work_struct *w)
+{
+    (void)wq;
+    if (w->pending)
+        return false;
+    w->pending = 1;
+    return true;
+}
+
+static inline bool cancel_work_sync(struct work_struct *w)
+{
+    bool was = w->pending != 0;
+    w->pending = 0;
+    return was;
+}
 
 struct delayed_work {
     struct work_struct work;

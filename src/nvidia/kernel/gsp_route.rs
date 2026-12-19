@@ -12966,6 +12966,9 @@ pub(crate) fn rusd_arm_hwmon(
     g: &mut Ga10xGpu,
     out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
 ) -> i32 {
+    if !hwmon_poll_enabled() {
+        return -61; // -ENODATA: polling was disabled before arm acquired lock
+    }
     let gpu = g.gpu_id;
     let Some(b) = node.classes.rusd.buffer(gpu).filter(|b| !b.shadow) else {
         return -19; // -ENODEV
@@ -13020,14 +13023,14 @@ pub(crate) fn rusd_disarm_hwmon(node: &mut Node, g: &mut Ga10xGpu) -> i32 {
         return 0;
     };
     let next = b.kernel_mask & !rusd::POLL_HWMON;
-    if b.kernel_mask != next || node.classes.rusd.kernel_mask_confirmed(gpu, rusd::POLL_HWMON) {
-        let st = node
-            .classes
-            .rusd
-            .set_kernel_mask(gpu, next, |_, req| rusd_send_on(g, req, true));
-        if st != nv_rs_core::rmapi::status::OK {
-            return if g.transport_running() { -61 } else { -19 };
-        }
+    // Always pass through `set_kernel_mask`: `send_rpc` already suppresses confirmed redundant
+    // updates while letting repeated `hwmon_poll_ms=0` writes retry after a transient RPC failure.
+    let st = node
+        .classes
+        .rusd
+        .set_kernel_mask(gpu, next, |_, req| rusd_send_on(g, req, true));
+    if st != nv_rs_core::rmapi::status::OK {
+        return if g.transport_running() { -61 } else { -19 };
     }
     0
 }

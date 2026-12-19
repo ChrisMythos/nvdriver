@@ -459,14 +459,10 @@ static bool nv_rs_hwmon_refresh_rusd(struct nv_rs_hwmon_slot *slot,
                                  NV_RS_HWMON_VALID_TEMP_CRIT |
                                  NV_RS_HWMON_VALID_POWER_CAP);
                 if (slot->power_cap_pub_seq != cap_seq_before) {
-                    /* Preserve a newer cap reply mirrored concurrently during read,
-                     * and baseline this RUSD cap timestamp so subsequent reads of the
-                     * unchanged block cannot restore the older RUSD cap. */
+                    /* Preserve a newer cap reply mirrored concurrently during read;
+                     * leave rusd_power_cap_ts_valid false (as cleared by the mirror)
+                     * so the next post-mirror RUSD read establishes a fresh baseline. */
                     s.valid_mask &= ~NV_RS_HWMON_VALID_POWER_CAP;
-                    if (have_rusd_cap) {
-                        slot->rusd_power_cap_ts = power_cap_ts;
-                        slot->rusd_power_cap_ts_valid = true;
-                    }
                 } else if (have_rusd_cap) {
                     if (cap_mirror_active) {
                         /* Keep the newer mirrored cap until the RUSD cap block's
@@ -603,7 +599,7 @@ static void nv_rs_hwmon_maybe_refresh_mode(struct nv_rs_hwmon_slot *slot,
         } else {
             nv_rs_rmapi_node_lock();
         }
-        if (READ_ONCE(slot->removing)) {
+        if (READ_ONCE(slot->removing) || READ_ONCE(hwmon_poll_ms) == 0) {
             nv_rs_rmapi_node_unlock();
             mutex_unlock(&slot->poll_lock);
             return;
@@ -1476,6 +1472,8 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
         slot->mirror_seq++;
         if (sample->valid_mask & NV_RS_HWMON_VALID_POWER_CAP) {
             slot->power_cap_from_rusd = false;
+            slot->rusd_power_cap_ts = 0;
+            slot->rusd_power_cap_ts_valid = false;
             slot->power_cap_pub_seq++;
         }
         nv_rs_hwmon_apply_sample(slot, sample);
@@ -1580,23 +1578,58 @@ void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc)
     WRITE_ONCE(slot->is_gmc, is_gmc);
 }
 
-/* Reconcile firmware POLL_HWMON to 0 on GMC GPUs when hwmon_poll_ms switches to 0
- * (passive mirror only), preserving client-owned RUSD polling masks and letting
- * a later re-enable restore POLL_HWMON on the next read. */
-static int nv_rs_hwmon_poll_ms_set(const char *val, const struct kernel_param *kp)
+/* Detach an attached RUSD mapping when switching to passive mode (hwmon_poll_ms=0)
+ * without clearing same-session independent mirrored readings or static thermal limits. */
+static void nv_rs_hwmon_pause_rusd(u32 gpu_id)
 {
-    unsigned int next = 0;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_find_slot(gpu_id);
+    unsigned long flags;
+    bool was_attached = false;
+
+    if (!slot || READ_ONCE(slot->rusd_kaddr) == NULL)
+        return;
+    mutex_lock(&slot->rusd_lock);
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id &&
+        slot->rusd_kaddr != NULL) {
+        WRITE_ONCE(slot->rusd_kaddr, NULL);
+        slot->rusd_len = 0;
+        slot->rusd_gen++;
+        memset(slot->rusd_live_ts, 0, sizeof(slot->rusd_live_ts));
+        memset(slot->rusd_obs_jiffies, 0, sizeof(slot->rusd_obs_jiffies));
+        memset(slot->rusd_obs_valid, 0, sizeof(slot->rusd_obs_valid));
+        slot->rusd_power_src = 0;
+        slot->rusd_power_cap_ts = 0;
+        slot->rusd_power_cap_ts_valid = false;
+        if (slot->power_cap_from_rusd) {
+            atomic_andnot(NV_RS_HWMON_VALID_POWER_CAP, &slot->valid_mask);
+            slot->power_cap_from_rusd = false;
+        }
+        was_attached = true;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    mutex_unlock(&slot->rusd_lock);
+    if (was_attached)
+        cancel_delayed_work_sync(&slot->rusd_obs_work);
+}
+
+static DEFINE_SPINLOCK(nv_rs_hwmon_disarm_lock);
+static bool nv_rs_hwmon_stopping;
+static void nv_rs_hwmon_disarm_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_hwmon_disarm_work, nv_rs_hwmon_disarm_work_fn);
+
+/* Reconcile firmware POLL_HWMON to 0 on GMC GPUs outside kernel_param_lock(THIS_MODULE)
+ * so a hwmon_poll_ms=0 sysfs write can never deadlock against nv_rs_rmapi_lock holders
+ * that read module parameters via kernel_param_lock() (e.g. V100 HBM bring-up). */
+static void nv_rs_hwmon_disarm_work_fn(struct work_struct *work)
+{
     u32 gpus[NV_RS_HWMON_MAX_GPUS];
     int n = 0;
     int i;
-    int rc;
 
-    rc = kstrtouint(val, 0, &next);
-    if (rc)
-        return rc;
-    WRITE_ONCE(*(unsigned int *)kp->arg, next);
-    if (next != 0)
-        return 0;
+    (void)work;
+    if (READ_ONCE(hwmon_poll_ms) != 0 || READ_ONCE(nv_rs_hwmon_stopping))
+        return;
 
     mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
@@ -1610,11 +1643,39 @@ static int nv_rs_hwmon_poll_ms_set(const char *val, const struct kernel_param *k
 
     for (i = 0; i < n; i++) {
         nv_rs_rmapi_node_lock();
-        if (READ_ONCE(hwmon_poll_ms) == 0) {
+        if (READ_ONCE(hwmon_poll_ms) == 0 && !READ_ONCE(nv_rs_hwmon_stopping)) {
             (void)nv_rs_ga10x_hwmon_disarm_rusd(gpus[i]);
-            nv_rs_hwmon_detach_rusd(gpus[i]);
+            nv_rs_hwmon_pause_rusd(gpus[i]);
         }
         nv_rs_rmapi_node_unlock();
+    }
+}
+
+void nv_rs_hwmon_exit(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_hwmon_disarm_lock, flags);
+    WRITE_ONCE(nv_rs_hwmon_stopping, true);
+    spin_unlock_irqrestore(&nv_rs_hwmon_disarm_lock, flags);
+    cancel_work_sync(&nv_rs_hwmon_disarm_work);
+}
+
+static int nv_rs_hwmon_poll_ms_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int next = 0;
+    unsigned long flags;
+    int rc;
+
+    rc = kstrtouint(val, 0, &next);
+    if (rc)
+        return rc;
+    WRITE_ONCE(*(unsigned int *)kp->arg, next);
+    if (next == 0) {
+        spin_lock_irqsave(&nv_rs_hwmon_disarm_lock, flags);
+        if (!nv_rs_hwmon_stopping)
+            queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_hwmon_disarm_work);
+        spin_unlock_irqrestore(&nv_rs_hwmon_disarm_lock, flags);
     }
     return 0;
 }
@@ -1733,6 +1794,10 @@ void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc)
 bool nv_rs_hwmon_poll_enabled(void)
 {
     return false;
+}
+
+void nv_rs_hwmon_exit(void)
+{
 }
 
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)

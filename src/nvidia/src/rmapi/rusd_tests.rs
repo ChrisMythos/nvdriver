@@ -700,6 +700,42 @@ fn kernel_mask_persists_across_link_and_object_free_reconcile() {
         status::OK
     );
     assert!(t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+
+    // Disarming kernel_mask to 0 after a transient RPC failure must still retry on an explicit
+    // second set_kernel_mask(0) call (even though kernel_mask is already 0), and once confirmed
+    // a third set_kernel_mask(0) sends zero redundant RPCs.
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            REFUSED
+        }),
+        REFUSED
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mask, 0);
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mask, 0);
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert!(
+        sent.is_empty(),
+        "confirmed redundant disarm sends zero RPCs"
+    );
 }
 
 #[test]
