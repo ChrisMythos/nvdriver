@@ -21449,6 +21449,109 @@ mod pr10_tests {
     }
 
     #[test]
+    fn detach_client_on_gpu_scopes_pending_dma_cleanup_and_honors_budget() {
+        let mut node = Box::new(Node::new());
+        let gpu_a = 0x10a0u32;
+        let gpu_b = 0x10b0u32;
+        node.gpus.add(ga106(0, gpu_a)).unwrap();
+        node.gpus.add(ga106(1, gpu_b)).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_open(1).unwrap();
+        let who_a = caller(91, false, 1);
+        let who_other = caller(92, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let client_a = root(&mut node, &who_a);
+        let client_other = root(&mut node, &who_other);
+        let mut dev_p = device_block(client_a);
+        dev_p[48] = 0;
+        let (st, _dev_a) = alloc(&mut node, &who_a, client_a, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mk_pending = |gpu: u32, client: u32, va: u64| DmaMapRecord {
+            client,
+            dma: 0xdead_0001,
+            memory: 0,
+            resolved_mem: 0,
+            gpu,
+            space_pdb: 0x1000_0000 + u64::from(gpu),
+            space_id: 1,
+            va,
+            size: 0x1000,
+            phys_gpu: gpu,
+            phys_size: 0x1000,
+            phys_backing: None,
+            pending_cleanup: true,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        // Unrelated GPU B records (both live client and detached client=0).
+        node.classes
+            .record_dma_map(mk_pending(gpu_b, client_a, 0xb000_0000))
+            .unwrap();
+        node.classes
+            .record_dma_map(mk_pending(gpu_b, 0, 0xb001_0000))
+            .unwrap();
+        // Unrelated client on GPU A.
+        node.classes
+            .record_dma_map(mk_pending(gpu_a, client_other, 0xa099_0000))
+            .unwrap();
+        // Two records belonging to `client_a` on GPU A.
+        node.classes
+            .record_dma_map(mk_pending(gpu_a, client_a, 0xa001_0000))
+            .unwrap();
+        node.classes
+            .record_dma_map(mk_pending(gpu_a, client_a, 0xa002_0000))
+            .unwrap();
+
+        // 1. Zero-budget detach destroys `client_a`'s device on GPU A (running `on_destroy` + final
+        //    drain) with ZERO hardware unmaps; all 5 pending records stay pinned.
+        eng.unmaps.clear();
+        assert_eq!(
+            node.detach_client_on_gpu_budgeted(&mut os, &mut eng, gpu_a, client_a, Some(0)),
+            1
+        );
+        assert!(
+            eng.unmaps.is_empty(),
+            "zero-budget scoped detach must not invoke hardware unmaps: {:?}",
+            eng.unmaps
+        );
+        assert_eq!(node.classes.pending_dma_map_count(), 5);
+
+        // 2. Budget of 1 retries at most ONE `client_a` record on GPU A and NEVER touches GPU B
+        //    or `client_other`.
+        assert_eq!(
+            node.detach_client_on_gpu_budgeted(&mut os, &mut eng, gpu_a, client_a, Some(1)),
+            0
+        );
+        assert_eq!(eng.unmaps.len(), 1);
+        assert_eq!(eng.unmaps[0].0, gpu_a);
+        assert!(eng.unmaps[0].2 == 0xa001_0000 || eng.unmaps[0].2 == 0xa002_0000);
+        assert_eq!(node.classes.pending_dma_map_count(), 4);
+
+        // 3. On TIMEOUT, stops immediately on the first failed unmap without retrying the second
+        //    `client_a` record, and leaves GPU B + `client_other` untouched and pinned.
+        node.classes
+            .record_dma_map(mk_pending(gpu_a, client_a, 0xa003_0000))
+            .unwrap();
+        eng.unmaps.clear();
+        eng.fail_unmap = true;
+        let _ = node.detach_client_on_gpu_budgeted(&mut os, &mut eng, gpu_a, client_a, None);
+        assert!(eng.unmaps.is_empty());
+        assert_eq!(node.classes.pending_dma_map_count(), 5);
+
+        // 4. Unlimited scoped detach retires ONLY `client_a`'s remaining GPU A records (2) and
+        //    still leaves GPU B (2) + `client_other` on GPU A (1) untouched and pinned!
+        eng.fail_unmap = false;
+        let _ = node.detach_client_on_gpu(&mut os, &mut eng, gpu_a, client_a);
+        assert_eq!(eng.unmaps.len(), 2);
+        assert!(eng.unmaps.iter().all(|(g, _, _, _)| *g == gpu_a));
+        assert_eq!(node.classes.pending_dma_map_count(), 3);
+    }
+
+    #[test]
     fn r9_sibling_device_handle0_sparse_and_cross_client_orphan_quarantine_and_fb_info() {
         use crate::rmapi::gpu::fb_info_v2_with_heap;
 

@@ -1356,6 +1356,25 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
 }
 
 #[inline(never)]
+pub(crate) fn retry_unretired_vas_bounded(
+    g: &mut Ga10xGpu,
+    root: u64,
+    space_id: u64,
+    client: u32,
+    deadline_ns: Option<u64>,
+) -> Option<bool> {
+    retry_unretired_vas_until(
+        g,
+        root,
+        space_id,
+        client,
+        deadline_ns,
+        None,
+        &mut crate::ga10x_gsp::now_ns,
+    )
+}
+
+#[inline(never)]
 fn record_unretired_vas_state(
     g: &mut Ga10xGpu,
     client: u32,
@@ -1652,6 +1671,33 @@ impl ClientRetireBudget {
             return false;
         }
         self.tlb_timeout_zero || self.remaining_ns == 0
+    }
+
+    /// Returns `None` for synchronous per-op waits, `Some(0)` when the time/node budget is already
+    /// exhausted, or `Some(deadline_ns)` for a bounded background pass.
+    #[inline]
+    pub(crate) fn remaining_deadline_ns(&self, now_ns: u64) -> Option<u64> {
+        if self.per_op_wait {
+            return None;
+        }
+        if self.walk_nodes_left == Some(0) || self.tlb_timeout_zero || self.remaining_ns == 0 {
+            return Some(0);
+        }
+        Some(now_ns.saturating_add(self.remaining_ns))
+    }
+
+    /// Charges elapsed wall-clock time from a bounded cleanup helper back into this budget.
+    #[inline]
+    pub(crate) fn charge_elapsed(&mut self, elapsed_ns: u64, timed_out: bool) {
+        if self.per_op_wait {
+            return;
+        }
+        self.started_any = true;
+        self.remaining_ns = if timed_out {
+            0
+        } else {
+            self.remaining_ns.saturating_sub(elapsed_ns)
+        };
     }
 
     /// Executes a bounded FB flush (e.g. after clearing display instance-memory bindings on
@@ -6270,7 +6316,11 @@ mod tests {
                 assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
                 assert_eq!(bitmap[0] & (1 << 2), 0, "ctx_a1 freed");
                 assert_eq!(bitmap[0] & (1 << 3), 0, "ctx_a2 freed");
-                assert_ne!(bitmap[0] & (1 << 4), 0, "ctx_b must stay unfreed during client_a retry");
+                assert_ne!(
+                    bitmap[0] & (1 << 4),
+                    0,
+                    "ctx_b must stay unfreed during client_a retry"
+                );
                 assert!(has_unretired_ctx_for(g, 0, client_b));
 
                 // Client B's retry reclaims its already-invalidated backing with 0 extra TLB flushes.

@@ -228,7 +228,11 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
         // async work so callbacks execute outside RM locks even when the ring did not overflow.
         schedule_events_later();
     }
-    if all_delivered { 0 } else { ST_NO_MEMORY }
+    if all_delivered {
+        0
+    } else {
+        ST_NO_MEMORY
+    }
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -903,7 +907,11 @@ fn gpu_cursor(gpu: u32, kind: GpuCursorKind) -> usize {
 #[inline]
 fn gpu_cursor_start(gpu: u32, kind: GpuCursorKind, hi: usize) -> usize {
     let raw = gpu_cursor(gpu, kind);
-    if raw >= hi { 0 } else { raw }
+    if raw >= hi {
+        0
+    } else {
+        raw
+    }
 }
 
 #[inline(never)]
@@ -1012,9 +1020,9 @@ fn mark_client_free_confirmed(gpu: u32, client: u32) {
 
 fn is_client_free_confirmed(gpu: u32, client: u32) -> bool {
     let hi = mirror_hi();
-    table()[..hi]
-        .iter()
-        .any(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client && m.free_confirmed)
+    table()[..hi].iter().any(|m| {
+        m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client && m.free_confirmed
+    })
 }
 
 fn set_client_disp_fb_flush_pending(gpu: u32, client: u32, pending: bool) {
@@ -1152,8 +1160,9 @@ fn root_mark_zbc_unconfirmed(gpu: u32, client: u32) -> bool {
 }
 
 fn root_has_zbc_mutated(gpu: u32, client: u32) -> bool {
-    find_root_slot(gpu, client)
-        .is_some_and(|i| roots_table()[i].zbc_mutated_count != 0 || roots_table()[i].zbc_unconfirmed)
+    find_root_slot(gpu, client).is_some_and(|i| {
+        roots_table()[i].zbc_mutated_count != 0 || roots_table()[i].zbc_unconfirmed
+    })
 }
 
 fn remove_root_slot(mirror_idx: usize) {
@@ -1807,7 +1816,8 @@ fn sync_hwmon_after_power_limit_set(
     }
     let mut cap = [0u8; 8];
     cap[0] = eff_policy_idx;
-    if let Ok((0, true)) = g.rm_control_with_copyback_staged(client, object, 0x2080_a61f, &mut cap) {
+    if let Ok((0, true)) = g.rm_control_with_copyback_staged(client, object, 0x2080_a61f, &mut cap)
+    {
         if from_remap
             && !g.pwr_tgp_valid
             && nv_rs_core::gpu::hwmon_telemetry::decode_pwr_policy_limit(&cap).is_some()
@@ -2358,9 +2368,13 @@ fn class_list_580(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     }
     let db = ad10x_db_580(g.boot_id().implementation)?;
     let seen = g.engine_topology();
-    let r = class_list_580_into(db, &seen, g.gsp_lists_pmu_class, CLASSLIST_MAX, |i, class| {
-        wr(params, 4 + 4 * i, class)
-    });
+    let r = class_list_580_into(
+        db,
+        &seen,
+        g.gsp_lists_pmu_class,
+        CLASSLIST_MAX,
+        |i, class| wr(params, 4 + 4 * i, class),
+    );
     Some(class_list_status(params, r))
 }
 
@@ -2430,8 +2444,7 @@ fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]
                 } else {
                     cpu_rm_info::LinkCaps::default()
                 };
-                cpu_rm_info::bus_info(idx, c)
-                    .or_else(|| cpu_rm_info::bus_gart_info(idx, family))
+                cpu_rm_info::bus_info(idx, c).or_else(|| cpu_rm_info::bus_gart_info(idx, family))
             })
         }
         0x2080_0102 => g
@@ -2535,10 +2548,7 @@ fn sync_compute_mode_rules(g: &mut Ga10xGpu, params: &[u8]) {
 }
 
 #[inline]
-fn reconcile_cuda_limit(
-    rollback: Option<(usize, u32)>,
-    r: Result<(u32, bool), (i32, bool)>,
-) {
+fn reconcile_cuda_limit(rollback: Option<(usize, u32)>, r: Result<(u32, bool), (i32, bool)>) {
     let Some((slot, prev)) = rollback else {
         return;
     };
@@ -2687,7 +2697,11 @@ fn validate(
     Ok(())
 }
 
-fn is_teardown_only_with_server<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+fn is_teardown_only_with_server<
+    const C: usize,
+    const R: usize,
+    A: nv_rs_core::rmapi::slab::RmAlloc,
+>(
     server: &nv_rs_core::rmapi::server::Server<C, R, A>,
     client: u32,
 ) -> bool {
@@ -2867,9 +2881,8 @@ fn teardown_only_client_status(
                 && top.len() >= 0xb8
                 && (rd(top, 0x10) as u16 as i16) <= 0
                 && nv_rs_core::rmapi::node::vid_heap_free_handle(top) == Some(client)));
-    let same_pid_os_event = is_os_event
-        && caller_pid != 0
-        && node.server.client_pid(client) == Some(caller_pid);
+    let same_pid_os_event =
+        is_os_event && caller_pid != 0 && node.server.client_pid(client) == Some(caller_pid);
     let is_admin = owner == KERNEL_MODESET_OWNER || unsafe { nv_rs_os_capable_admin() };
     let client_blocked = !is_owner_root_free
         && (is_client_teardown_only(node, client)
@@ -4202,12 +4215,7 @@ pub(crate) fn pre(
         wr(top, 28, 0);
         return Some(0);
     }
-    if m.class == 0x9096
-        && matches!(
-            cmd,
-            0x9096_0101 | 0x9096_0102 | 0x9096_0104 | 0x9096_0105
-        )
-    {
+    if m.class == 0x9096 && matches!(cmd, 0x9096_0101 | 0x9096_0102 | 0x9096_0104 | 0x9096_0105) {
         g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         if !table()[m_slot].zbc_mutated {
             table()[m_slot].zbc_mutated = true;
@@ -4305,13 +4313,7 @@ pub(crate) fn pre(
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
             if control_reply_may_mutate(r) {
-                reconcile_gsp_control_mutation(
-                    g,
-                    m.class,
-                    cmd,
-                    ext_clk,
-                    matches!(r, Ok((0, _))),
-                );
+                reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk, matches!(r, Ok((0, _))));
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
@@ -4965,8 +4967,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::MpsCompute => {
                 m.class == 0x2080
                     && node.classes.entries().any(|e| {
-                        e.client == m.client
-                            && e.kind == nv_rs_core::rmapi::gpu::Kind::MpsCompute
+                        e.client == m.client && e.kind == nv_rs_core::rmapi::gpu::Kind::MpsCompute
                     })
             }
             pi::PidQuery::Nothing => false,
@@ -5305,7 +5306,15 @@ pub(crate) fn post(
                     }
                 }
             } else {
-                post_alloc_or_drop(node, os, top, st_off, (client, parent, object, class), params, owner);
+                post_alloc_or_drop(
+                    node,
+                    os,
+                    top,
+                    st_off,
+                    (client, parent, object, class),
+                    params,
+                    owner,
+                );
             }
         }
         // NV_ESC_RM_ALLOC_OBJECT (NVOS05: hRoot, hParent, hNew, hClass, status at +0x10) allocates through the same
@@ -5316,7 +5325,15 @@ pub(crate) fn post(
             if rd(top, 0x10) != 0 || !matches!(class, 0x2081 | 0x2082) {
                 return;
             }
-            post_alloc_or_drop(node, os, top, 0x10, (client, parent, object, class), &mut [], owner);
+            post_alloc_or_drop(
+                node,
+                os,
+                top,
+                0x10,
+                (client, parent, object, class),
+                &mut [],
+                owner,
+            );
         }
         0x29 if top.len() >= 16 => {
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
@@ -5542,7 +5559,10 @@ fn post_dup_object(
         return Some(st);
     }
     if src_m.class == 0x90f1
-        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err()
+        && objs::vas_dup(
+            g, src_client, src_handle, dst_client, dst_parent, dst_handle,
+        )
+        .is_err()
     {
         let freed = rm_free_confirmed(g.rm_free(dst_client, dst_parent, dst_handle));
         drop_subtree(
@@ -5632,8 +5652,10 @@ fn prepare_ga10x_dma_map(
         .find(client, h_dma)
         .is_none_or(|v| nv_rs_core::rmapi::memory::usable_on_gpu(&v, g.gpu_id));
     if !dma_gpu_ok
-        || (matches!(mem.backing, nv_rs_core::rmapi::memory::Backing::Video { .. })
-            && !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, g.gpu_id))
+        || (matches!(
+            mem.backing,
+            nv_rs_core::rmapi::memory::Backing::Video { .. }
+        ) && !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, g.gpu_id))
     {
         return Err((ST_INVALID_ARGUMENT, None));
     }
@@ -6100,15 +6122,8 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     // BEFORE `Node::execute_full` destroys the handle. If the FB flush fails, latch
     // `disp_fb_flush_pending` + teardown-only and abort the native FREE without
     // destroying the handle; if it succeeds, let the same FREE destroy the handle cleanly.
-    pre_unbind_native_disp_object_with(
-        node,
-        owner,
-        client,
-        object,
-        unbind_non_mirrored_disp_object,
-    )
+    pre_unbind_native_disp_object_with(node, owner, client, object, unbind_non_mirrored_disp_object)
 }
-
 
 #[inline(never)]
 fn post_map_memory_dma(
@@ -6527,8 +6542,7 @@ fn post_alloc_mem_mapper(
 
 #[inline(never)]
 fn sync_dma_vas(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
-    g
-        .fb_flush()
+    g.fb_flush()
         .and_then(|()| g.mem.tlb_invalidate(root))
         .map_err(|_| ST_TIMEOUT)
 }
@@ -7738,7 +7752,11 @@ fn post_alloc(
                 // posted-event path delivers. Without it the compute object's SM-exception notifiers
                 // never reach libcuda, and a CUDA trap, breakpoint or misaligned-address fault leaves
                 // it waiting forever.
-                wr(p, 0x0c, rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM);
+                wr(
+                    p,
+                    0x0c,
+                    rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM,
+                );
             }
             let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
@@ -8066,8 +8084,10 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
             unbind_outcome = disp_instmem_unbind_object(g, root, object, m.is_device());
         }
         if modeset_may_have_client(root) {
-            unbind_outcome =
-                combine_disp_unbind(unbind_outcome, purge_and_unbind_modeset(Some(g), root, object));
+            unbind_outcome = combine_disp_unbind(
+                unbind_outcome,
+                purge_and_unbind_modeset(Some(g), root, object),
+            );
         }
     }
     let flush_pending = unbind_outcome == DispUnbindOutcome::FlushPending;
@@ -8161,7 +8181,11 @@ fn free_channel_groups_first(
                 }
                 if res.rm.is_err() || (owner.is_none() && is_gsp_rpc_timeout(res.rm)) {
                     if owner.is_none() && is_gsp_rpc_timeout(res.rm) {
-                        note_gpu_retry_backoff(m.gpu, crate::ga10x_gsp::now_ns(), RETRY_COOLDOWN_NS);
+                        note_gpu_retry_backoff(
+                            m.gpu,
+                            crate::ga10x_gsp::now_ns(),
+                            RETRY_COOLDOWN_NS,
+                        );
                     }
                     failed.insert(m.gpu);
                 }
@@ -8505,20 +8529,14 @@ static mut FAST_NONSTALL_ENTRIES: [FastNonstallEntry; FAST_NONSTALL_MAX] = [Fast
 static mut FAST_NONSTALL_GPUS: [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS] = [FastNonstallGpu {
     gpu_id: 0,
     fallback_mask: 0,
-}; FAST_NONSTALL_MAX_GPUS];
+};
+    FAST_NONSTALL_MAX_GPUS];
 
 fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    if let Some(slot) = table
-        .iter_mut()
-        .find(|e| {
-            e.used
-                && e.gpu == gpu
-                && e.client == client
-                && e.source == source
-                && e.ev_idx == ev_idx
-        })
-    {
+    if let Some(slot) = table.iter_mut().find(|e| {
+        e.used && e.gpu == gpu && e.client == client && e.source == source && e.ev_idx == ev_idx
+    }) {
         if slot.action != action {
             slot.action = action;
             NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -8544,22 +8562,14 @@ fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
     table
         .iter()
         .find(|e| {
-            e.used
-                && e.gpu == gpu
-                && e.client == client
-                && e.source == source
-                && e.ev_idx == ev_idx
+            e.used && e.gpu == gpu && e.client == client && e.source == source && e.ev_idx == ev_idx
         })
         .map_or(2, |e| e.action)
 }
 
 /// Drops the nonstall action records of `client`, optionally restricted to `authorized` GPUs
 /// and/or a specific `source` object handle.
-fn clear_nonstall_actions_where(
-    client: u32,
-    authorized: Option<&[u32]>,
-    source: Option<u32>,
-) {
+fn clear_nonstall_actions_where(client: u32, authorized: Option<&[u32]>, source: Option<u32>) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     let mut changed = false;
     for e in table.iter_mut() {
@@ -8648,23 +8658,21 @@ fn build_fast_nonstall_table(
             continue;
         };
         if e.callback_fn != 0 {
-            let gpu_idx = if let Some(pos) = gpus[..gpu_count]
-                .iter()
-                .position(|g| g.gpu_id == e.gpu_id)
-            {
-                pos
-            } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
-                gpus[gpu_count] = FastNonstallGpu {
-                    gpu_id: e.gpu_id,
-                    fallback_mask: 0,
+            let gpu_idx =
+                if let Some(pos) = gpus[..gpu_count].iter().position(|g| g.gpu_id == e.gpu_id) {
+                    pos
+                } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
+                    gpus[gpu_count] = FastNonstallGpu {
+                        gpu_id: e.gpu_id,
+                        fallback_mask: 0,
+                    };
+                    let pos = gpu_count;
+                    gpu_count += 1;
+                    pos
+                } else {
+                    overflow = true;
+                    break;
                 };
-                let pos = gpu_count;
-                gpu_count += 1;
-                pos
-            } else {
-                overflow = true;
-                break;
-            };
             gpus[gpu_idx].fallback_mask |= slot_mask;
         } else if let Some(os) = node
             .classes
@@ -9988,10 +9996,7 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> Disp
 /// Combines sequential display unbind outcomes on the same GPU: a later confirmed GPU-wide FB
 /// flush covers every earlier cleared binding, while `NoFlush` preserves the prior state.
 #[inline]
-fn combine_disp_unbind(
-    first: DispUnbindOutcome,
-    second: DispUnbindOutcome,
-) -> DispUnbindOutcome {
+fn combine_disp_unbind(first: DispUnbindOutcome, second: DispUnbindOutcome) -> DispUnbindOutcome {
     match second {
         DispUnbindOutcome::NoFlush => first,
         DispUnbindOutcome::FlushConfirmed => DispUnbindOutcome::FlushConfirmed,
@@ -10241,7 +10246,11 @@ fn has_bystander_unconfirmed_client_root(client: u32) -> bool {
     }
     let hi = mirror_hi();
     table()[..hi].iter().any(|m| {
-        m.used && m.class == CLASS_ROOT && m.client == client && m.unconfirmed && m.bystander_detached
+        m.used
+            && m.class == CLASS_ROOT
+            && m.client == client
+            && m.unconfirmed
+            && m.bystander_detached
     })
 }
 
@@ -11119,12 +11128,13 @@ where
     if owner == retained_owner {
         return (confirmed_gpus, 0);
     }
-    let remove_confirmed = |confirmed: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, gpu: u32| {
-        if let Some(pos) = confirmed[..*len].iter().position(|&g| g == gpu) {
-            *len -= 1;
-            confirmed[pos] = confirmed[*len];
-        }
-    };
+    let remove_confirmed =
+        |confirmed: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, gpu: u32| {
+            if let Some(pos) = confirmed[..*len].iter().position(|&g| g == gpu) {
+                *len -= 1;
+                confirmed[pos] = confirmed[*len];
+            }
+        };
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
@@ -11413,7 +11423,12 @@ pub(crate) fn close(
             RETRY_COOLDOWN_NS,
             crate::ga10x_gsp::now_ns,
             |gpu, client, defer_local_retire| {
-                free_client_root_on_gpu_raw_mode(gpu, client, defer_local_retire, &mut retire_budget)
+                free_client_root_on_gpu_raw_mode(
+                    gpu,
+                    client,
+                    defer_local_retire,
+                    &mut retire_budget,
+                )
             },
             |ev, client| {
                 let target_owner = if has_quarantined_client_root(client) {
@@ -11473,9 +11488,52 @@ fn collect_retained_gpus(
     (gpus, len)
 }
 
+const UNMAP_DEADLINE_NONE: u64 = 0;
+const UNMAP_DEADLINE_EXHAUSTED: u64 = 1;
+
+/// Monotonic `now_ns` deadline bounding `ga10x_unmap_root` / `ga10x_unmap_default_root` while
+/// background retained-root recovery detaches a bystander's native objects under `nv_rs_rmapi_lock`.
+static SCOPED_UNMAP_DEADLINE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(UNMAP_DEADLINE_NONE);
+static SCOPED_UNMAP_CLIENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+struct ScopedUnmapDeadlineGuard {
+    prev_deadline: u64,
+    prev_client: u32,
+}
+
+impl ScopedUnmapDeadlineGuard {
+    fn enter(deadline_ns: u64, client: u32) -> Self {
+        let armed = deadline_ns.max(2);
+        let prev_deadline = SCOPED_UNMAP_DEADLINE.swap(armed, core::sync::atomic::Ordering::AcqRel);
+        let prev_client = SCOPED_UNMAP_CLIENT.swap(client, core::sync::atomic::Ordering::AcqRel);
+        Self {
+            prev_deadline,
+            prev_client,
+        }
+    }
+
+    fn timed_out(&self) -> bool {
+        SCOPED_UNMAP_DEADLINE.load(core::sync::atomic::Ordering::Acquire)
+            == UNMAP_DEADLINE_EXHAUSTED
+    }
+}
+
+impl Drop for ScopedUnmapDeadlineGuard {
+    fn drop(&mut self) {
+        SCOPED_UNMAP_CLIENT.store(self.prev_client, core::sync::atomic::Ordering::Release);
+        SCOPED_UNMAP_DEADLINE.store(self.prev_deadline, core::sync::atomic::Ordering::Release);
+    }
+}
+
 trait RetainedDropTarget {
     fn release_gpu_client_events(&mut self, client: u32, gpu: u32);
-    fn retire_bystander_native(&mut self, gpu: u32, client: u32);
+    fn retire_bystander_native(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        retire_budget: &mut objs::ClientRetireBudget,
+    );
     fn finish_reclaimed_client(&mut self, client: u32);
 }
 
@@ -11490,11 +11548,47 @@ impl RetainedDropTarget for NodeRetainedDropTarget<'_> {
         release_confirmed_gpu_client_events(Some(&mut self.node.classes.events), client, &[gpu]);
     }
 
-    fn retire_bystander_native(&mut self, gpu: u32, client: u32) {
+    fn retire_bystander_native(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        retire_budget: &mut objs::ClientRetireBudget,
+    ) {
         // Retire ONLY this bystander's skipped native devices and GPU-bound objects on `gpu`
         // while `is_client_unconfirmed_on_gpu(gpu, client)` is still armed, preserving the
-        // live client and its healthy sibling GPU subtrees.
-        let _ = self.node.detach_client_on_gpu(self.os, self.engine, gpu, client);
+        // live client and its healthy sibling GPU subtrees and keeping any pending DMA cleanup
+        // scoped to `(gpu, client)` and bounded by `retire_budget`.
+        let now = crate::ga10x_gsp::now_ns();
+        match retire_budget.remaining_deadline_ns(now) {
+            Some(0) => {
+                let _ = self.node.detach_client_on_gpu_budgeted(
+                    self.os,
+                    self.engine,
+                    gpu,
+                    client,
+                    Some(0),
+                );
+            }
+            Some(deadline_ns) => {
+                let guard = ScopedUnmapDeadlineGuard::enter(deadline_ns, client);
+                let _ = self.node.detach_client_on_gpu_budgeted(
+                    self.os,
+                    self.engine,
+                    gpu,
+                    client,
+                    None,
+                );
+                let timed_out = guard.timed_out();
+                drop(guard);
+                let elapsed = crate::ga10x_gsp::now_ns().saturating_sub(now);
+                retire_budget.charge_elapsed(elapsed, timed_out);
+            }
+            None => {
+                let _ = self
+                    .node
+                    .detach_client_on_gpu(self.os, self.engine, gpu, client);
+            }
+        }
         self.node.server.clear_gpu_dep_matching(gpu, |c, owner| {
             c == client && owner != crate::rmapi_node::QUARANTINED_UNCONFIRMED_OWNER
         });
@@ -11517,7 +11611,13 @@ impl<A: nv_rs_core::rmapi::slab::RmAlloc> RetainedDropTarget for PartsRetainedDr
         release_confirmed_gpu_client_events(self.events.as_deref_mut(), client, &[gpu]);
     }
 
-    fn retire_bystander_native(&mut self, _gpu: u32, _client: u32) {}
+    fn retire_bystander_native(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _retire_budget: &mut objs::ClientRetireBudget,
+    ) {
+    }
 
     fn finish_reclaimed_client(&mut self, client: u32) {
         finish_reclaimed_client(self.gpu_nice, client);
@@ -11550,8 +11650,7 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
     // `EBUSY` never starves sibling firmware-confirmed roots on later sweeps. Confirmed roots only
     // perform local display flush / VAS retirement (no firmware RPC), so GPU transport cooldown
     // does not delay them and finishing local retirement must not clear another root's cooldown.
-    let (confirmed_gpus, confirmed_len) =
-        collect_retained_gpus(retained_owner, only_gpu, true, hi);
+    let (confirmed_gpus, confirmed_len) = collect_retained_gpus(retained_owner, only_gpu, true, hi);
     for &gpu in &confirmed_gpus[..confirmed_len] {
         let slot_start = gpu_cursor(gpu, GpuCursorKind::Retire) % hi;
         for off in 0..hi {
@@ -11574,7 +11673,14 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
             let client = e.client;
             match rm_free_root(gpu, client, false) {
                 Ok(0) => {
-                    finish_retained_root_drop(target, gpu, client, BackoffClear::Keep);
+                    let mut sync_budget = objs::ClientRetireBudget::new_synchronous();
+                    finish_retained_root_drop(
+                        target,
+                        gpu,
+                        client,
+                        BackoffClear::Keep,
+                        &mut sync_budget,
+                    );
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
@@ -11625,7 +11731,14 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
             let defer_local_retire = vas_retried_gpus[..vas_retried_len].contains(&gpu);
             match rm_free_root(gpu, client, defer_local_retire) {
                 Ok(0) => {
-                    finish_retained_root_drop(target, gpu, client, BackoffClear::ClearAll);
+                    let mut sync_budget = objs::ClientRetireBudget::new_synchronous();
+                    finish_retained_root_drop(
+                        target,
+                        gpu,
+                        client,
+                        BackoffClear::ClearAll,
+                        &mut sync_budget,
+                    );
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
@@ -11756,6 +11869,7 @@ fn finish_retained_root_drop<D: RetainedDropTarget>(
     gpu: u32,
     client: u32,
     backoff_clear: BackoffClear,
+    retire_budget: &mut objs::ClientRetireBudget,
 ) {
     match backoff_clear {
         BackoffClear::Keep => {}
@@ -11768,7 +11882,7 @@ fn finish_retained_root_drop<D: RetainedDropTarget>(
     target.release_gpu_client_events(client, gpu);
     drop_mem_mapper_gpu_client(gpu, client);
     if was_bystander {
-        target.retire_bystander_native(gpu, client);
+        target.retire_bystander_native(gpu, client, retire_budget);
     }
     drop_client(gpu, client);
     if !table()[..mirror_hi()]
@@ -11850,6 +11964,7 @@ where
                     p.gpu,
                     p.client,
                     BackoffClear::ClearIfUnchanged(p.backoff_gen),
+                    retire_budget,
                 );
             }
             AsyncFreePoll::Ready(Err(e)) if e == crate::ga10x_gsp::EBUSY => {
@@ -11919,7 +12034,13 @@ where
                     let client = e.client;
                     match start_probe(gpu, client, retire_budget) {
                         Ok(None) => {
-                            finish_retained_root_drop(target, gpu, client, BackoffClear::Keep);
+                            finish_retained_root_drop(
+                                target,
+                                gpu,
+                                client,
+                                BackoffClear::Keep,
+                                retire_budget,
+                            );
                         }
                         Err(err) if err == crate::ga10x_gsp::EBUSY => {
                             record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
@@ -11981,6 +12102,7 @@ where
                             gpu,
                             client,
                             BackoffClear::ClearIfUnchanged(backoff_gen),
+                            retire_budget,
                         );
                     }
                     Ok(Some(seq)) => {
@@ -11993,6 +12115,7 @@ where
                                     gpu,
                                     client,
                                     BackoffClear::ClearIfUnchanged(backoff_gen),
+                                    retire_budget,
                                 );
                             }
                             AsyncFreePoll::Ready(Err(err)) if err == crate::ga10x_gsp::EBUSY => {
@@ -12003,13 +12126,8 @@ where
                                 record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                             }
                             AsyncFreePoll::Ready(res) => {
-                                let _ = note_async_retained_failure(
-                                    gpu,
-                                    client,
-                                    res,
-                                    now,
-                                    cooldown_ns,
-                                );
+                                let _ =
+                                    note_async_retained_failure(gpu, client, res, now, cooldown_ns);
                             }
                             AsyncFreePoll::Pending => {
                                 if let Some(slot) =
@@ -12693,8 +12811,7 @@ struct FiredFastSemWaiter {
 #[cfg(any(test, feature = "host"))]
 static FAST_SEMSURF_LOCK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-static FAST_SEMSURF_COUNT: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+static FAST_SEMSURF_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static FAST_SEMSURF_WAITER_COUNT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 static FAST_SEMSURF_WAITERS_OVERFLOWED: core::sync::atomic::AtomicBool =
@@ -12713,8 +12830,7 @@ static FAST_SEMSURF_CB_INFLIGHT: core::sync::atomic::AtomicU32 =
 static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
-static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
 static TEST_FORCE_KCB_FULL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -12804,8 +12920,13 @@ fn copy_fast_semsurf_fields(dst: &mut FastSemSurf, src: &FastSemSurf) {
 trait FastSemSurfMem {
     fn read_u64(&mut self, gpu: u32, pages: u64, offset: u64) -> Result<u64, nv_rs_abi::NvStatus>;
     fn read_u32(&mut self, gpu: u32, pages: u64, offset: u64) -> Result<u32, nv_rs_abi::NvStatus>;
-    fn write_bytes(&mut self, gpu: u32, pages: u64, offset: u64, bytes: &[u8])
-        -> nv_rs_abi::NvStatus;
+    fn write_bytes(
+        &mut self,
+        gpu: u32,
+        pages: u64,
+        offset: u64,
+        bytes: &[u8],
+    ) -> nv_rs_abi::NvStatus;
     fn cmpxchg_u64(
         &mut self,
         gpu: u32,
@@ -12822,7 +12943,8 @@ struct AllocLockedSemMem;
 impl FastSemSurfMem for AllocLockedSemMem {
     fn read_u64(&mut self, gpu: u32, pages: u64, offset: u64) -> Result<u64, nv_rs_abi::NvStatus> {
         let mut buf = [0u8; 8];
-        let st = crate::rmapi_node::memory_os::alloc_locked_kernel_read(gpu, pages, offset, &mut buf);
+        let st =
+            crate::rmapi_node::memory_os::alloc_locked_kernel_read(gpu, pages, offset, &mut buf);
         if st == nv_rs_core::rmapi::status::OK {
             Ok(rd64(&buf, 0))
         } else {
@@ -12831,7 +12953,8 @@ impl FastSemSurfMem for AllocLockedSemMem {
     }
     fn read_u32(&mut self, gpu: u32, pages: u64, offset: u64) -> Result<u32, nv_rs_abi::NvStatus> {
         let mut buf = [0u8; 4];
-        let st = crate::rmapi_node::memory_os::alloc_locked_kernel_read(gpu, pages, offset, &mut buf);
+        let st =
+            crate::rmapi_node::memory_os::alloc_locked_kernel_read(gpu, pages, offset, &mut buf);
         if st == nv_rs_core::rmapi::status::OK {
             Ok(rd(&buf, 0))
         } else {
@@ -12855,7 +12978,9 @@ impl FastSemSurfMem for AllocLockedSemMem {
         expected: u64,
         desired: u64,
     ) -> Result<u64, nv_rs_abi::NvStatus> {
-        crate::rmapi_node::memory_os::alloc_locked_cmpxchg_u64(gpu, pages, offset, expected, desired)
+        crate::rmapi_node::memory_os::alloc_locked_cmpxchg_u64(
+            gpu, pages, offset, expected, desired,
+        )
     }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
         crate::rmapi_node::memory_os::read_kernel_callback_ex_ptr(addr)
@@ -12929,11 +13054,18 @@ fn register_fast_semsurf(node: &Node, client: u32, handle: u32) {
     // introduce bounced/non-coherent aliases while lockless `cmpxchg` auto-updates are active.
     // Non-coherent / bounced surfaces cleanly stay on the locked RM path.
     let mut os = crate::rmapi_node::memory_os::KernelOs;
-    if os.pin_atomic_backing(rec.gpu, sem_pages, 0, sem_mem.size).is_err() {
+    if os
+        .pin_atomic_backing(rec.gpu, sem_pages, 0, sem_mem.size)
+        .is_err()
+    {
         return;
     }
     let pinned_max = !rec.same_as_sem && max_pages != 0;
-    if pinned_max && os.pin_atomic_backing(rec.gpu, max_pages, 0, max_size).is_err() {
+    if pinned_max
+        && os
+            .pin_atomic_backing(rec.gpu, max_pages, 0, max_size)
+            .is_err()
+    {
         os.unpin_atomic_backing(rec.gpu, sem_pages);
         return;
     }
@@ -13437,21 +13569,23 @@ fn lower_fast_semsurf_threshold(
     let mut iter = 0u32;
     while iter < 16 {
         match os.read_u64(rec.gpu, rec.sem_pages, off) {
-            Ok(cur) if wait_val < cur => match os.cmpxchg_u64(rec.gpu, rec.sem_pages, off, cur, wait_val) {
-                Ok(prev) if prev == cur || prev <= wait_val => return 0,
-                Ok(_) => iter += 1,
-                Err(st) if st == nv_rs_core::rmapi::status::NOT_SUPPORTED => {
-                    let mut buf = [0u8; 8];
-                    wr64(&mut buf, 0, wait_val);
-                    let wst = os.write_bytes(rec.gpu, rec.sem_pages, off, &buf);
-                    return if wst == nv_rs_core::rmapi::status::OK {
-                        0
-                    } else {
-                        map_fast_semsurf_status(wst)
-                    };
+            Ok(cur) if wait_val < cur => {
+                match os.cmpxchg_u64(rec.gpu, rec.sem_pages, off, cur, wait_val) {
+                    Ok(prev) if prev == cur || prev <= wait_val => return 0,
+                    Ok(_) => iter += 1,
+                    Err(st) if st == nv_rs_core::rmapi::status::NOT_SUPPORTED => {
+                        let mut buf = [0u8; 8];
+                        wr64(&mut buf, 0, wait_val);
+                        let wst = os.write_bytes(rec.gpu, rec.sem_pages, off, &buf);
+                        return if wst == nv_rs_core::rmapi::status::OK {
+                            0
+                        } else {
+                            map_fast_semsurf_status(wst)
+                        };
+                    }
+                    Err(st) => return map_fast_semsurf_status(st),
                 }
-                Err(st) => return map_fast_semsurf_status(st),
-            },
+            }
             Ok(_) => return 0,
             Err(st) => return map_fast_semsurf_status(st),
         }
@@ -13486,7 +13620,8 @@ fn update_fast_semsurf_threshold(
     while attempt < 8 {
         let (gen_before, min_fast) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            let g = FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+            let g =
+                FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             let mut min_w: Option<u64> = None;
             let mut i = 0usize;
@@ -13631,9 +13766,7 @@ fn find_fast_semsurf_waiter_candidates(
                 if first.is_none_or(|(ord, _)| w.order < ord) {
                     first = Some((w.order, i));
                 }
-            } else if !w.cancel_requested
-                && first_firing.is_none_or(|(ord, _)| w.order < ord)
-            {
+            } else if !w.cancel_requested && first_firing.is_none_or(|(ord, _)| w.order < ord) {
                 first_firing = Some((w.order, i));
             }
         }
@@ -13811,10 +13944,7 @@ fn post_rm_semsurf_unregister(client: u32, object: u32, index: u64) {
 }
 
 #[inline(never)]
-fn dispatch_fired_fast_waiters(
-    batch: &[core::mem::MaybeUninit<FiredFastSemWaiter>],
-    count: usize,
-) {
+fn dispatch_fired_fast_waiters(batch: &[core::mem::MaybeUninit<FiredFastSemWaiter>], count: usize) {
     if count == 0 {
         return;
     }
@@ -13944,8 +14074,7 @@ fn pump_fast_semsurf_waiters_inner(
                         && lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os) == 0
                     {
                         let _guard = FastSemSurfLockGuard::acquire();
-                        let w =
-                            unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
+                        let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
                         if w.active && w.order == order {
                             w.threshold_pending = false;
                         }
@@ -13997,9 +14126,8 @@ fn pump_fast_semsurf_waiters_inner(
                         }
                         if need_queued_kcb {
                             let _guard = FastSemSurfLockGuard::acquire();
-                            let w = unsafe {
-                                &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i]
-                            };
+                            let w =
+                                unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
                             if w.active && w.order == order {
                                 w.new_val = 0;
                                 w.satisfied = true;
@@ -14128,13 +14256,7 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
     if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let _ = pump_fast_semsurf_waiters_inner(
-        Some(gpu),
-        None,
-        true,
-        true,
-        &mut AllocLockedSemMem,
-    );
+    let _ = pump_fast_semsurf_waiters_inner(Some(gpu), None, true, true, &mut AllocLockedSemMem);
 }
 
 /// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read` (wired once PR #1233 merges).
@@ -15112,11 +15234,55 @@ pub(crate) fn ga10x_space_retired(gpu: u32, root: u64, space_id: u64) -> bool {
     ga10x::get(gpu).is_some_and(|g| objs::has_retired_vas(g, root, space_id))
 }
 
+fn active_unmap_deadline() -> Result<(Option<u64>, u32), ()> {
+    let mode = SCOPED_UNMAP_DEADLINE.load(core::sync::atomic::Ordering::Acquire);
+    if mode == UNMAP_DEADLINE_EXHAUSTED {
+        return Err(());
+    }
+    if mode >= 2 {
+        if crate::ga10x_gsp::now_ns() >= mode {
+            SCOPED_UNMAP_DEADLINE.store(
+                UNMAP_DEADLINE_EXHAUSTED,
+                core::sync::atomic::Ordering::Release,
+            );
+            return Err(());
+        }
+        return Ok((
+            Some(mode),
+            SCOPED_UNMAP_CLIENT.load(core::sync::atomic::Ordering::Acquire),
+        ));
+    }
+    Ok((None, 0))
+}
+
+fn flush_and_invalidate_unmap_root(
+    g: &mut ga10x::Ga10xGpu,
+    root: u64,
+    deadline_ns: Option<u64>,
+) -> bool {
+    let ok = match deadline_ns {
+        Some(deadline) => {
+            g.fb_flush_until(Some(deadline)).is_ok()
+                && g.mem.tlb_invalidate_until(root, deadline).is_ok()
+        }
+        None => g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok(),
+    };
+    if !ok && deadline_ns.is_some() {
+        SCOPED_UNMAP_DEADLINE.store(
+            UNMAP_DEADLINE_EXHAUSTED,
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+    ok
+}
+
 /// Retires `[va, va + size)` from a GA10x kernel-managed PD3 `root` bound to `space_id` and
 /// flushes FB + TLB (optionally restoring `SPARSE_PTE` when `restore_sparse` is true).
 /// Returns `None` if `gpu` is not an active GA10x GPU owning `(root, space_id)` (never touching
 /// a recycled root owned by a different client's `space_id`). If `(root, space_id)` was
 /// quarantined after a failed `vas_release` invalidation, retries FB flush + TLB invalidation.
+/// Honors any active `ScopedUnmapDeadlineGuard` set by background retained-root recovery so
+/// waits stay within the caller's retirement budget instead of blocking for 200 ms.
 pub(crate) fn ga10x_unmap_root(
     gpu: u32,
     root: u64,
@@ -15128,6 +15294,9 @@ pub(crate) fn ga10x_unmap_root(
     if root == 0 || size == 0 {
         return None;
     }
+    let Ok((deadline_ns, scoped_client)) = active_unmap_deadline() else {
+        return Some(nv_rs_core::rmapi::status::TIMEOUT);
+    };
     let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
         if !restore_sparse {
@@ -15135,8 +15304,7 @@ pub(crate) fn ga10x_unmap_root(
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
             if g.mem.unsparsify_range(root, va, size).is_err() {
-                let _ = g.fb_flush();
-                let _ = g.mem.tlb_invalidate(root);
+                let _ = flush_and_invalidate_unmap_root(g, root, deadline_ns);
                 return Some(nv_rs_core::rmapi::status::NO_MEMORY);
             }
         } else {
@@ -15147,19 +15315,29 @@ pub(crate) fn ga10x_unmap_root(
                 let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
                 let cur_va = va + (done << 12);
                 if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
-                    let _ = g.fb_flush();
-                    let _ = g.mem.tlb_invalidate(root);
+                    let _ = flush_and_invalidate_unmap_root(g, root, deadline_ns);
                     return Some(nv_rs_core::rmapi::status::NO_MEMORY);
                 }
                 done += chunk;
             }
         }
-        if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        if !flush_and_invalidate_unmap_root(g, root, deadline_ns) {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
         }
         return Some(nv_rs_core::rmapi::status::OK);
     }
-    if let Some(retired) = objs::retry_unretired_vas(g, root, space_id) {
+    let retried = if deadline_ns.is_some() {
+        objs::retry_unretired_vas_bounded(g, root, space_id, scoped_client, deadline_ns)
+    } else {
+        objs::retry_unretired_vas(g, root, space_id)
+    };
+    if let Some(retired) = retried {
+        if !retired && deadline_ns.is_some() {
+            SCOPED_UNMAP_DEADLINE.store(
+                UNMAP_DEADLINE_EXHAUSTED,
+                core::sync::atomic::Ordering::Release,
+            );
+        }
         return Some(if retired {
             nv_rs_core::rmapi::status::OK
         } else {
@@ -15182,6 +15360,9 @@ pub(crate) fn ga10x_unmap_default_root(
     if size == 0 {
         return Some(nv_rs_core::rmapi::status::OK);
     }
+    let Ok((deadline_ns, scoped_client)) = active_unmap_deadline() else {
+        return Some(nv_rs_core::rmapi::status::TIMEOUT);
+    };
     let Some(g) = ga10x::get(gpu) else {
         if !crate::gsp_bringup::has_active_session(gpu) {
             return Some(nv_rs_core::rmapi::status::OK);
@@ -15191,11 +15372,22 @@ pub(crate) fn ga10x_unmap_default_root(
     if !objs::has_any_device_default_vas(g) {
         return Some(nv_rs_core::rmapi::status::OK);
     }
-    if let Some(retired) = objs::retry_unretired_vas(g, 0, 0) {
+    let retried = if deadline_ns.is_some() {
+        objs::retry_unretired_vas_bounded(g, 0, 0, scoped_client, deadline_ns)
+    } else {
+        objs::retry_unretired_vas(g, 0, 0)
+    };
+    if let Some(retired) = retried {
         if retired && !objs::has_any_device_default_vas(g) {
             return Some(nv_rs_core::rmapi::status::OK);
         }
         if !retired {
+            if deadline_ns.is_some() {
+                SCOPED_UNMAP_DEADLINE.store(
+                    UNMAP_DEADLINE_EXHAUSTED,
+                    core::sync::atomic::Ordering::Release,
+                );
+            }
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
         }
     }
@@ -15345,7 +15537,12 @@ pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWi
     let g = ga10x::get(gpu)?;
     let area = g.mem.int_top - g.mem.int_floor;
     let window = g.mem.pt_window();
-    if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, window.is_some(), g.mem.int_used, area) {
+    if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(
+        option_sys,
+        window.is_some(),
+        g.mem.int_used,
+        area,
+    ) {
         return None;
     }
     Some((g.mem.alloc(0x1000, 0x1000)?, g.mem.generation, window?))
@@ -15619,18 +15816,16 @@ fn has_mirror_capacity() -> bool {
 fn has_modeset_mem_capacity(gpu: u32, client: u32, h_mem: u32) -> bool {
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_MEMS);
-        tbl.iter().any(|m| {
-            !m.used || (m.gpu == gpu && m.client == client && m.h_mem == h_mem)
-        })
+        tbl.iter()
+            .any(|m| !m.used || (m.gpu == gpu && m.client == client && m.h_mem == h_mem))
     }
 }
 
 fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_CTXS);
-        tbl.iter().any(|c| {
-            !c.used || (c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
-        })
+        tbl.iter()
+            .any(|c| !c.used || (c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma))
     }
 }
 
@@ -15755,7 +15950,14 @@ fn lookup_modeset_ctxdma(
             return Some(Err(ST_INVALID_ARGUMENT));
         };
         let lim = if c.limit != 0 { c.limit } else { max_lim };
-        Some(Ok((m.is_vidmem, phys, lim, m.pte_kind, c.flags, c.h_device)))
+        Some(Ok((
+            m.is_vidmem,
+            phys,
+            lim,
+            m.pte_kind,
+            c.flags,
+            c.h_device,
+        )))
     }
 }
 
@@ -15826,7 +16028,8 @@ fn purge_and_unbind_modeset(
                                 *ctxs_live = ctxs_live.saturating_sub(1);
                                 clients.dec(c.gpu, client);
                                 if let Some(gpu) = g.as_deref_mut() {
-                                    cleared_disp |= disp_instmem_clear_ctxdma_slots(gpu, client, h_ctx);
+                                    cleared_disp |=
+                                        disp_instmem_clear_ctxdma_slots(gpu, client, h_ctx);
                                 }
                             }
                         }
@@ -16138,14 +16341,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
         return nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
     }
     if !record_modeset_ctx(
-        gpu_id,
-        h_client,
-        h_device,
-        h_ctxdma,
-        h_memory,
-        flags,
-        offset,
-        limit,
+        gpu_id, h_client, h_device, h_ctxdma, h_memory, flags, offset, limit,
     ) {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
@@ -16683,7 +16879,7 @@ mod tests {
     fn dispatch_scheduling_enodev_respects_publication() {
         let _guard = lock_mirror();
         clear_all_mirrors_for_test();
-        use nv_rs_core::rmapi::channel::{CMD_SET_TIMESLICE, ENGINE_GR0, NoEngine};
+        use nv_rs_core::rmapi::channel::{NoEngine, CMD_SET_TIMESLICE, ENGINE_GR0};
         use nv_rs_core::rmapi::gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
 
         let gpu = 1;
@@ -16841,8 +17037,15 @@ mod tests {
 
     #[test]
     fn interleave_staged_error_status_preserves_620_timeouts() {
-        for reply in [Ok(ST_TIMEOUT), Err((ETIMEDOUT, true)), Err((ETIMEDOUT, false))] {
-            assert_eq!(interleave_staged_error_status(true, reply), ST_NOT_SUPPORTED);
+        for reply in [
+            Ok(ST_TIMEOUT),
+            Err((ETIMEDOUT, true)),
+            Err((ETIMEDOUT, false)),
+        ] {
+            assert_eq!(
+                interleave_staged_error_status(true, reply),
+                ST_NOT_SUPPORTED
+            );
             assert_eq!(interleave_staged_error_status(false, reply), ST_TIMEOUT);
         }
         assert_eq!(
@@ -16896,7 +17099,6 @@ mod tests {
             .iter()
             .any(|s| s.used && s.gpu == gpu && s.cb.client == client && s.cb.h_event == h_event)
     }
-
 
     #[test]
     fn route_caches_key_isolate_and_purge_per_gpu() {
@@ -16952,7 +17154,13 @@ mod tests {
         ] {
             assert!(is_host_watchdog_control(cmd), "{cmd:#x}");
         }
-        for cmd in [0x2080_2204, 0x2080_2206, 0x2080_2208, 0x2080_220d, 0x2080_0130] {
+        for cmd in [
+            0x2080_2204,
+            0x2080_2206,
+            0x2080_2208,
+            0x2080_220d,
+            0x2080_0130,
+        ] {
             assert!(!is_host_watchdog_control(cmd), "{cmd:#x}");
         }
     }
@@ -17475,7 +17683,10 @@ mod tests {
 
         drop_client(gpu, client);
         assert_eq!(rec_res, Err(ST_NO_MEMORY));
-        assert_eq!(retry_st, Ok(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0));
+        assert_eq!(
+            retry_st,
+            Ok(nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0)
+        );
         assert_eq!(chan_records, 1);
     }
 
@@ -17839,7 +18050,13 @@ mod tests {
             let mut params16 = [0u8; 16];
             let res_wrong_class = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
-                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
                     assert!(add(Mirror {
                         gpu,
                         owner,
@@ -17874,7 +18091,13 @@ mod tests {
             let mut params8 = [0u8; 8];
             let res_wrong_len = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
-                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
                     assert!(add(Mirror {
                         gpu,
                         owner,
@@ -17900,7 +18123,11 @@ mod tests {
             });
             if nv_rs_core::rmapi::server::control_info(cmd).is_some() {
                 assert_eq!(res_wrong_len, Some(0), "{cmd:#x} short params");
-                assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params");
+                assert_eq!(
+                    rd(&top_bytes, 28),
+                    ST_INVALID_ARGUMENT,
+                    "{cmd:#x} short params"
+                );
             } else {
                 assert_eq!(res_wrong_len, None, "{cmd:#x} short params host fallback");
             }
@@ -17919,7 +18146,13 @@ mod tests {
             let mut params8 = [0u8; 8];
             let res = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
-                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
                     assert!(add(Mirror {
                         gpu,
                         owner,
@@ -17944,7 +18177,11 @@ mod tests {
                 })
             });
             assert_eq!(res, Some(0), "{cmd:#x} short params on 0x2080");
-            assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params on 0x2080");
+            assert_eq!(
+                rd(&top_bytes, 28),
+                ST_INVALID_ARGUMENT,
+                "{cmd:#x} short params on 0x2080"
+            );
         }
     }
 
@@ -18187,16 +18424,12 @@ mod tests {
         //    still delivers `0x1002` exactly once and clears `unposted`.
         unsafe {
             nv_rs_test_fast_nonstall_clear_posts();
-            nv_rs_rmapi_nonstall_fast_sync(
-                core::ptr::null(),
-                0,
-                core::ptr::null(),
-                0,
-                false,
-                true,
-            );
+            nv_rs_rmapi_nonstall_fast_sync(core::ptr::null(), 0, core::ptr::null(), 0, false, true);
         }
-        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), ce0_bit);
+        assert_eq!(
+            crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit),
+            ce0_bit
+        );
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
         invalidate_fast_nonstall_table();
         sync_fast_nonstall_table(&node);
@@ -18225,11 +18458,21 @@ mod tests {
 
         // 5) A replacement FIFO listener still receives both paths after a subdevice disable.
         let (_, ce) = node.classes.events.release(1, 0x11, 0).unwrap();
-        let fifo = Event { notify_index: 0x3800_0023, ..ce };
+        let fifo = Event {
+            notify_index: 0x3800_0023,
+            ..ce
+        };
         node.classes.events.events.insert(fifo).unwrap();
         set_nonstall_action(1, gpu, 0x2080, 0x23, 0);
         node.classes.events.release(1, fifo.handle, 0).unwrap();
-        node.classes.events.events.insert(Event { handle: 0x13, ..fifo }).unwrap();
+        node.classes
+            .events
+            .events
+            .insert(Event {
+                handle: 0x13,
+                ..fifo
+            })
+            .unwrap();
         assert_eq!(nonstall_action(gpu, 1, 0x2080, 0x23), 0);
         let fast = post(&node);
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
@@ -19260,10 +19503,7 @@ mod tests {
             let o1 = FAST_SEMSURF_STRIDE as usize;
             mem[o1..o1 + 8].copy_from_slice(&((1u64 << 32) + 5).to_le_bytes());
         });
-        assert_eq!(
-            raise_fast_semsurf_value(&entry, 1, 10, &mut os),
-            Ok(false)
-        );
+        assert_eq!(raise_fast_semsurf_value(&entry, 1, 10, &mut os), Ok(false));
         assert_eq!(os.rd64(0x1001, off1), (1u64 << 32) + 5);
 
         // 3. NOT_SUPPORTED on cmpxchg falls back to RM (None) on REGISTER_WAITER immediate-hit
@@ -19843,13 +20083,7 @@ mod tests {
                     .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
                     .ok_or(status::INVALID_ARGUMENT)
             }
-            fn kernel_write(
-                &mut self,
-                _: u32,
-                _: OsToken,
-                offset: u64,
-                bytes: &[u8],
-            ) -> NvStatus {
+            fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
                 let off = offset as usize;
                 let Some(dst) = self.sem_buf.get_mut(off..off + bytes.len()) else {
                     return status::INVALID_ARGUMENT;
@@ -19958,11 +20192,31 @@ mod tests {
         dev_p[4..8].copy_from_slice(&client.to_le_bytes());
         dev_p[48] = 2;
         assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, client, 0x101, 0x80, &mut dev_p, &mut writes),
+            alloc_obj(
+                &mut node,
+                &mut rm_os,
+                &mut engine,
+                client,
+                client,
+                0x101,
+                0x80,
+                &mut dev_p,
+                &mut writes
+            ),
             0
         );
         assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x101, 0x102, 0x2080, &mut [0; 4], &mut writes),
+            alloc_obj(
+                &mut node,
+                &mut rm_os,
+                &mut engine,
+                client,
+                0x101,
+                0x102,
+                0x2080,
+                &mut [0; 4],
+                &mut writes
+            ),
             0
         );
         let mut sys_p = [0u8; memory::PARAMS];
@@ -19987,7 +20241,17 @@ mod tests {
         ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
         ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
         assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
+            alloc_obj(
+                &mut node,
+                &mut rm_os,
+                &mut engine,
+                client,
+                0x102,
+                0x104,
+                0x00da,
+                &mut ss_p,
+                &mut writes
+            ),
             0
         );
 
@@ -20499,10 +20763,7 @@ mod tests {
                     &mut queued,
                 ));
                 g.ev.dispatch_kernel_cbs();
-                assert_eq!(
-                    kcb_fired[1].load(core::sync::atomic::Ordering::Relaxed),
-                    0
-                );
+                assert_eq!(kcb_fired[1].load(core::sync::atomic::Ordering::Relaxed), 0);
 
                 // Freeing ContextDma `ctxdma` and allocating a new ContextDma with the same handle
                 // must NOT notify listeners attached to the replacement object via stale `ctxdma_id`.
@@ -20668,10 +20929,7 @@ mod tests {
                     }
                 }
                 assert!(!has_deferred_kcbs(gpu));
-                assert_eq!(
-                    delivered.load(core::sync::atomic::Ordering::Relaxed),
-                    total
-                );
+                assert_eq!(delivered.load(core::sync::atomic::Ordering::Relaxed), total);
             });
         });
     }
@@ -20938,7 +21196,10 @@ mod tests {
                     g.ev.dispatch_kernel_cbs();
                 }
                 g.ev.dispatch_kernel_cbs();
-                assert_eq!(filler_counter.load(Ordering::Relaxed), DEFERRED_KCB_CAP as u32);
+                assert_eq!(
+                    filler_counter.load(Ordering::Relaxed),
+                    DEFERRED_KCB_CAP as u32
+                );
                 assert_eq!(explicit_ov.load(Ordering::Relaxed), 2);
                 purge_deferred_kcbs_gpu(gpu_id);
             });
@@ -21351,7 +21612,10 @@ mod tests {
                 }
             },
         );
-        assert_eq!(hung_calls, 0, "cooldown must skip hung GPU on unrelated closes");
+        assert_eq!(
+            hung_calls, 0,
+            "cooldown must skip hung GPU on unrelated closes"
+        );
         assert_eq!(ok_calls, 2, "healthy GPU must still reclaim");
         assert!(!has_client_root(0xc1d0_3100));
         assert!(!has_client_root(0xc1d0_3101));
@@ -21369,7 +21633,10 @@ mod tests {
                 Err(ST_TIMEOUT)
             },
         );
-        assert_eq!(hung_calls, 1, "must stop pass after first timeout on gpu_hung");
+        assert_eq!(
+            hung_calls, 1,
+            "must stop pass after first timeout on gpu_hung"
+        );
 
         // Next unrelated close inside the re-armed cooldown: still 0 extra RPCs.
         now_ns += 10_000_000_000;
@@ -21436,11 +21703,41 @@ mod tests {
             ..EMPTY
         };
 
-        assert!(add(mk(gpu_a, owner_closed, cl_retained, 0, cl_retained, CLASS_ROOT)));
-        assert!(add(mk(gpu_a, owner_closed, cl_retained, cl_retained, 0xbeef_4001, 0x0080)));
-        assert!(add(mk(gpu_a, owner_closed, cl_multi, 0, cl_multi, CLASS_ROOT)));
-        assert!(add(mk(gpu_b, owner_closed, cl_multi, 0, cl_multi, CLASS_ROOT)));
-        assert!(add(mk(gpu_a, owner_live, cl_live_ok, 0, cl_live_ok, CLASS_ROOT)));
+        assert!(add(mk(
+            gpu_a,
+            owner_closed,
+            cl_retained,
+            0,
+            cl_retained,
+            CLASS_ROOT
+        )));
+        assert!(add(mk(
+            gpu_a,
+            owner_closed,
+            cl_retained,
+            cl_retained,
+            0xbeef_4001,
+            0x0080
+        )));
+        assert!(add(mk(
+            gpu_a,
+            owner_closed,
+            cl_multi,
+            0,
+            cl_multi,
+            CLASS_ROOT
+        )));
+        assert!(add(mk(
+            gpu_b,
+            owner_closed,
+            cl_multi,
+            0,
+            cl_multi,
+            CLASS_ROOT
+        )));
+        assert!(add(mk(
+            gpu_a, owner_live, cl_live_ok, 0, cl_live_ok, CLASS_ROOT
+        )));
         assert!(add(mk(
             gpu_a,
             owner_live,
@@ -21721,9 +22018,10 @@ mod tests {
                 .alloc(&caller, &mut alloc_root, false, &mut [], &mut NoObjects),
             status::OK
         );
-        assert!(
-            node.server.alloc_internal_resource(cl, cl, &mut { dev }, 0x80).is_ok()
-        );
+        assert!(node
+            .server
+            .alloc_internal_resource(cl, cl, &mut { dev }, 0x80)
+            .is_ok());
 
         assert!(add(Mirror {
             gpu,
@@ -22279,7 +22577,13 @@ mod tests {
         };
         assert!(add(mk_mirror(who_ok.owner, cl_ok, 0, cl_ok, CLASS_ROOT)));
         assert!(add(mk_mirror(who_ok.owner, cl_ok, cl_ok, dev_ok, 0x0080)));
-        assert!(add(mk_mirror(who_stuck.owner, cl_stuck, 0, cl_stuck, CLASS_ROOT)));
+        assert!(add(mk_mirror(
+            who_stuck.owner,
+            cl_stuck,
+            0,
+            cl_stuck,
+            CLASS_ROOT
+        )));
         assert!(add(mk_mirror(
             who_stuck.owner,
             cl_stuck,
@@ -22334,11 +22638,7 @@ mod tests {
         assert!(node.server.is_client_teardown_only(cl_stuck));
         assert_eq!(
             *events.borrow(),
-            vec![
-                "gsp_rm_free_device",
-                "gsp_rm_free_device",
-                "os_free_pages",
-            ]
+            vec!["gsp_rm_free_device", "gsp_rm_free_device", "os_free_pages",]
         );
 
         clear_all_mirrors_for_test();
@@ -22383,7 +22683,10 @@ mod tests {
                 .alloc(&caller, &mut alloc_root, false, &mut [], &mut NoObjects),
             status::OK
         );
-        assert!(node.server.alloc_internal_resource(cl, cl, &mut { dev_a }, 0x80).is_ok());
+        assert!(node
+            .server
+            .alloc_internal_resource(cl, cl, &mut { dev_a }, 0x80)
+            .is_ok());
 
         let mk = |gpu: u32, parent: u32, object: u32, class: u32| Mirror {
             used: true,
@@ -22427,7 +22730,14 @@ mod tests {
         // Ordinary ops (RM_CONTROL, child RM_FREE, RM_DUP_OBJECT) must still be gated.
         let mut ctrl_top = [0u8; 0x20];
         wr(&mut ctrl_top, 0, cl);
-        assert!(reject_teardown_only(&node, owner, 0, true, 0x2a, &mut ctrl_top));
+        assert!(reject_teardown_only(
+            &node,
+            owner,
+            0,
+            true,
+            0x2a,
+            &mut ctrl_top
+        ));
         assert_eq!(rd(&ctrl_top, 28), ST_INVALID_STATE);
 
         let mut child_free_top = [0u8; 0x10];
@@ -22447,7 +22757,14 @@ mod tests {
         let mut dup_top = [0u8; 0x1c];
         wr(&mut dup_top, 0, 0xc1d0_9999);
         wr(&mut dup_top, 12, cl);
-        assert!(reject_teardown_only(&node, owner, 0, true, 0x34, &mut dup_top));
+        assert!(reject_teardown_only(
+            &node,
+            owner,
+            0,
+            true,
+            0x34,
+            &mut dup_top
+        ));
         assert_eq!(rd(&dup_top, 24), ST_INVALID_STATE);
 
         // Owner root free RM_FREE(cl, 0, cl) stays permitted and completes host teardown.
@@ -22601,7 +22918,8 @@ mod tests {
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN, "must not execute ops");
         assert!(!rearm_mem_mapper_thresholds(&mut node));
         assert_eq!(
-            mem_mappers()[0].queue.q_len, 2,
+            mem_mappers()[0].queue.q_len,
+            2,
             "queued ops must remain parked until confirmed cleanup"
         );
 
@@ -22796,11 +23114,7 @@ mod tests {
             Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
         }
         fn user_unmap(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64) {}
-        fn match_offset(
-            &mut self,
-            _: nv_rs_core::rmapi::memory::OsToken,
-            _: u64,
-        ) -> Option<u64> {
+        fn match_offset(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64) -> Option<u64> {
             None
         }
         fn add_context(
@@ -22817,13 +23131,7 @@ mod tests {
         ) -> Result<nv_rs_core::rmapi::memory::OsToken, nv_rs_abi::NvStatus> {
             Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
         }
-        fn unlock_user_pages(
-            &mut self,
-            _: nv_rs_core::rmapi::memory::OsToken,
-            _: u64,
-            _: bool,
-        ) {
-        }
+        fn unlock_user_pages(&mut self, _: nv_rs_core::rmapi::memory::OsToken, _: u64, _: bool) {}
         fn lookup_user_io(&mut self, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             nv_rs_core::rmapi::status::NOT_SUPPORTED
         }
@@ -22836,12 +23144,7 @@ mod tests {
         ) -> Result<nv_rs_core::rmapi::memory::OsToken, nv_rs_abi::NvStatus> {
             Err(nv_rs_core::rmapi::status::NOT_SUPPORTED)
         }
-        fn unregister_user_pages(
-            &mut self,
-            _: u32,
-            _: nv_rs_core::rmapi::memory::OsToken,
-            _: u64,
-        ) {
+        fn unregister_user_pages(&mut self, _: u32, _: nv_rs_core::rmapi::memory::OsToken, _: u64) {
         }
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
             nv_rs_core::rmapi::status::OK
@@ -23129,8 +23432,8 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_gpu_stop_clears_dependency_so_later_session_failure_does_not_quarantine_other_gpu_client()
-    {
+    fn confirmed_gpu_stop_clears_dependency_so_later_session_failure_does_not_quarantine_other_gpu_client(
+    ) {
         let _guard = lock_mirror();
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         crate::gsp_bringup::reset_native_quarantine_for_test();
@@ -23931,7 +24234,10 @@ mod tests {
         );
         assert!(!has_client_root_on_gpu(gpu, cl3));
         assert!(has_client_root_on_gpu(gpu, cl4));
-        assert!(!probed_cl4, "newer GPU cooldown must block immediate cl4 probe");
+        assert!(
+            !probed_cl4,
+            "newer GPU cooldown must block immediate cl4 probe"
+        );
         assert!(gpu_in_retry_backoff(gpu, now_ns + 100_000_000));
         assert!(delay > RETAINED_PROBE_POLL_MS);
 
@@ -23991,7 +24297,11 @@ mod tests {
             },
             |g, s| cancelled.push((g, s)),
         );
-        assert_eq!(probed, vec![cl_fail], "at most one submission per GPU per pass");
+        assert_eq!(
+            probed,
+            vec![cl_fail],
+            "at most one submission per GPU per pass"
+        );
         assert!(!gpu_in_retry_backoff(gpu, now_ns));
         assert!(has_client_root_on_gpu(gpu, cl_fail));
         assert!(has_client_root_on_gpu(gpu, cl_ok));
@@ -24967,15 +25277,19 @@ mod tests {
                 flags: 0,
             };
             assert_eq!(
-                node.server
-                    .alloc(&owner_caller, &mut alloc_root, false, &mut [], &mut NoObjects),
+                node.server.alloc(
+                    &owner_caller,
+                    &mut alloc_root,
+                    false,
+                    &mut [],
+                    &mut NoObjects
+                ),
                 status::OK
             );
-            assert!(
-                node.server
-                    .alloc_internal_resource(cl, cl, &mut { h_chan }, 0xc56f)
-                    .is_ok()
-            );
+            assert!(node
+                .server
+                .alloc_internal_resource(cl, cl, &mut { h_chan }, 0xc56f)
+                .is_ok());
         }
 
         // Live client obeys `Server::may_share`.
@@ -25183,7 +25497,11 @@ mod tests {
                         true
                     },
                 );
-                if ok { Ok(None) } else { Err(EBUSY) }
+                if ok {
+                    Ok(None)
+                } else {
+                    Err(EBUSY)
+                }
             },
             |_g, _cl, _seq, _b| AsyncFreePoll::Pending,
             |_g, _seq| {},
@@ -25230,7 +25548,11 @@ mod tests {
                         true
                     },
                 );
-                if ok { Ok(None) } else { Err(EBUSY) }
+                if ok {
+                    Ok(None)
+                } else {
+                    Err(EBUSY)
+                }
             },
             |_g, _cl, _seq, _b| AsyncFreePoll::Pending,
             |_g, _seq| {},
@@ -25695,7 +26017,11 @@ mod tests {
         );
         assert_eq!(res_single, Err(ST_BUSY_RETRY));
         assert!(node.classes.events.event(client_single, ev_c).is_none());
-        assert!(!test_has_nonstall_action(client_single, sub_c, gr0_notifier));
+        assert!(!test_has_nonstall_action(
+            client_single,
+            sub_c,
+            gr0_notifier
+        ));
         assert!(has_client_root_on_gpu(gpu_c, client_single));
         assert!(is_client_free_confirmed(gpu_c, client_single));
         assert!(is_client_unconfirmed_on_gpu(gpu_c, client_single));
@@ -26817,11 +27143,10 @@ mod tests {
         let mut ctx_ok = 0x0002_1601u32;
         let mut ctx_fail = 0x0002_1602u32;
         for h in [&mut ctx_ok, &mut ctx_fail] {
-            assert!(
-                node.server
-                    .import_resource(&caller, client, client, h, 0x0002, 0x0, false)
-                    .is_ok()
-            );
+            assert!(node
+                .server
+                .import_resource(&caller, client, client, h, 0x0002, 0x0, false)
+                .is_ok());
         }
         assert!(add(Mirror {
             gpu,
@@ -26968,9 +27293,8 @@ mod tests {
         //    returning `None` for native teardown.
         let free_reply = [0u8; FREE_PAYLOAD_BYTES];
         let mut top = make_vid_heap_free(client);
-        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::FREE, &free_reply)],
-            |gsp| {
+        let (res, sent) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
                 let res = ga10x::with_test_control_gpu(gpu, gsp, || {
                     pre(
                         &mut node,
@@ -26984,8 +27308,7 @@ mod tests {
                     )
                 });
                 (res, gsp.test_cmdq_payload(0, 16))
-            },
-        );
+            });
         assert_eq!(
             res, None,
             "confirmed firmware root free proceeds to native teardown"
@@ -27031,9 +27354,8 @@ mod tests {
         let mut fail_reply = [0u8; FREE_PAYLOAD_BYTES];
         wr(&mut fail_reply, 0x0c, ST_INVALID_STATE);
         let mut fail_top = make_vid_heap_free(fail_client);
-        let fail_res = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::FREE, &fail_reply)],
-            |gsp| {
+        let fail_res =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &fail_reply)], |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     pre(
                         &mut node,
@@ -27046,8 +27368,7 @@ mod tests {
                         &mut [],
                     )
                 })
-            },
-        );
+            });
         assert_eq!(
             fail_res,
             Some(0),
@@ -27060,9 +27381,8 @@ mod tests {
         // 2b. Retrying the owner-authorized 0x4a root FREE on the now teardown-only client
         //     must bypass `reject_teardown_only` and succeed once firmware recovers.
         let mut retry_top = make_vid_heap_free(fail_client);
-        let (retry_res, retry_sent) = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::FREE, &free_reply)],
-            |gsp| {
+        let (retry_res, retry_sent) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free_reply)], |gsp| {
                 let res = ga10x::with_test_control_gpu(gpu, gsp, || {
                     pre(
                         &mut node,
@@ -27076,8 +27396,7 @@ mod tests {
                     )
                 });
                 (res, gsp.test_cmdq_payload(0, 16))
-            },
-        );
+            });
         assert_eq!(
             retry_res, None,
             "owner-authorized 0x4a root-free retry must proceed after firmware recovers"
@@ -27300,13 +27619,7 @@ mod tests {
             "native ContextDma under dev_a must resolve dev_a from node.classes"
         );
         assert_eq!(
-            owning_device_for_disp_bind(
-                Some(&node),
-                client,
-                0,
-                ctx_under_client,
-                mem_under_dev_a
-            ),
+            owning_device_for_disp_bind(Some(&node), client, 0, ctx_under_client, mem_under_dev_a),
             dev_a,
             "client-parented native ContextDma must resolve dev_a via its backing memory"
         );
@@ -27858,14 +28171,8 @@ mod tests {
         assert!(!has_a026(&cache));
 
         seed_a026(&mut cache);
-        let st_err = finish_gmc_pass_through(
-            &mut cache,
-            0x2080,
-            0x2080_e0af,
-            None,
-            &params,
-            Err(-5),
-        );
+        let st_err =
+            finish_gmc_pass_through(&mut cache, 0x2080, 0x2080_e0af, None, &params, Err(-5));
         assert_eq!(st_err, ST_INVALID_STATE);
         assert!(!has_a026(&cache));
     }
@@ -27989,7 +28296,10 @@ mod tests {
                 let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
                 assert!(
                     !buf.iter().any(|s| {
-                        s.used && s.gpu == gpu_b && s.cb.client == client && s.cb.h_event == h_cancel
+                        s.used
+                            && s.gpu == gpu_b
+                            && s.cb.client == client
+                            && s.cb.h_event == h_cancel
                     }),
                     "deferred callback for canceled handle on GPU B must be purged"
                 );
@@ -28123,7 +28433,14 @@ mod tests {
         reg[16..24].copy_from_slice(&0u64.to_le_bytes());
         reg[24..32].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
         assert_eq!(
-            fast_semsurf_control_with(0xc1d9_0002, 0x000b_0902, 0x00da_0003, &mut reg, false, &mut os),
+            fast_semsurf_control_with(
+                0xc1d9_0002,
+                0x000b_0902,
+                0x00da_0003,
+                &mut reg,
+                false,
+                &mut os
+            ),
             Some(0)
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
@@ -28646,7 +28963,9 @@ mod tests {
     #[test]
     fn clock_offset_controls_forward_flat_to_gsp_rm_and_keep_gsp_status() {
         use nv_rs_core::gpu::gsp_clk_offset as co;
-        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_pointer_controls::{
+            ga10x_route_forwards_flat, holds_user_pointer,
+        };
         use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
 
         let expected = [
@@ -28661,7 +28980,10 @@ mod tests {
             assert!(gsp_clock_offset_control(cmd));
             assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(cmd));
             for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
-                assert!(!holds_user_pointer(abi, cmd), "{cmd:#x} must not hold a pointer");
+                assert!(
+                    !holds_user_pointer(abi, cmd),
+                    "{cmd:#x} must not hold a pointer"
+                );
             }
             // Flat parameters (no nested buffer) are forwarded to GSP-RM unchanged.
             assert!(ga10x_route_forwards_flat(cmd, true));
@@ -28696,7 +29018,9 @@ mod tests {
 
     #[test]
     fn clock_lock_controls_forward_flat_to_gsp_rm_and_keep_gsp_status() {
-        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_pointer_controls::{
+            ga10x_route_forwards_flat, holds_user_pointer,
+        };
         use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
         use nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache;
 
@@ -28713,7 +29037,10 @@ mod tests {
             assert!(!gsp_clock_offset_control(cmd));
             assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(cmd));
             for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
-                assert!(!holds_user_pointer(abi, cmd), "{cmd:#x} must not hold a pointer");
+                assert!(
+                    !holds_user_pointer(abi, cmd),
+                    "{cmd:#x} must not hold a pointer"
+                );
             }
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
@@ -28743,7 +29070,10 @@ mod tests {
         // Existing clock-domain offset behavior is preserved.
         use nv_rs_core::gpu::gsp_clk_offset as co;
         assert!(gsp_clock_offset_control(co::CMD_CLK_DOMAINS_GET_INFO));
-        assert!(gsp_not_supported_is_final(0x2080, co::CMD_CLK_DOMAINS_GET_INFO));
+        assert!(gsp_not_supported_is_final(
+            0x2080,
+            co::CMD_CLK_DOMAINS_GET_INFO
+        ));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9019));
 
         // Cache policy: a successful 0x2080_e0af or the `-rgc` reset companion 0x2080_206f
@@ -28787,7 +29117,9 @@ mod tests {
 
     #[test]
     fn vf_point_and_voltage_controls_forward_flat_enforce_admin_and_keep_gsp_status() {
-        use nv_rs_core::gpu::gsp_pointer_controls::{ga10x_route_forwards_flat, holds_user_pointer};
+        use nv_rs_core::gpu::gsp_pointer_controls::{
+            ga10x_route_forwards_flat, holds_user_pointer,
+        };
         use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
 
         for (cmd, size, flags, privileged) in [
@@ -28838,8 +29170,8 @@ mod tests {
     #[test]
     fn clock_lock_206f_returns_gsp_rm_status_and_copyback_without_local_fallback() {
         let _guard = lock_mirror();
-        use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
 
         let gpu = 0x0007_0b02u32;
@@ -28876,7 +29208,13 @@ mod tests {
             &[(fw::function::GSP_RM_CONTROL, &reply)],
             |gsp| {
                 let res = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
                     assert!(add(Mirror {
                         gpu,
                         owner,
@@ -28904,11 +29242,22 @@ mod tests {
         );
         assert_eq!(res, Some(0));
         assert_eq!(rd(&top, 28), 0, "GSP-RM OK status reaches caller");
-        assert_eq!(&params[..], &reply_params[..], "GSP-RM copyback reaches caller");
+        assert_eq!(
+            &params[..],
+            &reply_params[..],
+            "GSP-RM copyback reaches caller"
+        );
         // GSP_RM_CONTROL header: client, object, cmd, ... length@16, params at H.
-        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)],
+            [client, subdev, cmd]
+        );
         assert_eq!(rd(&sent, 16), 12);
-        assert_eq!(&sent[H..H + 12], &want_params[..], "caller bytes forwarded unchanged");
+        assert_eq!(
+            &sent[H..H + 12],
+            &want_params[..],
+            "caller bytes forwarded unchanged"
+        );
 
         // 2) GSP-RM answers NOT_SUPPORTED on a client=2/mode=0/flags=0 payload (the local 580
         //    handler would return OK): the GSP-RM status must be returned, not replaced by the
@@ -28930,7 +29279,13 @@ mod tests {
             &[(fw::function::GSP_RM_CONTROL, &reply)],
             |gsp| {
                 let res = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
                     assert!(add(Mirror {
                         gpu,
                         owner,
@@ -28962,8 +29317,50 @@ mod tests {
             GSP_NOT_SUPPORTED.0,
             "GSP-RM NOT_SUPPORTED must not be replaced by the local 580 handler's OK"
         );
-        assert_eq!(&params[..], &want_params[..], "refused request left untouched");
-        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+        assert_eq!(
+            &params[..],
+            &want_params[..],
+            "refused request left untouched"
+        );
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)],
+            [client, subdev, cmd]
+        );
         assert_eq!(&sent[H..H + 12], &want_params[..]);
+    }
+
+    #[test]
+    fn scoped_unmap_deadline_short_circuits_ga10x_unmap_when_exhausted() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        assert_eq!(
+            SCOPED_UNMAP_DEADLINE.load(core::sync::atomic::Ordering::Acquire),
+            UNMAP_DEADLINE_NONE
+        );
+        {
+            // Enter an already-expired deadline (`now_ns()` >= 2 or explicitly exhausted).
+            let guard = ScopedUnmapDeadlineGuard::enter(2, 0xc1d0_0099);
+            SCOPED_UNMAP_DEADLINE.store(
+                UNMAP_DEADLINE_EXHAUSTED,
+                core::sync::atomic::Ordering::Release,
+            );
+            assert!(guard.timed_out());
+            assert_eq!(
+                ga10x_unmap_root(0x5555, 0x1000_0000, 1, 0x1000, 0x1000, false),
+                Some(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert_eq!(
+                ga10x_unmap_default_root(0x5555, 0x1000, 0x1000, false),
+                Some(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        // Dropping the guard restores the ordinary (unbounded) mode.
+        assert_eq!(
+            SCOPED_UNMAP_DEADLINE.load(core::sync::atomic::Ordering::Acquire),
+            UNMAP_DEADLINE_NONE
+        );
+        assert_eq!(
+            SCOPED_UNMAP_CLIENT.load(core::sync::atomic::Ordering::Acquire),
+            0
+        );
     }
 }

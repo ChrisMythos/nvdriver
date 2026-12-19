@@ -6119,6 +6119,19 @@ pub fn next_semsurf_waiter_order() -> u64 {
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
+/// Scope and hardware-unmap budget restricting [`Bound::drain_pending_unmap_cleanups`] during
+/// client-scoped background recovery (`Node::detach_client_on_gpu`), so neither object destruction
+/// nor the final drain retries unrelated GPU/client DMA cleanups or exceeds the caller's budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingUnmapDrainPolicy {
+    pub gpu_id: u32,
+    pub client: u32,
+    /// Remaining hardware unmap attempts (`None` = unlimited within `(gpu_id, client)`,
+    /// `Some(0)` = retire only already-retired/no-engine records and leave any record requiring
+    /// hardware unmap pinned for later recovery).
+    pub remaining_hw_attempts: Option<u32>,
+}
+
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
@@ -6139,6 +6152,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     dma_maps: Slab<DmaMapRecord, 0, A>,
     dma_maps_live: usize,
     dma_maps_pending: usize,
+    pending_unmap_drain_policy: Option<PendingUnmapDrainPolicy>,
     dma_map_ref_buckets: DynVec<u32, A>,
     dma_map_refs_disabled: bool,
     /// O(1) chained hash index over `dma_maps` with `space_id != 0`, keyed by `(gpu, space_id)`.
@@ -6291,6 +6305,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps: Slab::new(),
             dma_maps_live: 0,
             dma_maps_pending: 0,
+            pending_unmap_drain_policy: None,
             dma_map_ref_buckets: DynVec::new(),
             dma_map_refs_disabled: false,
             dma_maps_by_sid: HandleIndex::new(),
@@ -9112,6 +9127,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
+    /// Installs a temporary scope/budget policy for [`Bound::drain_pending_unmap_cleanups`]
+    /// and returns the previous policy so callers can restore it on exit.
+    pub fn set_pending_unmap_drain_policy(
+        &mut self,
+        policy: Option<PendingUnmapDrainPolicy>,
+    ) -> Option<PendingUnmapDrainPolicy> {
+        core::mem::replace(&mut self.pending_unmap_drain_policy, policy)
+    }
+
+    #[cfg(test)]
+    pub fn pending_dma_map_count(&self) -> usize {
+        self.dma_maps_pending
+    }
+
     pub fn remove_gpu(&mut self, gpu_id: u32) {
         self.remove_gpu_except(gpu_id, |_| false);
     }
@@ -10852,11 +10881,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     #[inline(never)]
     fn drain_pending_unmap_cleanup_at(&mut self, idx: usize) {
+        self.drain_pending_unmap_cleanup_at_mode(idx, false);
+    }
+
+    #[inline(never)]
+    fn drain_pending_unmap_cleanup_at_mode(&mut self, idx: usize, allow_detached_match: bool) {
         let Some(rec) = self.classes.dma_maps[idx] else {
             return;
         };
         if !rec.pending_cleanup || (rec.mem_mapper_cleanup && !rec.hw_mapped) {
             return;
+        }
+        if let Some(policy) = self.classes.pending_unmap_drain_policy {
+            if rec.gpu != policy.gpu_id {
+                return;
+            }
+            if rec.client != policy.client && !(allow_detached_match && rec.client == 0) {
+                return;
+            }
         }
         if rec.mem_mapper_cleanup
             && self
@@ -10879,6 +10921,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
             true
         } else {
+            if let Some(policy) = &mut self.classes.pending_unmap_drain_policy {
+                if let Some(left) = &mut policy.remaining_hw_attempts {
+                    if *left == 0 {
+                        return;
+                    }
+                    *left -= 1;
+                }
+            }
             let st = self.unmap_range_for_space(
                 rec.gpu,
                 rec.space_pdb,
@@ -10887,6 +10937,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 rec.size,
                 restore_sparse,
             );
+            if st != status::OK {
+                if let Some(policy) = &mut self.classes.pending_unmap_drain_policy {
+                    if st == status::TIMEOUT || policy.remaining_hw_attempts.is_some() {
+                        policy.remaining_hw_attempts = Some(0);
+                    }
+                }
+            }
             st == status::OK
                 || (!rec.mem_mapper_cleanup
                     && self.engine.has_engine()
@@ -10929,6 +10986,91 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn on_destroy_detach_and_drain_pending_unmaps(
+        &mut self,
+        obj_client: u32,
+        obj_handle: u32,
+        other_sparse_ref: Option<(u32, u32)>,
+        sparse_cleanup_target: Option<(
+            u32,
+            memory::Extent,
+            u64,
+            Option<u64>,
+            u64,
+            Option<(u32, u32)>,
+        )>,
+    ) {
+        let mut detached_lo = 0u64;
+        let mut detached_hi = 0u64;
+        let scoped_policy = self.classes.pending_unmap_drain_policy;
+        let dtotal = self.classes.dma_maps.len();
+        for idx in 0..dtotal {
+            let Some(mut rec) = self.classes.dma_maps[idx] else {
+                continue;
+            };
+            if !rec.pending_cleanup {
+                continue;
+            }
+            let mut changed = false;
+            let mut detached_owned = false;
+            if rec.client == obj_client && rec.dma == obj_handle {
+                if let Some((surv_client, surv_handle)) = other_sparse_ref {
+                    rec.client = surv_client;
+                    rec.dma = surv_handle;
+                    rec.dma_sparse = true;
+                } else {
+                    rec.client = 0;
+                    rec.dma = 0;
+                    rec.dma_sparse = false;
+                    detached_owned = true;
+                }
+                changed = true;
+            }
+            if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) = sparse_cleanup_target {
+                let ext_end = ext.base.saturating_add(len);
+                if rec.dma_sparse
+                    && rec.size != 0
+                    && dma_record_matches_space(&rec, gpu, space_pdb, space_id)
+                    && rec.va < ext_end
+                    && rec.va.saturating_add(rec.size) > ext.base
+                {
+                    if rec.client == obj_client {
+                        detached_owned = true;
+                    }
+                    rec.client = 0;
+                    rec.dma = 0;
+                    rec.dma_sparse = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.classes.dma_map_set(idx, rec);
+                if detached_owned
+                    && scoped_policy.is_some_and(|p| p.gpu_id == rec.gpu && p.client == obj_client)
+                {
+                    if idx < 64 {
+                        detached_lo |= 1u64 << idx;
+                    } else if idx < 128 {
+                        detached_hi |= 1u64 << (idx - 64);
+                    }
+                }
+            }
+        }
+        while detached_lo != 0 {
+            let bit = detached_lo.trailing_zeros() as usize;
+            detached_lo &= detached_lo - 1;
+            self.drain_pending_unmap_cleanup_at_mode(bit, true);
+        }
+        while detached_hi != 0 {
+            let bit = detached_hi.trailing_zeros() as usize;
+            detached_hi &= detached_hi - 1;
+            self.drain_pending_unmap_cleanup_at_mode(64 + bit, true);
+        }
+        self.drain_pending_unmap_cleanups();
     }
 
     #[inline(never)]
@@ -12119,48 +12261,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // overlapping pending_cleanup records in the same space so a deferred sibling unmap can
         // never reinstall `SPARSE_PTE` after the reservation is freed.
         if self.classes.dma_maps_pending > 0 {
-            let dtotal = self.classes.dma_maps.len();
-            for idx in 0..dtotal {
-                let Some(mut rec) = self.classes.dma_maps[idx] else {
-                    continue;
-                };
-                if !rec.pending_cleanup {
-                    continue;
-                }
-                let mut changed = false;
-                if rec.client == object.client && rec.dma == object.handle {
-                    if let Some((surv_client, surv_handle)) = other_sparse_ref {
-                        rec.client = surv_client;
-                        rec.dma = surv_handle;
-                        rec.dma_sparse = true;
-                    } else {
-                        rec.client = 0;
-                        rec.dma = 0;
-                        rec.dma_sparse = false;
-                    }
-                    changed = true;
-                }
-                if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) =
-                    sparse_cleanup_target
-                {
-                    let ext_end = ext.base.saturating_add(len);
-                    if rec.dma_sparse
-                        && rec.size != 0
-                        && dma_record_matches_space(&rec, gpu, space_pdb, space_id)
-                        && rec.va < ext_end
-                        && rec.va.saturating_add(rec.size) > ext.base
-                    {
-                        rec.client = 0;
-                        rec.dma = 0;
-                        rec.dma_sparse = false;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    self.classes.dma_map_set(idx, rec);
-                }
-            }
-            self.drain_pending_unmap_cleanups();
+            self.on_destroy_detach_and_drain_pending_unmaps(
+                object.client,
+                object.handle,
+                other_sparse_ref,
+                sparse_cleanup_target,
+            );
         }
         if object.class == rusd::CLASS && self.classes.user_shared_data_polls_live > 0 {
             if let Some((gpu_id, prev_mask)) =

@@ -7004,6 +7004,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Retires only `client`'s native devices and GPU-bound class objects on `gpu_id`
     /// without disturbing other clients on `gpu_id` or `client`'s healthy sibling GPUs.
+    /// Scopes pending DMA unmap cleanup (both during object destruction and the final drain)
+    /// strictly to `(gpu_id, client)` so unrelated GPUs/clients stay untouched.
     pub fn detach_client_on_gpu(
         &mut self,
         os: &mut dyn OsMemory,
@@ -7011,7 +7013,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         gpu_id: u32,
         client: u32,
     ) -> usize {
-        self.detach_matching_on_gpu(os, engine, gpu_id, |c, _| c != client)
+        self.detach_client_on_gpu_budgeted(os, engine, gpu_id, client, None)
+    }
+
+    /// Client-scoped [`Self::detach_client_on_gpu`] with an optional hardware-unmap attempt
+    /// budget (`Some(0)` skips all hardware unmaps and leaves unfinished records pinned for later
+    /// recovery).
+    pub fn detach_client_on_gpu_budgeted(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        client: u32,
+        max_hw_unmap_attempts: Option<u32>,
+    ) -> usize {
+        let prev = self.classes.set_pending_unmap_drain_policy(Some(
+            crate::rmapi::gpu::PendingUnmapDrainPolicy {
+                gpu_id,
+                client,
+                remaining_hw_attempts: max_hw_unmap_attempts,
+            },
+        ));
+        let freed = self.detach_matching_on_gpu(os, engine, gpu_id, |c, _| c != client);
+        let _ = self.classes.set_pending_unmap_drain_policy(prev);
+        freed
     }
 
     fn detach_matching_on_gpu<F: FnMut(u32, Option<u64>) -> bool>(
