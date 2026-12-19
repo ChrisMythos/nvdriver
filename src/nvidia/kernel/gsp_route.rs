@@ -5652,10 +5652,8 @@ fn prepare_ga10x_dma_map(
         .find(client, h_dma)
         .is_none_or(|v| nv_rs_core::rmapi::memory::usable_on_gpu(&v, g.gpu_id));
     if !dma_gpu_ok
-        || (matches!(
-            mem.backing,
-            nv_rs_core::rmapi::memory::Backing::Video { .. }
-        ) && !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, g.gpu_id))
+        || (matches!(mem.backing, nv_rs_core::rmapi::memory::Backing::Video { .. })
+            && !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, g.gpu_id))
     {
         return Err((ST_INVALID_ARGUMENT, None));
     }

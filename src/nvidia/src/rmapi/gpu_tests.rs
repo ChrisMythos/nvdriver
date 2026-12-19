@@ -21486,6 +21486,7 @@ mod pr10_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            detached_pending_drain: false,
         };
         // Unrelated GPU B records (both live client and detached client=0).
         node.classes
@@ -21549,6 +21550,131 @@ mod pr10_tests {
         assert_eq!(eng.unmaps.len(), 2);
         assert!(eng.unmaps.iter().all(|(g, _, _, _)| *g == gpu_a));
         assert_eq!(node.classes.pending_dma_map_count(), 3);
+
+        // 5. PRRT_kwDOV-kH5s7GblXD: Detached pending records above slot 127 are tracked and
+        //    drained by `on_destroy_detach_and_drain_pending_unmaps`, while unrelated anonymous
+        //    (`client: 0`) records on the same GPU remain excluded.
+        let alloc_with_eng = |node: &mut Node,
+                              os: &mut TestOs,
+                              eng: &mut TestEngine,
+                              parent: u32,
+                              class: u32,
+                              params: &[u8]| {
+            let mut req = [0u8; 0x30];
+            req[0..4].copy_from_slice(&client_a.to_le_bytes());
+            req[4..8].copy_from_slice(&parent.to_le_bytes());
+            req[12..16].copy_from_slice(&class.to_le_bytes());
+            req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let mut p = params.to_vec();
+            let mut top = req;
+            let call = Call {
+                caller: who_a,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            let mut writes = crate::rmapi::client::UserWrites::default();
+            let r = node.execute_full(os, eng, &call, &mut top, &mut p, &mut [], &mut writes);
+            assert_eq!(r, 0);
+            (word(&top, 40), word(&top, 8))
+        };
+        let (st, dev_hi) =
+            alloc_with_eng(&mut node, &mut os, &mut eng, client_a, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut virt_p = [0u8; memory::PARAMS];
+        virt_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt_p[8..12].copy_from_slice(&memory::FLAG_VIRTUAL.to_le_bytes());
+        virt_p[64..72].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        let (st, dma_hi) = alloc_with_eng(
+            &mut node,
+            &mut os,
+            &mut eng,
+            dev_hi,
+            memory::CLASS_VIRTUAL,
+            &virt_p,
+        );
+        assert_eq!(st, 0);
+        for pad in 0..130u64 {
+            node.classes
+                .record_dma_map(mk_pending(gpu_b, client_other, 0xc000_0000 + pad * 0x1000))
+                .unwrap();
+        }
+        // Unrelated anonymous (`client == 0`) pending record on GPU A above slot 127.
+        node.classes
+            .record_dma_map(mk_pending(gpu_a, 0, 0xa0fe_0000))
+            .unwrap();
+        // Pending record owned by `(client_a, dma_hi)` on GPU A above slot 127.
+        let mut hi_rec = mk_pending(gpu_a, client_a, 0xa0ff_0000);
+        hi_rec.dma = dma_hi;
+        node.classes.record_dma_map(hi_rec).unwrap();
+        let pending_before_hi = node.classes.pending_dma_map_count();
+        eng.unmaps.clear();
+        let _ = node.detach_client_on_gpu(&mut os, &mut eng, gpu_a, client_a);
+        assert_eq!(
+            eng.unmaps.len(),
+            1,
+            "expected slot >127 detached record to drain once without touching anonymous record: {:?}",
+            eng.unmaps
+        );
+        assert_eq!(eng.unmaps[0].2, 0xa0ff_0000);
+        assert_eq!(node.classes.pending_dma_map_count(), pending_before_hi - 1);
+
+        // 6. PRRT_kwDOV-kH5s7GblXG: `detach_client_on_gpu_budgeted(..., Some(0))` applies the
+        //    shared unmap budget to BOTH direct destruction paths (active DMA mappings AND last
+        //    `FLAG_SPARSE` virtual reservations), invoking ZERO hardware unmaps and retaining
+        //    pending cleanup records for both!
+        let (st, dev_sp) =
+            alloc_with_eng(&mut node, &mut os, &mut eng, client_a, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut vsparse_p = [0u8; memory::PARAMS];
+        vsparse_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vsparse_p[8..12]
+            .copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_SPARSE).to_le_bytes());
+        vsparse_p[64..72].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        let (st, dma_sp) = alloc_with_eng(
+            &mut node,
+            &mut os,
+            &mut eng,
+            dev_sp,
+            memory::CLASS_VIRTUAL,
+            &vsparse_p,
+        );
+        assert_eq!(st, 0);
+        let active_rec = DmaMapRecord {
+            client: client_a,
+            dma: dma_sp,
+            memory: 0,
+            resolved_mem: 0,
+            gpu: gpu_a,
+            space_pdb: 0x1000_0000 + u64::from(gpu_a),
+            space_id: 1,
+            va: 0xa123_0000,
+            size: 0x1000,
+            phys_gpu: gpu_a,
+            phys_size: 0x1000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: true,
+            detached_pending_drain: false,
+        };
+        node.classes.record_dma_map(active_rec).unwrap();
+        let pending_before_sp = node.classes.pending_dma_map_count();
+        eng.unmaps.clear();
+        let detached_sp =
+            node.detach_client_on_gpu_budgeted(&mut os, &mut eng, gpu_a, client_a, Some(0));
+        assert_eq!(detached_sp, 1);
+        assert!(node.classes.memory.find(client_a, dma_sp).is_none());
+        assert!(
+            eng.unmaps.is_empty(),
+            "Some(0) budget must not invoke hardware unmaps on direct DMA or sparse teardown: {:?}",
+            eng.unmaps
+        );
+        assert_eq!(
+            node.classes.pending_dma_map_count(),
+            pending_before_sp + 2,
+            "both the active DMA mapping and last sparse reservation must be retained as pending cleanup"
+        );
     }
 
     #[test]

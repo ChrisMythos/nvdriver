@@ -5689,6 +5689,10 @@ pub struct DmaMapRecord {
     /// True when `dma` is a `FLAG_SPARSE` virtual allocation (so freeing backing memory while
     /// `dma` remains live restores sparse PTEs).
     pub dma_sparse: bool,
+    /// Transient marker set while `on_destroy_detach_and_drain_pending_unmaps` detaches a
+    /// client's pending cleanup records and drains them under a scoped policy (covers all slab
+    /// indices without a fixed bitmap cap).
+    pub detached_pending_drain: bool,
 }
 
 /// Returns `true` if `rec` belongs to the same hardware address space as `(gpu, space_pdb, space_id)`.
@@ -8632,6 +8636,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 hw_mapped: false,
                 mem_mapper_cleanup: false,
                 dma_sparse: false,
+                detached_pending_drain: false,
             })
             .is_none()
         {
@@ -10884,6 +10889,39 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         self.drain_pending_unmap_cleanup_at_mode(idx, false);
     }
 
+    /// Shared budget admission + timeout circuit breaker for hardware unmaps performed during
+    /// scoped teardown (`drain_pending_unmap_cleanup_at_mode`, direct DMA mapping destroy, and
+    /// last `FLAG_SPARSE` virtual reservation destroy). Returns `None` without touching hardware
+    /// when the active `pending_unmap_drain_policy` has zero remaining attempts.
+    #[inline(never)]
+    fn try_budgeted_unmap_range_for_space(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        size: u64,
+        restore_sparse: bool,
+    ) -> Option<NvStatus> {
+        if let Some(policy) = &mut self.classes.pending_unmap_drain_policy {
+            if let Some(left) = &mut policy.remaining_hw_attempts {
+                if *left == 0 {
+                    return None;
+                }
+                *left -= 1;
+            }
+        }
+        let st = self.unmap_range_for_space(gpu, space_pdb, space_id, va, size, restore_sparse);
+        if st != status::OK {
+            if let Some(policy) = &mut self.classes.pending_unmap_drain_policy {
+                if st == status::TIMEOUT || policy.remaining_hw_attempts.is_some() {
+                    policy.remaining_hw_attempts = Some(0);
+                }
+            }
+        }
+        Some(st)
+    }
+
     #[inline(never)]
     fn drain_pending_unmap_cleanup_at_mode(&mut self, idx: usize, allow_detached_match: bool) {
         let Some(rec) = self.classes.dma_maps[idx] else {
@@ -10921,29 +10959,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
             true
         } else {
-            if let Some(policy) = &mut self.classes.pending_unmap_drain_policy {
-                if let Some(left) = &mut policy.remaining_hw_attempts {
-                    if *left == 0 {
-                        return;
-                    }
-                    *left -= 1;
-                }
-            }
-            let st = self.unmap_range_for_space(
+            let Some(st) = self.try_budgeted_unmap_range_for_space(
                 rec.gpu,
                 rec.space_pdb,
                 rec.space_id,
                 rec.va,
                 rec.size,
                 restore_sparse,
-            );
-            if st != status::OK {
-                if let Some(policy) = &mut self.classes.pending_unmap_drain_policy {
-                    if st == status::TIMEOUT || policy.remaining_hw_attempts.is_some() {
-                        policy.remaining_hw_attempts = Some(0);
-                    }
-                }
-            }
+            ) else {
+                return;
+            };
             st == status::OK
                 || (!rec.mem_mapper_cleanup
                     && self.engine.has_engine()
@@ -11004,8 +11029,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Option<(u32, u32)>,
         )>,
     ) {
-        let mut detached_lo = 0u64;
-        let mut detached_hi = 0u64;
+        let mut any_detached = false;
         let scoped_policy = self.classes.pending_unmap_drain_policy;
         let dtotal = self.classes.dma_maps.len();
         for idx in 0..dtotal {
@@ -11048,27 +11072,25 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
             if changed {
-                self.classes.dma_map_set(idx, rec);
                 if detached_owned
                     && scoped_policy.is_some_and(|p| p.gpu_id == rec.gpu && p.client == obj_client)
                 {
-                    if idx < 64 {
-                        detached_lo |= 1u64 << idx;
-                    } else if idx < 128 {
-                        detached_hi |= 1u64 << (idx - 64);
+                    rec.detached_pending_drain = true;
+                    any_detached = true;
+                }
+                self.classes.dma_map_set(idx, rec);
+            }
+        }
+        if any_detached {
+            for idx in 0..dtotal {
+                if let Some(mut rec) = self.classes.dma_maps[idx] {
+                    if rec.detached_pending_drain {
+                        rec.detached_pending_drain = false;
+                        self.classes.dma_map_set(idx, rec);
+                        self.drain_pending_unmap_cleanup_at_mode(idx, true);
                     }
                 }
             }
-        }
-        while detached_lo != 0 {
-            let bit = detached_lo.trailing_zeros() as usize;
-            detached_lo &= detached_lo - 1;
-            self.drain_pending_unmap_cleanup_at_mode(bit, true);
-        }
-        while detached_hi != 0 {
-            let bit = detached_hi.trailing_zeros() as usize;
-            detached_hi &= detached_hi - 1;
-            self.drain_pending_unmap_cleanup_at_mode(64 + bit, true);
         }
         self.drain_pending_unmap_cleanups();
     }
@@ -12312,20 +12334,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         rec.dma_sparse && (rec.dma != object.handle || sparse_has_other_ref);
                     let can_release = if !self.engine.has_engine() && !rec.hw_mapped {
                         true
-                    } else {
-                        let st = self.unmap_range_for_space(
-                            rec.gpu,
-                            rec.space_pdb,
-                            rec.space_id,
-                            rec.va,
-                            rec.size,
-                            restore_sparse,
-                        );
+                    } else if let Some(st) = self.try_budgeted_unmap_range_for_space(
+                        rec.gpu,
+                        rec.space_pdb,
+                        rec.space_id,
+                        rec.va,
+                        rec.size,
+                        restore_sparse,
+                    ) {
                         st == status::OK
                             || (self.engine.has_engine()
                                 && !self
                                     .engine
                                     .space_active(rec.gpu, rec.space_pdb, rec.space_id))
+                    } else {
+                        false
                     };
                     if can_release {
                         let _ = self.classes.dma_map_clear(idx);
@@ -12376,9 +12399,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if self.engine.has_engine() {
             if let Some((gpu, ext, len, Some(space_pdb), space_id, None)) = sparse_cleanup_target {
                 let _ = self.classes.dma_maps.reserve_extra(1);
-                let st = self.unmap_range_for_space(gpu, space_pdb, space_id, ext.base, len, false);
-                let retired =
-                    st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id);
+                let retired = match self.try_budgeted_unmap_range_for_space(
+                    gpu, space_pdb, space_id, ext.base, len, false,
+                ) {
+                    Some(st) => {
+                        st == status::OK || !self.engine.space_active(gpu, space_pdb, space_id)
+                    }
+                    None => false,
+                };
                 if !retired
                     && self
                         .classes
@@ -12399,6 +12427,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             hw_mapped: true,
                             mem_mapper_cleanup: false,
                             dma_sparse: false,
+                            detached_pending_drain: false,
                         })
                         .is_err()
                 {
@@ -15154,6 +15183,7 @@ mod waiter_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            detached_pending_drain: false,
         };
         assert!(classes.dma_map_push(rec).is_some());
         let (va_split, _) = classes
@@ -15460,6 +15490,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            detached_pending_drain: false,
         };
         assert!(classes.record_dma_map(rec).unwrap().is_none());
         assert_eq!(classes.dma_maps_live, 1);
@@ -15525,6 +15556,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            detached_pending_drain: false,
         };
         assert!(classes.record_dma_map(zero_dma_rec).unwrap().is_none());
         assert!(classes.dma_maps_active_may_ref(1, 0));
@@ -15644,6 +15676,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: false,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            detached_pending_drain: false,
         };
         assert!(classes.dma_map_push(rec).is_some());
         assert!(classes.dma_maps_by_dma.is_active());
