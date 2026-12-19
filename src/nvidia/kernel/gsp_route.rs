@@ -5979,28 +5979,27 @@ fn pump_all_mem_mappers(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
-    if mem_mappers_hi() == 0 {
+    let hi = mem_mappers_hi();
+    if hi == 0 {
         return (false, false);
     }
     let mut next_slot = match gpu_filter {
         Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
         None => unsafe { MM_PUMP_CURSOR },
     };
-    let result = pump_mapper_slots(
-        &mut next_slot,
-        MAX_MEM_MAPPERS,
-        remaining,
-        |slot, remaining| {
-            let mm = mem_mappers()[slot];
-            if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
-                return (false, false);
-            }
-            if gpu_filter.is_some_and(|id| id != mm.gpu) {
-                return (false, true);
-            }
-            pump_mem_mapper(node, engine, slot, remaining)
-        },
-    );
+    if next_slot >= hi {
+        next_slot %= hi;
+    }
+    let result = pump_mapper_slots(&mut next_slot, hi, remaining, |slot, remaining| {
+        let mm = &mem_mappers()[slot];
+        if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
+            return (false, false);
+        }
+        if gpu_filter.is_some_and(|id| id != mm.gpu) {
+            return (false, true);
+        }
+        pump_mem_mapper(node, engine, slot, remaining)
+    });
     match gpu_filter {
         Some(id) => {
             if let Some(gpu) = ga10x::get(id) {
