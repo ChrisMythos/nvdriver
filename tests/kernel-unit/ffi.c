@@ -594,6 +594,21 @@ bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
     test_os_pages_wb_calls++;
     return test_os_pages_wb_ok;
 }
+bool nv_rs_acpi_nvpcf_present(void) { return false; }
+
+int nv_rs_acpi_eval_nvpcf_dsm(u32 subfunc,
+                              const uint8_t *in_buf,
+                              uint16_t in_len,
+                              uint8_t *out_buf,
+                              uint16_t *inout_len)
+{
+    (void)subfunc;
+    (void)in_buf;
+    (void)in_len;
+    (void)out_buf;
+    (void)inout_len;
+    return -95;
+}
 u32 nv_rs_pci_relaxed_ordering_mode(void)
 {
     return 0;
