@@ -6578,17 +6578,24 @@ fn post_alloc(
                     // NV_ERR_INSUFFICIENT_RESOURCES and every CUDA context failed on a TU104.
                     node.gpu_nice
                         .set_tsg_channel_preempt_supported(client, object, false);
-                    let (sched_outcome, _, _) =
-                        apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
-                    if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
+                    if policy.is_hw_default_scheduling() {
+                        // Stock `kchangrpInit_IMPL` initializes fresh `0xa06c` TSGs in GSP-RM
+                        // with MEDIUM interleave and 1024 us timeslice, avoiding two synchronous
+                        // RPCs per default-priority TSG alloc.
                         node.gpu_nice.confirm_tsg_applied(client, object, policy);
-                    } else if sched_outcome
-                        == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
-                    {
-                        node.gpu_nice
-                            .mark_tsg_partial_unknown(client, object, policy);
                     } else {
-                        node.gpu_nice.mark_tsg_needs_sync(client, object);
+                        let (sched_outcome, _, _) =
+                            apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
+                        if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
+                            node.gpu_nice.confirm_tsg_applied(client, object, policy);
+                        } else if sched_outcome
+                            == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                        {
+                            node.gpu_nice
+                                .mark_tsg_partial_unknown(client, object, policy);
+                        } else {
+                            node.gpu_nice.mark_tsg_needs_sync(client, object);
+                        }
                     }
                 } else if !GPU_NICE_FULL_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
                     // gpu_nice is full (more processes than it tracks, or several busy GPUs): the group keeps

@@ -4296,29 +4296,42 @@ pub fn forward_escape(
                                 Some(&session.subdevices),
                             )
                         } {
-                            let (sched_outcome, _, _) = apply_tsg_policy_gsp_session(
-                                &mut session.engine,
-                                &mut host,
-                                ws,
-                                client,
-                                object,
-                                &policy,
-                                true,
-                                false,
-                                false,
-                            );
-                            unsafe {
-                                if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
-                                {
-                                    crate::rmapi_node::on_gsp_tsg_confirmed(client, object, policy);
-                                } else if sched_outcome
-                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
-                                {
-                                    crate::rmapi_node::on_gsp_sync_partial_unknown(
+                            if policy.is_hw_default_scheduling() {
+                                // Stock `kchangrpInit_IMPL` initializes fresh `0xa06c` TSGs in GSP-RM
+                                // to MEDIUM interleave and 1024 us timeslice.
+                                unsafe {
+                                    crate::rmapi_node::on_gsp_tsg_confirmed(
                                         client, object, policy,
-                                    );
-                                } else {
-                                    crate::rmapi_node::on_gsp_sync_failed(client, object);
+                                    )
+                                };
+                            } else {
+                                let (sched_outcome, _, _) = apply_tsg_policy_gsp_session(
+                                    &mut session.engine,
+                                    &mut host,
+                                    ws,
+                                    client,
+                                    object,
+                                    &policy,
+                                    true,
+                                    false,
+                                    false,
+                                );
+                                unsafe {
+                                    if sched_outcome
+                                        == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
+                                    {
+                                        crate::rmapi_node::on_gsp_tsg_confirmed(
+                                            client, object, policy,
+                                        );
+                                    } else if sched_outcome
+                                        == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                                    {
+                                        crate::rmapi_node::on_gsp_sync_partial_unknown(
+                                            client, object, policy,
+                                        );
+                                    } else {
+                                        crate::rmapi_node::on_gsp_sync_failed(client, object);
+                                    }
                                 }
                             }
                         }

@@ -419,6 +419,12 @@ impl TsgSchedulePolicy {
             compute: self.compute_preempt_mode,
         }
     }
+
+    /// Returns `true` when `self`'s hardware scheduling (`interleave` and `timeslice_us`)
+    /// matches GSP-RM's `kchangrpInit_IMPL` fresh-TSG defaults (`Medium`, `1024 us`).
+    pub const fn is_hw_default_scheduling(self) -> bool {
+        same_hw_scheduling(self, Self::default_normal())
+    }
 }
 
 /// Global runtime-tunable policy knobs.
@@ -6731,5 +6737,65 @@ mod tests {
             .unwrap();
         assert_eq!(after_remove_pol.class, GpuPrioClass::Normal);
         assert_eq!(after_remove_pol.interleave, InterleaveLevel::Medium);
+    }
+
+    #[test]
+    fn tsg_hw_default_scheduling_matches_normal_nice_zero_only() {
+        assert!(TsgSchedulePolicy::default_normal().is_hw_default_scheduling());
+
+        let cfg = GlobalPolicyConfig::default_enabled();
+        let nice0_gr = policy_for(0, false, false, None, EngineKind::Graphics, cfg);
+        assert!(nice0_gr.is_hw_default_scheduling());
+
+        let nice0_ce = policy_for(0, false, false, None, EngineKind::Copy, cfg);
+        assert!(nice0_ce.is_hw_default_scheduling());
+
+        // Non-zero nice or desktop-boosted workloads diverge from Medium/1024 us defaults.
+        assert!(
+            !policy_for(1, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(0, true, false, None, EngineKind::Graphics, cfg).is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(-5, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+        assert!(
+            !policy_for(19, false, false, None, EngineKind::Graphics, cfg)
+                .is_hw_default_scheduling()
+        );
+
+        // Confirming default_normal without initial RPCs leaves TSG clean, while later renice
+        // still pops a transition from Medium/1024 us to the demoted policy.
+        let mut tbl = GpuNiceTable::new();
+        let pol = tbl
+            .register_tsg(
+                300_000,
+                300_000,
+                1000,
+                b"deqp-vk",
+                false,
+                0,
+                0,
+                0xc1d0_3001,
+                0x10,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(pol.is_hw_default_scheduling());
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_3001, 0x10, false);
+        tbl.confirm_tsg_applied(0xc1d0_3001, 0x10, pol);
+        assert!(tbl.pop_next_sync().is_none());
+
+        assert_eq!(
+            tbl.update_linux_nice(300_000, 300_000, 19, Some(b"deqp-vk")),
+            1
+        );
+        let demote = tbl.pop_next_sync().expect("later renice still syncs");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
     }
 }
