@@ -864,6 +864,37 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertRegex(open_body, r"\binit_rwsem\s*\(\s*&handle->vma_prot_lock\s*\)\s*;")
         self.assertRegex(open_body, r"\bfile->f_mapping\s*=\s*handle->mapping\s*;")
 
+    def test_version_lock_is_leaf_outside_firmware_probe(self):
+        rmapi = without_comments((ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8"))
+        funcs = dict(rust_functions(rmapi))
+        for fn_name in ("auto_default_version_for_abi", "nv_rs_profile_select"):
+            self.assertNotIn("VersionLockGuard", funcs[fn_name], f"{fn_name} must never take VersionLockGuard")
+            self.assertNotIn("nv_rs_version_lock", funcs[fn_name], f"{fn_name} must never take nv_rs_version_lock")
+        for fn_name in ("nv_rs_rmapi_set_driver_version", "nv_rs_rmapi_set_gsp_abi"):
+            body = funcs[fn_name]
+            probe = body.find("auto_default_version_for_abi")
+            self.assertNotEqual(probe, -1, f"{fn_name} missing auto_default_version_for_abi")
+            prefix = body[:probe]
+            if fn_name == "nv_rs_rmapi_set_driver_version":
+                self.assertNotIn(
+                    "VersionLockGuard",
+                    prefix,
+                    f"{fn_name} must resolve auto_default_version_for_abi before VersionLockGuard::acquire",
+                )
+            else:
+                # Every VersionLockGuard::acquire before the probe must live in its own
+                # closed `{ ... }` block so the guard has dropped before probing.
+                self.assertEqual(prefix.count("VersionLockGuard::acquire"), 1)
+                self.assertRegex(
+                    prefix,
+                    r"(?s)\{\s*let\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;[^}]*\}\s*;",
+                    "set_gsp_abi must drop initial VersionLockGuard before auto_default_version_for_abi",
+                )
+        # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
+        for fn_name, body in funcs.items():
+            if "nv_rs_firmware_installed" in body and fn_name != "version_lock_tests":
+                self.assertNotIn("VersionLockGuard", body, f"{fn_name} mixes VersionLockGuard and firmware probe")
+
 
 if __name__ == "__main__":
     unittest.main()
