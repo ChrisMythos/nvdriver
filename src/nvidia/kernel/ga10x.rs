@@ -2274,6 +2274,9 @@ impl Ga10xGpu {
                 self.hwmon_disc.finish_probe(prog_th || prog_v);
             }
         }
+        if !self.transport_running() {
+            return;
+        }
         let mut limits = ht::HwmonSample::default();
         self.fill_hwmon_static_thermal_limits(&mut limits);
         if limits.valid_mask != 0 {
@@ -4805,18 +4808,29 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
 }
 
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
+/// Returns `Err(ENODEV)` if RUSD/hwmon bring-up discovery stops the GSP-RM transport; normal RM
+/// errors and timeouts that leave the transport running stay best-effort.
 #[inline(never)]
-fn publish_facts(gpu_id: u32) {
+fn publish_facts(gpu_id: u32) -> Result<(), i32> {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
     let bar1_state = publish_heap_locked(gpu_id);
     let mut clk_sync_ok = true;
+    let mut transport_stopped = false;
     if let Some(g) = get(gpu_id) {
+        let was_running = g.transport_running();
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
-        clk_sync_ok = g.sync_clock_overrides_locked();
-        g.poll_telemetry_locked(true);
+        if was_running && !g.transport_running() {
+            transport_stopped = true;
+        } else {
+            clk_sync_ok = g.sync_clock_overrides_locked();
+            g.poll_telemetry_locked(true);
+        }
     }
     unsafe { nv_rs_rmapi_node_unlock() };
+    if transport_stopped {
+        return Err(ENODEV);
+    }
     #[cfg(not(any(test, feature = "host")))]
     if !clk_sync_ok {
         // SAFETY: `nv_rs_rmapi_node_lock` is released; `nv_rs_gsp_clk_override_schedule_retry`
@@ -4836,6 +4850,38 @@ fn publish_facts(gpu_id: u32) {
             unsafe { crate::rmapi_node::mark_bar1_static_ready(gpu_id, static_end) };
         }
     }
+    Ok(())
+}
+
+/// Revokes runtime BAR1 mappings, tears down or quarantines GSP-RM, and clears route state for an
+/// active GPU slot. Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+#[inline(never)]
+fn cleanup_open_gpu(pci: *mut c_void, gpu_id: u32, park_err: i32) -> Result<(), i32> {
+    // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
+    // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
+    // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
+    // SAFETY: `pci` is a live PCI adapter handle owned by this runtime-open call.
+    let pm_lost = matches!(park_err, EIO | ENODEV)
+        || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
+    // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
+    unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+    unsafe { nv_rs_rmapi_node_lock() };
+    let end_res = if pm_lost {
+        // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
+        // zero MMIO on a lost/AER/bus-master-disabled GPU while still revoking user VMAs,
+        // unmapping kernel `ioremap_wc`, and clearing `node.classes.memory`.
+        mark_suspend_teardown_skipped(gpu_id);
+        // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+        Err(EIO)
+    } else {
+        // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+        end(gpu_id, false)
+    };
+    crate::gsp_route::forget_gpu(gpu_id, None);
+    unsafe { nv_rs_rmapi_node_unlock() };
+    end_res
 }
 
 /// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
@@ -4856,7 +4902,10 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     if get(gpu_id).is_none() {
         boot(pci, gpu_id)?;
     }
-    publish_facts(gpu_id);
+    if let Err(err) = publish_facts(gpu_id) {
+        let _ = cleanup_open_gpu(pci, gpu_id, 0);
+        return Err(err);
+    }
     sync_acpi_power_initial(pci);
     if level >= 9 {
         let park_err = unsafe {
@@ -4865,31 +4914,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             nv_rs_rm_api_unlock();
             rc
         };
-        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
-        // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
-        // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
-        // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
-        // SAFETY: `pci` is a live PCI adapter handle owned by this runtime-open call.
-        let pm_lost = matches!(park_err, EIO | ENODEV)
-            || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
-        // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
-        unsafe { nv_rs_rmapi_node_lock() };
-        let end_res = if pm_lost {
-            // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
-            // zero MMIO on a lost/AER/bus-master-disabled GPU while still revoking user VMAs,
-            // unmapping kernel `ioremap_wc`, and clearing `node.classes.memory`.
-            mark_suspend_teardown_skipped(gpu_id);
-            // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
-            unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            Err(EIO)
-        } else {
-            // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
-            unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
-        };
-        crate::gsp_route::forget_gpu(gpu_id, None);
-        unsafe { nv_rs_rmapi_node_unlock() };
+        let end_res = cleanup_open_gpu(pci, gpu_id, park_err);
         if park_err < 0 {
             return Err(park_err);
         }

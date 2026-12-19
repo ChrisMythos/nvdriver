@@ -1296,6 +1296,11 @@ static void disable_poll_during_rmapi_lock(void)
     mock_set_hwmon_poll_ms(0);
 }
 
+static void stall_2500ms_during_volt_rpc(void)
+{
+    mock_jiffies += 2500;
+}
+
 static void run_disarm_work(void)
 {
     if (nv_rs_hwmon_disarm_work.pending) {
@@ -1566,6 +1571,59 @@ static void test_rusd_periodic_observer_and_nonblocking_unattached_volt(void)
           "admitted thermal-limit retry skips GMC RPC once hwmon_poll_ms flips to 0");
     mock_on_rmapi_trylock = NULL;
     nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 8. Voltage aging uses acquisition timestamp (pre-RPC), so > 2 s descheduling
+     *    after the RPC returns expires cleanly rather than serving stale voltage. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 48) == 0, "register volt-age slot");
+    nv_rs_hwmon_attach_rusd(48, lazy_arm_rusd_buf, 3184u, true);
+    mock_volt_mv = 905;
+    mock_on_volt_poll = stall_2500ms_during_volt_rpc;
+    CHECK(read_volt() == -ENODATA && mock_volt_poll_calls == 1,
+          "voltage delayed >2s after acquisition is rejected as stale");
+    mock_on_volt_poll = NULL;
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 9. Quick disable (0) -> observer stops -> re-enable (500) before disarm runs
+     *    restarts rusd_obs_work via deferred reconciliation without taking rmapi_node_lock. */
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 49) == 0, "register observer-resume slot");
+    slot = dev_get_drvdata(&mock_dev);
+    mock_rusd_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_rusd_sample.temp_mc = 50000;
+    nv_rs_hwmon_attach_rusd(49, lazy_arm_rusd_buf, 3184u, true);
+    run_rusd_obs_work_until(slot, mock_jiffies + 600);
+    CHECK(slot->rusd_obs_work.pending == 1, "attached slot has active observer before toggle");
+    {
+        int locks_before = mock_rmapi_lock_calls;
+        mock_set_hwmon_poll_ms(0);
+        /* Observer fires while poll_ms == 0 and stops without requeueing. */
+        run_rusd_obs_work_until(slot, slot->rusd_obs_work.due_jiffies);
+        CHECK(slot->rusd_obs_work.pending == 0, "observer stops cleanly while hwmon_poll_ms=0");
+        /* Re-enable polling before deferred disarm worker runs. */
+        mock_set_hwmon_poll_ms(500);
+        CHECK(nv_rs_hwmon_disarm_work.pending == 1 && mock_rmapi_lock_calls == locks_before,
+              "re-enable queues deferred reconciliation without taking rmapi_node_lock");
+        run_disarm_work();
+        CHECK(slot->rusd_kaddr != NULL && slot->rusd_obs_work.pending == 1 &&
+              mock_disarm_rusd_calls == 0 && mock_rmapi_lock_calls == locks_before,
+              "deferred reconciliation restarts stopped observer on still-attached slot");
+    }
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 10. Slotless GMC GPU (e.g. failed hwmon_register) still gets firmware POLL_HWMON
+     *     disarmed on hwmon_poll_ms=0, and detach_rusd clears slotless tracking. */
+    reset_slot();
+    nv_rs_hwmon_set_gmc(99, true);
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(mock_disarm_rusd_calls == 1 && mock_disarm_rusd_last_gpu == 99,
+          "slotless GMC GPU is disarmed on hwmon_poll_ms=0");
+    nv_rs_hwmon_detach_rusd(99);
+    mock_disarm_rusd_calls = 0;
+    mock_set_hwmon_poll_ms(0);
+    run_disarm_work();
+    CHECK(mock_disarm_rusd_calls == 0, "detach_rusd removes slotless GMC GPU from disarm list");
 }
 
 static void test_12vhpwr_pin_and_pmgr_rail_channels(void)

@@ -489,10 +489,12 @@ pub extern "C" fn nv_rs_ga10x_hwmon_disarm_rusd(gpu_id: u32) -> i32 {
 }
 
 /// Lock-free seqlock reader decoding a 615/620/621 DMA-coherent `NV00DE_SHARED_DATA` buffer
-/// into an `HwmonSample` (and optionally writing the 10 per-channel producer `lastModifiedTimestamp`
-/// values to `out_stamps`, the selected power source tag to `out_power_src`, and the `powerLimitGpu`
-/// producer timestamp to `out_power_cap_ts` when non-null) without holding `nv_rs_rmapi_node_lock`
-/// or issuing any GSP RPC.
+/// into an `HwmonSample` without holding `nv_rs_rmapi_node_lock` or issuing any GSP RPC.
+///
+/// When non-null, `out_stamps` must point to writable storage for `RUSD_LIVE_STAMP_COUNT` (11)
+/// aligned `u64` entries receiving per-channel producer `lastModifiedTimestamp` values;
+/// `out_power_src` receives the selected power source tag and `out_power_cap_ts` receives the
+/// `powerLimitGpu` producer timestamp when non-null.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_hwmon_read_rusd_620(
     kaddr: *const core::ffi::c_void,

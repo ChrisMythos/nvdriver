@@ -12941,10 +12941,17 @@ pub(crate) fn rusd_link(
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     g: &mut Ga10xGpu,
 ) {
+    let gpu = g.gpu_id;
+    #[cfg(not(any(test, feature = "host")))]
+    // SAFETY: `nv_rs_hwmon_set_gmc` publishes the GPU's GMC profile bit before RUSD setup can
+    // fail so `in0_input` uses the non-blocking GMC voltage path even if firmware rejects RUSD,
+    // while 580 GPUs keep `is_gmc == false` and retain their blocking legacy refresh path.
+    unsafe {
+        nv_rs_hwmon_set_gmc(gpu, g.gmc());
+    }
     if g.rusd_linked {
         return;
     }
-    let gpu = g.gpu_id;
     let shadow = !g.gmc();
     let b = match node.rusd_buffer(os, gpu, g.mem.info.is_tesla, shadow) {
         Ok(b) => b,
@@ -12978,11 +12985,6 @@ pub(crate) fn rusd_link(
     // reserved and the next boot links it again (rusd_linked stays false)
     if !g.rusd_linked {
         return;
-    }
-    #[cfg(not(any(test, feature = "host")))]
-    // SAFETY: `nv_rs_hwmon_set_gmc` updates the GPU's hwmon slot profile bit under `nv_rs_hwmon_lock`.
-    unsafe {
-        nv_rs_hwmon_set_gmc(gpu, g.gmc());
     }
     let hwmon_rusd = g.gmc() && hwmon_poll_enabled();
     node.classes.rusd.set_kernel_mask_pending(
