@@ -4062,7 +4062,7 @@ impl Ga10xGpu {
         // reader first so sysfs stops serving from this buffer before GSP-RM unlinks it; the buffer
         // itself stays mapped in the RM API node until `nv_rs_rmapi_node_gpu_remove` (after
         // `nv_rs_hwmon_unregister` drains all sysfs readers).
-        if self.rusd_linked || self.gmc() {
+        if self.gmc() {
             detach_hwmon_rusd(self.gpu_id);
         }
         if self.rusd_linked {
@@ -4853,10 +4853,39 @@ fn publish_facts(gpu_id: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// Revokes runtime BAR1 mappings, tears down or quarantines GSP-RM, and clears route state for an
-/// active GPU slot. Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+/// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
+/// and requests SBIOS D-notifier state (`GPS_FUNC_REQUESTDXSTATE`) after GSP-RM finishes booting.
 #[inline(never)]
-fn cleanup_open_gpu(pci: *mut c_void, gpu_id: u32, park_err: i32) -> Result<(), i32> {
+fn sync_acpi_power_initial(pci: *mut c_void) {
+    unsafe { nv_rs_acpi_sync_initial(pci) };
+    unsafe { nv_rs_acpi_request_dnotifier(pci) };
+}
+
+/// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
+/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
+/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
+/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
+#[inline(never)]
+pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if get(gpu_id).is_none() {
+        boot(pci, gpu_id)?;
+    }
+    let publish_err = publish_facts(gpu_id).err();
+    let mut park_err = 0;
+    if publish_err.is_none() {
+        sync_acpi_power_initial(pci);
+        if level < 9 {
+            return Ok(());
+        }
+        park_err = unsafe {
+            nv_rs_rm_api_lock();
+            let rc = nv_rs_runtime_park(pci);
+            nv_rs_rm_api_unlock();
+            rc
+        };
+    }
+    // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
     // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
     // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
     // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
@@ -4881,45 +4910,13 @@ fn cleanup_open_gpu(pci: *mut c_void, gpu_id: u32, park_err: i32) -> Result<(), 
     };
     crate::gsp_route::forget_gpu(gpu_id, None);
     unsafe { nv_rs_rmapi_node_unlock() };
-    end_res
-}
-
-/// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
-/// and requests SBIOS D-notifier state (`GPS_FUNC_REQUESTDXSTATE`) after GSP-RM finishes booting.
-#[inline(never)]
-fn sync_acpi_power_initial(pci: *mut c_void) {
-    unsafe { nv_rs_acpi_sync_initial(pci) };
-    unsafe { nv_rs_acpi_request_dnotifier(pci) };
-}
-
-/// The first runtime open of a GA10x GPU (`boot_gsp_rm`): GSP-RM up (or already up), the facts published, then the
-/// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
-/// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
-/// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
-#[inline(never)]
-pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if get(gpu_id).is_none() {
-        boot(pci, gpu_id)?;
-    }
-    if let Err(err) = publish_facts(gpu_id) {
-        let _ = cleanup_open_gpu(pci, gpu_id, 0);
+    if let Some(err) = publish_err {
         return Err(err);
     }
-    sync_acpi_power_initial(pci);
-    if level >= 9 {
-        let park_err = unsafe {
-            nv_rs_rm_api_lock();
-            let rc = nv_rs_runtime_park(pci);
-            nv_rs_rm_api_unlock();
-            rc
-        };
-        let end_res = cleanup_open_gpu(pci, gpu_id, park_err);
-        if park_err < 0 {
-            return Err(park_err);
-        }
-        end_res?;
+    if park_err < 0 {
+        return Err(park_err);
     }
+    end_res?;
     Ok(())
 }
 
@@ -5058,8 +5055,10 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
             // quarantining/retiring `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
-            detach_hwmon_rusd(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+                if h.get().gmc() {
+                    detach_hwmon_rusd(gpu_id);
+                }
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
             }

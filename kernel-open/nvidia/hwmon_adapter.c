@@ -148,6 +148,7 @@ extern int nv_rs_hwmon_read_rusd_620(const void *kaddr, u32 len,
 
 struct nv_rs_hwmon_slot {
     bool in_use;
+    bool registering;
     bool removing;
     u32 gpu_id;
     struct device *dev;
@@ -310,6 +311,18 @@ static const char *nv_rs_hwmon_label(struct device *dev)
     return "nvdriver live TSENSE";
 }
 #endif /* CONFIG_HWMON */
+
+static struct nv_rs_hwmon_slot *nv_rs_hwmon_find_slot_locked(u32 gpu_id)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (slot->in_use && !READ_ONCE(slot->removing) && slot->gpu_id == gpu_id)
+            return slot;
+    }
+    return NULL;
+}
 
 static struct nv_rs_hwmon_slot *nv_rs_hwmon_find_slot(u32 gpu_id)
 {
@@ -1598,11 +1611,12 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
 
     mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].dev == dev) {
+        if ((nv_rs_hwmon_slots[i].in_use || nv_rs_hwmon_slots[i].registering) &&
+            nv_rs_hwmon_slots[i].dev == dev) {
             mutex_unlock(&nv_rs_hwmon_lock);
             return -EEXIST;
         }
-        if (!slot && !nv_rs_hwmon_slots[i].in_use)
+        if (!slot && !nv_rs_hwmon_slots[i].in_use && !nv_rs_hwmon_slots[i].registering)
             slot = &nv_rs_hwmon_slots[i];
     }
     if (!slot) {
@@ -1610,6 +1624,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
         return -ENOSPC;
     }
 
+    slot->registering = true;
     mutex_init(&slot->poll_lock);
     mutex_init(&slot->rusd_lock);
     INIT_DELAYED_WORK(&slot->rusd_obs_work, nv_rs_hwmon_rusd_obs_work_fn);
@@ -1667,30 +1682,31 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     memset(slot->curr_pin_ma, 0, sizeof(slot->curr_pin_ma));
     memset(slot->in_pin_mv, 0, sizeof(slot->in_pin_mv));
 
-    slot->in_use = true;
+    /* Keep in_use == false while hwmon_device_register_with_info() runs outside
+     * nv_rs_hwmon_lock so no RUSD attach/observer work can target an uncommitted
+     * slot and no kernfs lock nests inside nv_rs_hwmon_lock. */
+    mutex_unlock(&nv_rs_hwmon_lock);
     hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
                                             nv_rs_hwmon_extra_groups);
+    mutex_lock(&nv_rs_hwmon_lock);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
-        bool was_gmc = READ_ONCE(slot->is_gmc);
-        WRITE_ONCE(slot->removing, true);
-        slot->in_use = false;
         slot->dev = NULL;
         slot->gpu_id = 0;
         slot->poll_fn = NULL;
         slot->poll_cookie = NULL;
-        if (!poll_fn && was_gmc)
-            nv_rs_hwmon_slotless_gmc_set(gpu_id, true);
+        slot->registering = false;
         mutex_unlock(&nv_rs_hwmon_lock);
         return err;
     }
 
     slot->hwmon_dev = hwmon;
-    smp_wmb();
-    WRITE_ONCE(slot->in_use, true);
     if (!poll_fn && nv_rs_hwmon_slotless_gmc_take(gpu_id))
         WRITE_ONCE(slot->is_gmc, true);
+    smp_wmb();
+    WRITE_ONCE(slot->in_use, true);
+    slot->registering = false;
     mutex_unlock(&nv_rs_hwmon_lock);
     return 0;
 }
@@ -1905,9 +1921,15 @@ void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits
 
     if (!kaddr || len == 0)
         return;
-    slot = nv_rs_hwmon_find_slot(gpu_id);
-    if (!slot)
+    /* Pin slot lifetime with nv_rs_hwmon_lock (lock order: rmapi_node_lock ->
+     * nv_rs_hwmon_lock -> rusd_lock -> sample_lock) so unregister_dev cannot
+     * release/reinitialize this slot while rusd_lock is held. */
+    mutex_lock(&nv_rs_hwmon_lock);
+    slot = nv_rs_hwmon_find_slot_locked(gpu_id);
+    if (!slot) {
+        mutex_unlock(&nv_rs_hwmon_lock);
         return;
+    }
     mutex_lock(&slot->rusd_lock);
     spin_lock_irqsave(&slot->sample_lock, flags);
     if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
@@ -1931,17 +1953,23 @@ void nv_rs_hwmon_attach_rusd(u32 gpu_id, const void *kaddr, u32 len, bool limits
     if (attached && !READ_ONCE(slot->removing) && READ_ONCE(hwmon_poll_ms) != 0)
         mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->rusd_obs_work, 0);
     mutex_unlock(&slot->rusd_lock);
+    mutex_unlock(&nv_rs_hwmon_lock);
 }
 
 void nv_rs_hwmon_detach_rusd(u32 gpu_id)
 {
-    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_find_slot(gpu_id);
+    struct nv_rs_hwmon_slot *slot;
     unsigned long flags;
+    bool matched = false;
     int i;
 
+    mutex_lock(&nv_rs_hwmon_lock);
     nv_rs_hwmon_slotless_gmc_set(gpu_id, false);
-    if (!slot)
+    slot = nv_rs_hwmon_find_slot_locked(gpu_id);
+    if (!slot) {
+        mutex_unlock(&nv_rs_hwmon_lock);
         return;
+    }
     mutex_lock(&slot->rusd_lock);
     spin_lock_irqsave(&slot->sample_lock, flags);
     if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
@@ -1966,36 +1994,48 @@ void nv_rs_hwmon_detach_rusd(u32 gpu_id)
                       NV_RS_HWMON_VALID_TEMP_MAX |
                       NV_RS_HWMON_VALID_TEMP_CRIT,
                       &slot->valid_mask);
+        matched = true;
     }
     spin_unlock_irqrestore(&slot->sample_lock, flags);
     mutex_unlock(&slot->rusd_lock);
-    /* rusd_obs_work_fn only ever acquires rusd_lock -> sample_lock (never
-     * poll_lock or rmapi_node_lock), so synchronous cancel here is deadlock-free. */
-    cancel_delayed_work_sync(&slot->rusd_obs_work);
+    /* Keep slot pinned under nv_rs_hwmon_lock across cancel_delayed_work_sync():
+     * rusd_obs_work_fn only acquires rusd_lock -> sample_lock (never nv_rs_hwmon_lock,
+     * poll_lock, or rmapi_node_lock), so synchronous cancel here is deadlock-free. */
+    if (matched)
+        cancel_delayed_work_sync(&slot->rusd_obs_work);
+    mutex_unlock(&nv_rs_hwmon_lock);
 }
 
 void nv_rs_hwmon_set_gmc(u32 gpu_id, bool is_gmc)
 {
-    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_find_slot(gpu_id);
+    struct nv_rs_hwmon_slot *slot;
 
+    mutex_lock(&nv_rs_hwmon_lock);
+    slot = nv_rs_hwmon_find_slot_locked(gpu_id);
     if (!slot) {
         nv_rs_hwmon_slotless_gmc_set(gpu_id, is_gmc);
+        mutex_unlock(&nv_rs_hwmon_lock);
         return;
     }
     WRITE_ONCE(slot->is_gmc, is_gmc);
     nv_rs_hwmon_slotless_gmc_set(gpu_id, false);
+    mutex_unlock(&nv_rs_hwmon_lock);
 }
 
 /* Detach an attached RUSD mapping when switching to passive mode (hwmon_poll_ms=0)
  * without clearing same-session independent mirrored readings or static thermal limits. */
 static void nv_rs_hwmon_pause_rusd(u32 gpu_id)
 {
-    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_find_slot(gpu_id);
+    struct nv_rs_hwmon_slot *slot;
     unsigned long flags;
     bool was_attached = false;
 
-    if (!slot || READ_ONCE(slot->rusd_kaddr) == NULL)
+    mutex_lock(&nv_rs_hwmon_lock);
+    slot = nv_rs_hwmon_find_slot_locked(gpu_id);
+    if (!slot || READ_ONCE(slot->rusd_kaddr) == NULL) {
+        mutex_unlock(&nv_rs_hwmon_lock);
         return;
+    }
     mutex_lock(&slot->rusd_lock);
     spin_lock_irqsave(&slot->sample_lock, flags);
     if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id &&
@@ -2019,6 +2059,7 @@ static void nv_rs_hwmon_pause_rusd(u32 gpu_id)
     mutex_unlock(&slot->rusd_lock);
     if (was_attached)
         cancel_delayed_work_sync(&slot->rusd_obs_work);
+    mutex_unlock(&nv_rs_hwmon_lock);
 }
 
 #define NV_RS_HWMON_DISARM_MAX_RETRIES 5u
@@ -2032,32 +2073,23 @@ static DECLARE_DELAYED_WORK(nv_rs_hwmon_disarm_work, nv_rs_hwmon_disarm_work_fn)
 
 static void nv_rs_hwmon_resume_rusd_observers(void)
 {
-    u32 gpus[NV_RS_HWMON_MAX_GPUS];
-    int n = 0;
     int i;
 
     mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        struct nv_rs_hwmon_slot *s = &nv_rs_hwmon_slots[i];
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
 
-        if (s->in_use && !READ_ONCE(s->removing) && !s->poll_fn &&
-            READ_ONCE(s->rusd_kaddr) != NULL)
-            gpus[n++] = READ_ONCE(s->gpu_id);
-    }
-    mutex_unlock(&nv_rs_hwmon_lock);
-
-    for (i = 0; i < n; i++) {
-        struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_find_slot(gpus[i]);
-
-        if (!slot || slot->poll_fn || READ_ONCE(slot->rusd_kaddr) == NULL)
+        if (!slot->in_use || READ_ONCE(slot->removing) || slot->poll_fn ||
+            READ_ONCE(slot->rusd_kaddr) == NULL)
             continue;
         mutex_lock(&slot->rusd_lock);
-        if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpus[i] &&
-            !slot->poll_fn && READ_ONCE(slot->rusd_kaddr) != NULL &&
+        if (!READ_ONCE(slot->removing) && !slot->poll_fn &&
+            READ_ONCE(slot->rusd_kaddr) != NULL &&
             READ_ONCE(hwmon_poll_ms) != 0)
             queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->rusd_obs_work, 0);
         mutex_unlock(&slot->rusd_lock);
     }
+    mutex_unlock(&nv_rs_hwmon_lock);
 }
 
 /* Reconcile hwmon_poll_ms transitions outside kernel_param_lock(THIS_MODULE) so
@@ -2096,8 +2128,9 @@ static void nv_rs_hwmon_disarm_work_fn(struct work_struct *work)
             (READ_ONCE(s->rusd_kaddr) != NULL || READ_ONCE(s->is_gmc)))
             gpus[n++] = READ_ONCE(s->gpu_id);
     }
-    mutex_unlock(&nv_rs_hwmon_lock);
-
+    /* Snapshot slotless GMC GPUs under the same nv_rs_hwmon_lock acquisition
+     * (matching register_dev_poll's nv_rs_hwmon_lock -> slotless_lock order) so
+     * a concurrent registration handoff cannot hide a GPU between scans. */
     spin_lock_irqsave(&nv_rs_hwmon_slotless_lock, flags);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS && n < NV_RS_HWMON_MAX_GPUS; i++) {
         int j;
@@ -2115,6 +2148,7 @@ static void nv_rs_hwmon_disarm_work_fn(struct work_struct *work)
             gpus[n++] = nv_rs_hwmon_slotless_gmc_gpus[i];
     }
     spin_unlock_irqrestore(&nv_rs_hwmon_slotless_lock, flags);
+    mutex_unlock(&nv_rs_hwmon_lock);
 
     for (i = 0; i < n; i++) {
         int rc = 0;
