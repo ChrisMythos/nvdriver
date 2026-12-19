@@ -675,11 +675,76 @@ fn kernel_mask_persists_across_link_and_object_free_reconcile() {
     });
     assert_eq!(st_fail, REFUSED);
     assert!(t.needs_reconcile());
+    assert!(
+        !t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN),
+        "refused poll mask update must not report confirmed"
+    );
     assert_eq!(
         sent,
         vec![PollRequest {
             mask: POLL_HWMON | POLL_FAN,
             interval_ms: d
         }]
+    );
+
+    // UNCONFIRMED (transport timeout) also leaves kernel_mask_confirmed false until retried.
+    assert_eq!(
+        t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, _| UNCONFIRMED),
+        UNCONFIRMED
+    );
+    assert!(!t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+
+    // A subsequent confirmed RPC flips kernel_mask_confirmed to true.
+    assert_eq!(
+        t.set_kernel_mask(GPU, POLL_HWMON | POLL_FAN, |_, _| status::OK),
+        status::OK
+    );
+    assert!(t.kernel_mask_confirmed(GPU, POLL_HWMON | POLL_FAN));
+
+    // Disarming kernel_mask to 0 after a transient RPC failure must still retry on an explicit
+    // second set_kernel_mask(0) call (even though kernel_mask is already 0), and once confirmed
+    // a third set_kernel_mask(0) sends zero redundant RPCs.
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            REFUSED
+        }),
+        REFUSED
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mask, 0);
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].mask, 0);
+    sent.clear();
+    assert_eq!(
+        t.set_kernel_mask(GPU, 0, |_, req| {
+            sent.push(req);
+            status::OK
+        }),
+        status::OK
+    );
+    assert!(
+        sent.is_empty(),
+        "confirmed redundant disarm sends zero RPCs"
+    );
+}
+
+#[test]
+fn read_block_words_ts_returns_producer_timestamp_with_payload() {
+    let mut words = [0u64; 4];
+    words[0] = 0x1234_5678_0000_0002;
+    words[1] = 0xdead_beef_cafe_babe;
+    assert_eq!(
+        read_block_words_ts::<1>(&|off| words[off / 8], 0),
+        Some((0x1234_5678_0000_0002, [0xdead_beef_cafe_babe]))
     );
 }

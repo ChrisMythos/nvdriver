@@ -134,14 +134,14 @@ pub fn seq_valid(seq: u64) -> bool {
     }
 }
 
-/// Lock-free `RUSD_READ_DATA` (`cl00de.h`): snapshots `WORDS` 8-byte payload words starting at
-/// `block_offset + 8` under the block's `lastModifiedTimestamp` seqlock at `block_offset`.
-/// Returns `None` if the block is unwritten (`TIMESTAMP_INVALID`) or stays in-progress across
-/// [`RUSD_READ_ATTEMPTS`] attempts.
-pub fn read_block_words<const WORDS: usize>(
+/// Lock-free `RUSD_READ_DATA` (`cl00de.h`): snapshots the block's `lastModifiedTimestamp`
+/// seqlock value at `block_offset` together with `WORDS` 8-byte payload words starting at
+/// `block_offset + 8`. Returns `None` if the block is unwritten (`TIMESTAMP_INVALID`) or
+/// stays in-progress across [`RUSD_READ_ATTEMPTS`] attempts.
+pub fn read_block_words_ts<const WORDS: usize>(
     load: &impl Fn(usize) -> u64,
     block_offset: usize,
-) -> Option<[u64; WORDS]> {
+) -> Option<(u64, [u64; WORDS])> {
     use core::sync::atomic::{fence, Ordering};
     for _ in 0..RUSD_READ_ATTEMPTS {
         let ts0 = load(block_offset);
@@ -160,10 +160,21 @@ pub fn read_block_words<const WORDS: usize>(
         }
         fence(Ordering::Acquire);
         if load(block_offset) == ts0 {
-            return Some(out);
+            return Some((ts0, out));
         }
     }
     None
+}
+
+/// Lock-free `RUSD_READ_DATA` (`cl00de.h`): snapshots `WORDS` 8-byte payload words starting at
+/// `block_offset + 8` under the block's `lastModifiedTimestamp` seqlock at `block_offset`.
+/// Returns `None` if the block is unwritten (`TIMESTAMP_INVALID`) or stays in-progress across
+/// [`RUSD_READ_ATTEMPTS`] attempts.
+pub fn read_block_words<const WORDS: usize>(
+    load: &impl Fn(usize) -> u64,
+    block_offset: usize,
+) -> Option<[u64; WORDS]> {
+    read_block_words_ts(load, block_offset).map(|(_, words)| words)
 }
 
 /// The blocks of `NV00DE_SHARED_DATA` whose type is the same in 580.178.04 and 620.73.04: `(580 offset, 620 offset,
@@ -766,6 +777,14 @@ impl<A: RmAlloc> Table<A> {
         if let Some(b) = self.buffer_mut(gpu) {
             b.kernel_mask = mask;
         }
+    }
+
+    /// True when `mask` is both requested in `kernel_mask` and confirmed armed in GSP-RM
+    /// (`last_mask` includes `mask` and the latest poll RPC was not left unconfirmed).
+    pub fn kernel_mask_confirmed(&self, gpu: u32, mask: u64) -> bool {
+        self.buffer(gpu).is_some_and(|b| {
+            (b.kernel_mask & mask) == mask && (b.last_mask & mask) == mask && !b.unconfirmed
+        })
     }
 
     /// Updates the permanent kernel-side poll mask for `gpu` and reconciles it with GSP-RM immediately.

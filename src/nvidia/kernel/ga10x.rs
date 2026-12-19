@@ -1317,12 +1317,18 @@ impl Ga10xGpu {
         let mut progress = false;
 
         if self.hwmon_disc.temp_max_state == ht::PROBE_PENDING {
-            // Match libnvidia-ml.so.620.85.02 (`0xc1790`): scan all 12 slowdown event IDs
-            // (`0x09..=0x14`), skipping `NV_ERR_NOT_SUPPORTED` (`0x56`), and keep the minimum
-            // valid threshold. On AD102 620 GSP-RM event `0x0d` returns `0x56`.
+            // On GMCAPI GSP-RM (615/620+), match libnvidia-ml.so.620.85.02 (`0xc1790`): scan
+            // all 12 slowdown event IDs (`0x09..=0x14`), skipping `NV_ERR_NOT_SUPPORTED` (`0x56`),
+            // and keep the minimum valid threshold (event `0x0d` returns `0x56` on AD102 620).
+            // Preserve the existing single `0x0d` query on 580 GSP-RM.
+            let events: &[u8] = if self.gmc() {
+                &ht::THERMAL_SLOWDOWN_EVENTS
+            } else {
+                &[ht::THERMAL_EVENT_SLOWDOWN]
+            };
             let mut min_mc: Option<i32> = None;
             let mut saw_transient = false;
-            for ev in ht::THERMAL_SLOWDOWN_EVENTS {
+            for &ev in events {
                 match self.scratch_subdev_control_status(
                     ht::CMD_THERMAL_EVENT_TEMP,
                     ht::LEN_THERMAL_EVENT_TEMP,
@@ -1347,33 +1353,28 @@ impl Ga10xGpu {
             }
         }
         if self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING {
+            let shutdown_ev = self.hwmon_shutdown_thermal_event_id();
             let mut saw_transient = false;
             let mut found_mc: Option<i32> = None;
-            for ev in [ht::THERMAL_EVENT_SHUTDOWN, ht::THERMAL_EVENT_SHUTDOWN_OVERT] {
-                match self.scratch_subdev_control_status(
-                    ht::CMD_THERMAL_EVENT_TEMP,
-                    ht::LEN_THERMAL_EVENT_TEMP,
-                    |buf| {
-                        let _ = ht::encode_thermal_event_temp_req(buf, ev);
-                    },
-                ) {
-                    Ok(rsp) => {
-                        if let Some(mc) = ht::decode_thermal_event_temp(rsp) {
-                            found_mc = Some(mc);
-                            break;
-                        }
-                    }
-                    Err(SubdevCtrlErr::RmPermanent) => {}
-                    Err(SubdevCtrlErr::RmTransient) => saw_transient = true,
-                    Err(SubdevCtrlErr::Transport) => return (false, progress),
-                }
+            match self.scratch_subdev_control_status(
+                ht::CMD_THERMAL_EVENT_TEMP,
+                ht::LEN_THERMAL_EVENT_TEMP,
+                |buf| {
+                    let _ = ht::encode_thermal_event_temp_req(buf, shutdown_ev);
+                },
+            ) {
+                Ok(rsp) => found_mc = ht::decode_thermal_event_temp(rsp),
+                Err(SubdevCtrlErr::RmPermanent) => {}
+                Err(SubdevCtrlErr::RmTransient) => saw_transient = true,
+                Err(SubdevCtrlErr::Transport) => return (false, progress),
             }
-            if let Some(mc) = found_mc {
-                self.hwmon_temp_crit_mc = mc;
-                self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
-                progress = true;
-            } else if !saw_transient {
-                self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+            if !saw_transient {
+                if let Some(mc) = found_mc {
+                    self.hwmon_temp_crit_mc = mc;
+                    self.hwmon_disc.temp_crit_state = ht::PROBE_READY;
+                } else {
+                    self.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                }
                 progress = true;
             }
         }
@@ -1445,6 +1446,69 @@ impl Ga10xGpu {
         (true, progress)
     }
 
+    pub(crate) fn has_discovered_temp_max(&self) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        self.hwmon_disc.temp_max_state == ht::PROBE_READY && self.hwmon_temp_max_mc > 0
+    }
+
+    pub(crate) fn has_discovered_temp_crit(&self) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0
+    }
+
+    pub(crate) fn hwmon_shutdown_thermal_event_id(&self) -> u8 {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let is_pre_ampere = matches!(
+            self.boot_id().arch_family(),
+            Some(
+                ArchFamily::Kepler
+                    | ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
+                    | ArchFamily::Volta
+                    | ArchFamily::Turing
+            )
+        );
+        nv_rs_core::gpu::hwmon_telemetry::shutdown_thermal_event_id(self.gmc(), is_pre_ampere)
+    }
+
+    pub(crate) fn thermal_limits_pending(&self) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        self.hwmon_disc.temp_max_state == ht::PROBE_PENDING
+            || self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
+            || (self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING
+                && (self.hwmon_disc.temp_max_state != ht::PROBE_READY
+                    || self.hwmon_disc.temp_crit_state != ht::PROBE_READY))
+    }
+
+    /// Retries pending static thermal-limit discovery (`temp1_max`/`temp1_crit`) on GMCAPI
+    /// GSP-RM if boot `init_hwmon_gmc` hit a transient RPC failure. Returns `0` once both
+    /// limits have settled (ready or permanently unsupported), `1` if still pending, or
+    /// `-19` (`-ENODEV`) if unavailable.
+    #[inline(never)]
+    pub(crate) fn retry_hwmon_limits_gmc(&mut self) -> i32 {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if !self.gmc() || !self.transport_running() {
+            return -19; // -ENODEV
+        }
+        if !self.thermal_limits_pending() {
+            return 0;
+        }
+        if self.hwmon_disc.should_probe() {
+            let (ok_th, prog_th) = self.probe_hwmon_thermal_limits();
+            self.hwmon_disc.finish_probe(prog_th);
+            let mut limits = ht::HwmonSample::default();
+            self.fill_hwmon_static_thermal_limits(&mut limits);
+            if limits.valid_mask != 0 {
+                publish_hwmon_sample(self.gpu_id, &limits);
+            }
+            if !ok_th {
+                return -19;
+            }
+        }
+        if self.thermal_limits_pending() { 1 } else { 0 }
+    }
+
     /// Probes the primary logic voltage rail mask/index via `0x2080_b201` using the active ABI
     /// layout (2188 B / stride `0x44` on 580, 2444 B / stride `0x4c` on 615/620).
     /// Returns `(transport_ok, made_progress)`.
@@ -1508,6 +1572,9 @@ impl Ga10xGpu {
                 let (_, prog_v) = self.probe_hwmon_volt_rail();
                 self.hwmon_disc.finish_probe(prog_th || prog_v);
             }
+        }
+        if !self.transport_running() {
+            return;
         }
         let mut limits = ht::HwmonSample::default();
         self.fill_hwmon_static_thermal_limits(&mut limits);
@@ -2505,8 +2572,9 @@ impl Ga10xGpu {
                 Err(_) => return,
             }
         }
-        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
-        for ev in [0x0du8, 0x16u8] {
+        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (`0x16` Ampere+ 580, `0x03` pre-Ampere).
+        let shutdown_ev = self.hwmon_shutdown_thermal_event_id();
+        for ev in [0x0du8, shutdown_ev] {
             let b = &mut p.get()[..24];
             fw::zero(b);
             b[0] = ev;
@@ -2515,7 +2583,7 @@ impl Ga10xGpu {
                     if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
                         if id == 0x0d {
                             self.hwmon_temp_max_c = temp_c;
-                        } else if id == 0x16 {
+                        } else if id == shutdown_ev {
                             self.hwmon_temp_crit_c = temp_c;
                         }
                     }
@@ -2765,7 +2833,7 @@ impl Ga10xGpu {
         // reader first so sysfs stops serving from this buffer before GSP-RM unlinks it; the buffer
         // itself stays mapped in the RM API node until `nv_rs_rmapi_node_gpu_remove` (after
         // `nv_rs_hwmon_unregister` drains all sysfs readers).
-        if self.rusd_linked || self.gmc() {
+        if self.gmc() {
             detach_hwmon_rusd(self.gpu_id);
         }
         if self.rusd_linked {
@@ -3066,6 +3134,28 @@ pub(crate) fn hwmon_poll_volt(gpu_id: u32, volt_mv_out: *mut u32) -> i32 {
         }
         Err(e) => e,
     }
+}
+
+#[inline(never)]
+pub(crate) fn hwmon_retry_limits(gpu_id: u32) -> i32 {
+    let Some(g) = get(gpu_id) else {
+        return -19; // -ENODEV
+    };
+    g.retry_hwmon_limits_gmc()
+}
+
+/// Releases the kernel hwmon RUSD polling request (`POLL_HWMON`) on a GMCAPI GSP-RM GPU when
+/// `hwmon_poll_ms` is switched to `0` (passive mirror only), preserving client-owned RUSD masks.
+/// Caller holds `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn hwmon_disarm_rusd(gpu_id: u32) -> i32 {
+    let Some(g) = get(gpu_id) else {
+        return -19; // -ENODEV
+    };
+    if !g.gmc() || !g.rusd_linked || !g.transport_running() {
+        return 0;
+    }
+    unsafe { crate::rmapi_node::ga10x_rusd_disarm_hwmon(g) }
 }
 
 #[inline(never)]
@@ -3494,17 +3584,29 @@ fn publish_heap_locked(gpu_id: u32) {
 }
 
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
+/// Returns `Err(ENODEV)` if RUSD/hwmon bring-up discovery stops the GSP-RM transport; normal RM
+/// errors and timeouts that leave the transport running stay best-effort.
 #[inline(never)]
-fn publish_facts(gpu_id: u32) {
+fn publish_facts(gpu_id: u32) -> Result<(), i32> {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
     publish_heap_locked(gpu_id);
+    let mut transport_stopped = false;
     if let Some(g) = get(gpu_id) {
+        let was_running = g.transport_running();
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
-        g.apply_boot_clock_offsets_locked();
-        g.poll_telemetry_locked(true);
+        if was_running && !g.transport_running() {
+            transport_stopped = true;
+        } else {
+            g.apply_boot_clock_offsets_locked();
+            g.poll_telemetry_locked(true);
+        }
     }
     unsafe { nv_rs_rmapi_node_unlock() };
+    if transport_stopped {
+        return Err(ENODEV);
+    }
+    Ok(())
 }
 
 /// Applies initial AC/battery state from ACPI `_PSR` serialized with `_PSR` notify updates
@@ -3525,41 +3627,48 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     if get(gpu_id).is_none() {
         boot(pci, gpu_id)?;
     }
-    publish_facts(gpu_id);
-    sync_acpi_power_initial(pci);
-    if level >= 9 {
-        let park_err = unsafe {
+    let publish_err = publish_facts(gpu_id).err();
+    let mut park_err = 0;
+    if publish_err.is_none() {
+        sync_acpi_power_initial(pci);
+        if level < 9 {
+            return Ok(());
+        }
+        park_err = unsafe {
             nv_rs_rm_api_lock();
             let rc = nv_rs_runtime_park(pci);
             nv_rs_rm_api_unlock();
             rc
         };
-        // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
-        // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
-        // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
-        // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
-        let pm_lost = matches!(park_err, EIO | ENODEV)
-            || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
-        unsafe { nv_rs_rmapi_node_lock() };
-        let end_res = if pm_lost {
-            // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
-            // zero MMIO on a lost/AER/bus-master-disabled GPU while still revoking user VMAs,
-            // unmapping kernel `ioremap_wc`, and clearing `node.classes.memory`.
-            mark_suspend_teardown_skipped(gpu_id);
-            unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            Err(EIO)
-        } else {
-            unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
-        };
-        crate::gsp_route::forget_gpu(gpu_id, None);
-        unsafe { nv_rs_rmapi_node_unlock() };
-        if park_err < 0 {
-            return Err(park_err);
-        }
-        end_res?;
     }
+    // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
+    // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
+    // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
+    // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
+    let pm_lost = matches!(park_err, EIO | ENODEV)
+        || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
+    unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+    unsafe { nv_rs_rmapi_node_lock() };
+    let end_res = if pm_lost {
+        // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
+        // zero MMIO on a lost/AER/bus-master-disabled GPU while still revoking user VMAs,
+        // unmapping kernel `ioremap_wc`, and clearing `node.classes.memory`.
+        mark_suspend_teardown_skipped(gpu_id);
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+        Err(EIO)
+    } else {
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+        end(gpu_id, false)
+    };
+    crate::gsp_route::forget_gpu(gpu_id, None);
+    unsafe { nv_rs_rmapi_node_unlock() };
+    if let Some(err) = publish_err {
+        return Err(err);
+    }
+    if park_err < 0 {
+        return Err(park_err);
+    }
+    end_res?;
     Ok(())
 }
 
@@ -3699,6 +3808,9 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             // quarantining/retiring `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+                if h.get().gmc() {
+                    detach_hwmon_rusd(gpu_id);
+                }
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());
             }
