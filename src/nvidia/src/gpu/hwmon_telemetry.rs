@@ -25,30 +25,50 @@ pub const THERMAL_EVENT_SLOWDOWN: u8 = 0x0d;
 pub const THERMAL_SLOWDOWN_EVENTS: [u8; 12] = [
     0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
 ];
-/// Pre-Ampere (Kepler–Turing) shutdown thermal event ID (`0x03`), used by both
-/// `libnvidia-ml.so.580.178.04` (`0xb6960..0xb6989`) and `libnvidia-ml.so.620.85.02`
-/// (`0xc1cff..0xc1d28`).
-pub const THERMAL_EVENT_SHUTDOWN_PRE_AMPERE: u8 = 0x03;
-/// Ampere+ shutdown thermal event ID on 615/620+ GMCAPI GSP-RM (`0x15`), matching
+/// Pre-Pascal (`Kepler | Maxwell1 | Maxwell2`) shutdown thermal event ID (`0x03`), used by both
+/// `libnvidia-ml.so.580.178.04` (`0x95f4b` / `0xb89c0` / `0xb6960..0xb6989`) and
+/// `libnvidia-ml.so.620.85.02` (`0x97a90` / `0xc4970` / `0xc1cff..0xc1d28`). Both libraries test
+/// internal unshifted NVML arch ID `>= 7` (`Kepler=5, Maxwell=6, Pascal=7, Volta=8, Turing=9,
+/// Ampere=10`; `nvmlDeviceGetArchitecture` subtracts 3), so Pascal+ (including Turing TU106)
+/// takes `0x16` on 580 GSP-RM and `0x15` on 615/620+ GMC.
+pub const THERMAL_EVENT_SHUTDOWN_PRE_PASCAL: u8 = 0x03;
+/// Pascal+ shutdown thermal event ID on 615/620+ GMCAPI GSP-RM (`0x15`), matching
 /// `libnvidia-ml.so.620.85.02` (`cDeviceGetShutdownTemperatureThresholdInternal` @ `0xc1cff`).
 /// On 615/620+, `0x16` shifted to the higher emergency/OVERT threshold (e.g. 117 °C vs 101 °C
 /// shutdown on AD107GLM under 615.71.09).
 pub const THERMAL_EVENT_SHUTDOWN_GMC: u8 = 0x15;
-/// Ampere+ shutdown thermal event ID on 580 GSP-RM (`0x16`), matching
+/// Pascal+ (including Turing TU106) shutdown thermal event ID on 580 GSP-RM (`0x16`), matching
 /// `libnvidia-ml.so.580.178.04` (`cDeviceGetShutdownTemperatureThresholdInternal` @ `0xb6960`).
 pub const THERMAL_EVENT_SHUTDOWN: u8 = 0x16;
 
 /// Returns the exact `0x2080_8546` (`THERMAL_EVENT_TEMP`) shutdown event ID queried by
 /// `libnvidia-ml` for the active GSP-RM ABI (`gmc`: 615/620+ vs 580) and GPU architecture.
 #[inline]
-pub const fn shutdown_thermal_event_id(gmc: bool, is_pre_ampere: bool) -> u8 {
-    if is_pre_ampere {
-        THERMAL_EVENT_SHUTDOWN_PRE_AMPERE
+pub const fn shutdown_thermal_event_id(gmc: bool, is_pre_pascal: bool) -> u8 {
+    if is_pre_pascal {
+        THERMAL_EVENT_SHUTDOWN_PRE_PASCAL
     } else if gmc {
         THERMAL_EVENT_SHUTDOWN_GMC
     } else {
         THERMAL_EVENT_SHUTDOWN
     }
+}
+
+/// Returns the exact `0x2080_8546` shutdown thermal event ID for `arch` and active GSP-RM ABI
+/// (`gmc`: 615/620+ vs 580). Pre-Pascal (`Kepler | Maxwell1 | Maxwell2`, internal NVML arch `< 7`)
+/// uses `0x03`; Pascal+ (including Turing, internal NVML arch `>= 7`) uses `0x16` on 580 and
+/// `0x15` on 615/620+ GMC.
+#[inline]
+pub const fn shutdown_thermal_event_id_for_arch(
+    gmc: bool,
+    arch: Option<crate::gpu::chip_arch::ArchFamily>,
+) -> u8 {
+    use crate::gpu::chip_arch::ArchFamily;
+    let is_pre_pascal = matches!(
+        arch,
+        Some(ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2)
+    );
+    shutdown_thermal_event_id(gmc, is_pre_pascal)
 }
 
 /// `NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO` (1784 B). Ada GSP-RM answers `0x2080_8546`
@@ -2017,7 +2037,9 @@ mod tests {
         ));
         assert_eq!(sample.power_cap_uw, 450_000_000);
 
-        // Exact 580 vs 615/620 shutdown thermal event IDs (libnvidia-ml 580 0xb6960 vs 620 0xc1cff).
+        // Exact 580 vs 615/620 shutdown thermal event IDs (libnvidia-ml 580 0xb6960 vs 620 0xc1cff):
+        // internal unshifted NVML arch >= 7 (Pascal/Volta/Turing/Ampere+) uses 0x16 (580) or 0x15
+        // (615/620 GMC); only Pre-Pascal (Kepler/Maxwell, < 7) uses 0x03.
         assert_eq!(
             shutdown_thermal_event_id(false, false),
             THERMAL_EVENT_SHUTDOWN
@@ -2028,12 +2050,46 @@ mod tests {
         );
         assert_eq!(
             shutdown_thermal_event_id(false, true),
-            THERMAL_EVENT_SHUTDOWN_PRE_AMPERE
+            THERMAL_EVENT_SHUTDOWN_PRE_PASCAL
         );
         assert_eq!(
             shutdown_thermal_event_id(true, true),
-            THERMAL_EVENT_SHUTDOWN_PRE_AMPERE
+            THERMAL_EVENT_SHUTDOWN_PRE_PASCAL
         );
+        for arch in [
+            crate::gpu::chip_arch::ArchFamily::Kepler,
+            crate::gpu::chip_arch::ArchFamily::Maxwell1,
+            crate::gpu::chip_arch::ArchFamily::Maxwell2,
+        ] {
+            assert_eq!(
+                shutdown_thermal_event_id_for_arch(false, Some(arch)),
+                THERMAL_EVENT_SHUTDOWN_PRE_PASCAL
+            );
+            assert_eq!(
+                shutdown_thermal_event_id_for_arch(true, Some(arch)),
+                THERMAL_EVENT_SHUTDOWN_PRE_PASCAL
+            );
+        }
+        for arch in [
+            crate::gpu::chip_arch::ArchFamily::Pascal,
+            crate::gpu::chip_arch::ArchFamily::Volta,
+            crate::gpu::chip_arch::ArchFamily::Turing,
+            crate::gpu::chip_arch::ArchFamily::Ampere,
+            crate::gpu::chip_arch::ArchFamily::Hopper,
+            crate::gpu::chip_arch::ArchFamily::Ada,
+            crate::gpu::chip_arch::ArchFamily::Blackwell1,
+            crate::gpu::chip_arch::ArchFamily::Blackwell2,
+            crate::gpu::chip_arch::ArchFamily::Rubin,
+        ] {
+            assert_eq!(
+                shutdown_thermal_event_id_for_arch(false, Some(arch)),
+                THERMAL_EVENT_SHUTDOWN
+            );
+            assert_eq!(
+                shutdown_thermal_event_id_for_arch(true, Some(arch)),
+                THERMAL_EVENT_SHUTDOWN_GMC
+            );
+        }
 
         // Passive 0x2080_8546 replies populate limits only when authoritative discovery has not settled them.
         let mut ev = [0u8; LEN_THERMAL_EVENT_TEMP];
@@ -2062,8 +2118,8 @@ mod tests {
         assert_eq!(sample.temp_max_mc, 84_000);
 
         // On 615/620 GMCAPI, event 0x16 (higher emergency/OVERT threshold, e.g. 117 C on AD107GLM)
-        // must NOT mirror into temp1_crit; only the active profile's shutdown event (0x15 Ampere+,
-        // 0x03 pre-Ampere) populates temp1_crit.
+        // must NOT mirror into temp1_crit; only the active profile's shutdown event (0x15 Pascal+
+        // on 615/620, 0x16 Pascal+/Turing on 580, 0x03 pre-Pascal) populates temp1_crit.
         ev[0] = THERMAL_EVENT_SHUTDOWN;
         wr32(&mut ev, 0x04, 117 << 8);
         let mut ignored_overt = HwmonSample::default();
@@ -2089,18 +2145,32 @@ mod tests {
         ));
         assert_eq!(sample.temp_crit_mc, 101_000);
 
-        ev[0] = THERMAL_EVENT_SHUTDOWN_PRE_AMPERE;
-        wr32(&mut ev, 0x04, 95 << 8);
-        let mut turing_sample = HwmonSample::default();
+        // Turing TU106 on 580 GSP-RM mirrors 0x16 (94 C) into temp1_crit.
+        ev[0] = THERMAL_EVENT_SHUTDOWN;
+        wr32(&mut ev, 0x04, 94 << 8);
+        let mut turing_580_sample = HwmonSample::default();
         assert!(mirror_gmc_control_reply(
             CMD_THERMAL_EVENT_TEMP,
             &ev,
             Some(2),
             true,
-            Some(THERMAL_EVENT_SHUTDOWN_PRE_AMPERE),
-            &mut turing_sample,
+            Some(THERMAL_EVENT_SHUTDOWN),
+            &mut turing_580_sample,
         ));
-        assert_eq!(turing_sample.temp_crit_mc, 95_000);
+        assert_eq!(turing_580_sample.temp_crit_mc, 94_000);
+
+        ev[0] = THERMAL_EVENT_SHUTDOWN_PRE_PASCAL;
+        wr32(&mut ev, 0x04, 95 << 8);
+        let mut maxwell_sample = HwmonSample::default();
+        assert!(mirror_gmc_control_reply(
+            CMD_THERMAL_EVENT_TEMP,
+            &ev,
+            Some(2),
+            true,
+            Some(THERMAL_EVENT_SHUTDOWN_PRE_PASCAL),
+            &mut maxwell_sample,
+        ));
+        assert_eq!(maxwell_sample.temp_crit_mc, 95_000);
     }
 
     #[test]
