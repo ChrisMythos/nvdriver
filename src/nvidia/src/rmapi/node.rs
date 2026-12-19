@@ -2610,6 +2610,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             resolved_mem: 0,
             size: existing_live.map_or(rec.size, |o| o.size.max(rec.size)),
             pending_cleanup: true,
+            cleanup_owner: if rec.dma_sparse { 0 } else { rec.client },
             ..rec
         };
         match self.classes.record_dma_map(pending_rec) {
@@ -3258,7 +3259,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: engine.has_engine(),
             mem_mapper_cleanup: false,
             dma_sparse: plan.dma_sparse,
-            cleanup_owner: 0,
+            cleanup_owner: if plan.dma_sparse { 0 } else { plan.client },
         }
     }
 

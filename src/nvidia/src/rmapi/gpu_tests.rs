@@ -21675,6 +21675,9 @@ mod pr10_tests {
             pending_before_sp + 2,
             "both the active DMA mapping and last sparse reservation must be retained as pending cleanup"
         );
+        // PRRT_kwDOV-kH5s7GcK22: incomplete cleanup is observable via `has_pending_dma_cleanup_for`
+        // so `retire_bystander_native` keeps the retained root armed for another scoped retry!
+        assert!(node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
         // PRRT_kwDOV-kH5s7Gbxl-: subsequent scoped drain for `(gpu_a, client_a)` recovers BOTH
         // budget-exhausted records via preserved `cleanup_owner` without touching the unrelated
         // anonymous (`client == 0, cleanup_owner == 0`) record at `0xa0fe_0000`!
@@ -21691,6 +21694,39 @@ mod pr10_tests {
             .iter()
             .all(|(g, _, va, _)| *g == gpu_a && *va != 0xa0fe_0000));
         assert_eq!(node.classes.pending_dma_map_count(), pending_before_sp);
+        assert!(!node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
+
+        // 6b. PRRT_kwDOV-kH5s7GcK2y: `demote_dma_map_pending` preserves `cleanup_owner` when
+        //     clearing `(client, dma)` on non-sparse records so scoped retries reclaim them!
+        let live_demote = DmaMapRecord {
+            client: client_a,
+            dma: 0xbeef_0001,
+            memory: 0xbeef_0002,
+            resolved_mem: 0xbeef_0002,
+            gpu: gpu_a,
+            space_pdb: 0x1000_0000 + u64::from(gpu_a),
+            space_id: 1,
+            va: 0xa222_0000,
+            size: 0x1000,
+            phys_gpu: gpu_a,
+            phys_size: 0x1000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+            cleanup_owner: 0,
+        };
+        node.classes.record_dma_map(live_demote).unwrap();
+        assert!(node
+            .classes
+            .demote_dma_map_pending(&live_demote, 0x2000, true));
+        assert!(node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
+        eng.unmaps.clear();
+        let _ = node.detach_client_on_gpu(&mut os, &mut eng, gpu_a, client_a);
+        assert_eq!(eng.unmaps.len(), 1);
+        assert_eq!(eng.unmaps[0].2, 0xa222_0000);
+        assert!(!node.classes.has_pending_dma_cleanup_for(gpu_a, client_a));
 
         // 7. PRRT_kwDOV-kH5s7Gbxl6: Cross-GPU system memory mapping on GPU B backed by a memory
         //    object destroyed during GPU A's scoped detach MUST NOT unmap GPU B hardware or

@@ -11526,12 +11526,16 @@ impl Drop for ScopedUnmapDeadlineGuard {
 
 trait RetainedDropTarget {
     fn release_gpu_client_events(&mut self, client: u32, gpu: u32);
+    /// Retires skipped native objects and scoped pending DMA cleanups for a confirmed bystander on
+    /// `gpu` within `retire_budget`. Returns `true` when complete, or `false` when scoped pending
+    /// DMA cleanup still remains (e.g. budget exhausted or timeout) so the caller keeps the
+    /// retained root entry armed for another scoped retry pass.
     fn retire_bystander_native(
         &mut self,
         gpu: u32,
         client: u32,
         retire_budget: &mut objs::ClientRetireBudget,
-    );
+    ) -> bool;
     fn finish_reclaimed_client(&mut self, client: u32);
 }
 
@@ -11551,7 +11555,7 @@ impl RetainedDropTarget for NodeRetainedDropTarget<'_> {
         gpu: u32,
         client: u32,
         retire_budget: &mut objs::ClientRetireBudget,
-    ) {
+    ) -> bool {
         // Retire ONLY this bystander's skipped native devices and GPU-bound objects on `gpu`
         // while `is_client_unconfirmed_on_gpu(gpu, client)` is still armed, preserving the
         // live client and its healthy sibling GPU subtrees and keeping any pending DMA cleanup
@@ -11587,9 +11591,13 @@ impl RetainedDropTarget for NodeRetainedDropTarget<'_> {
                     .detach_client_on_gpu(self.os, self.engine, gpu, client);
             }
         }
+        if self.node.classes.has_pending_dma_cleanup_for(gpu, client) {
+            return false;
+        }
         self.node.server.clear_gpu_dep_matching(gpu, |c, owner| {
             c == client && owner != crate::rmapi_node::QUARANTINED_UNCONFIRMED_OWNER
         });
+        true
     }
 
     fn finish_reclaimed_client(&mut self, client: u32) {
@@ -11614,7 +11622,8 @@ impl<A: nv_rs_core::rmapi::slab::RmAlloc> RetainedDropTarget for PartsRetainedDr
         _gpu: u32,
         _client: u32,
         _retire_budget: &mut objs::ClientRetireBudget,
-    ) {
+    ) -> bool {
+        true
     }
 
     fn finish_reclaimed_client(&mut self, client: u32) {
@@ -11672,13 +11681,16 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
             match rm_free_root(gpu, client, false) {
                 Ok(0) => {
                     let mut sync_budget = objs::ClientRetireBudget::new_synchronous();
-                    finish_retained_root_drop(
+                    if !finish_retained_root_drop(
                         target,
                         gpu,
                         client,
                         BackoffClear::Keep,
                         &mut sync_budget,
-                    );
+                    ) {
+                        record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                        break;
+                    }
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
@@ -11730,13 +11742,15 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
             match rm_free_root(gpu, client, defer_local_retire) {
                 Ok(0) => {
                     let mut sync_budget = objs::ClientRetireBudget::new_synchronous();
-                    finish_retained_root_drop(
+                    if !finish_retained_root_drop(
                         target,
                         gpu,
                         client,
                         BackoffClear::ClearAll,
                         &mut sync_budget,
-                    );
+                    ) {
+                        record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                    }
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
@@ -11868,7 +11882,7 @@ fn finish_retained_root_drop<D: RetainedDropTarget>(
     client: u32,
     backoff_clear: BackoffClear,
     retire_budget: &mut objs::ClientRetireBudget,
-) {
+) -> bool {
     match backoff_clear {
         BackoffClear::Keep => {}
         BackoffClear::ClearAll => clear_gpu_retry_backoff(gpu),
@@ -11879,8 +11893,12 @@ fn finish_retained_root_drop<D: RetainedDropTarget>(
     let was_bystander = is_bystander_unconfirmed_on_gpu(gpu, client);
     target.release_gpu_client_events(client, gpu);
     drop_mem_mapper_gpu_client(gpu, client);
-    if was_bystander {
-        target.retire_bystander_native(gpu, client, retire_budget);
+    if was_bystander && !target.retire_bystander_native(gpu, client, retire_budget) {
+        // Scoped bystander DMA cleanup exhausted budget or timed out: keep the
+        // firmware-confirmed retained root entry armed so the retry loop schedules
+        // another scoped drain instead of dropping the root and stranding pending pins.
+        mark_client_free_confirmed(gpu, client);
+        return false;
     }
     drop_client(gpu, client);
     if !table()[..mirror_hi()]
@@ -11892,6 +11910,7 @@ fn finish_retained_root_drop<D: RetainedDropTarget>(
     if !has_client_root(client) {
         target.finish_reclaimed_client(client);
     }
+    true
 }
 
 fn is_active_retained_root(gpu: u32, client: u32, retained_owner: u64) -> bool {
@@ -11957,13 +11976,15 @@ where
             AsyncFreePoll::Ready(Ok(0)) => {
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
                 // Do not clear a newer cooldown armed after this probe started.
-                finish_retained_root_drop(
+                if !finish_retained_root_drop(
                     target,
                     p.gpu,
                     p.client,
                     BackoffClear::ClearIfUnchanged(p.backoff_gen),
                     retire_budget,
-                );
+                ) {
+                    record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, p.gpu);
+                }
             }
             AsyncFreePoll::Ready(Err(e)) if e == crate::ga10x_gsp::EBUSY => {
                 // Firmware FREE was confirmed, but bounded hardware VAS TLB retirement timed out
@@ -12032,13 +12053,20 @@ where
                     let client = e.client;
                     match start_probe(gpu, client, retire_budget) {
                         Ok(None) => {
-                            finish_retained_root_drop(
+                            if !finish_retained_root_drop(
                                 target,
                                 gpu,
                                 client,
                                 BackoffClear::Keep,
                                 retire_budget,
-                            );
+                            ) {
+                                record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                                if retire_budget.is_exhausted() {
+                                    set_next_retire_gpu_index((g_idx + 1) % confirmed_len);
+                                    break 'confirmed_pass;
+                                }
+                                break;
+                            }
                         }
                         Err(err) if err == crate::ga10x_gsp::EBUSY => {
                             record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
@@ -12095,26 +12123,34 @@ where
                 match start_probe(gpu, client, retire_budget) {
                     Ok(None) => {
                         // GPU already cleanly gone (not quarantined): drop root.
-                        finish_retained_root_drop(
+                        if !finish_retained_root_drop(
                             target,
                             gpu,
                             client,
                             BackoffClear::ClearIfUnchanged(backoff_gen),
                             retire_budget,
-                        );
+                        ) {
+                            record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                        }
                     }
                     Ok(Some(seq)) => {
                         record_gpu_unique(&mut submitted_gpus, &mut submitted_len, gpu);
                         // Fast check once in case the reply arrived immediately; otherwise park for 100 ms poll.
                         match poll_probe(gpu, client, seq, retire_budget) {
                             AsyncFreePoll::Ready(Ok(0)) => {
-                                finish_retained_root_drop(
+                                if !finish_retained_root_drop(
                                     target,
                                     gpu,
                                     client,
                                     BackoffClear::ClearIfUnchanged(backoff_gen),
                                     retire_budget,
-                                );
+                                ) {
+                                    record_gpu_unique(
+                                        &mut vas_retried_gpus,
+                                        &mut vas_retried_len,
+                                        gpu,
+                                    );
+                                }
                             }
                             AsyncFreePoll::Ready(Err(err)) if err == crate::ga10x_gsp::EBUSY => {
                                 // Bounded VAS TLB retirement did not finish within the shared pass

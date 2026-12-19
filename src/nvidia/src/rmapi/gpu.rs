@@ -8782,6 +8782,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 existing.memory = 0;
                 existing.resolved_mem = 0;
                 if !existing.dma_sparse {
+                    if existing.cleanup_owner == 0 && existing.client != 0 {
+                        existing.cleanup_owner = existing.client;
+                    }
                     existing.client = 0;
                     existing.dma = 0;
                 }
@@ -8820,6 +8823,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     rec.size = rec.size.max(full_span);
                     rec.hw_mapped |= hw_mapped;
                     if !rec.dma_sparse {
+                        if rec.cleanup_owner == 0 && rec.client != 0 {
+                            rec.cleanup_owner = rec.client;
+                        }
                         rec.client = 0;
                         rec.dma = 0;
                     }
@@ -9139,6 +9145,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         policy: Option<PendingUnmapDrainPolicy>,
     ) -> Option<PendingUnmapDrainPolicy> {
         core::mem::replace(&mut self.pending_unmap_drain_policy, policy)
+    }
+
+    /// Returns `true` if any active pending DMA unmap cleanup record remains for `(gpu, client)`,
+    /// matching both live-owned (`rec.client == client`) and detached (`rec.client == 0 &&
+    /// rec.cleanup_owner == client`) records while excluding unrelated anonymous records.
+    pub fn has_pending_dma_cleanup_for(&self, gpu: u32, client: u32) -> bool {
+        if self.dma_maps_pending == 0 || client == 0 {
+            return false;
+        }
+        self.dma_maps.iter().flatten().any(|rec| {
+            rec.pending_cleanup
+                && !(rec.mem_mapper_cleanup && !rec.hw_mapped)
+                && rec.gpu == gpu
+                && (rec.client == client || (rec.client == 0 && rec.cleanup_owner == client))
+        })
     }
 
     #[cfg(test)]
