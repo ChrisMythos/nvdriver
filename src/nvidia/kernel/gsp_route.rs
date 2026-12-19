@@ -1334,7 +1334,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     notification_pending: false,
     queue: MemMapperQueue::EMPTY,
 };
-const MAX_MEM_MAPPERS: usize = 1024;
+const MAX_MEM_MAPPERS: usize = 2048;
 const MAX_MM_PENDING: usize = 4096;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
@@ -29099,14 +29099,14 @@ mod tests {
             "MemMapper grew unexpectedly ({} bytes); keep .bss bounded",
             core::mem::size_of::<MemMapper>()
         );
-        let uid_quota = MAX_MEM_MAPPERS / nv_rs_core::rmapi::memory::MEM_MAPPER_OWNER_SHARE;
-        assert_eq!(MAX_MEM_MAPPERS, 1024);
-        assert_eq!(uid_quota, 512);
+        let uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MEM_MAPPERS);
+        assert_eq!(MAX_MEM_MAPPERS, 2048);
+        assert_eq!(uid_quota, 1984);
 
-        // Allocate > 128 mappers (all the way to 512) under one non-kernel UID (CTS-2).
+        // Allocate > 128 and > 1024 mappers (all the way to 1984) under one non-kernel UID (CTS-1/CTS-2).
         for n in 0..uid_quota {
             let idx = reserve_mem_mapper_slot(1000, 0x1000 + n as u64)
-                .expect("single UID must admit up to 512 mappers");
+                .expect("single UID must admit up to 1984 mappers");
             mem_mapper_set(
                 idx,
                 MemMapper {
