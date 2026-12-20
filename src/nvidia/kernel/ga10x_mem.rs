@@ -487,6 +487,10 @@ impl Ga10xMem {
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
+        #[cfg(test)]
+        if TEST_MEM_ACTIVE.with(|a| a.get()) {
+            return TEST_MEM.with(|m| m.borrow().get(&fb).copied().unwrap_or(0));
+        }
         if (fb & 7) == 0 {
             if let Some(rel) = self.pt_wc_off(fb, 8) {
                 let mut v = 0u64;
@@ -509,6 +513,19 @@ impl Ga10xMem {
     }
 
     pub fn wr64(&self, fb: u64, v: u64) {
+        #[cfg(test)]
+        if TEST_MEM_ACTIVE.with(|a| a.get()) {
+            TEST_WR64_CALLS.with(|c| c.set(c.get() + 1));
+            TEST_MEM.with(|m| {
+                let mut map = m.borrow_mut();
+                if v == 0 {
+                    map.remove(&fb);
+                } else {
+                    map.insert(fb, v);
+                }
+            });
+            return;
+        }
         if self.pt_window().is_some_and(|w| w.wr64(fb, v)) {
             return;
         }
@@ -583,6 +600,23 @@ impl Ga10xMem {
         if (fb & 3) != 0 || (bytes & 3) != 0 {
             return Err(EINVAL);
         }
+        #[cfg(test)]
+        if TEST_MEM_ACTIVE.with(|a| a.get()) {
+            let val64 = u64::from(v) | (u64::from(v) << 32);
+            TEST_MEM.with(|m| {
+                let mut map = m.borrow_mut();
+                let mut off = 0u64;
+                while off < bytes {
+                    if val64 == 0 {
+                        map.remove(&(fb + off));
+                    } else {
+                        map.insert(fb + off, val64);
+                    }
+                    off += 8;
+                }
+            });
+            return Ok(());
+        }
         let end = fb.checked_add(bytes).ok_or(EINVAL)?;
         if bytes > 0 && ((end - 1) >> 16) > 0x00ff_ffff {
             return Err(EINVAL);
@@ -620,6 +654,26 @@ impl Ga10xMem {
         count: u64,
     ) -> Result<(), i32> {
         if count == 0 {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if TEST_MEM_ACTIVE.with(|a| a.get()) {
+            TEST_VRAM_BATCH_CALLS.with(|c| c.set(c.get() + 1));
+            TEST_MEM.with(|m| {
+                let mut map = m.borrow_mut();
+                let mut i = 0u64;
+                while i < count {
+                    let pa = phys_start + i * step_bytes;
+                    let pte = (pa >> 4) | flags;
+                    let addr = pt + (start_idx + i) * 8;
+                    if pte == 0 {
+                        map.remove(&addr);
+                    } else {
+                        map.insert(addr, pte);
+                    }
+                    i += 1;
+                }
+            });
             return Ok(());
         }
         let dst = pt + start_idx * 8;
@@ -1681,6 +1735,72 @@ impl Ga10xMem {
         self.map4k_flags(root, va, pa, sys, kind, false, false)
     }
 
+    /// Batched context-buffer mapper: maps `bytes` (4 KiB pages) from `pa` at `va` with explicit
+    /// `sys` / `priv_only` / `read_only` flags, caching PD0/PT lookups across 512-entry chunks and
+    /// writing MMU v2 PTEs via BAR1 WC burst writes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_ctx(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        bytes: u64,
+        sys: bool,
+        priv_only: bool,
+        read_only: bool,
+    ) -> Result<(), i32> {
+        let pages_n = bytes.div_ceil(0x1000);
+        if pages_n == 0 || pa == 0 {
+            return Ok(());
+        }
+        if self.v3 {
+            let mut done = 0u64;
+            while done < pages_n {
+                let cur_va = va.checked_add(done << 12).ok_or(EINVAL)?;
+                let cur_pa = pa.checked_add(done << 12).ok_or(EINVAL)?;
+                let pt_idx = (cur_va >> 12) & 0x1ff;
+                let chunk = (pages_n - done).min(512 - pt_idx);
+                cur_pa.checked_add((chunk - 1) << 12).ok_or(EINVAL)?;
+                let (dirs, n) = self.dirs(cur_va);
+                let mut pt = root;
+                for &off in &dirs[..n] {
+                    pt = self.pde_child_v3(root, pt, off).ok_or(ENOMEM)?;
+                }
+                for j in 0..chunk {
+                    let pte = self.pte(cur_pa + (j << 12), sys, 0, priv_only, read_only);
+                    self.wr64(pt + (pt_idx + j) * 8, pte);
+                }
+                done += chunk;
+            }
+            return Ok(());
+        }
+        let flags = self.pte(0, sys, 0, priv_only, read_only);
+        let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0 = 0u64;
+        while done < pages_n {
+            let cur_va = va.checked_add(done << 12).ok_or(EINVAL)?;
+            let cur_pa = pa.checked_add(done << 12).ok_or(EINVAL)?;
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let chunk = (pages_n - done).min(512 - pt_idx);
+            cur_pa.checked_add((chunk - 1) << 12).ok_or(EINVAL)?;
+            let pd0_key = cur_va >> 29;
+            let pd0 = if pd0_key == cached_pd0_key {
+                cached_pd0
+            } else {
+                let p = self.ensure_pd0(root, cur_va)?;
+                cached_pd0_key = pd0_key;
+                cached_pd0 = p;
+                p
+            };
+            let pt = self.prepare_small_pt_with_pd0(root, pd0, cur_va, pt_idx, chunk)?;
+            self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
     /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
     /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
     /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
@@ -2335,5 +2455,145 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
         self.bar1_invalidate.issue(self, pde3).map_err(map_err)?;
         self.fb_flush_until(None).map_err(map_err)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MEM_ACTIVE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_MEM: core::cell::RefCell<std::collections::BTreeMap<u64, u64>> =
+        const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    static TEST_WR64_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static TEST_VRAM_BATCH_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct TestMemGuard;
+
+    impl TestMemGuard {
+        fn new() -> Self {
+            TEST_MEM.with(|m| m.borrow_mut().clear());
+            TEST_WR64_CALLS.with(|c| c.set(0));
+            TEST_VRAM_BATCH_CALLS.with(|c| c.set(0));
+            TEST_MEM_ACTIVE.with(|a| a.set(true));
+            Self
+        }
+    }
+
+    impl Drop for TestMemGuard {
+        fn drop(&mut self) {
+            TEST_MEM_ACTIVE.with(|a| a.set(false));
+            TEST_MEM.with(|m| m.borrow_mut().clear());
+        }
+    }
+
+    fn run_map_case(
+        v3: bool,
+        va: u64,
+        pa: u64,
+        bytes: u64,
+        sys: bool,
+        priv_only: bool,
+        read_only: bool,
+        batched: bool,
+    ) -> (BTreeMap<u64, u64>, Option<usize>, u64, u64) {
+        let _guard = TestMemGuard::new();
+        let mut bitmap = [0u64; 1];
+        let base = 0x10_0000u64;
+        let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+        mem.v3 = v3;
+        mem.test_set_pool(base, 32, bitmap.as_mut_ptr());
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.test_register_vas_pages(root, &[root]);
+        TEST_WR64_CALLS.with(|c| c.set(0));
+        TEST_VRAM_BATCH_CALLS.with(|c| c.set(0));
+
+        if batched {
+            mem.map4k_range_ctx(root, va, pa, bytes, sys, priv_only, read_only)
+                .unwrap();
+        } else {
+            let mut off = 0u64;
+            while off < bytes && pa != 0 {
+                mem.map4k_flags(root, va + off, pa + off, sys, 0, priv_only, read_only)
+                    .unwrap();
+                off += 0x1000;
+            }
+        }
+        let snapshot = TEST_MEM.with(|m| m.borrow().clone());
+        let tracked = mem.test_vas_page_count(root);
+        let wr64_calls = TEST_WR64_CALLS.with(|c| c.get());
+        let batch_calls = TEST_VRAM_BATCH_CALLS.with(|c| c.get());
+        mem.test_set_pool(0, 0, core::ptr::null_mut());
+        (snapshot, tracked, wr64_calls, batch_calls)
+    }
+
+    #[test]
+    fn map4k_range_ctx_matches_scalar_v2_and_v3_across_2m_boundary() {
+        // Cross the 2 MiB boundary (pt_idx = 508..512, then 0..6) with a partial tail byte length.
+        let va = 0x0000_7ff8_001f_c000u64;
+        let pa = 0x0000_0002_0000_0000u64;
+        let bytes = 9 * 0x1000 + 0x123;
+
+        for (sys, priv_only, read_only) in [
+            (false, true, false),
+            (false, true, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let (s_map, s_tracked, s_wr64, s_batch) =
+                run_map_case(false, va, pa, bytes, sys, priv_only, read_only, false);
+            let (b_map, b_tracked, b_wr64, b_batch) =
+                run_map_case(false, va, pa, bytes, sys, priv_only, read_only, true);
+            assert_eq!(b_map, s_map, "v2 PTEs must match scalar map4k_flags");
+            // root + PD2 + PD1 + PD0 + 2 PTs = 6 tracked VAS pages.
+            assert_eq!(b_tracked, Some(6));
+            assert_eq!(b_tracked, s_tracked);
+            // Only the 2 chunked write_vram_ptes calls write leaf PTEs; wr64 handles 5 PDEs only.
+            assert_eq!(s_batch, 0);
+            assert_eq!(b_batch, 2);
+            assert_eq!(b_wr64, 5);
+            assert_eq!(s_wr64, 15);
+        }
+
+        // MMU v3 parity across a 2 MiB boundary + CPU vas_pages tracking (root + PD3..PD0 + 2 PTs = 7).
+        let (s_map, s_tracked, _, _) = run_map_case(true, va, pa, bytes, true, true, true, false);
+        let (b_map, b_tracked, _, _) = run_map_case(true, va, pa, bytes, true, true, true, true);
+        assert_eq!(b_map, s_map, "v3 PTEs must match scalar map4k_flags");
+        assert_eq!(b_tracked, Some(7));
+        assert_eq!(b_tracked, s_tracked);
+    }
+
+    #[test]
+    fn map4k_range_ctx_noop_and_overflow() {
+        let _guard = TestMemGuard::new();
+        let mut bitmap = [0u64; 1];
+        let mut mem: Ga10xMem = unsafe { core::mem::zeroed() };
+        mem.test_set_pool(0x10_0000, 16, bitmap.as_mut_ptr());
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.test_register_vas_pages(root, &[root]);
+
+        assert_eq!(
+            mem.map4k_range_ctx(root, 0x2000, 0x4000, 0, false, true, false),
+            Ok(())
+        );
+        assert_eq!(
+            mem.map4k_range_ctx(root, 0x2000, 0, 0x4000, false, true, false),
+            Ok(())
+        );
+        assert_eq!(TEST_VRAM_BATCH_CALLS.with(|c| c.get()), 0);
+        assert_eq!(TEST_WR64_CALLS.with(|c| c.get()), 0);
+        assert_eq!(
+            mem.map4k_range_ctx(root, 0x2000, u64::MAX - 0x0fff, 0x2000, false, true, false),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            mem.map4k_range_ctx(root, u64::MAX - 0x0fff, 0x4000, 0x2000, false, true, false),
+            Err(EINVAL)
+        );
+        mem.test_set_pool(0, 0, core::ptr::null_mut());
     }
 }

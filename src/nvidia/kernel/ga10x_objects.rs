@@ -3445,13 +3445,8 @@ fn map_ctx_buf(
     priv_only: bool,
     read_only: bool,
 ) -> Result<(), i32> {
-    let mut off = 0u64;
-    while off < sz && pa != 0 {
-        g.mem
-            .map4k_flags(root, va + off, pa + off, sys, 0, priv_only, read_only)?;
-        off += 0x1000;
-    }
-    Ok(())
+    g.mem
+        .map4k_range_ctx(root, va, pa, sz, sys, priv_only, read_only)
 }
 
 /// A GR object (compute / 3D / 2D / I2M) under a channel: promotes the group's GR context buffers
