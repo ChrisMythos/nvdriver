@@ -1254,6 +1254,7 @@ impl DmaMapLedger {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
     use super::*;
 
     #[test]
@@ -2974,6 +2975,22 @@ mod tests {
         }
     }
 
+    fn test_push_uvm_dma_rec(
+        ledger: &mut UvmCpuDmaLedger,
+        slots: &mut alloc::vec::Vec<UvmCpuDmaSlot>,
+        rec: UvmCpuDmaRecord,
+    ) {
+        match ledger.insert_reusing(slots.as_mut_slice(), rec) {
+            Ok(()) => {}
+            Err(None) => {
+                let idx = slots.len();
+                slots.push(UvmCpuDmaSlot::new_pending(rec));
+                assert!(ledger.link_appended(slots.as_mut_slice(), idx));
+            }
+            Err(Some(_)) => panic!("unexpected duplicate"),
+        }
+    }
+
     #[test]
     fn uvm_cpu_dma_ledger_shrink_target_and_compact_into() {
         extern crate alloc;
@@ -2982,18 +2999,6 @@ mod tests {
 
         let mut ledger = UvmCpuDmaLedger::new();
         let mut slots: Vec<UvmCpuDmaSlot> = Vec::new();
-        let push_rec =
-            |ledger: &mut UvmCpuDmaLedger, slots: &mut Vec<UvmCpuDmaSlot>, rec: UvmCpuDmaRecord| {
-                match ledger.insert_reusing(slots.as_mut_slice(), rec) {
-                    Ok(()) => {}
-                    Err(None) => {
-                        let idx = slots.len();
-                        slots.push(UvmCpuDmaSlot::new_pending(rec));
-                        assert!(ledger.link_appended(slots.as_mut_slice(), idx));
-                    }
-                    Err(Some(_)) => panic!("unexpected duplicate"),
-                }
-            };
 
         // Empty thresholds: <= UVM_DMA_EMPTY_KEEP_CAP stays warm; > frees to 0.
         assert_eq!(ledger.shrink_target(0), None);
@@ -3010,7 +3015,7 @@ mod tests {
             dma: (i as u64) << 12,
         };
         for i in 1..=2048usize {
-            push_rec(
+            test_push_uvm_dma_rec(
                 &mut ledger,
                 &mut slots,
                 rec(i, if i <= 4 { 0xd2 } else { 0xd1 }),
@@ -3022,6 +3027,12 @@ mod tests {
         assert_eq!(ledger.shrink_target(4096), None);
         assert_eq!(ledger.shrink_target(8192), None);
         // At 1/8 of 16384 -> shrink target is 4096 (2x live_count).
+        assert_eq!(ledger.shrink_target(16_384), Some(4096));
+
+        // Backoff on failed shrink allocation suppresses retries until occupancy halves.
+        ledger.note_shrink_failed();
+        assert_eq!(ledger.shrink_target(16_384), None);
+        ledger.clear_shrink_backoff();
         assert_eq!(ledger.shrink_target(16_384), Some(4096));
 
         // Drain 2044 entries, leaving 4 entries (including hash collisions if any) in a 2048-slot slab.
@@ -3059,7 +3070,7 @@ mod tests {
         }
 
         // Inserts and pops continue working seamlessly after compaction.
-        push_rec(&mut ledger, &mut compacted, rec(99, 0xd1));
+        test_push_uvm_dma_rec(&mut ledger, &mut compacted, rec(99, 0xd1));
         assert_eq!(ledger.find(&compacted, 99 * 0x1000, 1), Some(99u64 << 12));
         assert_eq!(
             ledger.pop_for_cpu(&mut compacted, 99 * 0x1000),
@@ -3090,18 +3101,6 @@ mod tests {
 
         let mut ledger = UvmCpuDmaLedger::new();
         let mut slots: Vec<UvmCpuDmaSlot> = Vec::new();
-        let push_rec =
-            |ledger: &mut UvmCpuDmaLedger, slots: &mut Vec<UvmCpuDmaSlot>, rec: UvmCpuDmaRecord| {
-                match ledger.insert_reusing(slots.as_mut_slice(), rec) {
-                    Ok(()) => {}
-                    Err(None) => {
-                        let idx = slots.len();
-                        slots.push(UvmCpuDmaSlot::new_pending(rec));
-                        assert!(ledger.link_appended(slots.as_mut_slice(), idx));
-                    }
-                    Err(Some(_)) => panic!("unexpected duplicate"),
-                }
-            };
 
         // Pick a target bucket and find distinct cpu_ptrs that collide into the same bucket,
         // plus three multi-GPU entries sharing the exact same cpu_ptr.
@@ -3162,7 +3161,7 @@ mod tests {
             dma: 0x6000,
         };
         for r in [r_g1, r_c0, r_g2, r_c1, r_g3, r_other] {
-            push_rec(&mut ledger, &mut slots, r);
+            test_push_uvm_dma_rec(&mut ledger, &mut slots, r);
         }
         assert_eq!(ledger.live_count(), 6);
 
@@ -4882,6 +4881,11 @@ pub struct UvmCpuDmaLedger {
     free_head: u32,
     live_count: usize,
     detached_count: usize,
+    /// Occupancy watermark encoded as `limit + 1` (`0` = no backoff active, so an all-zero
+    /// instance in `.bss` remains valid). After a failed shrink allocation at `live_count`,
+    /// set to `(live_count / 2) + 1` so non-empty shrink retries are bounded to `O(log N)`
+    /// under sustained OOM until occupancy halves, the slab grows, or `live_count` reaches `0`.
+    shrink_retry_limit_plus_one: usize,
 }
 
 impl Default for UvmCpuDmaLedger {
@@ -4897,6 +4901,7 @@ impl UvmCpuDmaLedger {
             free_head: 0,
             live_count: 0,
             detached_count: 0,
+            shrink_retry_limit_plus_one: 0,
         }
     }
 
@@ -4908,10 +4913,23 @@ impl UvmCpuDmaLedger {
         self.detached_count
     }
 
+    /// Records that an allocating shrink attempt failed (e.g. OOM), suppressing further
+    /// non-empty shrink retries until `live_count` drops to at most half its current value
+    /// (bounding retries to `O(log N)` under persistent allocation pressure).
+    pub fn note_shrink_failed(&mut self) {
+        self.shrink_retry_limit_plus_one = (self.live_count / 2) + 1;
+    }
+
+    /// Clears any active shrink-allocation backoff (e.g. after slab growth or compaction).
+    pub fn clear_shrink_backoff(&mut self) {
+        self.shrink_retry_limit_plus_one = 0;
+    }
+
     /// Returns the target slab capacity to shrink to, or `None` if no shrink should run.
     ///
     /// Never shrinks while any caller holds an in-flight detached chain (`detached_count > 0`),
-    /// releases the entire buffer (`Some(0)`) when completely idle above `UVM_DMA_EMPTY_KEEP_CAP`,
+    /// releases the entire buffer (`Some(0)`) when completely idle above `UVM_DMA_EMPTY_KEEP_CAP`
+    /// (requiring no allocation, so allowed even while shrink backoff is active),
     /// and compacts with strict 8x hysteresis (`live_count <= cap / 8`) when a large `vmalloc`
     /// slab drops to low occupancy (e.g. only persistent staging buffers remain after a 2 GiB burst).
     pub const fn shrink_target(&self, current_cap: usize) -> Option<usize> {
@@ -4924,6 +4942,11 @@ impl UvmCpuDmaLedger {
             } else {
                 None
             };
+        }
+        if self.shrink_retry_limit_plus_one != 0
+            && self.live_count > self.shrink_retry_limit_plus_one - 1
+        {
+            return None;
         }
         if current_cap < UVM_DMA_SHRINK_MIN_CAP || self.live_count > current_cap / 8 {
             return None;
@@ -5212,6 +5235,15 @@ impl UvmCpuDmaLedger {
     }
 
     /// Removes up to out.len() live mappings in the same bucket order as pop_any.
+    #[inline]
+    fn is_empty_bucket_group(&self, bucket: usize) -> bool {
+        if !bucket.is_multiple_of(8) {
+            return false;
+        }
+        let heads = &self.buckets[bucket..bucket + 8];
+        (heads[0] | heads[1] | heads[2] | heads[3] | heads[4] | heads[5] | heads[6] | heads[7]) == 0
+    }
+
     /// The caller owns each returned record and releases its DMA/page/device
     /// references outside the ledger lock. Restart from bucket zero on every
     /// call so insertions between batches cannot hide behind a persistent cursor.
@@ -5223,21 +5255,9 @@ impl UvmCpuDmaLedger {
         let mut bucket = 0;
         while bucket < UVM_DMA_BUCKETS {
             // Skip a completely empty aligned group without touching slot state.
-            if bucket % 8 == 0 {
-                let heads = &self.buckets[bucket..bucket + 8];
-                if heads[0]
-                    | heads[1]
-                    | heads[2]
-                    | heads[3]
-                    | heads[4]
-                    | heads[5]
-                    | heads[6]
-                    | heads[7]
-                    == 0
-                {
-                    bucket += 8;
-                    continue;
-                }
+            if self.is_empty_bucket_group(bucket) {
+                bucket += 8;
+                continue;
             }
             while self.buckets[bucket] != 0 {
                 let idx = (self.buckets[bucket] - 1) as usize;
@@ -5285,21 +5305,9 @@ impl UvmCpuDmaLedger {
         let mut out_idx = 0usize;
         let mut bucket = 0usize;
         while bucket < UVM_DMA_BUCKETS {
-            if bucket.is_multiple_of(8) {
-                let heads = &self.buckets[bucket..bucket + 8];
-                if heads[0]
-                    | heads[1]
-                    | heads[2]
-                    | heads[3]
-                    | heads[4]
-                    | heads[5]
-                    | heads[6]
-                    | heads[7]
-                    == 0
-                {
-                    bucket += 8;
-                    continue;
-                }
+            if self.is_empty_bucket_group(bucket) {
+                bucket += 8;
+                continue;
             }
             let mut tail_idx: Option<usize> = None;
             let mut steps = 0usize;
@@ -5343,21 +5351,9 @@ impl UvmCpuDmaLedger {
         let mut cursor = 0usize;
         let mut bucket = 0usize;
         while bucket < UVM_DMA_BUCKETS {
-            if bucket.is_multiple_of(8) {
-                let heads = &self.buckets[bucket..bucket + 8];
-                if heads[0]
-                    | heads[1]
-                    | heads[2]
-                    | heads[3]
-                    | heads[4]
-                    | heads[5]
-                    | heads[6]
-                    | heads[7]
-                    == 0
-                {
-                    bucket += 8;
-                    continue;
-                }
+            if self.is_empty_bucket_group(bucket) {
+                bucket += 8;
+                continue;
             }
             if self.buckets[bucket] != 0 {
                 if cursor < out_idx && Self::bucket_index(new_slots[cursor].rec.cpu_ptr) == bucket {
@@ -5374,6 +5370,7 @@ impl UvmCpuDmaLedger {
         }
         self.free_head = 0;
         self.live_count = out_idx;
+        self.shrink_retry_limit_plus_one = 0;
         Some(out_idx)
     }
 
@@ -5386,5 +5383,6 @@ impl UvmCpuDmaLedger {
         self.free_head = 0;
         self.live_count = 0;
         self.detached_count = 0;
+        self.shrink_retry_limit_plus_one = 0;
     }
 }

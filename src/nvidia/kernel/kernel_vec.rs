@@ -509,9 +509,19 @@ pub(crate) mod test_oom {
 
     std::thread_local! {
         static FAIL_REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+        static ALLOC_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset_attempts() {
+        ALLOC_ATTEMPTS.with(|cell| cell.set(0));
+    }
+
+    pub(crate) fn attempts() -> usize {
+        ALLOC_ATTEMPTS.with(Cell::get)
     }
 
     pub(crate) fn should_fail() -> bool {
+        ALLOC_ATTEMPTS.with(|cell| cell.set(cell.get() + 1));
         FAIL_REMAINING.with(|cell| cell.get() == Some(0))
     }
 
