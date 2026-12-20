@@ -1005,20 +1005,26 @@ class TestNodeLockOrder(unittest.TestCase):
             "publish_driver_version_locked gate must reject repeated/out-of-order stores",
         )
         # Mutation 11: inserting an earlier duplicate `publish_driver_version_locked` with out-of-order
-        # stores must fail even when the later definition is valid.
-        dup_pub_bodies = dict(fn_bodies)
-        bad_order_pub = (
-            "VERSION_CONFIG_GEN.fetch_add(1, Ordering::Relaxed);\n"
-            "set_driver_version_override(version);\n"
-            "set_configured_driver_version(version);\n"
-            "set_auto_driver_version(auto);\n"
+        # stores into source text must fail via `fn_bodies_map` even when the later definition is valid.
+        bad_order_fn = (
+            "fn publish_driver_version_locked(_guard: &VersionLockGuard, auto: bool, version: &[u8]) {\n"
+            "    VERSION_CONFIG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);\n"
+            "    nv_rs_core::rmapi::client::set_driver_version_override(version);\n"
+            "    nv_rs_core::rmapi::client::set_configured_driver_version(version);\n"
+            "    nv_rs_core::rmapi::client::set_auto_driver_version(auto);\n"
+            "}\n"
         )
-        dup_pub_bodies["publish_driver_version_locked"] = [bad_order_pub, pub_body]
+        dup_pub_src = rmapi.replace(
+            "fn publish_driver_version_locked(",
+            bad_order_fn + "fn publish_driver_version_locked(",
+            1,
+        )
+        self.assertNotEqual(dup_pub_src, rmapi, "publish_driver_version_locked anchor missing")
         self.assertTrue(
-            any("in order" in e for e in all_publish_helper_errors(dup_pub_bodies)),
-            "publish_driver_version_locked gate must validate every duplicate definition",
+            any("in order" in e for e in all_publish_helper_errors(fn_bodies_map(dup_pub_src))),
+            "publish_driver_version_locked gate must validate duplicates extracted by fn_bodies_map",
         )
-        # Mutation 11: inserting a direct store in an earlier duplicate cfg definition (host
+        # Mutation 12: inserting a direct store in an earlier duplicate cfg definition (host
         # `set_vaspace_page_directory_full`) must be rejected even though a later guest stub exists.
         self.assertGreaterEqual(
             len(fn_bodies.get("set_vaspace_page_directory_full", [])),
@@ -1035,7 +1041,7 @@ class TestNodeLockOrder(unittest.TestCase):
             any("set_vaspace_page_directory_full" in e for e in direct_store_errors(host_store_mut)),
             "direct-store ban must inspect earlier duplicate definitions",
         )
-        # Mutation 12: inserting a direct store in production `VersionLockGuard::drop` must fail.
+        # Mutation 13: inserting a direct store in production `VersionLockGuard::drop` must fail.
         prod_drop_mut = re.sub(
             r"(impl\s+Drop\s+for\s+VersionLockGuard\s*\{(?:\s*#\[[^\]]*\])*\s*fn\s+drop\s*\([^)]*\)\s*\{)",
             r'\1 nv_rs_core::rmapi::client::set_driver_version_override(b"580.178.04");',
@@ -1048,15 +1054,21 @@ class TestNodeLockOrder(unittest.TestCase):
             any("drop must not call set_driver_version_override" in e for e in direct_store_errors(prod_drop_mut)),
             "direct-store ban must reject stores in production VersionLockGuard::drop",
         )
-        # Mutation 13: duplicated callee whose earlier body reaches `nv_rs_firmware_installed` must fail.
-        dup_probe_bodies = dict(fn_bodies)
-        dup_probe_bodies["dup_probe_helper"] = ["nv_rs_firmware_installed();", ""]
+        # Mutation 14: duplicated callee in source text whose earlier body reaches
+        # `nv_rs_firmware_installed` must fail via `fn_bodies_map`.
+        dup_probe_src = (
+            rmapi
+            + "\nfn dup_probe_helper() { nv_rs_firmware_installed(); }\n"
+            + "fn dup_probe_helper() {}\n"
+        )
         self.assertTrue(
             any(
                 "transitively reaches nv_rs_firmware_installed" in e
-                for e in publish_helper_errors(dup_probe_bodies, pub_body + "\ndup_probe_helper();")
+                for e in publish_helper_errors(
+                    fn_bodies_map(dup_probe_src), pub_body + "\ndup_probe_helper();"
+                )
             ),
-            "transitive firmware-probe walk must inspect all duplicate bodies of a callee",
+            "transitive firmware-probe walk must inspect all duplicate bodies extracted by fn_bodies_map",
         )
         # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
         for fn_name, body in all_funcs:
