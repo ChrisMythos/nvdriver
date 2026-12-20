@@ -5211,6 +5211,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                         o9_compact_budget--;
                         head = nv_rs_alloc_zeroed_order(
                             ord, GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+                        /* On success, keep allow_order[oi] true even when budget hits 0 so
+                         * subsequent chunks can harvest freshly compacted order-9 blocks via
+                         * cheap __GFP_NORETRY; the first miss with budget == 0 latches it off. */
                         if (!head)
                             o9_compact_budget = 0;
                     }
