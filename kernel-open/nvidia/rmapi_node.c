@@ -2443,6 +2443,7 @@ struct nv_rs_ho_pool {
     atomic64_t pending_free_total;
     atomic64_t leaked_total;
     atomic_t stopping;
+    atomic_t cap_trim_pending;
     bool inited;
     struct work_struct scrub_work;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
@@ -2793,7 +2794,9 @@ static bool nv_rs_ho_pool_try_push_chunk(struct nv_rs_ho_pool *pool, u8 order_id
     chunk->order_idx = order_idx;
 
     spin_lock(&pool->lock);
+    cap_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
     if (!atomic_read(&pool->stopping) &&
+        cap_pages &&
         nv_rs_ho_pool_total_pages(pool) + span <= cap_pages) {
         list_add(&chunk->node, &pool->dirty_list[order_idx]);
         pool->order_pages[order_idx] += span;
@@ -2850,6 +2853,14 @@ static u64 nv_rs_ho_pool_push_pages(struct nv_rs_ho_pool *pool,
     return leftover;
 }
 
+static void nv_rs_ho_pool_maybe_trim_cap(struct nv_rs_ho_pool *pool);
+
+static inline bool nv_rs_pool_claim_needs_wb_ho_trim(enum nv_rs_pool_kind claim_kind, u64 claim)
+{
+    return claim_kind == NV_RS_POOL_WB_HO && claim > 0 &&
+           atomic_read(&nv_rs_wb_ho_pool.cap_trim_pending) != 0;
+}
+
 /* Pops up to `count` zeroed pages from `pool`. Clean chunks are returned with
  * zero scrubbing; dirty chunks are scrubbed inline before returning. */
 static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out_pages,
@@ -2860,6 +2871,7 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
     LIST_HEAD(dirty_chunks);
     LIST_HEAD(bad_chunks);
     u64 remain = count, popped = 0, filled = 0, avail_after = 0;
+    bool need_cap_trim = false;
     struct nv_rs_ho_chunk *chunk, *tmp;
 
     if (!nv_rs_ho_pool_enabled(pool) ||
@@ -2921,10 +2933,14 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
             u64 drop = min_t(u64, my_used, nv_rs_pool_claims[pool->cfg->kind]);
             *local_claim -= my_used;
             nv_rs_pool_claims[pool->cfg->kind] -= drop;
+            if (atomic_read(&pool->cap_trim_pending))
+                need_cap_trim = true;
         }
         nv_rs_pool_sync_credit_locked(pool->cfg->kind, avail_after);
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (need_cap_trim)
+        nv_rs_ho_pool_maybe_trim_cap(pool);
 
     list_for_each_entry_safe(chunk, tmp, &clean_chunks, node) {
         u32 k;
@@ -2970,6 +2986,10 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
                                                    total - target_pages, keep);
             if (!detached && !flushed_scrub && atomic64_read(&pool->in_scrub_total) > 0)
                 need_flush = true;
+            if (!detached && !need_flush && own_total && preserve_claims && keep > 0)
+                atomic_set(&pool->cap_trim_pending, 1);
+        } else if (own_total) {
+            atomic_set(&pool->cap_trim_pending, 0);
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (detached) {
@@ -2985,15 +3005,33 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
     }
 }
 
+static void nv_rs_ho_pool_maybe_trim_cap(struct nv_rs_ho_pool *pool)
+{
+    if (smp_load_acquire(&pool->inited) && atomic_read(&pool->cap_trim_pending)) {
+        u64 cap_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
+        nv_rs_ho_pool_trim_to(pool, cap_pages, true, true);
+    }
+}
+
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp)
 {
-    int rc = param_set_uint(val, kp);
+    unsigned int new_mb = 0;
+    struct kernel_param tmp = *kp;
+    int rc;
 
+    tmp.arg = &new_mb;
+    rc = param_set_uint(val, &tmp);
     if (rc)
         return rc;
     if (smp_load_acquire(&nv_rs_wb_ho_pool.inited)) {
-        u64 cap_pages = ((u64)READ_ONCE(wb_highorder_pool_mb) << 20) >> PAGE_SHIFT;
+        u64 cap_pages = ((u64)new_mb << 20) >> PAGE_SHIFT;
+
+        spin_lock(&nv_rs_wb_ho_pool.lock);
+        WRITE_ONCE(wb_highorder_pool_mb, new_mb);
+        spin_unlock(&nv_rs_wb_ho_pool.lock);
         nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, cap_pages, true, true);
+    } else {
+        WRITE_ONCE(wb_highorder_pool_mb, new_mb);
     }
     return 0;
 }
@@ -3063,6 +3101,7 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
     atomic64_set(&pool->in_scrub_total, 0);
     atomic64_set(&pool->pending_free_total, 0);
     atomic64_set(&pool->leaked_total, 0);
+    atomic_set(&pool->cap_trim_pending, 0);
     INIT_WORK(&pool->scrub_work, nv_rs_ho_scrub_work_fn);
     atomic_set(&pool->stopping, 1);
     smp_store_release(&pool->inited, false);
@@ -5111,13 +5150,18 @@ static void nv_rs_rmapi_unreserve_alloc_parts(u64 page_res, u64 map_pages,
                                               enum nv_rs_pool_kind claim_kind,
                                               u64 *local_claim)
 {
+    bool need_wb_ho_trim = false;
+
     mutex_lock(&nv_rs_rmapi_alloc_lock);
+    need_wb_ho_trim = nv_rs_pool_claim_needs_wb_ho_trim(claim_kind, *local_claim);
     nv_rs_pool_claim_release_locked(claim_kind, local_claim);
     if (page_res)
         nv_rs_alloc_reg_unreserve(page_res, false);
     if (map_pages)
         nv_rs_alloc_reg_unreserve_map(map_pages, false);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (need_wb_ho_trim)
+        nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
 }
 
 static void nv_rs_rmapi_unreserve_alloc(u64 count, enum nv_rs_pool_kind claim_kind, u64 *local_claim)
@@ -5294,8 +5338,10 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
              * before allocating any fresh pages so `memory_max` can never be exceeded. */
             u64 shortfall = local_claim;
             bool short_ok;
+            bool need_wb_ho_trim = false;
 
             mutex_lock(&nv_rs_rmapi_alloc_lock);
+            need_wb_ho_trim = nv_rs_pool_claim_needs_wb_ho_trim(claim_kind, local_claim);
             nv_rs_pool_claim_release_locked(claim_kind, &local_claim);
             nv_rs_alloc_reg_unreserve(shortfall, false);
             short_ok = nv_rs_alloc_reg_reserve(shortfall, false, false,
@@ -5303,6 +5349,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                                                nv_rs_rmapi_total_max_pages(),
                                                nv_rs_rmapi_memory_max_pages());
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (need_wb_ho_trim)
+                nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
             if (!short_ok && nv_rs_rmapi_pool_fit_fresh(shortfall, false)) {
                 mutex_lock(&nv_rs_rmapi_alloc_lock);
                 short_ok = nv_rs_alloc_reg_reserve(shortfall, false, false,
@@ -5410,11 +5458,19 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             alloc->kernel_wc = false;
         }
     }
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    ok = nv_rs_alloc_reg_insert(alloc, count, count, nv_rs_rmapi_dma_map_pages(count), false, &tok);
-    if (ok)
-        nv_rs_pool_claim_release_locked(claim_kind, &local_claim);
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    {
+        bool need_wb_ho_trim = false;
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        ok = nv_rs_alloc_reg_insert(alloc, count, count, nv_rs_rmapi_dma_map_pages(count), false, &tok);
+        if (ok) {
+            need_wb_ho_trim = nv_rs_pool_claim_needs_wb_ho_trim(claim_kind, local_claim);
+            nv_rs_pool_claim_release_locked(claim_kind, &local_claim);
+        }
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (need_wb_ho_trim)
+            nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
+    }
     if (!ok) {
         /* as on free: pages that may still be uncached are leaked */
         if (nv_rs_sysmem_may_release(alloc->pages, count, alloc->kernel_uc))
