@@ -1783,22 +1783,24 @@ pub(crate) unsafe fn on_gsp_tsg_alloc(
     }
 }
 
-/// Confirms an allocation-time scheduling apply on `(client, tsg_handle)`.
+/// Records an allocation-time scheduling sync outcome on `(client, tsg_handle)`.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_tsg_confirmed(
+pub(crate) unsafe fn on_gsp_initial_tsg_sync(
     client: u32,
     tsg_handle: u32,
     policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    outcome: nv_rs_core::gpu_nice::SchedSyncOutcome,
 ) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `&mut Node` borrow.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr)
                 .gpu_nice
-                .confirm_tsg_applied(client, tsg_handle, policy);
+                .record_initial_tsg_sync(client, tsg_handle, policy, outcome);
         }
     }
 }
@@ -2243,32 +2245,6 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
                 client,
                 object,
             );
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_sync_failed(client: u32, tsg_handle: u32) {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_tsg_needs_sync(client, tsg_handle);
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_sync_partial_unknown(
-    client: u32,
-    tsg_handle: u32,
-    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
-) {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .gpu_nice
-                .mark_tsg_partial_unknown(client, tsg_handle, policy);
         }
     }
 }

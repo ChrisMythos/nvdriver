@@ -3435,7 +3435,7 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(clippy::too_many_arguments)]
-fn apply_initial_tsg_policy_with_host<H: SequencerHost>(
+fn sync_initial_tsg_policy_with_host<H: SequencerHost>(
     engine: &mut GspRpcEngine,
     host: &mut H,
     cmdq: &mut [u8],
@@ -3445,36 +3445,46 @@ fn apply_initial_tsg_policy_with_host<H: SequencerHost>(
     rx_payload: &mut [u8],
     client: u32,
     tsg_handle: u32,
-    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
     on_err: impl FnMut(u32),
+    record_outcome: impl FnOnce(nv_rs_core::gpu_nice::SchedSyncOutcome),
 ) -> nv_rs_core::gpu_nice::SchedSyncOutcome {
-    if policy.is_hw_default_scheduling() {
-        // Fresh `0xa06c` TSGs are initialized by GSP-RM to `MEDIUM` interleave and `1024 us`
-        // timeslice across 580/615/620/621 (OGKM `kchangrpInit_IMPL` ->
-        // `kfifoChannelGroupGetDefaultTimeslice_GV100` = `0x80 << 3 = 1024 us`,
-        // `kchangrpapiConstruct_IMPL` -> `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM`, and
-        // `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` carries no timeslice/interleave overrides).
-        return nv_rs_core::gpu_nice::SchedSyncOutcome::Applied;
-    }
-    let (sched_outcome, _, _) = apply_tsg_policy_with_host(
-        engine, host, cmdq, msgq, scratch, tx_payload, rx_payload, client, tsg_handle, policy,
-        true, false, false, on_err,
-    );
+    let sched_outcome = policy.apply_initial_hw_scheduling(|| {
+        let (outcome, _, _) = apply_tsg_policy_with_host(
+            engine,
+            host,
+            cmdq,
+            msgq,
+            scratch,
+            tx_payload,
+            rx_payload,
+            client,
+            tsg_handle,
+            &policy,
+            true,
+            false,
+            false,
+            on_err,
+        );
+        outcome
+    });
+    record_outcome(sched_outcome);
     sched_outcome
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn apply_initial_tsg_policy_gsp_session(
+fn sync_initial_tsg_policy_gsp_session(
     engine: &mut GspRpcEngine,
     host: &mut GspPciHost,
     ws: &mut GspWorkspace,
     client: u32,
     tsg_handle: u32,
-    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
-) -> nv_rs_core::gpu_nice::SchedSyncOutcome {
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    record_outcome: impl FnOnce(nv_rs_core::gpu_nice::SchedSyncOutcome),
+) {
     let pci = host.pci;
-    apply_initial_tsg_policy_with_host(
+    let _ = sync_initial_tsg_policy_with_host(
         engine,
         host,
         &mut ws.cmdq,
@@ -3489,7 +3499,8 @@ fn apply_initial_tsg_policy_gsp_session(
             // SAFETY: `pci` is the live `GspPciHost` device pointer for this active GSP session.
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_GPU_NICE_ERR, code) }
         },
-    )
+        record_outcome,
+    );
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4367,34 +4378,27 @@ pub fn forward_escape(
                                 Some(&session.subdevices),
                             )
                         } {
-                            let sched_outcome = apply_initial_tsg_policy_gsp_session(
+                            sync_initial_tsg_policy_gsp_session(
                                 &mut session.engine,
                                 &mut host,
                                 ws,
                                 client,
                                 object,
-                                &policy,
+                                policy,
+                                |sched_outcome| {
+                                    // SAFETY: `forward_escape` executes under `nv_rs_rmapi_lock`
+                                    // with no active `&mut Node` borrow, satisfying
+                                    // `on_gsp_initial_tsg_sync`.
+                                    unsafe {
+                                        crate::rmapi_node::on_gsp_initial_tsg_sync(
+                                            client,
+                                            object,
+                                            policy,
+                                            sched_outcome,
+                                        );
+                                    }
+                                },
                             );
-                            // SAFETY: `forward_escape` executes under `nv_rs_rmapi_lock` with no
-                            // active `&mut Node` borrow, satisfying `on_gsp_tsg_confirmed`,
-                            // `on_gsp_sync_partial_unknown`, and `on_gsp_sync_failed`.
-                            unsafe {
-                                if sched_outcome
-                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
-                                {
-                                    crate::rmapi_node::on_gsp_tsg_confirmed(
-                                        client, object, policy,
-                                    );
-                                } else if sched_outcome
-                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
-                                {
-                                    crate::rmapi_node::on_gsp_sync_partial_unknown(
-                                        client, object, policy,
-                                    );
-                                } else {
-                                    crate::rmapi_node::on_gsp_sync_failed(client, object);
-                                }
-                            }
                         }
                     } else if is_legacy_gsp_channel_class(class) {
                         let _ = unsafe {
@@ -6570,27 +6574,8 @@ mod tests {
         let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
         let mut msgq_head = 0u32;
 
-        // 1. Hardware-default policy (Medium, 1024 us) sends ZERO RPCs and confirms cleanly.
-        let default_pol = TsgSchedulePolicy::default_normal();
-        let seq_before = eng.indices.next_seq;
-        let tx_before = eng.indices.tx_head;
-        let outcome = apply_initial_tsg_policy_with_host(
-            &mut eng,
-            &mut host,
-            &mut cmdq,
-            &mut msgq,
-            &mut scratch,
-            &mut tx_buf,
-            &mut rx_buf,
-            0xc1d0_4001,
-            0x11,
-            &default_pol,
-            |_| panic!("default policy must not report RPC errors"),
-        );
-        assert_eq!(outcome, SchedSyncOutcome::Applied);
-        assert_eq!(eng.indices.next_seq, seq_before, "zero RPCs for default policy");
-        assert_eq!(eng.indices.tx_head, tx_before, "cmdq untouched for default policy");
-
+        // 1. Hardware-default policy (Medium, 1024 us) sends ZERO RPCs and dispatches
+        //    `SchedSyncOutcome::Applied` directly to the outcome recorder.
         let mut tbl = GpuNiceTable::new();
         tbl.set_config(GlobalPolicyConfig::default_enabled());
         let reg_def = tbl
@@ -6609,7 +6594,30 @@ mod tests {
             )
             .unwrap();
         tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x11, false);
-        tbl.record_initial_tsg_sync(0xc1d0_4001, 0x11, reg_def, outcome);
+        let seq_before = eng.indices.next_seq;
+        let tx_before = eng.indices.tx_head;
+        let mut recorded = None;
+        let outcome = sync_initial_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_4001,
+            0x11,
+            reg_def,
+            |_| panic!("default policy must not report RPC errors"),
+            |o| {
+                recorded = Some(o);
+                tbl.record_initial_tsg_sync(0xc1d0_4001, 0x11, reg_def, o);
+            },
+        );
+        assert_eq!(outcome, SchedSyncOutcome::Applied);
+        assert_eq!(recorded, Some(SchedSyncOutcome::Applied));
+        assert_eq!(eng.indices.next_seq, seq_before, "zero RPCs for default policy");
+        assert_eq!(eng.indices.tx_head, tx_before, "cmdq untouched for default policy");
         assert!(tbl.pop_next_sync().is_none());
 
         // 2. Non-default policy sends BOTH SET_INTERLEAVE_LEVEL and SET_TIMESLICE RPCs.
@@ -6655,7 +6663,8 @@ mod tests {
             NvStatus::OK.0,
             &ts_ok,
         );
-        let outcome_high = apply_initial_tsg_policy_with_host(
+        let mut rec_high = None;
+        let outcome_high = sync_initial_tsg_policy_with_host(
             &mut eng,
             &mut host,
             &mut cmdq,
@@ -6665,10 +6674,12 @@ mod tests {
             &mut rx_buf,
             0xc1d0_4002,
             0x12,
-            &high_pol,
+            high_pol,
             |_| {},
+            |o| rec_high = Some(o),
         );
         assert_eq!(outcome_high, SchedSyncOutcome::Applied);
+        assert_eq!(rec_high, Some(SchedSyncOutcome::Applied));
         assert_eq!(
             eng.indices.next_seq,
             seq0 + 2,
@@ -6697,7 +6708,8 @@ mod tests {
             NvStatus::NOT_SUPPORTED.0,
             &il_rej,
         );
-        let outcome_rej = apply_initial_tsg_policy_with_host(
+        let mut rec_rej = None;
+        let outcome_rej = sync_initial_tsg_policy_with_host(
             &mut eng,
             &mut host,
             &mut cmdq,
@@ -6707,10 +6719,12 @@ mod tests {
             &mut rx_buf,
             0xc1d0_4003,
             0x13,
-            &high_pol,
+            high_pol,
             |_| {},
+            |o| rec_rej = Some(o),
         );
         assert_eq!(outcome_rej, SchedSyncOutcome::UnchangedFailed);
+        assert_eq!(rec_rej, Some(SchedSyncOutcome::UnchangedFailed));
         assert_eq!(eng.indices.next_seq, seq_rej + 1);
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
 
@@ -6735,7 +6749,8 @@ mod tests {
             NvStatus::OK.0,
             &il_part_ok,
         );
-        let outcome_part = apply_initial_tsg_policy_with_host(
+        let mut rec_part = None;
+        let outcome_part = sync_initial_tsg_policy_with_host(
             &mut eng,
             &mut host,
             &mut cmdq,
@@ -6745,10 +6760,12 @@ mod tests {
             &mut rx_buf,
             0xc1d0_4004,
             0x14,
-            &high_pol,
+            high_pol,
             |_| {},
+            |o| rec_part = Some(o),
         );
         assert_eq!(outcome_part, SchedSyncOutcome::PartialUnknown);
+        assert_eq!(rec_part, Some(SchedSyncOutcome::PartialUnknown));
         assert_eq!(eng.indices.next_seq, seq_part + 2);
     }
 }

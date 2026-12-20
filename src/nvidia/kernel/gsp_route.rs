@@ -9015,18 +9015,11 @@ fn sync_initial_tsg_policy_ga10x(
     object: u32,
     policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
 ) {
-    let sched_outcome = if policy.is_hw_default_scheduling() {
-        // Fresh `0xa06c` TSGs are initialized by GSP-RM to `MEDIUM` interleave and `1024 us`
-        // timeslice across 580/615/620/621 (OGKM `kchangrpInit_IMPL` ->
-        // `kfifoChannelGroupGetDefaultTimeslice_GV100` = `0x80 << 3 = 1024 us`,
-        // `kchangrpapiConstruct_IMPL` -> `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM`, and
-        // `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` carries no timeslice/interleave overrides).
-        nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
-    } else {
+    let sched_outcome = policy.apply_initial_hw_scheduling(|| {
         let (outcome, _, _) =
             apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
         outcome
-    };
+    });
     node.gpu_nice
         .record_initial_tsg_sync(client, object, policy, sched_outcome);
 }
