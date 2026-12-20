@@ -18933,7 +18933,9 @@ mod tests {
         assert_eq!(ts_sent, hi_pol.timeslice_us);
         assert!(node_nondef.gpu_nice.pop_next_sync().is_none());
 
-        // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL preserves needs_sync.
+        // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL preserves UnchangedFailed
+        //    (pending sync stays set, conservative baseline stays at Medium/1024 us so returning
+        //    to nice 0 does NOT require preemption).
         let mut node_fail = Node::new();
         let fail_client = 0xc1d0_9003u32;
         let fail_tsg = 0x12u32;
@@ -18945,7 +18947,7 @@ mod tests {
                 1000,
                 b"vk-fail",
                 false,
-                19,
+                -15,
                 gpu,
                 fail_client,
                 fail_tsg,
@@ -18981,10 +18983,41 @@ mod tests {
             .pop_next_sync()
             .expect("rejected interleave must keep TSG pending sync");
         assert!(retry.sched_now);
+        assert!(!retry.preempt_now);
         assert_eq!(retry.policy, fail_pol);
+        assert_eq!(
+            retry.prev_policy,
+            nv_rs_core::gpu_nice::TsgSchedulePolicy::default_normal(),
+            "UnchangedFailed must leave baseline_policy at hardware default (Medium/1024 us)"
+        );
+        // After rolling back the popped retry as UnchangedFailed, returning nice -15 -> 0
+        // must NOT trigger demotion preemption.
+        node_fail.gpu_nice.finish_tsg_sync_outcome(
+            &retry,
+            nv_rs_core::gpu_nice::SchedSyncOutcome::UnchangedFailed,
+            false,
+            true,
+        );
+        assert_eq!(
+            node_fail
+                .gpu_nice
+                .update_linux_nice(500_003, 500_003, 0, Some(b"vk-fail")),
+            1
+        );
+        let fail_back_to_default = node_fail
+            .gpu_nice
+            .pop_next_sync()
+            .expect("returning to default still syncs after UnchangedFailed");
+        assert!(fail_back_to_default.sched_now);
+        assert!(
+            !fail_back_to_default.preempt_now,
+            "UnchangedFailed must not raise conservative baseline to High"
+        );
 
-        // 4. Non-default policy with OK SET_INTERLEAVE_LEVEL + failed SET_TIMESLICE preserves
-        //    PartialUnknown (pending sync remains set so retry re-applies scheduling).
+        // 4. Non-default high-priority policy with OK SET_INTERLEAVE_LEVEL + failed SET_TIMESLICE
+        //    preserves PartialUnknown: pending sync remains set AND conservative baseline_policy
+        //    is raised to High/4000 us (`prev_policy == part_pol`) so renicing back to nice 0
+        //    emits `preempt_now == true` (distinguishing PartialUnknown from UnchangedFailed).
         let mut node_part = Node::new();
         let part_client = 0xc1d0_9004u32;
         let part_tsg = 0x13u32;
@@ -18996,7 +19029,7 @@ mod tests {
                 1000,
                 b"vk-part",
                 false,
-                19,
+                -15,
                 gpu,
                 part_client,
                 part_tsg,
@@ -19004,6 +19037,7 @@ mod tests {
                 1,
             )
             .unwrap();
+        assert_eq!(part_pol.interleave, InterleaveLevel::High);
         node_part
             .gpu_nice
             .set_tsg_channel_preempt_supported(part_client, part_tsg, false);
@@ -19036,6 +19070,38 @@ mod tests {
             .expect("partial failure must retain pending sync");
         assert!(retry_part.sched_now);
         assert_eq!(retry_part.policy, part_pol);
+        assert_eq!(
+            retry_part.prev_policy.interleave, part_pol.interleave,
+            "PartialUnknown must conservatively raise baseline interleave to attempted High"
+        );
+        assert_eq!(
+            retry_part.prev_policy.timeslice_us, part_pol.timeslice_us,
+            "PartialUnknown must conservatively raise baseline timeslice to attempted value"
+        );
+        node_part.gpu_nice.finish_tsg_sync_outcome(
+            &retry_part,
+            nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown,
+            false,
+            true,
+        );
+        // Renicing back to nice 0 (Medium/1024 us) MUST trigger demotion preemption because
+        // PartialUnknown conservatively raised baseline_policy to the attempted High policy.
+        assert_eq!(
+            node_part
+                .gpu_nice
+                .update_linux_nice(500_004, 500_004, 0, Some(b"vk-part")),
+            1
+        );
+        let part_demote = node_part
+            .gpu_nice
+            .pop_next_sync()
+            .expect("renicing back to default after PartialUnknown must emit sync");
+        assert!(part_demote.sched_now);
+        assert_eq!(part_demote.policy.interleave, InterleaveLevel::Medium);
+        assert!(
+            part_demote.preempt_now,
+            "PartialUnknown must conservatively raise baseline_policy so demotion to Medium preempts"
+        );
     }
 
     #[test]
