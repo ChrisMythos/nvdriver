@@ -3222,9 +3222,7 @@ mod tests {
                 dev,
                 dma: (i as u64) << 12,
             };
-            let idx = slots.len();
-            slots.push(UvmCpuDmaSlot::new_pending(rec));
-            assert!(ledger.link_appended(slots.as_mut_slice(), idx));
+            test_push_uvm_dma_rec(&mut ledger, &mut slots, rec);
         }
 
         // Detach two independent device chains (`0xda` and `0xdb`), leaving `0xdc` live.
@@ -3265,6 +3263,80 @@ mod tests {
         );
         assert_eq!(ledger.compact_into(&slots, &mut scratch), Some(1));
         assert_eq!(ledger.find(&scratch[..1], 5 * 0x1000, 1), Some(5u64 << 12));
+    }
+
+    #[test]
+    fn uvm_cpu_dma_ledger_backoff_recovers_after_bounded_insert_cycle_and_caps_streak() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+
+        let mut ledger = UvmCpuDmaLedger::new();
+        let mut slots: Vec<UvmCpuDmaSlot> = Vec::new();
+        let make_rec = |i: usize| UvmCpuDmaRecord {
+            cpu_ptr: i * 0x1000,
+            page: 0x5000 + i,
+            gpu_id: 1,
+            dev: 0xdd,
+            dma: (i as u64) << 12,
+        };
+        // Persistent entry at index 1 keeps `live_count >= 1`.
+        test_push_uvm_dma_rec(&mut ledger, &mut slots, make_rec(1));
+        assert_eq!(ledger.live_count(), 1);
+        assert_eq!(
+            ledger.shrink_target(1_048_576),
+            Some(UVM_DMA_SHRINK_FLOOR_CAP)
+        );
+
+        // Consecutive OOM failures at `live_count == 1` exponentially scale the insert
+        // cooldown (64, 128, 256, 512, 1024, capped at 1024) while re-arming shrink
+        // strictly once each insert cycle completes without requiring slab growth or
+        // `live_count == 0`.
+        let mut next_id = 2usize;
+        for expected_inserts in [64usize, 128, 256, 512, 1024, 1024] {
+            ledger.note_shrink_failed();
+            assert_eq!(ledger.shrink_target(1_048_576), None);
+            for step in 0..expected_inserts {
+                let id = next_id;
+                next_id += 1;
+                test_push_uvm_dma_rec(&mut ledger, &mut slots, make_rec(id));
+                assert_eq!(
+                    ledger.pop_for_cpu(&mut slots, id * 0x1000),
+                    Some(make_rec(id))
+                );
+                if step + 1 < expected_inserts {
+                    assert_eq!(ledger.shrink_target(1_048_576), None);
+                } else {
+                    assert_eq!(
+                        ledger.shrink_target(1_048_576),
+                        Some(UVM_DMA_SHRINK_FLOOR_CAP)
+                    );
+                }
+            }
+        }
+
+        // Successful compaction clears the failure streak back to the base 64-insert cooldown.
+        let mut compacted = alloc::vec![UvmCpuDmaSlot::default(); UVM_DMA_SHRINK_FLOOR_CAP];
+        assert_eq!(ledger.compact_into(&slots, &mut compacted), Some(1));
+        compacted.truncate(1);
+        ledger.note_shrink_failed();
+        assert_eq!(ledger.shrink_target(1_048_576), None);
+        for step in 0..UVM_DMA_SHRINK_RETRY_BASE_INSERTS {
+            let id = next_id;
+            next_id += 1;
+            test_push_uvm_dma_rec(&mut ledger, &mut compacted, make_rec(id));
+            assert_eq!(
+                ledger.pop_for_cpu(&mut compacted, id * 0x1000),
+                Some(make_rec(id))
+            );
+            if step + 1 < UVM_DMA_SHRINK_RETRY_BASE_INSERTS {
+                assert_eq!(ledger.shrink_target(1_048_576), None);
+            } else {
+                assert_eq!(
+                    ledger.shrink_target(1_048_576),
+                    Some(UVM_DMA_SHRINK_FLOOR_CAP)
+                );
+            }
+        }
     }
 
     #[test]
@@ -4778,6 +4850,13 @@ pub const UVM_DMA_SHRINK_MIN_CAP: usize = 1024;
 /// (`256 * 48 B = 12 KiB`, `kmalloc-16k`, zero `vmalloc` pages).
 pub const UVM_DMA_SHRINK_FLOOR_CAP: usize = 256;
 
+/// Initial insert-count cooldown before retrying a failed non-empty shrink after a
+/// subsequent workload cycle within existing capacity.
+pub const UVM_DMA_SHRINK_RETRY_BASE_INSERTS: usize = 64;
+
+/// Maximum exponent shift for exponential insert-count backoff (`64 << 4 = 1,024` inserts).
+const UVM_DMA_SHRINK_RETRY_MAX_SHIFT: u32 = 4;
+
 /// Check a large mapping using at most 32 cached lookups per lock acquisition.
 /// `probe` returns a matching prefix, or `None` for a definite mismatch.
 /// A short prefix resumes the original single-page translation in order.
@@ -4884,8 +4963,17 @@ pub struct UvmCpuDmaLedger {
     /// Occupancy watermark encoded as `limit + 1` (`0` = no backoff active, so an all-zero
     /// instance in `.bss` remains valid). After a failed shrink allocation at `live_count`,
     /// set to `(live_count / 2) + 1` so non-empty shrink retries are bounded to `O(log N)`
-    /// under sustained OOM until occupancy halves, the slab grows, or `live_count` reaches `0`.
+    /// during sustained drainage until occupancy halves, a bounded subsequent insert cycle
+    /// completes (`shrink_retry_inserts_rem` hits `0`), the slab grows, or `live_count` hits `0`.
     shrink_retry_limit_plus_one: usize,
+    /// Remaining successful inserts before lifting `shrink_retry_limit_plus_one`, allowing
+    /// recovery after a transient OOM even while persistent mappings keep `live_count > 0`
+    /// and subsequent workload bursts stay within the existing slab capacity.
+    shrink_retry_inserts_rem: usize,
+    /// Consecutive failed shrink attempts since the last successful shrink, slab growth, or
+    /// reset; exponentially scales `shrink_retry_inserts_rem` up to
+    /// `UVM_DMA_SHRINK_RETRY_BASE_INSERTS << UVM_DMA_SHRINK_RETRY_MAX_SHIFT`.
+    shrink_fail_streak: u8,
 }
 
 impl Default for UvmCpuDmaLedger {
@@ -4902,6 +4990,8 @@ impl UvmCpuDmaLedger {
             live_count: 0,
             detached_count: 0,
             shrink_retry_limit_plus_one: 0,
+            shrink_retry_inserts_rem: 0,
+            shrink_fail_streak: 0,
         }
     }
 
@@ -4913,16 +5003,41 @@ impl UvmCpuDmaLedger {
         self.detached_count
     }
 
-    /// Records that an allocating shrink attempt failed (e.g. OOM), suppressing further
-    /// non-empty shrink retries until `live_count` drops to at most half its current value
-    /// (bounding retries to `O(log N)` under persistent allocation pressure).
+    /// Records that an allocating shrink attempt failed (e.g. OOM), suppressing immediate
+    /// non-empty shrink retries until either:
+    /// - `live_count` drops to at most half its current value (`O(log N)` retries during
+    ///   sustained drainage), or
+    /// - a bounded number of new inserts occur (`UVM_DMA_SHRINK_RETRY_BASE_INSERTS << shift`,
+    ///   exponentially backed off up to `1,024` inserts on consecutive failures), allowing
+    ///   recovery after transient OOM without requiring slab growth or `live_count == 0`.
     pub fn note_shrink_failed(&mut self) {
         self.shrink_retry_limit_plus_one = (self.live_count / 2) + 1;
+        let shift = u32::from(self.shrink_fail_streak).min(UVM_DMA_SHRINK_RETRY_MAX_SHIFT);
+        self.shrink_retry_inserts_rem = UVM_DMA_SHRINK_RETRY_BASE_INSERTS << shift;
+        self.shrink_fail_streak = self
+            .shrink_fail_streak
+            .saturating_add(1)
+            .min(UVM_DMA_SHRINK_RETRY_MAX_SHIFT as u8);
     }
 
-    /// Clears any active shrink-allocation backoff (e.g. after slab growth or compaction).
+    /// Clears any active shrink-allocation backoff (e.g. after slab growth, compaction, or reset).
     pub fn clear_shrink_backoff(&mut self) {
         self.shrink_retry_limit_plus_one = 0;
+        self.shrink_retry_inserts_rem = 0;
+        self.shrink_fail_streak = 0;
+    }
+
+    #[inline]
+    fn note_insert(&mut self) {
+        self.live_count += 1;
+        if self.shrink_retry_limit_plus_one != 0 {
+            self.shrink_retry_inserts_rem = self.shrink_retry_inserts_rem.saturating_sub(1);
+            if self.shrink_retry_inserts_rem == 0 {
+                // Bounded workload cycle elapsed: re-arm compaction for the next eligible pop
+                // while retaining `shrink_fail_streak` until a shrink succeeds or slab grows.
+                self.shrink_retry_limit_plus_one = 0;
+            }
+        }
     }
 
     /// Returns the target slab capacity to shrink to, or `None` if no shrink should run.
@@ -5067,7 +5182,7 @@ impl UvmCpuDmaLedger {
             occupied: true,
         };
         self.buckets[bucket] = (idx as u32) + 1;
-        self.live_count += 1;
+        self.note_insert();
         Ok(())
     }
 
@@ -5086,7 +5201,7 @@ impl UvmCpuDmaLedger {
         slots[idx].next = self.buckets[bucket];
         slots[idx].occupied = true;
         self.buckets[bucket] = (idx as u32) + 1;
-        self.live_count += 1;
+        self.note_insert();
         true
     }
 
@@ -5370,7 +5485,7 @@ impl UvmCpuDmaLedger {
         }
         self.free_head = 0;
         self.live_count = out_idx;
-        self.shrink_retry_limit_plus_one = 0;
+        self.clear_shrink_backoff();
         Some(out_idx)
     }
 
@@ -5383,6 +5498,6 @@ impl UvmCpuDmaLedger {
         self.free_head = 0;
         self.live_count = 0;
         self.detached_count = 0;
-        self.shrink_retry_limit_plus_one = 0;
+        self.clear_shrink_backoff();
     }
 }
