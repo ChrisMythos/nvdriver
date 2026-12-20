@@ -700,17 +700,11 @@ class TestNodeLockOrder(unittest.TestCase):
                 )
             else:
                 guarded_body = block_body(auto_post, gen_guard.end())
-                # Require a post-probe VersionLockGuard whose scope covers both the generation
-                # comparison and its guarded publication block.
-                post_guard_pat = r"\blet\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
-                if not guard_covers(auto_post, post_guard_pat, gen_guard):
-                    errors.append(
-                        f"{fn_name} must hold VersionLockGuard across VERSION_CONFIG_GEN revalidation and publication"
-                    )
                 outside_guard = (
                     auto_post[:gen_guard.start()]
                     + auto_post[gen_guard.end() + len(guarded_body):]
                 )
+                pub_matches = []
                 for publish_call in publish_calls:
                     if publish_call not in guarded_body:
                         errors.append(
@@ -720,24 +714,63 @@ class TestNodeLockOrder(unittest.TestCase):
                         errors.append(
                             f"{fn_name} must not call {publish_call} outside VERSION_CONFIG_GEN revalidation block"
                         )
-                    for pub_match in re.finditer(rf"\b{re.escape(publish_call)}\s*\(", auto_post):
-                        if not guard_covers(auto_post, post_guard_pat, pub_match):
-                            errors.append(
-                                f"{fn_name} must hold VersionLockGuard across {publish_call}"
-                            )
-                snap = gen_guard[1]
-                if not re.search(rf"\blet\b[^;]*\b{re.escape(snap)}\b", prefix):
-                    errors.append(
-                        f"{fn_name} generation snapshot {snap} must be bound before probing"
+                    pub_matches.extend(
+                        re.finditer(rf"\b{re.escape(publish_call)}\s*\(", auto_post)
                     )
-                between_probe_and_cmp = auto_post[:gen_guard.start()]
-                if re.search(
-                    rf"\blet\b[^;]*\b{re.escape(snap)}\b|\b{re.escape(snap)}\s*=(?!=)",
-                    between_probe_and_cmp,
+                # Require a SINGLE post-probe VersionLockGuard binding whose scope continuously
+                # covers BOTH the generation comparison AND every publication call (rejecting
+                # `drop(_ver_guard); let _pub_guard = VersionLockGuard::acquire();` split locks).
+                post_guard_pat = r"\blet\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
+                continuous_guard = False
+                for g in re.finditer(post_guard_pat, auto_post):
+                    if g[1] == "_" or g.end() > gen_guard.start():
+                        continue
+                    scope = block_body(auto_post + "}", g.end())
+                    scope_end = g.end() + len(scope)
+                    targets = [gen_guard, *pub_matches]
+                    if all(
+                        t.start() >= g.end()
+                        and t.end() <= scope_end
+                        and not re.search(rf"\b{re.escape(g[1])}\b", auto_post[g.end():t.start()])
+                        for t in targets
+                    ):
+                        continuous_guard = True
+                        break
+                if not continuous_guard:
+                    errors.append(
+                        f"{fn_name} must hold a single VersionLockGuard across VERSION_CONFIG_GEN revalidation and every publication"
+                    )
+                snap = gen_guard[1]
+                # Require the generation snapshot to be initialized directly by the pre-probe
+                # locked block that also captures/updates the ABI state, and never shadowed or
+                # reassigned between that block and the comparison.
+                abi_expr = (
+                    "current_gsp_abi_for_version"
+                    if fn_name == "nv_rs_rmapi_set_driver_version"
+                    else "set_gsp_abi"
+                )
+                locked_snap = re.search(
+                    rf"(?s)\blet\b[^;={{}}]*\b{re.escape(snap)}\b[^;={{}}]*=\s*\{{\s*"
+                    r"let\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;([^}]*)\}\s*;",
+                    prefix,
+                )
+                if (
+                    locked_snap is None
+                    or not re.search(r"VERSION_CONFIG_GEN\s*\.\s*(?:load|fetch_add)\s*\(", locked_snap[2])
+                    or abi_expr not in locked_snap[2]
                 ):
                     errors.append(
-                        f"{fn_name} generation snapshot {snap} must not be shadowed or reassigned after probing"
+                        f"{fn_name} generation snapshot {snap} must be captured inside the pre-probe locked {abi_expr} block"
                     )
+                else:
+                    after_locked = prefix[locked_snap.end():] + auto_post[:gen_guard.start()]
+                    if re.search(
+                        rf"\blet\b[^;]*\b{re.escape(snap)}\b|\b{re.escape(snap)}\s*=(?!=)",
+                        after_locked,
+                    ):
+                        errors.append(
+                            f"{fn_name} generation snapshot {snap} must not be shadowed or reassigned after the pre-probe locked block"
+                        )
             return errors
 
         rmapi = without_comments((ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8"))
@@ -780,7 +813,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 count=1,
             )
             self.assertTrue(
-                any("hold VersionLockGuard across" in e for e in setter_errors(fn_name, no_post_lock)),
+                any("hold a single VersionLockGuard" in e for e in setter_errors(fn_name, no_post_lock)),
                 f"{fn_name} gate must reject missing post-probe VersionLockGuard",
             )
             # Mutation 4: acquiring VersionLockGuard only inside the generation `if` body is too late.
@@ -792,10 +825,22 @@ class TestNodeLockOrder(unittest.TestCase):
                 count=1,
             )
             self.assertTrue(
-                any("hold VersionLockGuard across" in e for e in setter_errors(fn_name, late_lock)),
+                any("hold a single VersionLockGuard" in e for e in setter_errors(fn_name, late_lock)),
                 f"{fn_name} gate must reject post-comparison VersionLockGuard",
             )
-            # Mutation 5: shadowing or reassigning the generation snapshot after probing must fail.
+            # Mutation 5: split-lock dropping `_ver_guard` and reacquiring `_pub_guard` inside
+            # the generation-validation `if` body must fail.
+            split_lock = body[:probe_idx] + re.sub(
+                r"(if\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*[A-Za-z_]\w*(?:\s*&&\s*[^{]+)?\s*\{)",
+                r"\1 drop(_ver_guard); let _pub_guard = VersionLockGuard::acquire();",
+                body[probe_idx:],
+                count=1,
+            )
+            self.assertTrue(
+                any("hold a single VersionLockGuard" in e for e in setter_errors(fn_name, split_lock)),
+                f"{fn_name} gate must reject split VersionLockGuard between comparison and publication",
+            )
+            # Mutation 6: shadowing or reassigning the generation snapshot after probing must fail.
             snap_name = "gen_before" if fn_name == "nv_rs_rmapi_set_driver_version" else "expected_gen"
             shadow_snap = re.sub(
                 r"(let\s+default_ver\s*=\s*auto_default_version_for_abi\([^)]*\);)",
@@ -817,7 +862,21 @@ class TestNodeLockOrder(unittest.TestCase):
                 any("shadowed or reassigned" in e for e in setter_errors(fn_name, reassign_snap)),
                 f"{fn_name} gate must reject post-probe snapshot reassignment",
             )
-        # Mutation 6: moving set_configured_driver_version before the generation `if` must fail.
+            # Mutation 7: moving the VERSION_CONFIG_GEN snapshot load AFTER the pre-probe locked
+            # block (so ABI and generation are not captured atomically under the same lock) must fail.
+            unlocked_snap = re.sub(
+                rf"\blet\s*\(\s*{snap_name}\s*,\s*(\w+)\s*\)\s*=\s*\{{\s*"
+                r"(let\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;[^}]*)\}\s*;",
+                rf"let \1 = {{ \2 }}; let {snap_name} = VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed);",
+                body,
+                count=1,
+                flags=re.S,
+            )
+            self.assertTrue(
+                any("captured inside the pre-probe locked" in e for e in setter_errors(fn_name, unlocked_snap)),
+                f"{fn_name} gate must reject generation snapshot read outside the pre-probe locked block",
+            )
+        # Mutation 8: moving set_configured_driver_version before the generation `if` must fail.
         drv_body = funcs["nv_rs_rmapi_set_driver_version"]
         moved_cfg = re.sub(
             r"(if\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*gen_before\s*\{)(.*?)"
