@@ -5142,6 +5142,12 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     } else {
         static const unsigned int orders[] = { 9, 8, 7, 6, 5, 4 };
         bool allow_order[ARRAY_SIZE(orders)] = { true, true, true, true, true, true };
+        /* Bounded order-9 compaction retry budget per allocation:
+         * mirrors Stock 620.73.04's __GFP_RETRY_MAYFAIL intent (nv-vm.c:188-218,
+         * Normal zone without GFP_DMA32) without per-chunk compaction stalls when
+         * RAM is genuinely fragmented. Keeps split_page() so vm_insert_pages avoids
+         * compound folio refcount RMWs. */
+        unsigned int o9_compact_budget = 2;
         index = 0;
         if (cache == 0 && nv_rs_sysmem_pool_len() > 0) {
             u32 limit = (u32)min_t(u64, count, UINT_MAX);
@@ -5201,6 +5207,13 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 if (allow_order[oi] && remain >= span) {
                     struct page *head = nv_rs_alloc_zeroed_order(
                         ord, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+                    if (!head && ord == 9 && o9_compact_budget > 0) {
+                        o9_compact_budget--;
+                        head = nv_rs_alloc_zeroed_order(
+                            ord, GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+                        if (!head)
+                            o9_compact_budget = 0;
+                    }
                     if (head) {
                         u64 k;
                         for (k = 0; k < span; k++)
