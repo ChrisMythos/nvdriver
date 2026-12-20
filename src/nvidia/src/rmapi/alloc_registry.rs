@@ -5310,9 +5310,7 @@ impl UvmCpuDmaLedger {
                 }
                 steps += 1;
                 let idx = (cur - 1) as usize;
-                let Some(slot) = old_slots.get(idx).copied() else {
-                    return None;
-                };
+                let slot = old_slots.get(idx).copied()?;
                 if slot.occupied {
                     if out_idx >= self.live_count || Self::bucket_index(slot.rec.cpu_ptr) != bucket
                     {
