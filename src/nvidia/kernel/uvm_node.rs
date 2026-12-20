@@ -90,6 +90,13 @@ unsafe extern "C" {
         count: u64,
         dmas_out: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_dma_single_seg(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dma_base_out: *mut u64,
+    ) -> u32;
     fn nv_rs_uvm_pt_location_vid() -> bool;
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_os_page_dma_peek_batch(
@@ -3635,9 +3642,14 @@ fn fetch_window_dmas(
     Ok(())
 }
 
+enum SysmemDmaSource<F> {
+    Contiguous(u64),
+    Batched(F),
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn map_external_sysmem_runs_into(
+fn map_external_sysmem_runs_source<F>(
     tree: &mut SysmemPageTree,
     dma_buf: &mut [u64; 512],
     base: u64,
@@ -3646,8 +3658,11 @@ fn map_external_sysmem_runs_into(
     prot: Protection,
     cached: bool,
     kind: u64,
-    mut fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
-) -> Result<(), ExternalHostMapFailure> {
+    mut source: SysmemDmaSource<F>,
+) -> Result<(), ExternalHostMapFailure>
+where
+    F: FnMut(u64, &mut [u64]) -> u32,
+{
     if !length.is_multiple_of(PAGE_4K) {
         return Err(ExternalHostMapFailure {
             status: status::INVALID_ARGUMENT,
@@ -3668,25 +3683,35 @@ fn map_external_sysmem_runs_into(
         let remain_pages = (length - cur) / PAGE_4K;
         let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
         let n = (512 - page_in_pt).min(remain_pages) as usize;
-        let page = start_page + cur / PAGE_4K;
-        if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], &mut fetch_dma_batch) {
-            return Err(ExternalHostMapFailure {
-                status: st,
-                stage: c"host-dma",
-                mapped_bytes: cur,
-            });
-        }
+        let win_contig_dma = match source {
+            SysmemDmaSource::Contiguous(dma_base) => Some(dma_base + cur),
+            SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
+                let page = start_page + cur / PAGE_4K;
+                if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
+                    return Err(ExternalHostMapFailure {
+                        status: st,
+                        stage: c"host-dma",
+                        mapped_bytes: cur,
+                    });
+                }
+                None
+            }
+        };
         let Some((p0, i0)) = tree.pde0_alloc(va) else {
             return Err(no_mem(cur));
         };
         let mut small_pt = tree.find_child(p0, i0);
         let mut big_pt = tree.find_big_child(p0, i0);
-        if n == 512
+        let can_2m = n == 512
             && small_pt.is_none()
             && big_pt.is_none()
-            && mmu_v2::is_2m_contiguous_sysmem(dma_buf)
-        {
-            let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[0], tree_v3);
+            && match win_contig_dma {
+                Some(d0) => d0.is_multiple_of(PAGE_2M),
+                None => mmu_v2::is_2m_contiguous_sysmem(dma_buf),
+            };
+        if can_2m {
+            let d0 = win_contig_dma.unwrap_or(dma_buf[0]);
+            let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             // the new 2 MiB PTE maps every page, so a record of unmapped pages goes ([`pde0_split::write_2m`])
             let mut entry = Pde0Slot::new(tree, p0, i0, SplitTlb::Unavailable);
             if pde0_split::write_2m(&mut entry, pte_2m) == Write2m::Written {
@@ -3713,9 +3738,12 @@ fn map_external_sysmem_runs_into(
         let mut allow_reserved_big = small_pt.is_none()
             && (page_in_pt & 0xf) == 0
             && (n & 0xf) == 0
-            && (0..n)
-                .step_by(16)
-                .all(|off| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], off));
+            && match win_contig_dma {
+                Some(d0) => d0.is_multiple_of(PAGE_64K),
+                None => (0..n)
+                    .step_by(16)
+                    .all(|off| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], off)),
+            };
         let mut big_buf = mem::MaybeUninit::<[u64; 32]>::uninit();
         let big_ptr = big_buf.as_mut_ptr().cast::<u64>();
         let mut big_first = 0u32;
@@ -3725,13 +3753,20 @@ fn map_external_sysmem_runs_into(
         while k < n {
             let cur_ip = (page_in_pt as usize) + k;
             let chunk_va = va + (k as u64) * PAGE_4K;
+            let dma_k = match win_contig_dma {
+                Some(d0) => d0 + (k as u64) * PAGE_4K,
+                None => dma_buf[k],
+            };
             let can_64k = (cur_ip & 0xf) == 0
                 && k + 16 <= n
-                && mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], k)
+                && match win_contig_dma {
+                    Some(_) => dma_k.is_multiple_of(PAGE_64K),
+                    None => mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], k),
+                }
                 && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
             if can_64k {
                 let big_idx = (cur_ip >> 4) as u32;
-                let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k], tree_v3);
+                let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
                 let promoted = if let Some(bp) = big_pt {
                     if big_len > 0
                         && big_idx != big_first + big_len as u32
@@ -3818,7 +3853,11 @@ fn map_external_sysmem_runs_into(
             }
             let count = (16 - (cur_ip & 0xf)).min(n - k);
             for j in 0..count {
-                dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k + j], tree_v3);
+                let page_dma = match win_contig_dma {
+                    Some(d0) => d0 + ((k + j) as u64) * PAGE_4K,
+                    None => dma_buf[k + j],
+                };
+                dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, page_dma, tree_v3);
             }
             if batch_start.is_none() {
                 batch_start = Some(k);
@@ -3840,6 +3879,75 @@ fn map_external_sysmem_runs_into(
         cur += (n as u64) * PAGE_4K;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn map_external_sysmem_runs_into(
+    tree: &mut SysmemPageTree,
+    dma_buf: &mut [u64; 512],
+    base: u64,
+    length: u64,
+    start_page: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), ExternalHostMapFailure> {
+    map_external_sysmem_runs_source(
+        tree,
+        dma_buf,
+        base,
+        length,
+        start_page,
+        prot,
+        cached,
+        kind,
+        SysmemDmaSource::Batched(fetch_dma_batch),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_external_sysmem_runs_with(
+    tree: &mut SysmemPageTree,
+    dma_buf: &mut [u64; 512],
+    base: u64,
+    length: u64,
+    start_page: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    try_single_seg: impl FnOnce(u64, u64) -> Result<u64, NvStatus>,
+    fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), ExternalHostMapFailure> {
+    if !length.is_multiple_of(PAGE_4K) {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        });
+    }
+    if length == 0 {
+        return Ok(());
+    }
+    let source = match try_single_seg(start_page, length / PAGE_4K) {
+        Ok(dma_base)
+            if dma_base.is_multiple_of(PAGE_4K) && dma_base.checked_add(length).is_some() =>
+        {
+            SysmemDmaSource::Contiguous(dma_base)
+        }
+        Ok(_) | Err(status::NOT_SUPPORTED) => SysmemDmaSource::Batched(fetch_dma_batch),
+        Err(st) => {
+            return Err(ExternalHostMapFailure {
+                status: st,
+                stage: c"host-dma",
+                mapped_bytes: 0,
+            });
+        }
+    };
+    map_external_sysmem_runs_source(
+        tree, dma_buf, base, length, start_page, prot, cached, kind, source,
+    )
 }
 
 fn flush_big_batch(
@@ -3888,7 +3996,7 @@ fn map_external_sysmem_runs(
     kind: u64,
 ) -> Result<(), ExternalHostMapFailure> {
     let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
-    map_external_sysmem_runs_into(
+    map_external_sysmem_runs_with(
         tree,
         dma_buf,
         base,
@@ -3897,6 +4005,17 @@ fn map_external_sysmem_runs(
         prot,
         cached,
         kind,
+        |page, count| {
+            let mut dma_base = 0u64;
+            let rc = unsafe {
+                nv_rs_rmapi_os_dma_single_seg(gpu_id, token, page, count, &mut dma_base)
+            };
+            if rc == 0 {
+                Ok(dma_base)
+            } else {
+                Err(NvStatus(rc))
+            }
+        },
         |page, out| unsafe {
             nv_rs_rmapi_os_page_dma_batch(gpu_id, token, page, out.len() as u64, out.as_mut_ptr())
         },
@@ -13685,6 +13804,342 @@ mod tests {
                 expected_sysmem_pte(0x8_0000_0000u64 + (sub * 2) * PAGE_4K, false)
             );
         }
+
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn map_external_sysmem_single_seg_fast_path_2m_64k_and_4k_offsets() {
+        const GPU: u32 = 26;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+
+        // 1. 2 MiB-aligned single-seg DMA base -> 2 MiB PTEs with 0 batched fetches.
+        let va_2m = 0x2_0000_0000u64;
+        let dma_2m = 0x5_0000_0000u64;
+        let mut batch_calls = 0usize;
+        let mut single_args = None;
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_2m,
+                    2 * PAGE_2M,
+                    17,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |sp, cnt| {
+                        single_args = Some((sp, cnt));
+                        Ok(dma_2m)
+                    },
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(single_args, Some((17, 1024)));
+        assert_eq!(batch_calls, 0);
+        for w in 0..2u64 {
+            let (p0, i0) = tree.pde0_of(va_2m + w * PAGE_2M).unwrap();
+            assert!(tree.find_child(p0, i0).is_none());
+            assert!(tree.find_big_child(p0, i0).is_none());
+            assert_eq!(
+                tree.read64(p0, u32::from(i0) * 16).unwrap(),
+                expected_sysmem_pte(dma_2m + w * PAGE_2M, false)
+            );
+        }
+
+        // 2. 64 KiB-aligned (non-2M) single-seg DMA base -> batched 64 KiB big PTEs, 0 batched fetches.
+        let va_64k = 0x2_0040_0000u64;
+        let dma_64k = 0x6_0001_0000u64;
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.scalar_writes = 0;
+        });
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_64k,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_64k),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_64k).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        assert!(tree.find_child(p0, i0).is_none());
+        fake_vid_mem::with(|f| {
+            assert_eq!(
+                f.batch_writes, 1,
+                "chunks 1..31 coalesce into 1 big batch write"
+            );
+        });
+        for chunk in 0..32u64 {
+            assert_eq!(
+                tree.read64(bp, (chunk as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_64k + chunk * PAGE_64K, false)
+            );
+        }
+
+        // 3. +4 KiB-aligned (AMD-Vi guard-page) single-seg DMA base -> 1 batched 4 KiB write, 0 batched fetches.
+        let va_4k = 0x2_0060_0000u64;
+        let dma_4k = 0x7_0000_1000u64;
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+        });
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_4k,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_4k),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_4k).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        assert!(tree.find_big_child(p0, i0).is_none());
+        fake_vid_mem::with(|f| {
+            assert_eq!(
+                f.batch_writes, 2,
+                "1 PDE0 batch (2) + 1 small PTE batch (512)"
+            );
+        });
+        for pg in [0u64, 1, 15, 16, 255, 511] {
+            assert_eq!(
+                tree.read64(sp, (pg as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_4k + pg * PAGE_4K, false)
+            );
+        }
+
+        // 4. Matching +4 KiB VA & +4 KiB DMA base -> 15x4K head + 2x64K big middle + 1x4K tail.
+        let va_mix = 0x2_0080_1000u64;
+        let dma_mix = 0x8_0000_1000u64;
+        let mix_pages = 15 + 32 + 1;
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_mix,
+                    mix_pages * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_mix),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_mix).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        for pg in 0..15u64 {
+            assert_eq!(
+                tree.read64(sp, ((1 + pg) as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_mix + pg * PAGE_4K, false)
+            );
+        }
+        for chunk in 1..3u64 {
+            assert_eq!(
+                tree.read64(bp, (chunk as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x8_0000_0000u64 + chunk * PAGE_64K, false)
+            );
+        }
+        assert_eq!(
+            tree.read64(sp, 48 * 8).unwrap(),
+            expected_sysmem_pte(dma_mix + 47 * PAGE_4K, false)
+        );
+
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn map_external_sysmem_single_seg_fallback_and_errors() {
+        const GPU: u32 = 27;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+        let base = 0x3_0000_0000u64;
+
+        // 1. NOT_SUPPORTED falls back to batched fetches seamlessly.
+        let mut batch_calls = 0usize;
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    4 * PAGE_4K,
+                    10,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Err(status::NOT_SUPPORTED),
+                    |page, out| {
+                        batch_calls += 1;
+                        assert_eq!(page, 10);
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0x9_0000_0000u64 + (i as u64) * 2 * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 1);
+        let (p0, i0) = tree.pde0_of(base).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(
+                tree.read64(sp, (i as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x9_0000_0000u64 + i * 2 * PAGE_4K, false)
+            );
+        }
+
+        // 2. Non-NOT_SUPPORTED error propagates directly with stage "host-dma" and 0 batched calls.
+        let mut called_batch = false;
+        let err = unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base + PAGE_2M,
+                    4 * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Err(status::BUSY_RETRY),
+                    |_page, _out| {
+                        called_batch = true;
+                        0
+                    },
+                )
+                .unwrap_err()
+            })
+        };
+        assert!(!called_batch);
+        assert_eq!(err.status, status::BUSY_RETRY);
+        assert_eq!(err.stage, c"host-dma");
+        assert_eq!(err.mapped_bytes, 0);
+
+        // 3. Overflowing single-seg DMA base falls back safely to batched path.
+        let mut overflow_batch_calls = 0usize;
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base + 2 * PAGE_2M,
+                    2 * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(u64::MAX - PAGE_4K + 1),
+                    |_page, out| {
+                        overflow_batch_calls += 1;
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0xa_0000_0000u64 + (i as u64) * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(overflow_batch_calls, 1);
+
+        // 4. Zero-length and unaligned lengths never invoke either DMA closure.
+        let mut touched_single = false;
+        let mut touched_batch = false;
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    0,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| {
+                        touched_single = true;
+                        Ok(0)
+                    },
+                    |_page, _out| {
+                        touched_batch = true;
+                        0
+                    },
+                )
+                .unwrap();
+                let align_err = map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    123,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| {
+                        touched_single = true;
+                        Ok(0)
+                    },
+                    |_page, _out| {
+                        touched_batch = true;
+                        0
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(align_err.status, status::INVALID_ARGUMENT);
+                assert_eq!(align_err.stage, c"host-align");
+            });
+        }
+        assert!(!touched_single && !touched_batch);
 
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }

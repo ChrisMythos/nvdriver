@@ -3441,6 +3441,7 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out);
 u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
@@ -6216,6 +6217,29 @@ void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma)
 }
 #endif
 
+/* Returns true when `dev` is a coherent, trusted device behind a translating IOMMU domain
+ * with `PAGE_SIZE` granule support and no forced SWIOTLB bouncing. On such devices
+ * `iommu_dma_map_sg` maps page-aligned scatterlists directly into the IOMMU without SWIOTLB
+ * bounce buffers, so checking the first and last mapped pages suffices instead of walking
+ * `iommu_iova_to_phys` for every page of a multi-hundred-MiB buffer. */
+static bool nv_rs_dev_iommu_direct_coherent(struct device *dev)
+{
+    if (!dev || !dev_is_dma_coherent(dev) || is_swiotlb_force_bounce(dev))
+        return false;
+    if (dev_is_pci(dev) && to_pci_dev(dev)->untrusted)
+        return false;
+#ifdef CONFIG_IOMMU_API
+    {
+        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY &&
+            (domain->pgsize_bitmap & PAGE_SIZE) != 0)
+            return true;
+    }
+#endif
+    return false;
+}
+
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */
 static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
@@ -6235,11 +6259,36 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
     req_end = req_start + ctx->length;
 
     if (dm->sg_mapped) {
+        u64 dma_base;
         struct scatterlist *sg;
         unsigned int i;
         u64 lead_bytes = nv_rs_rmapi_dma_sg_lead_bytes(dm);
         u64 sg_req_start, sg_req_end;
         u64 seg_off = 0;
+
+        if (nv_rs_dev_iommu_direct_coherent(dm->dev) &&
+            nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
+            u64 mapped_bytes = dm->count << PAGE_SHIFT;
+
+            if (req_start < mapped_bytes) {
+                u64 ov_end = req_end < mapped_bytes ? req_end : mapped_bytes;
+                u64 first_pg = req_start >> PAGE_SHIFT;
+                u64 last_pg = (ov_end - 1) >> PAGE_SHIFT;
+                u64 first_off = req_start & ~PAGE_MASK;
+
+                if (last_pg >= alloc->count ||
+                    nv_rs_dma_addr_needs_sync(dm->dev,
+                                              (dma_addr_t)(dma_base + req_start),
+                                              alloc->pages[first_pg], first_off) ||
+                    (last_pg != first_pg &&
+                     nv_rs_dma_addr_needs_sync(dm->dev,
+                                               (dma_addr_t)(dma_base + (last_pg << PAGE_SHIFT)),
+                                               alloc->pages[last_pg], 0))) {
+                    ctx->needs_sync = true;
+                }
+            }
+            return;
+        }
 
         if (lead_bytes > U64_MAX - req_end) {
             ctx->needs_sync = true;
@@ -8673,23 +8722,24 @@ static inline void nv_rs_rmapi_dma_fill_contiguous(u64 base, u64 count, u64 *dma
         dmas_out[i] = base + (i << PAGE_SHIFT);
 }
 
-/* Reads DMA addresses from an already-existing `dm` without creating or publishing any new
- * mappings. Returns true and sets `*rc_out` (0 or INVALID_ARGUMENT) when every requested page
- * is already mapped (or out of bounds); returns false when per-page mapping is still required. */
-static bool nv_rs_rmapi_dma_read_mapped(const struct nv_rs_rmapi_dma_map *dm,
-                                        u64 start_page, u64 count, u64 *dmas_out,
-                                        bool check_per_page, u32 *rc_out)
+/* Resolves a single contiguous DMA span `[start_page, start_page + count)` from `dm`.
+ * Returns true when `dm` handled the request (setting `*rc_out = 0` and `*base_out` to
+ * `start_page`'s DMA address, or `*rc_out = NV_RS_STATUS_INVALID_ARGUMENT` on bounds error);
+ * returns false when `dm` is multi-segment or per-page mapped. */
+static bool nv_rs_rmapi_dma_try_single_span(const struct nv_rs_rmapi_dma_map *dm,
+                                            u64 start_page, u64 count,
+                                            u64 *base_out, u32 *rc_out)
 {
-    u64 dma_base, i;
+    u64 dma_base;
 
     if (dm->map_bytes) {
         u64 mapped_pages = dm->map_bytes >> PAGE_SHIFT;
+
         if (!dm->count || !dm->encoded[0] ||
             start_page > mapped_pages || count > mapped_pages - start_page) {
             *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            nv_rs_rmapi_dma_fill_contiguous((dm->encoded[0] - 1) + (start_page << PAGE_SHIFT),
-                                            count, dmas_out);
+            *base_out = (dm->encoded[0] - 1) + (start_page << PAGE_SHIFT);
             *rc_out = 0;
         }
         return true;
@@ -8699,8 +8749,30 @@ static bool nv_rs_rmapi_dma_read_mapped(const struct nv_rs_rmapi_dma_map *dm,
         return true;
     }
     if (nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
-        nv_rs_rmapi_dma_fill_contiguous(dma_base + (start_page << PAGE_SHIFT), count, dmas_out);
+        *base_out = dma_base + (start_page << PAGE_SHIFT);
         *rc_out = 0;
+        return true;
+    }
+    if (dm->contiguous && dm->count && dm->encoded[0]) {
+        *base_out = (dm->encoded[0] - 1) + (start_page << PAGE_SHIFT);
+        *rc_out = 0;
+        return true;
+    }
+    return false;
+}
+
+/* Reads DMA addresses from an already-existing `dm` without creating or publishing any new
+ * mappings. Returns true and sets `*rc_out` (0 or INVALID_ARGUMENT) when every requested page
+ * is already mapped (or out of bounds); returns false when per-page mapping is still required. */
+static bool nv_rs_rmapi_dma_read_mapped(const struct nv_rs_rmapi_dma_map *dm,
+                                        u64 start_page, u64 count, u64 *dmas_out,
+                                        bool check_per_page, u32 *rc_out)
+{
+    u64 dma_base, i;
+
+    if (nv_rs_rmapi_dma_try_single_span(dm, start_page, count, &dma_base, rc_out)) {
+        if (*rc_out == 0)
+            nv_rs_rmapi_dma_fill_contiguous(dma_base, count, dmas_out);
         return true;
     }
     if (dm->sg_mapped || dm->contiguous) {
@@ -8770,8 +8842,12 @@ out_unlock:
     return rc;
 }
 
-/* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock. */
-u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out)
+/* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock.
+ * When `single_seg_only` is true, writes only `*dmas_out` (the DMA base of `start_page`) when
+ * `[start_page, start_page + count)` is backed by one contiguous DMA segment, or returns
+ * `NV_RS_STATUS_NOT_SUPPORTED` so the caller can fall back to the per-window batched path. */
+static u32 nv_rs_rmapi_os_page_dma_batch_impl(u32 gpu_id, u64 token, u64 start_page,
+                                              u64 count, u64 *dmas_out, bool single_seg_only)
 {
     struct nv_rs_rmapi_alloc *alloc;
     size_t scan_budget = NV_RS_DMA_SCAN_BUDGET;
@@ -8825,6 +8901,12 @@ retry_lookup:
                 put_device(dev);
             return NV_RS_STATUS_INVALID_ARGUMENT;
         }
+        if (single_seg_only) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (dev)
+                put_device(dev);
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        }
         for (i = 0; i < count; i++)
             dmas_out[i] = alloc->external_dma_addrs[start_page + i];
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -8833,6 +8915,10 @@ retry_lookup:
         return 0;
     }
     if (!dev) {
+        if (single_seg_only) {
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            return NV_RS_STATUS_NOT_SUPPORTED;
+        }
         for (i = 0; i < count; i++)
             dmas_out[i] = (u64)page_to_phys(alloc->pages[start_page + i]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -8846,6 +8932,10 @@ retry_lookup:
     dm = nv_rs_dma_reg_find(alloc, gpu_id, dev);
     if (dm) {
         put_device(dev);
+    } else if (single_seg_only && alloc->count < 2) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(dev);
+        return NV_RS_STATUS_NOT_SUPPORTED;
     } else {
         bool dev_needs_sync = !dev_is_dma_coherent(dev);
         bool dm_needs_sync = false;
@@ -8993,7 +9083,10 @@ retry_lookup:
         }
         dm->needs_sync = dm_needs_sync;
     }
-    if (!nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc)) {
+    if (single_seg_only) {
+        if (!nv_rs_rmapi_dma_try_single_span(dm, start_page, count, dmas_out, &rc))
+            rc = NV_RS_STATUS_NOT_SUPPORTED;
+    } else if (!nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc)) {
         if (alloc->contiguous && !dm->encoded[start_page]) {
             bool cand_needs_sync = dm->needs_sync || !dev_is_dma_coherent(dm->dev);
             int pend = created ? 0 : nv_rs_rmapi_has_pending_dma_unmap_budget_locked(alloc, 0, alloc->count,
@@ -9109,7 +9202,8 @@ retry_lookup:
     }
     if (newly_mapped_bits && newly_mapped_bits != inline_bits)
         kvfree(newly_mapped_bits);
-    if (rc && created) {
+    if (rc && created &&
+        !(single_seg_only && rc == NV_RS_STATUS_NOT_SUPPORTED && dm->sg_mapped)) {
         u64 extra_need = nv_rs_rmapi_extra_charge_need;
         bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
         u64 fresh_map = dm->charge - dm->reserved;
@@ -9118,8 +9212,9 @@ retry_lookup:
         /* This call created the map and failed (either before mapping anything or mid-batch
          * after mapping earlier pages): detach it from the registry and unmap any mapped pages
          * with DMA_ATTR_SKIP_CPU_SYNC under pending-unmap publication so a failed batch never
-         * leaves behind a stale sync-required record or charge. Pre-existing records (`!created`)
-         * and successful batches keep their entries. */
+         * leaves behind a stale sync-required record or charge. Pre-existing records (`!created`),
+         * published multi-SG records returning `NOT_SUPPORTED` to a single-seg probe, and
+         * successful batches keep their entries. */
         nv_rs_dma_reg_remove(alloc, gpu_id, dev);
         nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
         if (nv_rs_rmapi_extra_charge_try_reclaim(rc, &attempt, fresh_map, dm_pinned,
@@ -9137,6 +9232,16 @@ retry_lookup:
             goto retry_dev;
     }
     return rc;
+}
+
+u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out)
+{
+    return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dmas_out, false);
+}
+
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out)
+{
+    return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dma_base_out, true);
 }
 
 /* Batch variant of nv_rs_rmapi_os_page_dma (allows count == 0). */
