@@ -6578,25 +6578,7 @@ fn post_alloc(
                     // NV_ERR_INSUFFICIENT_RESOURCES and every CUDA context failed on a TU104.
                     node.gpu_nice
                         .set_tsg_channel_preempt_supported(client, object, false);
-                    if policy.is_hw_default_scheduling() {
-                        // Stock `kchangrpInit_IMPL` initializes fresh `0xa06c` TSGs in GSP-RM
-                        // with MEDIUM interleave and 1024 us timeslice, avoiding two synchronous
-                        // RPCs per default-priority TSG alloc.
-                        node.gpu_nice.confirm_tsg_applied(client, object, policy);
-                    } else {
-                        let (sched_outcome, _, _) =
-                            apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
-                        if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
-                            node.gpu_nice.confirm_tsg_applied(client, object, policy);
-                        } else if sched_outcome
-                            == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
-                        {
-                            node.gpu_nice
-                                .mark_tsg_partial_unknown(client, object, policy);
-                        } else {
-                            node.gpu_nice.mark_tsg_needs_sync(client, object);
-                        }
-                    }
+                    sync_initial_tsg_policy_ga10x(g, node, client, object, policy);
                 } else if !GPU_NICE_FULL_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
                     // gpu_nice is full (more processes than it tracks, or several busy GPUs): the group keeps
                     // GSP-RM's default schedule, as with the stock driver. ponytail: said once per load
@@ -8963,6 +8945,30 @@ fn free_client(
         gpu_nice.remove_client_scoped(client, Some(&cleared[..ncleared]));
     }
     status
+}
+
+#[inline(never)]
+fn sync_initial_tsg_policy_ga10x(
+    g: &mut Ga10xGpu,
+    node: &mut Node,
+    client: u32,
+    object: u32,
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) {
+    let sched_outcome = if policy.is_hw_default_scheduling() {
+        // Fresh `0xa06c` TSGs are initialized by GSP-RM to `MEDIUM` interleave and `1024 us`
+        // timeslice across 580/615/620/621 (OGKM `kchangrpInit_IMPL` ->
+        // `kfifoChannelGroupGetDefaultTimeslice_GV100` = `0x80 << 3 = 1024 us`,
+        // `kchangrpapiConstruct_IMPL` -> `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM`, and
+        // `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` carries no timeslice/interleave overrides).
+        nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
+    } else {
+        let (outcome, _, _) =
+            apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
+        outcome
+    };
+    node.gpu_nice
+        .record_initial_tsg_sync(client, object, policy, sched_outcome);
 }
 
 #[inline(never)]
@@ -18582,5 +18588,226 @@ mod tests {
         assert_eq!(&params[..], &want_params[..], "refused request left untouched");
         assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
         assert_eq!(&sent[H..H + 12], &want_params[..]);
+    }
+
+    #[test]
+    fn sync_initial_tsg_policy_ga10x_skips_default_rpcs_and_tracks_non_default_outcomes() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::gpu_nice::{
+            InterleaveLevel, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
+        };
+        let gpu = 0x0007_0099u32;
+
+        // 1. Default policy (Medium, 1024 us) sends ZERO scheduling RPCs and confirms cleanly.
+        let mut node = Node::new();
+        let def_client = 0xc1d0_9001u32;
+        let def_tsg = 0x10u32;
+        let def_pol = node
+            .gpu_nice
+            .register_tsg(
+                500_001,
+                500_001,
+                1000,
+                b"vk-default",
+                false,
+                0,
+                gpu,
+                def_client,
+                def_tsg,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(def_pol.is_hw_default_scheduling());
+        node.gpu_nice
+            .set_tsg_channel_preempt_supported(def_client, def_tsg, false);
+        let default_writes = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu active");
+                sync_initial_tsg_policy_ga10x(g, &mut node, def_client, def_tsg, def_pol);
+            });
+            gsp.test_cmdq_writes()
+        });
+        assert_eq!(default_writes, 0, "default TSG must send zero scheduling RPCs");
+        assert!(node.gpu_nice.pop_next_sync().is_none());
+        // Later renice still triggers synchronization from confirmed Medium/1024 us baseline.
+        assert_eq!(
+            node.gpu_nice
+                .update_linux_nice(500_001, 500_001, 19, Some(b"vk-default")),
+            1
+        );
+        let demote = node.gpu_nice.pop_next_sync().expect("renice triggers sync");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+
+        // 2. Non-default policy sends BOTH SET_INTERLEAVE_LEVEL and SET_TIMESLICE and confirms.
+        let mut node_nondef = Node::new();
+        let hi_client = 0xc1d0_9002u32;
+        let hi_tsg = 0x11u32;
+        let hi_pol = node_nondef
+            .gpu_nice
+            .register_tsg(
+                500_002,
+                500_002,
+                1000,
+                b"vk-high",
+                false,
+                -15,
+                gpu,
+                hi_client,
+                hi_tsg,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert!(!hi_pol.is_hw_default_scheduling());
+        node_nondef
+            .gpu_nice
+            .set_tsg_channel_preempt_supported(hi_client, hi_tsg, false);
+        let mut il_ok = std::vec![0u8; H + 4];
+        wr(&mut il_ok, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
+        wr(&mut il_ok, 16, 4);
+        let mut ts_ok = std::vec![0u8; H + 8];
+        wr(&mut ts_ok, 8, CMD_TSG_SET_TIMESLICE);
+        wr(&mut ts_ok, 16, 8);
+        let (hi_writes, sent0, sent1) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &il_ok),
+                (fw::function::GSP_RM_CONTROL, &ts_ok),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    sync_initial_tsg_policy_ga10x(
+                        g,
+                        &mut node_nondef,
+                        hi_client,
+                        hi_tsg,
+                        hi_pol,
+                    );
+                });
+                (
+                    gsp.test_cmdq_writes(),
+                    gsp.test_cmdq_payload(0, H + 4),
+                    gsp.test_cmdq_payload(1, H + 8),
+                )
+            },
+        );
+        assert_eq!(hi_writes, 2, "non-default TSG must send both scheduling RPCs");
+        assert_eq!(
+            [rd(&sent0, 0), rd(&sent0, 4), rd(&sent0, 8), rd(&sent0, H)],
+            [hi_client, hi_tsg, CMD_TSG_SET_INTERLEAVE_LEVEL, hi_pol.interleave as u32]
+        );
+        assert_eq!(
+            [rd(&sent1, 0), rd(&sent1, 4), rd(&sent1, 8)],
+            [hi_client, hi_tsg, CMD_TSG_SET_TIMESLICE]
+        );
+        let ts_sent = u64::from(rd(&sent1, H)) | (u64::from(rd(&sent1, H + 4)) << 32);
+        assert_eq!(ts_sent, hi_pol.timeslice_us);
+        assert!(node_nondef.gpu_nice.pop_next_sync().is_none());
+
+        // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL preserves needs_sync.
+        let mut node_fail = Node::new();
+        let fail_client = 0xc1d0_9003u32;
+        let fail_tsg = 0x12u32;
+        let fail_pol = node_fail
+            .gpu_nice
+            .register_tsg(
+                500_003,
+                500_003,
+                1000,
+                b"vk-fail",
+                false,
+                19,
+                gpu,
+                fail_client,
+                fail_tsg,
+                0x22,
+                1,
+            )
+            .unwrap();
+        node_fail
+            .gpu_nice
+            .set_tsg_channel_preempt_supported(fail_client, fail_tsg, false);
+        let mut il_err = std::vec![0u8; H + 4];
+        wr(&mut il_err, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
+        wr(&mut il_err, 12, ST_NOT_SUPPORTED);
+        let fail_writes = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &il_err)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    sync_initial_tsg_policy_ga10x(
+                        g,
+                        &mut node_fail,
+                        fail_client,
+                        fail_tsg,
+                        fail_pol,
+                    );
+                });
+                gsp.test_cmdq_writes()
+            },
+        );
+        assert_eq!(fail_writes, 1);
+        let retry = node_fail
+            .gpu_nice
+            .pop_next_sync()
+            .expect("rejected interleave must keep TSG pending sync");
+        assert!(retry.sched_now);
+        assert_eq!(retry.policy, fail_pol);
+
+        // 4. Non-default policy with OK SET_INTERLEAVE_LEVEL + failed SET_TIMESLICE preserves
+        //    PartialUnknown (pending sync remains set so retry re-applies scheduling).
+        let mut node_part = Node::new();
+        let part_client = 0xc1d0_9004u32;
+        let part_tsg = 0x13u32;
+        let part_pol = node_part
+            .gpu_nice
+            .register_tsg(
+                500_004,
+                500_004,
+                1000,
+                b"vk-part",
+                false,
+                19,
+                gpu,
+                part_client,
+                part_tsg,
+                0x23,
+                1,
+            )
+            .unwrap();
+        node_part
+            .gpu_nice
+            .set_tsg_channel_preempt_supported(part_client, part_tsg, false);
+        let mut ts_err = std::vec![0u8; H + 8];
+        wr(&mut ts_err, 8, CMD_TSG_SET_TIMESLICE);
+        wr(&mut ts_err, 12, ST_NOT_SUPPORTED);
+        let part_writes = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &il_ok),
+                (fw::function::GSP_RM_CONTROL, &ts_err),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    sync_initial_tsg_policy_ga10x(
+                        g,
+                        &mut node_part,
+                        part_client,
+                        part_tsg,
+                        part_pol,
+                    );
+                });
+                gsp.test_cmdq_writes()
+            },
+        );
+        assert_eq!(part_writes, 2);
+        let retry_part = node_part
+            .gpu_nice
+            .pop_next_sync()
+            .expect("partial failure must retain pending sync");
+        assert!(retry_part.sched_now);
+        assert_eq!(retry_part.policy, part_pol);
     }
 }

@@ -3422,6 +3422,65 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+fn apply_initial_tsg_policy_with_host<H: SequencerHost>(
+    engine: &mut GspRpcEngine,
+    host: &mut H,
+    cmdq: &mut [u8],
+    msgq: &mut [u8],
+    scratch: &mut [u8],
+    tx_payload: &mut [u8],
+    rx_payload: &mut [u8],
+    client: u32,
+    tsg_handle: u32,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    on_err: impl FnMut(u32),
+) -> nv_rs_core::gpu_nice::SchedSyncOutcome {
+    if policy.is_hw_default_scheduling() {
+        // Fresh `0xa06c` TSGs are initialized by GSP-RM to `MEDIUM` interleave and `1024 us`
+        // timeslice across 580/615/620/621 (OGKM `kchangrpInit_IMPL` ->
+        // `kfifoChannelGroupGetDefaultTimeslice_GV100` = `0x80 << 3 = 1024 us`,
+        // `kchangrpapiConstruct_IMPL` -> `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM`, and
+        // `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` carries no timeslice/interleave overrides).
+        return nv_rs_core::gpu_nice::SchedSyncOutcome::Applied;
+    }
+    let (sched_outcome, _, _) = apply_tsg_policy_with_host(
+        engine, host, cmdq, msgq, scratch, tx_payload, rx_payload, client, tsg_handle, policy,
+        true, false, false, on_err,
+    );
+    sched_outcome
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_initial_tsg_policy_gsp_session(
+    engine: &mut GspRpcEngine,
+    host: &mut GspPciHost,
+    ws: &mut GspWorkspace,
+    client: u32,
+    tsg_handle: u32,
+    policy: &nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) -> nv_rs_core::gpu_nice::SchedSyncOutcome {
+    let pci = host.pci;
+    apply_initial_tsg_policy_with_host(
+        engine,
+        host,
+        &mut ws.cmdq,
+        &mut ws.msgq,
+        &mut ws.scratch,
+        &mut ws.tx_payload,
+        &mut ws.rx_payload,
+        client,
+        tsg_handle,
+        policy,
+        |code| {
+            // SAFETY: `pci` is the live `GspPciHost` device pointer for this active GSP session.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_GPU_NICE_ERR, code) }
+        },
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn apply_tsg_policy_gsp_session(
@@ -4296,42 +4355,32 @@ pub fn forward_escape(
                                 Some(&session.subdevices),
                             )
                         } {
-                            if policy.is_hw_default_scheduling() {
-                                // Stock `kchangrpInit_IMPL` initializes fresh `0xa06c` TSGs in GSP-RM
-                                // to MEDIUM interleave and 1024 us timeslice.
-                                unsafe {
+                            let sched_outcome = apply_initial_tsg_policy_gsp_session(
+                                &mut session.engine,
+                                &mut host,
+                                ws,
+                                client,
+                                object,
+                                &policy,
+                            );
+                            // SAFETY: `forward_escape` executes under `nv_rs_rmapi_lock` with no
+                            // active `&mut Node` borrow, satisfying `on_gsp_tsg_confirmed`,
+                            // `on_gsp_sync_partial_unknown`, and `on_gsp_sync_failed`.
+                            unsafe {
+                                if sched_outcome
+                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
+                                {
                                     crate::rmapi_node::on_gsp_tsg_confirmed(
                                         client, object, policy,
-                                    )
-                                };
-                            } else {
-                                let (sched_outcome, _, _) = apply_tsg_policy_gsp_session(
-                                    &mut session.engine,
-                                    &mut host,
-                                    ws,
-                                    client,
-                                    object,
-                                    &policy,
-                                    true,
-                                    false,
-                                    false,
-                                );
-                                unsafe {
-                                    if sched_outcome
-                                        == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied
-                                    {
-                                        crate::rmapi_node::on_gsp_tsg_confirmed(
-                                            client, object, policy,
-                                        );
-                                    } else if sched_outcome
-                                        == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
-                                    {
-                                        crate::rmapi_node::on_gsp_sync_partial_unknown(
-                                            client, object, policy,
-                                        );
-                                    } else {
-                                        crate::rmapi_node::on_gsp_sync_failed(client, object);
-                                    }
+                                    );
+                                } else if sched_outcome
+                                    == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
+                                {
+                                    crate::rmapi_node::on_gsp_sync_partial_unknown(
+                                        client, object, policy,
+                                    );
+                                } else {
+                                    crate::rmapi_node::on_gsp_sync_failed(client, object);
                                 }
                             }
                         }
@@ -6281,5 +6330,207 @@ mod tests {
         assert!(!quarantined_called);
 
         reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn initial_tsg_policy_skips_default_rpcs_and_preserves_non_default_outcomes() {
+        use nv_rs_core::gpu::gsp_rpc::{
+            RmControlHeader, RM_CONTROL_HEADER_BYTES,
+        };
+        use nv_rs_core::gpu_nice::{
+            GlobalPolicyConfig, GpuNiceTable, InterleaveLevel, SchedSyncOutcome,
+            TsgSchedulePolicy, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
+        };
+
+        let mut host = MockGspHost::new();
+        let mut eng = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), 2);
+        let mut cmdq = [0u8; GSP_RING_BYTES];
+        let mut msgq = [0u8; GSP_RING_BYTES];
+        let mut scratch = [0u8; GSP_SCRATCH_BYTES];
+        let mut tx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
+        let mut msgq_head = 0u32;
+
+        // 1. Hardware-default policy (Medium, 1024 us) sends ZERO RPCs and confirms cleanly.
+        let default_pol = TsgSchedulePolicy::default_normal();
+        let seq_before = eng.indices.next_seq;
+        let tx_before = eng.indices.tx_head;
+        let outcome = apply_initial_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_4001,
+            0x11,
+            &default_pol,
+            |_| panic!("default policy must not report RPC errors"),
+        );
+        assert_eq!(outcome, SchedSyncOutcome::Applied);
+        assert_eq!(eng.indices.next_seq, seq_before, "zero RPCs for default policy");
+        assert_eq!(eng.indices.tx_head, tx_before, "cmdq untouched for default policy");
+
+        let mut tbl = GpuNiceTable::new();
+        tbl.set_config(GlobalPolicyConfig::default_enabled());
+        let reg_def = tbl
+            .register_tsg(
+                400_001,
+                400_001,
+                1000,
+                b"worker",
+                false,
+                0,
+                0,
+                0xc1d0_4001,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x11, false);
+        tbl.record_initial_tsg_sync(0xc1d0_4001, 0x11, reg_def, outcome);
+        assert!(tbl.pop_next_sync().is_none());
+
+        // 2. Non-default policy sends BOTH SET_INTERLEAVE_LEVEL and SET_TIMESLICE RPCs.
+        let mut high_pol = TsgSchedulePolicy::default_normal();
+        high_pol.interleave = InterleaveLevel::High;
+        high_pol.timeslice_us = 2000;
+        let seq0 = eng.indices.next_seq;
+        let mut il_ok = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        RmControlHeader {
+            client: 0xc1d0_4002,
+            object: 0x12,
+            cmd: CMD_TSG_SET_INTERLEAVE_LEVEL,
+            status: NvStatus::OK.0,
+            params_size: 4,
+        }
+        .encode(&(InterleaveLevel::High as u32).to_le_bytes(), &mut il_ok)
+        .unwrap();
+        let mut ts_ok = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        RmControlHeader {
+            client: 0xc1d0_4002,
+            object: 0x12,
+            cmd: CMD_TSG_SET_TIMESLICE,
+            status: NvStatus::OK.0,
+            params_size: 8,
+        }
+        .encode(&2000u64.to_le_bytes(), &mut ts_ok)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq0,
+            NvStatus::OK.0,
+            &il_ok,
+        );
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq0 + 1,
+            NvStatus::OK.0,
+            &ts_ok,
+        );
+        let outcome_high = apply_initial_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_4002,
+            0x12,
+            &high_pol,
+            |_| {},
+        );
+        assert_eq!(outcome_high, SchedSyncOutcome::Applied);
+        assert_eq!(
+            eng.indices.next_seq,
+            seq0 + 2,
+            "non-default policy must send both SET_INTERLEAVE_LEVEL and SET_TIMESLICE"
+        );
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL -> UnchangedFailed (stays pending sync).
+        let seq_rej = eng.indices.next_seq;
+        let mut il_rej = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        RmControlHeader {
+            client: 0xc1d0_4003,
+            object: 0x13,
+            cmd: CMD_TSG_SET_INTERLEAVE_LEVEL,
+            status: NvStatus::NOT_SUPPORTED.0,
+            params_size: 4,
+        }
+        .encode(&[0u8; 4], &mut il_rej)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq_rej,
+            NvStatus::NOT_SUPPORTED.0,
+            &il_rej,
+        );
+        let outcome_rej = apply_initial_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_4003,
+            0x13,
+            &high_pol,
+            |_| {},
+        );
+        assert_eq!(outcome_rej, SchedSyncOutcome::UnchangedFailed);
+        assert_eq!(eng.indices.next_seq, seq_rej + 1);
+        host.set_reg(NV_PGSP_CMDQ_TAIL_0, eng.indices.tx_head);
+
+        // 4. Non-default policy with OK SET_INTERLEAVE_LEVEL + timed-out SET_TIMESLICE -> PartialUnknown.
+        let seq_part = eng.indices.next_seq;
+        let mut il_part_ok = [0u8; RM_CONTROL_HEADER_BYTES + 4];
+        RmControlHeader {
+            client: 0xc1d0_4004,
+            object: 0x14,
+            cmd: CMD_TSG_SET_INTERLEAVE_LEVEL,
+            status: NvStatus::OK.0,
+            params_size: 4,
+        }
+        .encode(&(InterleaveLevel::High as u32).to_le_bytes(), &mut il_part_ok)
+        .unwrap();
+        push_gsp_reply(
+            &mut host,
+            &mut msgq,
+            &mut msgq_head,
+            func::GSP_RM_CONTROL,
+            seq_part,
+            NvStatus::OK.0,
+            &il_part_ok,
+        );
+        let outcome_part = apply_initial_tsg_policy_with_host(
+            &mut eng,
+            &mut host,
+            &mut cmdq,
+            &mut msgq,
+            &mut scratch,
+            &mut tx_buf,
+            &mut rx_buf,
+            0xc1d0_4004,
+            0x14,
+            &high_pol,
+            |_| {},
+        );
+        assert_eq!(outcome_part, SchedSyncOutcome::PartialUnknown);
+        assert_eq!(eng.indices.next_seq, seq_part + 2);
     }
 }

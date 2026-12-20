@@ -420,10 +420,23 @@ impl TsgSchedulePolicy {
         }
     }
 
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default interleave level across 580/615/620/621
+    /// (OGKM `kchangrpapiConstruct_IMPL` -> `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM` /
+    /// `KCHANGRP_DEFAULT_INTERLEAVE_LEVEL` in `g_kernel_channel_group_nvoc.h:96`).
+    pub const HW_DEFAULT_INTERLEAVE: InterleaveLevel = InterleaveLevel::Medium;
+
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default timeslice (`1024 us`) on all discrete/GSP GPUs
+    /// across 580/615/620/621 (OGKM `kchangrpInit_IMPL` ->
+    /// `kfifoChannelGroupGetDefaultTimeslice_GV100` =
+    /// `NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 (0x80) << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3 (3)`).
+    pub const HW_DEFAULT_TIMESLICE_US: u64 = 1024;
+
     /// Returns `true` when `self`'s hardware scheduling (`interleave` and `timeslice_us`)
-    /// matches GSP-RM's `kchangrpInit_IMPL` fresh-TSG defaults (`Medium`, `1024 us`).
+    /// matches GSP-RM's pinned fresh-TSG hardware defaults (`Medium`, `1024 us`),
+    /// independently of `default_normal()`'s software policy defaults.
     pub const fn is_hw_default_scheduling(self) -> bool {
-        same_hw_scheduling(self, Self::default_normal())
+        (self.interleave as u32) == (Self::HW_DEFAULT_INTERLEAVE as u32)
+            && self.timeslice_us == Self::HW_DEFAULT_TIMESLICE_US
     }
 }
 
@@ -2969,6 +2982,26 @@ impl GpuNiceTable {
     /// Confirms that a TSG's scheduling policy was successfully applied (e.g. at allocation time).
     pub fn confirm_tsg_applied(&mut self, client: u32, handle: u32, policy: TsgSchedulePolicy) {
         self.confirm_tsg_applied_with_fallback(client, handle, policy, false);
+    }
+
+    /// Records the scheduling sync outcome of an initial `0xa06c` TSG allocation.
+    pub fn record_initial_tsg_sync(
+        &mut self,
+        client: u32,
+        handle: u32,
+        policy: TsgSchedulePolicy,
+        outcome: SchedSyncOutcome,
+    ) {
+        match outcome {
+            SchedSyncOutcome::Applied => self.confirm_tsg_applied(client, handle, policy),
+            SchedSyncOutcome::AppliedUnweightedFallback => {
+                self.confirm_tsg_applied_with_fallback(client, handle, policy, true);
+            }
+            SchedSyncOutcome::PartialUnknown => {
+                self.mark_tsg_partial_unknown(client, handle, policy);
+            }
+            SchedSyncOutcome::UnchangedFailed => self.mark_tsg_needs_sync(client, handle),
+        }
     }
 
     /// Refreshes the `interleave_fallback` flag on active TSGs from live runlist state so a later
@@ -6741,7 +6774,27 @@ mod tests {
 
     #[test]
     fn tsg_hw_default_scheduling_matches_normal_nice_zero_only() {
+        // Pin the hardware default contract independently of `default_normal()`.
+        assert_eq!(
+            TsgSchedulePolicy::HW_DEFAULT_INTERLEAVE,
+            InterleaveLevel::Medium
+        );
+        assert_eq!(TsgSchedulePolicy::HW_DEFAULT_TIMESLICE_US, 1024);
         assert!(TsgSchedulePolicy::default_normal().is_hw_default_scheduling());
+
+        // Exact boundary checks: only (Medium, 1024 us) matches GSP-RM fresh-TSG defaults.
+        let mut probe = TsgSchedulePolicy::default_normal();
+        probe.interleave = InterleaveLevel::Low;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.interleave = InterleaveLevel::High;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.interleave = InterleaveLevel::Medium;
+        probe.timeslice_us = 1023;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.timeslice_us = 1025;
+        assert!(!probe.is_hw_default_scheduling());
+        probe.timeslice_us = 1024;
+        assert!(probe.is_hw_default_scheduling());
 
         let cfg = GlobalPolicyConfig::default_enabled();
         let nice0_gr = policy_for(0, false, false, None, EngineKind::Graphics, cfg);

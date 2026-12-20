@@ -6049,6 +6049,11 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 
 #[cfg(test)]
 impl Ga10xGsp {
+    /// Number of CMDQ pages written since test transport initialization.
+    pub(crate) fn test_cmdq_writes(&self) -> u32 {
+        self.shm_rd32(self.queues.cmdq_write_ptr())
+    }
+
     /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
     pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
         let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;
