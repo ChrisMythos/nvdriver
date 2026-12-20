@@ -8023,14 +8023,17 @@ mod tests {
         }
     }
 
-    /// A range the chunk log cannot name must not retire the channel.
+    /// A range or batch the chunk log cannot name must not retire the channel.
     #[test]
     fn oversized_scrub_submit_does_not_retire() {
         let src = include_str!("../../kernel/ga10x_scrub.rs");
-        let body = src.split_once("fn submit_range(").unwrap().1;
-        let before_chunks = body.split_once("let chunks").unwrap().0;
-        assert!(before_chunks.contains("bytes > max_bytes"));
-        assert!(!before_chunks.contains("retire"));
+        let body = src.split_once("fn submit_ranges(").unwrap().1;
+        let before_drain = body.split_once("drain_gsp_msgq").unwrap().0;
+        assert!(before_drain.contains("total_pushes > NOTED_MAX"));
+        assert!(!before_drain.contains("retire"));
+        let single = src.split_once("fn submit_range(").unwrap().1;
+        let single_body = single.split_once("\n}\n").unwrap().0;
+        assert!(single_body.contains("submit_ranges("));
     }
 
     /// Byte offset of each needle in `body`, in order. Panics on a missing one.

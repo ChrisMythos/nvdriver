@@ -3086,6 +3086,15 @@ impl VramPoolState {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    fn peek_pending_gpu(&self) -> Option<u32> {
+        if self.pending_buf.is_null() || self.pending_len == 0 {
+            return None;
+        }
+        let idx = self.pending_head as usize;
+        Some(unsafe { ptr::read(self.pending_buf.add(idx)).gpu_id })
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     fn pop_pending(&mut self) -> Option<(u32, u32, bool)> {
         if self.pending_buf.is_null() || self.pending_len == 0 {
             return None;
@@ -3356,45 +3365,214 @@ pub(super) fn vram_pool_prefill_locked(gpu_id: u32) {
 #[cfg(nv_rs_edu_guest)]
 pub(super) fn vram_pool_prefill_locked(_gpu_id: u32) {}
 
-/// Stage S5 dedicated refill & release work item (`nv_rs_uvm_r620_vram_refill_work` on `NV_RS_SYSTEM_PERCPU_WQ`).
+/// Off-stack scratch for `vram_refill_run` and `vram_pool_last_release` (all callers hold
+/// `nv_rs_rmapi_node_lock()`, keeping kernel stack frames well below 1,024 bytes).
+#[cfg(not(nv_rs_edu_guest))]
+const VRAM_REFILL_BATCH_LIMIT: usize = rmapi_node::UVM_VRAM_BATCH_CAP;
+#[cfg(not(nv_rs_edu_guest))]
+static mut VRAM_REFILL_POPPED: [(u32, u32, bool); VRAM_REFILL_BATCH_LIMIT] =
+    [(0, 0, false); VRAM_REFILL_BATCH_LIMIT];
+#[cfg(not(nv_rs_edu_guest))]
+static mut VRAM_REFILL_SLABS: [u32; VRAM_REFILL_BATCH_LIMIT] = [0; VRAM_REFILL_BATCH_LIMIT];
+#[cfg(not(nv_rs_edu_guest))]
+static mut VRAM_REFILL_RECYCLED: [(u32, u64); VRAM_REFILL_BATCH_LIMIT] =
+    [(0, 0); VRAM_REFILL_BATCH_LIMIT];
+
+/// Releases or quarantines a slice of popped `(gpu_id, slab_id, quarantine)` entries under
+/// `nv_rs_rmapi_node_lock()`, batching consecutive same-GPU non-quarantined entries into a
+/// single coalesced CE scrub. Returns `true` if at least one non-quarantined chunk was
+/// released back to RM.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn release_popped_batch_locked(popped: &[(u32, u32, bool)], slabs: &mut [u32]) -> bool {
+    let mut released_any = false;
+    let mut run_gpu = 0u32;
+    let mut run_n = 0usize;
+    let mut i = 0usize;
+    while i < popped.len() {
+        let (gid, slab_id, quarantine) = popped[i];
+        i += 1;
+        if quarantine {
+            if run_n > 0 {
+                unsafe { rmapi_node::uvm_vram_release_2m_batch_locked(run_gpu, &slabs[..run_n]) };
+                released_any = true;
+                run_n = 0;
+            }
+            let _ = unsafe { rmapi_node::uvm_vram_release_2m_locked(gid, slab_id, true) };
+            continue;
+        }
+        if run_n > 0 && (gid != run_gpu || run_n == slabs.len()) {
+            unsafe { rmapi_node::uvm_vram_release_2m_batch_locked(run_gpu, &slabs[..run_n]) };
+            released_any = true;
+            run_n = 0;
+        }
+        run_gpu = gid;
+        slabs[run_n] = slab_id;
+        run_n += 1;
+    }
+    if run_n > 0 {
+        unsafe { rmapi_node::uvm_vram_release_2m_batch_locked(run_gpu, &slabs[..run_n]) };
+        released_any = true;
+    }
+    released_any
+}
+
+/// Stage S5 dedicated refill & release work item (`nv_rs_uvm_r620_vram_refill_work` on `NV_RS_SYSTEM_DFL_WQ`).
 /// Acquires only the RM API node lock (rank 0) and leaf `VramPool` spinlock (rank 10); holds ZERO UVM locks.
 /// Releases the RM API lock periodically between batches so user ioctls are never starved, while keeping every
-/// pop+release and grant+push+rollback atomic against `s5_session_stop` and `vram_pool_last_release`.
+/// pop+recycle/release and grant+push+rollback atomic against `s5_session_stop` and `vram_pool_last_release`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_refill_run() {
-    const BATCH_LIMIT: usize = 64;
     const MAX_ROUNDS: usize = 32;
 
     let mut grant_failed = false;
     for _round in 0..MAX_ROUNDS {
         unsafe { nv_rs_rmapi_node_lock() };
 
-        // Phase 1: drain up to BATCH_LIMIT pending releases / quarantines cleanly through RM.
-        let mut drained = 0usize;
-        while drained < BATCH_LIMIT {
-            let next = {
-                let mut g = VramPoolGuard::lock();
-                vram_pool(&mut g).pop_pending()
-            };
-            let Some((gpu_id, slab_id, quarantine)) = next else {
-                break;
-            };
-            let _ = unsafe { rmapi_node::uvm_vram_release_2m_locked(gpu_id, slab_id, quarantine) };
-            drained += 1;
-        }
-        if drained > 0 {
+        // Phase 1: pop up to VRAM_REFILL_BATCH_LIMIT pending releases/quarantines for one GPU,
+        // CE-zero and recycle up to `refill_budget()` chunks straight back into `UvmPmmPool`
+        // (preserving CWE-226 and I4 quarantine), and release the remainder in one coalesced CE batch.
+        let popped = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_POPPED) };
+        let slabs = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_SLABS) };
+        let recycled = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_RECYCLED) };
+
+        let (batch_n, batch_gpu, need) = {
             let mut g = VramPoolGuard::lock();
-            vram_pool(&mut g).rm_oom = false;
+            let st = vram_pool(&mut g);
+            let mut n = 0usize;
+            let mut first_gpu = 0u32;
+            while n < VRAM_REFILL_BATCH_LIMIT {
+                if n > 0 && st.peek_pending_gpu() != Some(first_gpu) {
+                    break;
+                }
+                let Some((gid, slab_id, quarantine)) = st.pop_pending() else {
+                    break;
+                };
+                if n == 0 {
+                    first_gpu = gid;
+                }
+                popped[n] = (gid, slab_id, quarantine);
+                n += 1;
+            }
+            let budget = if n > 0 && st.active && st.gpu_id == first_gpu && !st.pool.is_invalid() {
+                st.pool.refill_budget()
+            } else {
+                0
+            };
+            (n, first_gpu, budget)
+        };
+
+        if batch_n > 0 {
+            let mut non_q = 0usize;
+            let mut i = 0usize;
+            while i < batch_n {
+                let (gid, slab_id, quarantine) = popped[i];
+                i += 1;
+                if quarantine {
+                    let _ = unsafe { rmapi_node::uvm_vram_release_2m_locked(gid, slab_id, true) };
+                } else {
+                    slabs[non_q] = slab_id;
+                    non_q += 1;
+                }
+            }
+
+            let mut released_to_rm = false;
+            if non_q > 0 {
+                let recycle_n = non_q.min(need);
+                if recycle_n > 0 {
+                    let zeroed_n = unsafe {
+                        rmapi_node::uvm_vram_zero_for_recycle_2m_batch_locked(
+                            batch_gpu,
+                            &slabs[..recycle_n],
+                            &mut recycled[..recycle_n],
+                        )
+                    };
+                    if zeroed_n < recycle_n {
+                        released_to_rm = true;
+                    }
+                    if zeroed_n > 0 {
+                        let mut reject_n = 0usize;
+                        let mut newly_quarantined = 0u64;
+                        {
+                            let mut g = VramPoolGuard::lock();
+                            let st = vram_pool(&mut g);
+                            let mut k = 0usize;
+                            while k < zeroed_n {
+                                let (slab_id, phys_base) = recycled[k];
+                                let chunk = mm::VramChunk::new(batch_gpu, slab_id, phys_base);
+                                if st.active && st.gpu_id == batch_gpu {
+                                    match st.pool.push_refilled(chunk) {
+                                        Ok(()) => {}
+                                        Err(mm::PoolPushError::Invalid) => {
+                                            popped[reject_n] = (batch_gpu, slab_id, true);
+                                            reject_n += 1;
+                                            newly_quarantined += 1;
+                                        }
+                                        Err(
+                                            mm::PoolPushError::Full
+                                            | mm::PoolPushError::CapExceeded,
+                                        ) => {
+                                            popped[reject_n] = (batch_gpu, slab_id, false);
+                                            reject_n += 1;
+                                        }
+                                    }
+                                } else {
+                                    let quarantine =
+                                        st.gpu_id == batch_gpu && st.pool.is_invalid();
+                                    popped[reject_n] = (batch_gpu, slab_id, quarantine);
+                                    reject_n += 1;
+                                    if quarantine {
+                                        newly_quarantined += 1;
+                                    }
+                                }
+                                k += 1;
+                            }
+                        }
+                        if newly_quarantined > 0 {
+                            S5_QUARANTINED.fetch_add(newly_quarantined, Ordering::Relaxed);
+                        }
+                        if reject_n > 0 {
+                            // `slabs[..recycle_n]` is no longer needed; keep `slabs[recycle_n..non_q]` intact.
+                            if unsafe {
+                                release_popped_batch_locked(
+                                    &popped[..reject_n],
+                                    &mut slabs[..recycle_n],
+                                )
+                            } {
+                                released_to_rm = true;
+                            }
+                        }
+                    }
+                }
+                if recycle_n < non_q {
+                    unsafe {
+                        rmapi_node::uvm_vram_release_2m_batch_locked(
+                            batch_gpu,
+                            &slabs[recycle_n..non_q],
+                        );
+                    }
+                    released_to_rm = true;
+                }
+                if released_to_rm {
+                    let mut g = VramPoolGuard::lock();
+                    vram_pool(&mut g).rm_oom = false;
+                }
+            }
         }
 
-        // Phase 2: grant up to BATCH_LIMIT 2 MiB VRAM chunks to reach HIGH_WATER within vram_cap_mb.
+        // Phase 2: grant up to VRAM_REFILL_BATCH_LIMIT 2 MiB VRAM chunks from RM only when
+        // no pending chunks remain to recycle into the pool.
         let mut granted = 0usize;
-        while !grant_failed && granted < BATCH_LIMIT {
+        while !grant_failed && granted < VRAM_REFILL_BATCH_LIMIT {
             let target_gpu = {
                 let mut g = VramPoolGuard::lock();
                 let st = vram_pool(&mut g);
-                if st.active && !st.pool.is_invalid() && st.pool.refill_budget() > 0 {
+                if st.pending_len == 0
+                    && st.active
+                    && !st.pool.is_invalid()
+                    && st.pool.refill_budget() > 0
+                {
                     Some(st.gpu_id)
                 } else {
                     None
@@ -3507,13 +3685,13 @@ pub(super) fn vram_pool_quarantine_all(gpu_id: u32) {
 
 /// Stage S5/S6: called under `RmapiNode + Uvm` at the GPU's last UVM release (after poller stop, before `UvmCh`
 /// destroy). Disarms refill non-blockingly, resets LRU, and drains buffered free chunks and pending
-/// releases/quarantines under caller's lock.
+/// releases/quarantines in coalesced CE batches under caller's lock.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_pool_last_release(gpu_id: u32) {
-    // 1) Disarm refill and drain buffered free chunks (small fixed local batch, <= 64 bytes on stack).
+    let popped = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_POPPED) };
+    let slabs = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_SLABS) };
     loop {
-        let mut batch = [(0u32, 0u32, false); 8];
         let mut n = 0usize;
         {
             let mut g = VramPoolGuard::lock();
@@ -3521,12 +3699,12 @@ pub(super) fn vram_pool_last_release(gpu_id: u32) {
             if st.active && st.gpu_id == gpu_id {
                 unsafe { nv_rs_uvm_r620_vram_refill_disarm_locked() };
                 if !st.pool.is_invalid() {
-                    while n < batch.len() {
+                    while n < popped.len() {
                         let Some(c) = st.pool.pop_chunk() else {
                             break;
                         };
                         let _ = st.pool.release_in_use_chunk(c, FlushOutcome::Done);
-                        batch[n] = (c.gpu_id, c.slab_id, false);
+                        popped[n] = (c.gpu_id, c.slab_id, false);
                         n += 1;
                     }
                 }
@@ -3537,20 +3715,18 @@ pub(super) fn vram_pool_last_release(gpu_id: u32) {
                     st.active = false;
                 }
             }
-            while n < batch.len() {
+            while n < popped.len() {
                 let Some(item) = st.pop_pending() else {
                     break;
                 };
-                batch[n] = item;
+                popped[n] = item;
                 n += 1;
             }
         }
         if n == 0 {
             break;
         }
-        for &(gid, slab_id, quarantine) in &batch[..n] {
-            let _ = unsafe { rmapi_node::uvm_vram_release_2m_locked(gid, slab_id, quarantine) };
-        }
+        let _ = unsafe { release_popped_batch_locked(&popped[..n], slabs) };
     }
 }
 

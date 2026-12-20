@@ -36,6 +36,8 @@ struct Scripted {
     pins: Vec<(u64, u64)>,
     /// The next `retry_bar1_pending_unmaps` retires every pin.
     unpin_on_retry: bool,
+    /// Number of batched CE scrub submits accepted or attempted via `video_scrub_submit_batch`.
+    batch_submits: u32,
 }
 
 impl Scripted {
@@ -59,6 +61,7 @@ impl Scripted {
             submitted: Vec::new(),
             pins: Vec::new(),
             unpin_on_retry: false,
+            batch_submits: 0,
         }
     }
 }
@@ -196,6 +199,33 @@ impl Engine for Scripted {
         self.chunks.push((offset, bytes, seq));
         self.submitted.push((offset, bytes, seq));
         true
+    }
+    fn video_scrub_submit_batch(&mut self, _: u32, extents: &[(u64, u64)]) -> Option<bool> {
+        self.batch_submits += 1;
+        if self.fail_submit_retire {
+            self.fail_submit_retire = false;
+            self.active = false;
+            self.fault = Some(true);
+            return Some(false);
+        }
+        if self.refuse_keep_active {
+            self.refuse_keep_active = false;
+            return Some(false);
+        }
+        if !self.active {
+            return Some(false);
+        }
+        self.chunks.clear();
+        for &(offset, bytes) in extents {
+            if bytes == 0 {
+                continue;
+            }
+            let seq = self.next_seq.max(1);
+            self.next_seq = seq.wrapping_add(1);
+            self.chunks.push((offset, bytes, seq));
+            self.submitted.push((offset, bytes, seq));
+        }
+        Some(true)
     }
     fn video_scrub_chunks(&mut self, _: u32) -> usize {
         self.chunks.len()
@@ -1707,4 +1737,84 @@ fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
         table.video_allocated_bytes_with_engine(&mut engine, 7),
         Ok(PAGE_64K)
     );
+}
+
+#[test]
+fn scrub_freed_extents_batches_multiple_extents_in_single_submit() {
+    let (mut table, mut engine) = armed();
+    let mut extents = [(0, PAGE_64K), (2 * PAGE_64K, 2 * PAGE_64K)];
+    channel::scrub_freed_extents(&mut table, &mut engine, 7, &mut extents);
+    assert_eq!(engine.batch_submits, 1);
+    assert_eq!(
+        engine.submitted,
+        [(0, PAGE_64K, 1), (2 * PAGE_64K, 2 * PAGE_64K, 2)]
+    );
+    assert!(engine.zeros.is_empty());
+
+    // Advance semaphore past seq 2: a fresh grant collects both spans as Clean without waiting.
+    engine.sem = 2;
+    let g = grant(&mut table, &mut engine).expect("grant after batched scrub must succeed");
+    assert_clean_at(g, 0);
+    assert!(engine.waits.is_empty());
+    assert!(engine.zeros.is_empty());
+}
+
+#[test]
+fn scrub_freed_extents_splits_bar1_pinned_and_batches_unpinned() {
+    let (mut table, mut engine) = armed();
+    engine.pins.push((PAGE_64K, PAGE_64K));
+    let mut extents = [
+        (0, PAGE_64K),
+        (PAGE_64K, PAGE_64K),
+        (2 * PAGE_64K, PAGE_64K),
+    ];
+    channel::scrub_freed_extents(&mut table, &mut engine, 7, &mut extents);
+    assert_eq!(engine.batch_submits, 1);
+    assert_eq!(
+        engine.submitted,
+        [(0, PAGE_64K, 1), (2 * PAGE_64K, PAGE_64K, 2)]
+    );
+    assert!(table.has_pinned(7));
+    assert!(!overlaps_any(&engine.zeros, PAGE_64K, PAGE_64K));
+}
+
+#[test]
+fn scrub_freed_extents_fails_closed_on_submit_failure_and_inactive_channel() {
+    // 1. Refuse while staying active -> CPU-zeroes all unpinned extents, leaves channel active.
+    let (mut table, mut engine) = armed();
+    engine.refuse_keep_active = true;
+    let mut extents = [(0, PAGE_64K), (2 * PAGE_64K, PAGE_64K)];
+    channel::scrub_freed_extents(&mut table, &mut engine, 7, &mut extents);
+    assert_eq!(engine.batch_submits, 1);
+    assert!(engine.active);
+    assert!(covers_full(&engine.zeros, 0, PAGE_64K));
+    assert!(covers_full(&engine.zeros, 2 * PAGE_64K, PAGE_64K));
+    assert_eq!(engine.rearms, 0);
+
+    // 2. Submit fails and retires channel cleanly -> CPU-zeroes all unpinned extents and re-arms.
+    let (mut table2, mut engine2) = armed();
+    engine2.fail_submit_retire = true;
+    let mut extents2 = [(0, PAGE_64K), (2 * PAGE_64K, PAGE_64K)];
+    channel::scrub_freed_extents(&mut table2, &mut engine2, 7, &mut extents2);
+    assert_eq!(engine2.batch_submits, 1);
+    assert!(covers_full(&engine2.zeros, 0, PAGE_64K));
+    assert!(covers_full(&engine2.zeros, 2 * PAGE_64K, PAGE_64K));
+    assert_eq!(engine2.rearms, 1);
+    assert!(engine2.active);
+
+    // 3. Inactive armed channel with failed CPU zero -> holds GPU and parks every unpinned extent.
+    let (mut table3, mut engine3) = armed();
+    engine3.active = false;
+    engine3.fail_zeros = 1;
+    engine3.pins.push((PAGE_64K, PAGE_64K));
+    let mut extents3 = [
+        (0, PAGE_64K),
+        (PAGE_64K, PAGE_64K),
+        (2 * PAGE_64K, PAGE_64K),
+    ];
+    channel::scrub_freed_extents(&mut table3, &mut engine3, 7, &mut extents3);
+    assert!(table3.video_held(7));
+    assert!(table3.has_pinned(7));
+    assert!(table3.has_parked(7));
+    assert!(!overlaps_any(&engine3.zeros, PAGE_64K, PAGE_64K));
 }

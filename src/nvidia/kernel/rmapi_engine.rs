@@ -12752,6 +12752,18 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn video_scrub_submit_batch(&mut self, gpu: u32, extents: &[(u64, u64)]) -> Option<bool> {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return Some(crate::gsp_route::scrub_submit_batch(gpu, extents));
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, extents);
+            None
+        }
+    }
+
     fn video_scrub_chunks(&mut self, gpu: u32) -> usize {
         #[cfg(not(nv_rs_edu_guest))]
         {

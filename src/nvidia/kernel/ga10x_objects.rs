@@ -2166,6 +2166,9 @@ impl nv_rs_core::rmapi::channel::Engine for Ga10xScrubEngine<'_> {
     fn video_scrub_submit(&mut self, _gpu: u32, offset: u64, bytes: u64) -> bool {
         crate::ga10x_scrub::submit_range(self.g, offset, bytes).is_ok()
     }
+    fn video_scrub_submit_batch(&mut self, _gpu: u32, extents: &[(u64, u64)]) -> Option<bool> {
+        Some(crate::ga10x_scrub::submit_ranges(self.g, extents).is_ok())
+    }
     fn video_scrub_chunks(&mut self, _gpu: u32) -> usize {
         crate::ga10x_scrub::noted_len()
     }

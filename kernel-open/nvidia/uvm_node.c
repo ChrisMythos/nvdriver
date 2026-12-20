@@ -577,7 +577,7 @@ void nv_rs_uvm_r620_vram_refill_kick_locked(void);
 void nv_rs_uvm_r620_vram_refill_kick_locked(void)
 {
     if (nv_rs_uvm_r620_vram_refill_armed)
-        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_vram_refill_work);
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_vram_refill_work);
 }
 
 void nv_rs_uvm_r620_vram_refill_disarm_locked(void);

@@ -5429,3 +5429,72 @@ fn s5_merge_2m_requires_pre_install_invalidate_in_fake_tree() {
         Ok(MapResult::Mapped2M)
     );
 }
+
+#[test]
+fn uvm_pmm_pool_recycle_accounting_and_invalid_quarantine_i4() {
+    // 1. Cap == VRAM_POOL_HIGH_WATER + 4: pop HIGH_WATER chunks, release them with FlushOutcome::Done
+    //    (simulating pending recycle), then push_refilled them back after hardware CE zeroing.
+    let cap_chunks = VRAM_POOL_HIGH_WATER + 4;
+    let mut pool = UvmPmmPool::new((cap_chunks as u32) * VRAM_CHUNK_MB);
+    for slab in 0..VRAM_POOL_HIGH_WATER {
+        let c = VramChunk::new(0, slab as u32 + 1, (slab as u64 + 1) * VA_BLOCK_SIZE);
+        assert_eq!(pool.push_refilled(c), Ok(()));
+    }
+    assert_eq!(pool.refill_budget(), 0);
+    assert_eq!(pool.free_count(), VRAM_POOL_HIGH_WATER);
+    assert_eq!(pool.in_use_count(), 0);
+
+    // Allocate all HIGH_WATER chunks to UVM blocks, then free them via FlushOutcome::Done.
+    let mut freed = std::vec::Vec::new();
+    for _ in 0..VRAM_POOL_HIGH_WATER {
+        let c = pool.pop_chunk().expect("buffered chunk available");
+        freed.push(c);
+    }
+    assert_eq!(pool.free_count(), 0);
+    assert_eq!(pool.in_use_count(), VRAM_POOL_HIGH_WATER as u32);
+    assert_eq!(pool.refill_budget(), 4); // cap_chunks - in_use == 4 while in_use
+
+    for &c in &freed {
+        assert_eq!(
+            pool.release_in_use_chunk(c, FlushOutcome::Done),
+            ChunkReleaseAction::ReleaseToRm(c)
+        );
+    }
+    assert_eq!(pool.in_use_count(), 0);
+    assert_eq!(pool.refill_budget(), VRAM_POOL_HIGH_WATER);
+
+    // Recycle all HIGH_WATER confirmed-zeroed chunks straight back into the pool.
+    for &c in &freed {
+        assert_eq!(pool.push_refilled(c), Ok(()));
+    }
+    assert_eq!(pool.free_count(), VRAM_POOL_HIGH_WATER);
+    assert_eq!(pool.in_use_count(), 0);
+    assert_eq!(pool.refill_budget(), 0);
+
+    // One more recycled chunk above HIGH_WATER is rejected with Full (caller releases to RM).
+    let extra = VramChunk::new(0, 9999, 0x9_0000_0000);
+    assert_eq!(pool.push_refilled(extra), Err(PoolPushError::Full));
+
+    // 2. Cap-bounded recycle: when cap_chunks < HIGH_WATER, CapExceeded stops recycle cleanly.
+    let mut small = UvmPmmPool::new(2 * VRAM_CHUNK_MB);
+    let c0 = VramChunk::new(0, 10, 0x1_0000_0000);
+    let c1 = VramChunk::new(0, 11, 0x1_0020_0000);
+    let c2 = VramChunk::new(0, 12, 0x1_0040_0000);
+    assert_eq!(small.push_refilled(c0), Ok(()));
+    assert_eq!(small.push_refilled(c1), Ok(()));
+    assert_eq!(small.push_refilled(c2), Err(PoolPushError::CapExceeded));
+    assert_eq!(small.refill_budget(), 0);
+
+    // 3. Invariant I4: if UvmCh becomes Invalid while a recycled chunk is being CE-zeroed,
+    //    quarantine_all_on_invalid() marks the pool invalid and push_refilled MUST fail with
+    //    PoolPushError::Invalid so the refill worker quarantines the slab permanently.
+    let popped = small.pop_chunk().unwrap();
+    assert_eq!(
+        small.release_in_use_chunk(popped, FlushOutcome::Done),
+        ChunkReleaseAction::ReleaseToRm(popped)
+    );
+    let _ = small.quarantine_all_on_invalid();
+    assert!(small.is_invalid());
+    assert_eq!(small.refill_budget(), 0);
+    assert_eq!(small.push_refilled(popped), Err(PoolPushError::Invalid));
+}

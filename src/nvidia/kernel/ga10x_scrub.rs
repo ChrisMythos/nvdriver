@@ -189,19 +189,16 @@ fn retire(g: &mut Ga10xGpu) -> bool {
     true
 }
 
-/// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
-/// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after the doorbell.
+/// Stages `dwords` from `SCRUB_PB_WORDS` into pushbuffer slot `slot_gp_put` and populates
+/// the matching GPFIFO entry in the coherent DMA ring. Does not touch `USERD_GPPUT`,
+/// `VF_DOORBELL`, `g.scrub.gp_put`, or `g.scrub.last_submit`.
 #[inline(never)]
-fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
-    let _ = g.drain_gsp_msgq();
-    if g.scrub_rc_pending() {
-        return Err(EIO);
-    }
+fn stage_push(g: &mut Ga10xGpu, dwords: usize, slot_gp_put: u32) -> Result<(), i32> {
     if dwords == 0 || dwords > MAX_PUSH_DWORDS || !g.scrub.ring.live {
         return Err(EINVAL);
     }
     let pb_bytes = dwords * 4;
-    let slot = u64::from(g.scrub.gp_put & (GPFIFO_ENTRIES - 1));
+    let slot = u64::from(slot_gp_put & (GPFIFO_ENTRIES - 1));
     let pb_off = PB_OFF + slot * PB_SLOT_BYTES;
     let pb_va = SCRUB_PB_VA + slot * PB_SLOT_BYTES;
     unsafe {
@@ -227,18 +224,37 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     let _ = fw::wr32(&mut gp_bytes, 4, gp[1]);
     g.scrub
         .ring
-        .write(g.sys.dma_mut(), GPFIFO_OFF + slot * 8, &gp_bytes)?;
-    fence(Ordering::SeqCst);
+        .write(g.sys.dma_mut(), GPFIFO_OFF + slot * 8, &gp_bytes)
+}
 
-    let next_put = (g.scrub.gp_put + 1) & (GPFIFO_ENTRIES - 1);
+/// Publishes staged GPFIFO entries up to `next_put` with a single `USERD_GPPUT` write,
+/// readback, `fb_flush`, and `VF_DOORBELL` kick, then updates `gp_put`/`last_submit`.
+#[inline(never)]
+fn commit_pushes(g: &mut Ga10xGpu, next_put: u32, last_seq: u32) -> Result<(), i32> {
+    fence(Ordering::SeqCst);
+    let masked_put = next_put & (GPFIFO_ENTRIES - 1);
     g.mem
-        .try_wr32(g.scrub.userd_pa + USERD_GPPUT_OFF, next_put)?;
+        .try_wr32(g.scrub.userd_pa + USERD_GPPUT_OFF, masked_put)?;
     let _ = g.mem.try_rd32(g.scrub.userd_pa + USERD_GPPUT_OFF)?;
     g.fb_flush()?;
     g.mem.regs.try_wr(VF_DOORBELL, g.scrub.work_token)?;
-    g.scrub.gp_put = next_put;
-    g.scrub.last_submit = seq;
+    g.scrub.gp_put = masked_put;
+    g.scrub.last_submit = last_seq;
     Ok(())
+}
+
+/// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
+/// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after the doorbell.
+#[inline(never)]
+fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        return Err(EIO);
+    }
+    let cur_put = g.scrub.gp_put;
+    stage_push(g, dwords, cur_put)?;
+    let next_put = (cur_put + 1) & (GPFIFO_ENTRIES - 1);
+    commit_pushes(g, next_put, seq)
 }
 
 /// `None`: the ring is dead, an RC is pending, or the DMA read failed. A failed read is not 0.
@@ -640,84 +656,124 @@ pub(crate) fn noted_chunk(i: usize) -> (u64, u64, u32) {
     }
 }
 
-/// Submits an async zero of `[base, base + bytes)` as one seq per [`ce::MAX_PUSH_BYTES`] chunk.
-/// The chunk list is visible through [`noted_len`] / [`noted_chunk`] only after every push
-/// succeeds. A range the chunk log cannot name returns `ENOMEM`, and a full GPFIFO that
-/// does not drain before anything is pushed returns `ETIMEDOUT`; both leave the channel up
-/// (stock `scrubSubmitPages` does not tear down on a full queue). Any other failure
-/// retires the channel and leaves the list empty.
+/// Submits an async zero of every `(base, bytes)` range in `ranges` as one seq per
+/// [`ce::MAX_PUSH_BYTES`] chunk, staging all GPFIFO entries first and issuing a single
+/// trailing `USERD_GPPUT` + `fb_flush` + `VF_DOORBELL`.
+///
+/// The chunk list is visible through [`noted_len`] / [`noted_chunk`] only after the single
+/// commit succeeds. A batch the chunk log cannot name (`total_pushes > NOTED_MAX`) returns
+/// `ENOMEM`, and a full GPFIFO that does not drain before anything is staged returns
+/// `ETIMEDOUT`; both leave the channel up (stock `scrubSubmitPages` does not tear down on
+/// a full queue). Any other failure retires the channel and leaves the list empty.
 #[inline(never)]
-pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<(), i32> {
+pub(crate) fn submit_ranges(g: &mut Ga10xGpu, ranges: &[(u64, u64)]) -> Result<(), i32> {
     unsafe {
         *core::ptr::addr_of_mut!(NOTED_LEN) = 0;
     }
-    if bytes == 0 {
+    let mut total_pushes = 0usize;
+    let mut oversized = false;
+    let mut ri = 0usize;
+    while ri < ranges.len() {
+        let bytes = ranges[ri].1;
+        ri += 1;
+        if bytes == 0 {
+            continue;
+        }
+        let chunks = ((bytes - 1) / ce::MAX_PUSH_BYTES) + 1;
+        if chunks > (NOTED_MAX as u64) {
+            oversized = true;
+            total_pushes = NOTED_MAX + 1;
+        } else {
+            total_pushes = total_pushes.saturating_add(chunks as usize);
+        }
+    }
+    if total_pushes == 0 {
         return Ok(());
     }
     if g.scrub.state != STATE_ACTIVE || !g.scrub.ring.live {
         return Err(EINVAL);
     }
-    let max_bytes = (NOTED_MAX as u64).saturating_mul(ce::MAX_PUSH_BYTES);
-    // The chunk log cannot name this range. Leave the channel up. The caller
-    // sync-zeros this one range; later frees still go through the CE.
-    if bytes > max_bytes {
+    // The chunk log cannot name this batch. Leave the channel up. The caller
+    // sync-zeros this batch; later frees still go through the CE.
+    if oversized || total_pushes > NOTED_MAX {
         return Err(ENOMEM);
     }
-    let chunks = ((bytes + ce::MAX_PUSH_BYTES - 1) / ce::MAX_PUSH_BYTES) as u32;
-    // Nothing of this range is pushed yet, so the caller sync-zeros it and the CE
-    // keeps the earlier spans.
-    if let Err(e) = drain_for(g, chunks) {
+    let _ = g.drain_gsp_msgq();
+    if g.scrub_rc_pending() {
+        let _ = retire(g);
+        return Err(EIO);
+    }
+    // Nothing of this batch is staged or pushed yet, so on ETIMEDOUT the caller
+    // sync-zeros it and the CE keeps the earlier spans.
+    if let Err(e) = drain_for(g, total_pushes as u32) {
         if e != ETIMEDOUT {
             let _ = retire(g);
         }
         return Err(e);
     }
-    let mut cur = base;
-    let mut rem = bytes;
+    let mut staged_put = g.scrub.gp_put;
+    let mut staged_seq = g.scrub.last_submit;
     let mut n = 0usize;
-    while rem > 0 {
-        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        let encoded = unsafe {
-            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
-        };
-        let Some((dwords, covered)) = encoded else {
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(EINVAL);
-        };
-        if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX {
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(EINVAL);
+    let mut idx = 0usize;
+    while idx < ranges.len() {
+        let (base, bytes) = ranges[idx];
+        idx += 1;
+        if bytes == 0 {
+            continue;
         }
-        // A short chunk makes more pushes than `bytes / MAX_PUSH_BYTES`. Drain again so
-        // the 512-entry GPFIFO is not overrun. The PMA spec does not describe this ring.
-        if let Err(e) = drain_for(g, 1) {
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(e);
-        }
-        if let Err(e) = submit_push(g, dwords, seq) {
-            unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
-            let _ = retire(g);
-            return Err(e);
-        }
-        unsafe {
-            (*core::ptr::addr_of_mut!(NOTED))[n] = NotedChunk {
-                base: cur,
-                len: covered,
-                seq,
+        let mut cur = base;
+        let mut rem = bytes;
+        while rem > 0 {
+            let seq = staged_seq.wrapping_add(1).max(1);
+            let encoded = unsafe {
+                let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
+                ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
             };
+            let Some((dwords, covered)) = encoded else {
+                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+                let _ = retire(g);
+                return Err(EINVAL);
+            };
+            if dwords == 0 || covered == 0 || covered > rem || n >= NOTED_MAX || n >= total_pushes
+            {
+                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+                let _ = retire(g);
+                return Err(EINVAL);
+            }
+            if let Err(e) = stage_push(g, dwords, staged_put) {
+                unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+                let _ = retire(g);
+                return Err(e);
+            }
+            unsafe {
+                (*core::ptr::addr_of_mut!(NOTED))[n] = NotedChunk {
+                    base: cur,
+                    len: covered,
+                    seq,
+                };
+            }
+            staged_put = (staged_put + 1) & (GPFIFO_ENTRIES - 1);
+            staged_seq = seq;
+            n += 1;
+            cur = cur.wrapping_add(covered);
+            rem -= covered;
         }
-        n += 1;
-        cur = cur.wrapping_add(covered);
-        rem -= covered;
+    }
+    if let Err(e) = commit_pushes(g, staged_put, staged_seq) {
+        unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
+        let _ = retire(g);
+        return Err(e);
     }
     unsafe {
         *core::ptr::addr_of_mut!(NOTED_LEN) = n;
     }
     Ok(())
+}
+
+/// Submits an async zero of `[base, base + bytes)` as one seq per [`ce::MAX_PUSH_BYTES`] chunk.
+#[inline(never)]
+pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<(), i32> {
+    submit_ranges(g, &[(base, bytes)])
 }
 
 /// [`submit_range`] in pieces the chunk log can name, passing every chunk to `note`.

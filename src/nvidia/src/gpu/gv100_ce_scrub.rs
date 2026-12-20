@@ -403,6 +403,55 @@ pub fn encode_memset_zero_push(
     encode_phys_memset_zero_push(dst_phys, bytes, sem_va, seq, false, false, out)
 }
 
+/// Drops zero-length spans, sorts `(base, len)` extents in place by `base`, and merges
+/// adjacent contiguous extents up to [`MAX_PUSH_BYTES`] per merged span.
+///
+/// Uses an in-place insertion sort and index loops (zero recursion, zero stack scratch,
+/// zero `memcpy`) for kernel-object codegen safety. Returns the coalesced count.
+pub fn coalesce_extents(extents: &mut [(u64, u64)]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < extents.len() {
+        if extents[i].1 != 0 {
+            extents[n] = extents[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    if n <= 1 {
+        return n;
+    }
+    let mut s = 1usize;
+    while s < n {
+        let key = extents[s];
+        let mut j = s;
+        while j > 0 && extents[j - 1].0 > key.0 {
+            extents[j] = extents[j - 1];
+            j -= 1;
+        }
+        extents[j] = key;
+        s += 1;
+    }
+    let mut w = 0usize;
+    let mut r = 1usize;
+    while r < n {
+        let prev = extents[w];
+        let cur = extents[r];
+        if prev.0.checked_add(prev.1) == Some(cur.0) {
+            let combined = prev.1.saturating_add(cur.1);
+            if combined <= MAX_PUSH_BYTES {
+                extents[w].1 = combined;
+                r += 1;
+                continue;
+            }
+        }
+        w += 1;
+        extents[w] = cur;
+        r += 1;
+    }
+    w + 1
+}
+
 /// Selects the first exposed, non-stubbed asynchronous Copy Engine (`NV2080_ENGINE_TYPE_COPY0..9`,
 /// `9..=18`) with a valid dedicated runlist (distinct from `GR0`'s runlist at index `1`, skipping
 /// GRCEs just like stock `ceutilsGetFirstAsyncCe_IMPL`). Returns `(nv2080_engine, runlist_id)`.
@@ -2007,5 +2056,68 @@ mod tests {
         assert_eq!(hw_dirty.rd32(REG_PFIFO_SCHED_DISABLE) & (1 << 7), 1 << 7);
         assert_eq!(hw_dirty.pending_sched_restore_mask, 0);
         assert_eq!(hw_dirty.pending_sched_orig_mask, 0);
+    }
+
+    #[test]
+    fn coalesce_extents_sorts_merges_and_respects_max_push_bytes() {
+        let m2 = 2u64 << 20;
+
+        // Empty and all-zero inputs.
+        let mut empty: [(u64, u64); 0] = [];
+        assert_eq!(coalesce_extents(&mut empty), 0);
+        let mut zeros = [(0x1000, 0), (0x2000, 0)];
+        assert_eq!(coalesce_extents(&mut zeros), 0);
+
+        // Single extent + zero-length filtered out.
+        let mut single = [(0x8000, 0), (0x4000, m2), (0x9000, 0)];
+        assert_eq!(coalesce_extents(&mut single), 1);
+        assert_eq!(single[0], (0x4000, m2));
+
+        // Reverse-ordered contiguous 2 MiB slabs merge into one run.
+        let mut rev = [
+            (0x1000_0000 + 3 * m2, m2),
+            (0x1000_0000 + m2, m2),
+            (0x1000_0000 + 2 * m2, m2),
+            (0x1000_0000, m2),
+        ];
+        assert_eq!(coalesce_extents(&mut rev), 1);
+        assert_eq!(rev[0], (0x1000_0000, 4 * m2));
+
+        // Unsorted mixed runs + disjoint extent + zero entry.
+        let mut mixed = [
+            (0x4000_0000, m2),
+            (0x2000_0000 + m2, m2),
+            (0x9999_0000, 0),
+            (0x3000_0000, m2),
+            (0x2000_0000, m2),
+            (0x4000_0000 + m2, m2),
+            (0x4000_0000 + 2 * m2, m2),
+        ];
+        let k = coalesce_extents(&mut mixed);
+        assert_eq!(
+            &mixed[..k],
+            &[
+                (0x2000_0000, 2 * m2),
+                (0x3000_0000, m2),
+                (0x4000_0000, 3 * m2),
+            ]
+        );
+
+        // Respects MAX_PUSH_BYTES cap when contiguous slabs would exceed 1 GiB.
+        let half = MAX_PUSH_BYTES / 2;
+        let mut capped = [
+            (0x1_0000_0000 + half, half),
+            (0x1_0000_0000 + MAX_PUSH_BYTES, m2),
+            (0x1_0000_0000, half),
+            (0x1_0000_0000 + MAX_PUSH_BYTES + m2, m2),
+        ];
+        let kc = coalesce_extents(&mut capped);
+        assert_eq!(
+            &capped[..kc],
+            &[
+                (0x1_0000_0000, MAX_PUSH_BYTES),
+                (0x1_0000_0000 + MAX_PUSH_BYTES, 2 * m2),
+            ]
+        );
     }
 }

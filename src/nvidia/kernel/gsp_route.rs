@@ -15324,6 +15324,47 @@ pub(crate) fn scrub_submit(gpu: u32, base: u64, bytes: u64) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_range(g, base, bytes).is_ok())
 }
 
+pub(crate) fn scrub_submit_batch(gpu: u32, extents: &[(u64, u64)]) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::submit_ranges(g, extents).is_ok())
+}
+
+/// Outcome of submitting and waiting for a batched physical-VRAM CE zero for pool recycling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrubBatchZero {
+    /// Hardware semaphore confirmed every push in the batch completed. Safe to recycle.
+    ConfirmedZeroed,
+    /// `submit_ranges` succeeded, `wait` timed out (`ETIMEDOUT`), and the CE channel stayed
+    /// active with the pushes still in flight. Caller must hand off `scrub_chunks()` to
+    /// `memory.mark_scrubbing` (never recycle unconfirmed chunks or sync-zero over CE).
+    TimedOutInFlight,
+    /// Either `submit_ranges` did not submit or `wait` failed with a non-timeout error
+    /// (which already retired the channel). Caller must fall back to normal RM release.
+    Failed,
+}
+
+pub(crate) fn scrub_zero_batch_for_recycle(gpu: u32, extents: &[(u64, u64)]) -> ScrubBatchZero {
+    let Some(g) = ga10x::get(gpu) else {
+        return ScrubBatchZero::Failed;
+    };
+    if crate::ga10x_scrub::submit_ranges(g, extents).is_err() {
+        return ScrubBatchZero::Failed;
+    }
+    let n = crate::ga10x_scrub::noted_len();
+    if n == 0 {
+        return if extents.is_empty() {
+            ScrubBatchZero::ConfirmedZeroed
+        } else {
+            ScrubBatchZero::Failed
+        };
+    }
+    let (_, _, last_seq) = crate::ga10x_scrub::noted_chunk(n - 1);
+    match crate::ga10x_scrub::wait(g, last_seq) {
+        Ok(()) => ScrubBatchZero::ConfirmedZeroed,
+        Err(crate::ga10x_gsp::ETIMEDOUT) => ScrubBatchZero::TimedOutInFlight,
+        Err(_) => ScrubBatchZero::Failed,
+    }
+}
+
 /// CPU-zero of a range the CE did not finish. `None`: not a GSP-RM gpu.
 pub(crate) fn scrub_sync_zero(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::sync_zero_vram(g, phys, bytes).is_ok())

@@ -165,7 +165,7 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         block_impl.contains("nv_rs_uvm_block_trylock(index)"),
         "BlockGuard::try_lock does not call nv_rs_uvm_block_trylock(index)"
     );
-    // the C side defines the locks (including S5 VramPool spinlock + params + NV_RS_SYSTEM_PERCPU_WQ,
+    // the C side defines the locks (including S5 VramPool spinlock + params + NV_RS_SYSTEM_DFL_WQ,
     // S6 block trylock, and S7 FaultIntr raw spinlock, NrWork spinlock, and default-1 param)
     let c = source("../../kernel-open/nvidia/uvm_node.c");
     for def in [
@@ -179,7 +179,7 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         "static unsigned int uvm_managed = 2;",
         "static unsigned int uvm_r620_vram_cap_mb = 4096;",
         "static unsigned int uvm_r620_fault_irq = 1;",
-        "queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_vram_refill_work);",
+        "queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_vram_refill_work);",
     ] {
         assert!(c.contains(def), "uvm_node.c lacks `{def}`");
     }

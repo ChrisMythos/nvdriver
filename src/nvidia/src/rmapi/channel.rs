@@ -683,6 +683,13 @@ pub trait Engine {
         false
     }
 
+    /// Submits an async zero of every `(offset, bytes)` extent in `extents` with a single
+    /// batched CE kick and records one chunk per push. `None`: this engine does not support
+    /// multi-extent batching (caller falls back to per-extent [`Self::video_scrub_submit`]).
+    fn video_scrub_submit_batch(&mut self, _gpu: u32, _extents: &[(u64, u64)]) -> Option<bool> {
+        None
+    }
+
     fn video_scrub_chunks(&mut self, _gpu: u32) -> usize {
         0
     }
@@ -1202,7 +1209,7 @@ pub fn zero_client_heap<A: RmAlloc>(
 }
 
 /// What [`settle_scrub_fault`] did with a stopped scrubber.
-pub(crate) enum ScrubSettle {
+pub enum ScrubSettle {
     /// No fault. The caller keeps the current scrub state.
     Clear,
     /// The client may still be writing, or a pending span could not be zeroed.
@@ -1214,7 +1221,7 @@ pub(crate) enum ScrubSettle {
 /// Consumes one scrub fault. A clean stop is CPU-zeroed and re-armed. An unclean
 /// client is held and not zeroed: the CE may still be writing those frames.
 #[inline(never)]
-pub(crate) fn settle_scrub_fault<A: RmAlloc>(
+pub fn settle_scrub_fault<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu: u32,
@@ -1292,6 +1299,26 @@ fn finish_stopped_scrubber<A: RmAlloc>(
     ScrubSettle::Ready
 }
 
+fn note_scrub_chunks(
+    engine: &mut dyn Engine,
+    gpu: u32,
+    note: &mut dyn FnMut(u64, u64, u32) -> bool,
+) -> bool {
+    let n = engine.video_scrub_chunks(gpu);
+    let mut i = 0;
+    while i < n {
+        let (chunk_base, chunk_len, seq) = engine.video_scrub_chunk(gpu, i);
+        if chunk_len != 0 && !note(chunk_base, chunk_len, seq) {
+            if engine.video_scrub_active(gpu) {
+                engine.video_scrub_retire(gpu);
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Submits one freed VRAM span. When the CE scrubber is active, `note` records each
 /// chunk as SCRUBBING. False: the channel is down, or a note failed after one retire.
 /// A submit the channel refused while staying up is sync-zeroed here.
@@ -1316,17 +1343,28 @@ pub fn release_video_scrub(
         }
         return false;
     }
-    let n = engine.video_scrub_chunks(gpu);
-    let mut i = 0;
-    while i < n {
-        let (chunk_base, chunk_len, seq) = engine.video_scrub_chunk(gpu, i);
-        if chunk_len != 0 && !note(chunk_base, chunk_len, seq) {
-            if engine.video_scrub_active(gpu) {
-                engine.video_scrub_retire(gpu);
-            }
-            return false;
-        }
-        i += 1;
+    note_scrub_chunks(engine, gpu, note)
+}
+
+fn note_blocked_extent<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &dyn Engine,
+    gpu: u32,
+    base: u64,
+    len: u64,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let last = base.saturating_add(len - 1);
+    let landed = if engine.bar1_pins_overlap_vram(gpu, base, last) {
+        memory.mark_pinned(gpu, base, len)
+    } else {
+        memory.mark_parked(gpu, base, len)
+    };
+    if !landed {
+        memory.disarm_scrub(gpu);
+        return false;
     }
     true
 }
@@ -1358,16 +1396,168 @@ fn note_blocked_free<A: RmAlloc>(
     while i < n {
         let ext = memory.staged_video_extent(i);
         let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-        let landed = if engine.bar1_pins_overlap_vram(gpu, ext.base, ext.last) {
-            memory.mark_pinned(gpu, ext.base, len)
-        } else {
-            memory.mark_parked(gpu, ext.base, len)
-        };
-        if !landed {
-            memory.disarm_scrub(gpu);
+        if !note_blocked_extent(memory, engine, gpu, ext.base, len) {
             return;
         }
         i += 1;
+    }
+}
+
+#[inline(never)]
+fn note_blocked_extents<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &dyn Engine,
+    gpu: u32,
+    extents: &[(u64, u64)],
+) {
+    let _ = memory.hold_video(gpu);
+    let mut i = 0;
+    while i < extents.len() {
+        let (base, len) = extents[i];
+        if !note_blocked_extent(memory, engine, gpu, base, len) {
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// Non-batched scrub-on-free step for one unpinned `(base, len)` extent.
+/// Returns `Ok(channel_down)` on success, or `Err(park_all)` on failure (`Err(true)` holds
+/// and parks every extent of the free; `Err(false)` stops immediately).
+fn scrub_one_unpinned_extent<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    base: u64,
+    len: u64,
+) -> Result<bool, bool> {
+    // Closed: the CE must not be submitted, retired, and rebuilt on this free.
+    // A Fallback zero may already have brought that channel up.
+    if engine.video_scrub_active(gpu) && !memory.scrub_closed(gpu) {
+        if !release_video_scrub(engine, gpu, base, len, &mut |b, l, seq| {
+            memory.mark_scrubbing(gpu, b, l, seq)
+        }) {
+            if !engine.video_scrub_active(gpu) && !engine.video_scrub_retired_clean(gpu) {
+                return Err(true);
+            }
+            if engine.video_scrub_sync_zero(gpu, base, len) != status::OK {
+                return Err(true);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    } else if memory.scrub_armed(gpu) || memory.scrub_closed(gpu) {
+        // Armed and down: the inactive submit path is a no-op, so this piece
+        // is CPU-zeroed. Closed: same zero, and no channel rebuild. A failed
+        // zero on a closed gpu is not recorded (the gpu is not armed); the
+        // alloc path still zeros that frame. A failed zero while armed parks
+        // every piece. A mark that does not land closes the gpu.
+        if len != 0 && engine.video_scrub_sync_zero(gpu, base, len) != status::OK {
+            return Err(memory.scrub_armed(gpu));
+        }
+        Ok(memory.scrub_armed(gpu))
+    } else if memory.scrub_dropped(gpu) {
+        // Dropped this load, and the GPU object is gone, so this free cannot
+        // be zeroed yet. Park it for the next boot. A never-armed pre-GSP gpu
+        // is not dropped and keeps the async path below.
+        if len != 0 && !memory.mark_parked(gpu, base, len) {
+            memory.disarm_scrub(gpu);
+            return Err(false);
+        }
+        Ok(false)
+    } else {
+        engine.async_scrub_video_memory(gpu, base, len);
+        Ok(false)
+    }
+}
+
+/// Batched scrub-on-free for a slice of physical `(base, len)` extents on `gpu`.
+/// Preserves the exact fail-closed, BAR1-pin, and fault-recovery semantics of
+/// [`scrub_freed_video`] while submitting all unpinned extents in a single CE doorbell
+/// kick when the engine supports [`Engine::video_scrub_submit_batch`].
+#[inline(never)]
+pub fn scrub_freed_extents<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    extents: &mut [(u64, u64)],
+) {
+    if extents.is_empty() {
+        return;
+    }
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        note_blocked_extents(memory, engine, gpu, extents);
+        return;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
+    let mut unpinned_n = 0usize;
+    let mut i = 0usize;
+    while i < extents.len() {
+        let (base, len) = extents[i];
+        i += 1;
+        if len == 0 {
+            continue;
+        }
+        if engine.bar1_pins_overlap_vram(gpu, base, base.saturating_add(len - 1)) {
+            if !memory.mark_pinned(gpu, base, len) {
+                memory.disarm_scrub(gpu);
+                return;
+            }
+            continue;
+        }
+        extents[unpinned_n] = (base, len);
+        unpinned_n += 1;
+    }
+    if unpinned_n == 0 {
+        return;
+    }
+    let unpinned = &extents[..unpinned_n];
+    if engine.video_scrub_active(gpu) && !memory.scrub_closed(gpu) {
+        if let Some(submitted) = engine.video_scrub_submit_batch(gpu, unpinned) {
+            let ok = submitted
+                && note_scrub_chunks(engine, gpu, &mut |base, len, seq| {
+                    memory.mark_scrubbing(gpu, base, len, seq)
+                });
+            if ok {
+                return;
+            }
+            if !engine.video_scrub_active(gpu) && !engine.video_scrub_retired_clean(gpu) {
+                note_blocked_extents(memory, engine, gpu, unpinned);
+                return;
+            }
+            let mut j = 0usize;
+            while j < unpinned.len() {
+                let (base, len) = unpinned[j];
+                if engine.video_scrub_sync_zero(gpu, base, len) != status::OK {
+                    note_blocked_extents(memory, engine, gpu, unpinned);
+                    return;
+                }
+                j += 1;
+            }
+            if !engine.video_scrub_active(gpu) {
+                let _ = settle_scrub_fault(memory, engine, gpu);
+            }
+            return;
+        }
+    }
+    let mut channel_down = false;
+    let mut j = 0usize;
+    while j < unpinned.len() {
+        let (base, len) = unpinned[j];
+        match scrub_one_unpinned_extent(memory, engine, gpu, base, len) {
+            Ok(down) => channel_down |= down,
+            Err(true) => {
+                note_blocked_extents(memory, engine, gpu, unpinned);
+                return;
+            }
+            Err(false) => return,
+        }
+        j += 1;
+    }
+    if channel_down {
+        let _ = settle_scrub_fault(memory, engine, gpu);
     }
 }
 
@@ -1429,43 +1619,13 @@ pub fn scrub_freed_video<A: RmAlloc>(
             i += 1;
             continue;
         }
-        // Closed: the CE must not be submitted, retired, and rebuilt on this free.
-        // A Fallback zero may already have brought that channel up.
-        if engine.video_scrub_active(gpu) && !memory.scrub_closed(gpu) {
-            if !release_video_scrub(engine, gpu, ext.base, len, &mut |base, len, seq| {
-                memory.mark_scrubbing(gpu, base, len, seq)
-            }) {
-                if engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
-                    // One piece failed. Park the whole free. A mark that does not
-                    // land closes the gpu, so a later piece cannot come back Clean.
-                    note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
-                    return;
-                }
-                channel_down = true;
-            }
-        } else if memory.scrub_armed(gpu) || memory.scrub_closed(gpu) {
-            // Armed and down: the inactive submit path is a no-op, so this piece
-            // is CPU-zeroed. Closed: same zero, and no channel rebuild. A failed
-            // zero on a closed gpu is not recorded (the gpu is not armed); the
-            // alloc path still zeros that frame. A failed zero while armed parks
-            // every piece. A mark that does not land closes the gpu.
-            if len != 0 && engine.video_scrub_sync_zero(gpu, ext.base, len) != status::OK {
-                if memory.scrub_armed(gpu) {
-                    note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
-                }
+        match scrub_one_unpinned_extent(memory, engine, gpu, ext.base, len) {
+            Ok(down) => channel_down |= down,
+            Err(true) => {
+                note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
                 return;
             }
-            channel_down = memory.scrub_armed(gpu);
-        } else if memory.scrub_dropped(gpu) {
-            // Dropped this load, and the GPU object is gone, so this free cannot
-            // be zeroed yet. Park it for the next boot. A never-armed pre-GSP gpu
-            // is not dropped and keeps the async path below.
-            if len != 0 && !memory.mark_parked(gpu, ext.base, len) {
-                memory.disarm_scrub(gpu);
-                return;
-            }
-        } else {
-            engine.async_scrub_video_memory(gpu, ext.base, len);
+            Err(false) => return,
         }
         i += 1;
     }
