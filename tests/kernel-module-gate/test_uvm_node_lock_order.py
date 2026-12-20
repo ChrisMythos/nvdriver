@@ -963,12 +963,21 @@ class TestNodeLockOrder(unittest.TestCase):
                 errs.append(f"publish_driver_version_locked must execute {expected_order} in order")
             return errs
 
+        def all_publish_helper_errors(fn_bodies):
+            bodies = fn_bodies.get("publish_driver_version_locked", [])
+            if not bodies:
+                return ["missing publish_driver_version_locked helper"]
+            errs = []
+            for pub_src in bodies:
+                errs.extend(publish_helper_errors(fn_bodies, pub_src))
+            return errs
+
         all_funcs = list(rust_functions(rmapi))
         fn_bodies = fn_bodies_map(rmapi)
         self.assertEqual(direct_store_errors(rmapi), [])
 
-        pub_body = funcs.get("publish_driver_version_locked", "")
-        self.assertEqual(publish_helper_errors(fn_bodies, pub_body), [])
+        self.assertEqual(all_publish_helper_errors(fn_bodies), [])
+        pub_body = fn_bodies["publish_driver_version_locked"][0]
         # Mutation 8: moving publish_driver_version_locked before the generation `if` must fail.
         drv_body = funcs["nv_rs_rmapi_set_driver_version"]
         moved_cfg = re.sub(
@@ -994,6 +1003,20 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertTrue(
             any("exactly once" in e for e in publish_helper_errors(fn_bodies, pub_dup_store)),
             "publish_driver_version_locked gate must reject repeated/out-of-order stores",
+        )
+        # Mutation 11: inserting an earlier duplicate `publish_driver_version_locked` with out-of-order
+        # stores must fail even when the later definition is valid.
+        dup_pub_bodies = dict(fn_bodies)
+        bad_order_pub = (
+            "VERSION_CONFIG_GEN.fetch_add(1, Ordering::Relaxed);\n"
+            "set_driver_version_override(version);\n"
+            "set_configured_driver_version(version);\n"
+            "set_auto_driver_version(auto);\n"
+        )
+        dup_pub_bodies["publish_driver_version_locked"] = [bad_order_pub, pub_body]
+        self.assertTrue(
+            any("in order" in e for e in all_publish_helper_errors(dup_pub_bodies)),
+            "publish_driver_version_locked gate must validate every duplicate definition",
         )
         # Mutation 11: inserting a direct store in an earlier duplicate cfg definition (host
         # `set_vaspace_page_directory_full`) must be rejected even though a later guest stub exists.
