@@ -39,29 +39,57 @@ const EBUSY: i32 = -16;
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 
-/// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
+/// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`,
+/// `GSP_ABI`, and `VERSION_CONFIG_GEN`.
 #[cfg(test)]
-static TEST_VERSION_LOCK_HELD: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static TEST_VERSION_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) struct VersionLockGuard;
+#[cfg(test)]
+std::thread_local! {
+    static TEST_VERSION_LOCK_HELD: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
+
+/// Monotonic configuration generation incremented under `VersionLockGuard` on every
+/// `driver_version` or `gsp_abi` mutation so unlocked firmware probes can never publish
+/// a stale automatic version after a concurrent configuration change.
+static VERSION_CONFIG_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn nv_rs_version_lock();
+    fn nv_rs_version_unlock();
+}
+
+pub(crate) struct VersionLockGuard {
+    #[cfg(test)]
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 
 impl VersionLockGuard {
     #[inline(always)]
     pub(crate) fn acquire() -> Self {
         #[cfg(not(test))]
-        unsafe {
-            unsafe extern "C" {
-                fn nv_rs_version_lock();
+        {
+            // SAFETY: `nv_rs_version_lock` is a leaf C mutex (`nv_rs_version_lock_mtx`)
+            // that is paired with `nv_rs_version_unlock` in `Drop` and never acquired recursively.
+            unsafe {
+                nv_rs_version_lock();
             }
-            nv_rs_version_lock();
+            Self {}
         }
         #[cfg(test)]
-        assert!(
-            !TEST_VERSION_LOCK_HELD.swap(true, core::sync::atomic::Ordering::AcqRel),
-            "VersionLockGuard must not be acquired recursively"
-        );
-        Self
+        {
+            assert!(
+                !TEST_VERSION_LOCK_HELD.with(|held| held.get()),
+                "VersionLockGuard must not be acquired recursively on the same thread"
+            );
+            let _guard = TEST_VERSION_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            TEST_VERSION_LOCK_HELD.with(|held| held.set(true));
+            Self { _guard }
+        }
     }
 }
 
@@ -69,17 +97,19 @@ impl Drop for VersionLockGuard {
     #[inline(always)]
     fn drop(&mut self) {
         #[cfg(not(test))]
+        // SAFETY: Matches the `nv_rs_version_lock()` acquisition in `VersionLockGuard::acquire`.
         unsafe {
-            unsafe extern "C" {
-                fn nv_rs_version_unlock();
-            }
             nv_rs_version_unlock();
         }
         #[cfg(test)]
-        assert!(
-            TEST_VERSION_LOCK_HELD.swap(false, core::sync::atomic::Ordering::AcqRel),
-            "VersionLockGuard dropped without matching acquire"
-        );
+        {
+            // Clear the thread-local ownership flag strictly before `_guard` drops and
+            // releases `TEST_VERSION_MUTEX`, so the next acquirer never observes stale state.
+            assert!(
+                TEST_VERSION_LOCK_HELD.with(|held| held.replace(false)),
+                "VersionLockGuard dropped without matching acquire on this thread"
+            );
+        }
     }
 }
 
@@ -8778,20 +8808,76 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
-fn auto_default_version_for_abi() -> &'static [u8] {
+#[inline(always)]
+fn current_gsp_abi_for_version() -> nv_rs_core::gpu::gsp_rpc::GspAbiVersion {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gsp_bringup::gsp_abi()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+static TEST_GA10X_GSP_ENABLED_OVERRIDE: core::sync::atomic::AtomicI8 =
+    core::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+static TEST_FW_196_ONLY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+type TestAutoProbeHook =
+    std::sync::Arc<dyn Fn(nv_rs_core::gpu::gsp_rpc::GspAbiVersion) + Send + Sync>;
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+static TEST_AUTO_PROBE_HOOK: std::sync::Mutex<Option<TestAutoProbeHook>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(always)]
+fn ga10x_gsp_enabled_for_version() -> bool {
+    #[cfg(test)]
+    match TEST_GA10X_GSP_ENABLED_OVERRIDE.load(core::sync::atomic::Ordering::Acquire) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    crate::ga10x::gsp_enabled()
+}
+
+fn auto_default_version_for_abi(abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion) -> &'static [u8] {
     // A driver profile (`ga10x_gsp_rm`) is that release's userspace ABI, whatever `gsp_abi` says.
     if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
         return nv_rs_core::rmapi::abi::identity(nv_rs_core::rmapi::abi::Abi::Gmc).driver_version;
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
-        if crate::ga10x::gsp_enabled() {
+        #[cfg(test)]
+        {
+            assert!(
+                !TEST_VERSION_LOCK_HELD.with(|held| held.get()),
+                "auto_default_version_for_abi must not run while version mutex is held"
+            );
+            let hook = TEST_AUTO_PROBE_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook(abi);
+            }
+        }
+        let gsp_enabled = ga10x_gsp_enabled_for_version();
+        if gsp_enabled {
             // When `driver_version=auto` runs on a host that only carries 580.196.07 GSP-RM
             // firmware (e.g. distro security updates replacing 580.178.04), select 580.196.07
             // up front so the very first CUDA client sees the matching release before GPU open
             // and `gsprm_load` does not emit a spurious -ENOENT trying 580.178.04 first.
             // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
             // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
+            // SAFETY: Each argument is a static NUL-terminated C string literal.
             let has_178 = unsafe {
                 nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
                     || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
@@ -8799,6 +8885,7 @@ fn auto_default_version_for_abi() -> &'static [u8] {
                     || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
             };
             if !has_178 {
+                // SAFETY: Each argument is a static NUL-terminated C string literal.
                 let has_196 = unsafe {
                     nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
                         || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
@@ -8810,13 +8897,11 @@ fn auto_default_version_for_abi() -> &'static [u8] {
                 }
             }
         }
-        nv_rs_core::rmapi::client::default_auto_driver_version(
-            crate::ga10x::gsp_enabled(),
-            crate::gsp_bringup::gsp_abi(),
-        )
+        nv_rs_core::rmapi::client::default_auto_driver_version(gsp_enabled, abi)
     }
     #[cfg(nv_rs_edu_guest)]
     {
+        let _ = abi;
         b"580.178.04"
     }
 }
@@ -8965,12 +9050,17 @@ static TEST_FIRMWARE_PROBES: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(not(nv_rs_edu_guest), test))]
-unsafe fn nv_rs_firmware_installed(_name: *const u8) -> bool {
+unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
     assert!(
-        !TEST_VERSION_LOCK_HELD.load(core::sync::atomic::Ordering::Acquire),
+        !TEST_VERSION_LOCK_HELD.with(|held| held.get()),
         "nv_rs_firmware_installed must not run while nv_rs_version_lock_mtx is held"
     );
     TEST_FIRMWARE_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if TEST_FW_196_ONLY.load(core::sync::atomic::Ordering::Acquire) && !name.is_null() {
+        // SAFETY: Test callers always pass a valid NUL-terminated static C string literal.
+        let path = unsafe { core::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
+        return path.windows(b"580.196.07".len()).any(|w| w == b"580.196.07");
+    }
     false
 }
 
@@ -9085,35 +9175,50 @@ pub unsafe extern "C" fn nv_rs_rmapi_hint_caller_version(
 /// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
-    unsafe {
-        let raw = if ptr.is_null() || len == 0 {
-            &[][..]
-        } else {
-            let s = slice::from_raw_parts(ptr, len.min(63));
-            let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-            &s[..end]
-        };
-        let is_auto = raw.is_empty()
-            || (raw.len() == 4
-                && raw[0] == b'a'
-                && raw[1] == b'u'
-                && raw[2] == b't'
-                && raw[3] == b'o');
-        // Resolve auto default version (which probes firmware paths / sysfs
-        // `firmware_class.path`) strictly outside `nv_rs_version_lock_mtx` so the
-        // version mutex remains a zero-inner-lock leaf and cannot form a lockdep
-        // cycle with `seq_file` / `kernfs` locks.
-        let default_ver = is_auto.then(auto_default_version_for_abi);
-        let _ver_guard = VersionLockGuard::acquire();
-        if let Some(default_ver) = default_ver {
-            nv_rs_core::rmapi::client::set_auto_driver_version(true);
-            nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
-            nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
-        } else {
-            nv_rs_core::rmapi::client::set_auto_driver_version(false);
-            nv_rs_core::rmapi::client::set_configured_driver_version(raw);
-            nv_rs_core::rmapi::client::set_driver_version_override(raw);
+    let raw = if ptr.is_null() || len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: Caller contract guarantees `ptr` is valid for `len` readable bytes.
+        let s = unsafe { slice::from_raw_parts(ptr, len.min(63)) };
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        &s[..end]
+    };
+    let is_auto = raw.is_empty()
+        || (raw.len() == 4
+            && raw[0] == b'a'
+            && raw[1] == b'u'
+            && raw[2] == b't'
+            && raw[3] == b'o');
+    if is_auto {
+        // Snapshot the current generation and GSP ABI under `nv_rs_version_lock_mtx`,
+        // then resolve the automatic default (which probes firmware paths / sysfs
+        // `firmware_class.path`) strictly outside the lock so the version mutex remains
+        // a zero-inner-lock leaf. Revalidate the generation under the lock before
+        // publishing, retrying if a concurrent configuration change occurred.
+        loop {
+            let (gen_before, abi) = {
+                let _ver_guard = VersionLockGuard::acquire();
+                (
+                    VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed),
+                    current_gsp_abi_for_version(),
+                )
+            };
+            let default_ver = auto_default_version_for_abi(abi);
+            let _ver_guard = VersionLockGuard::acquire();
+            if VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed) == gen_before {
+                VERSION_CONFIG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                nv_rs_core::rmapi::client::set_auto_driver_version(true);
+                nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
+                nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
+                break;
+            }
         }
+    } else {
+        let _ver_guard = VersionLockGuard::acquire();
+        VERSION_CONFIG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        nv_rs_core::rmapi::client::set_auto_driver_version(false);
+        nv_rs_core::rmapi::client::set_configured_driver_version(raw);
+        nv_rs_core::rmapi::client::set_driver_version_override(raw);
     }
 }
 
@@ -9129,16 +9234,22 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     {
         match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
             Some(abi) => {
-                crate::gsp_bringup::set_gsp_abi(abi);
-                let need_auto = {
+                let (expected_gen, need_auto) = {
                     let _ver_guard = VersionLockGuard::acquire();
-                    nv_rs_core::rmapi::client::is_auto_driver_version()
+                    crate::gsp_bringup::set_gsp_abi(abi);
+                    let next_gen = VERSION_CONFIG_GEN
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    (next_gen, nv_rs_core::rmapi::client::is_auto_driver_version())
                 };
                 if need_auto {
                     // Resolve outside `nv_rs_version_lock_mtx` (zero inner locks invariant).
-                    let default_ver = auto_default_version_for_abi();
+                    let default_ver = auto_default_version_for_abi(abi);
                     let _ver_guard = VersionLockGuard::acquire();
-                    if nv_rs_core::rmapi::client::is_auto_driver_version() {
+                    if VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed)
+                        == expected_gen
+                        && nv_rs_core::rmapi::client::is_auto_driver_version()
+                    {
                         nv_rs_core::rmapi::client::sync_auto_booted_driver_version(default_ver);
                     }
                 }
@@ -10344,40 +10455,257 @@ mod live_pdi_tests {
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 mod version_lock_tests {
     use super::*;
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    static VERSION_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    struct VersionTestGuard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        saved_abi: GspAbiVersion,
+        saved_auto: bool,
+        saved_configured: [u8; 64],
+        saved_configured_len: usize,
+        saved_override: [u8; 64],
+        saved_override_len: usize,
+    }
+
+    impl VersionTestGuard {
+        fn enter() -> Self {
+            let _serial = VERSION_TEST_SERIAL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (saved_abi, saved_auto, saved_configured, saved_configured_len, saved_override, saved_override_len) = {
+                let _ver = VersionLockGuard::acquire();
+                let mut cfg = [0u8; 64];
+                let cfg_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut cfg);
+                let mut ovr = [0u8; 64];
+                let ovr_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ovr);
+                (
+                    crate::gsp_bringup::gsp_abi(),
+                    nv_rs_core::rmapi::client::is_auto_driver_version(),
+                    cfg,
+                    cfg_len,
+                    ovr,
+                    ovr_len,
+                )
+            };
+            TEST_FIRMWARE_PROBES.store(0, Ordering::Relaxed);
+            TEST_GA10X_GSP_ENABLED_OVERRIDE.store(-1, Ordering::Release);
+            TEST_FW_196_ONLY.store(false, Ordering::Release);
+            *TEST_AUTO_PROBE_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            Self {
+                _serial,
+                saved_abi,
+                saved_auto,
+                saved_configured,
+                saved_configured_len,
+                saved_override,
+                saved_override_len,
+            }
+        }
+    }
+
+    impl Drop for VersionTestGuard {
+        fn drop(&mut self) {
+            *TEST_AUTO_PROBE_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            TEST_FW_196_ONLY.store(false, Ordering::Release);
+            TEST_GA10X_GSP_ENABLED_OVERRIDE.store(-1, Ordering::Release);
+            let _ver = VersionLockGuard::acquire();
+            crate::gsp_bringup::set_gsp_abi(self.saved_abi);
+            VERSION_CONFIG_GEN.fetch_add(1, Ordering::Relaxed);
+            nv_rs_core::rmapi::client::set_auto_driver_version(self.saved_auto);
+            nv_rs_core::rmapi::client::set_configured_driver_version(
+                &self.saved_configured[..self.saved_configured_len],
+            );
+            nv_rs_core::rmapi::client::set_driver_version_override(
+                &self.saved_override[..self.saved_override_len],
+            );
+        }
+    }
+
+    fn set_version_bytes(raw: &[u8]) {
+        // SAFETY: `raw` is a live Rust byte slice valid for `raw.len()` readable bytes.
+        unsafe { nv_rs_rmapi_set_driver_version(raw.as_ptr(), raw.len()) };
+    }
+
+    fn get_version_vec() -> std::vec::Vec<u8> {
+        let mut ver = [0u8; 64];
+        // SAFETY: `ver` is a stack-allocated 64-byte writable buffer valid for `ver.len()` bytes.
+        let n = unsafe { nv_rs_rmapi_get_driver_version(ver.as_mut_ptr(), ver.len()) };
+        ver[..n].to_vec()
+    }
 
     #[test]
     fn set_driver_version_and_gsp_abi_probe_firmware_outside_version_lock() {
-        TEST_FIRMWARE_PROBES.store(0, Ordering::Relaxed);
+        let _guard = VersionTestGuard::enter();
         assert!(nv_rs_rmapi_set_gsp_abi(580));
 
         // Explicit version does not probe firmware and leaves auto mode off.
-        let explicit = b"580.178.04";
-        unsafe { nv_rs_rmapi_set_driver_version(explicit.as_ptr(), explicit.len()) };
+        set_version_bytes(b"580.178.04");
         assert_eq!(TEST_FIRMWARE_PROBES.load(Ordering::Relaxed), 0);
-        assert!(!TEST_VERSION_LOCK_HELD.load(Ordering::Acquire));
+        assert!(!TEST_VERSION_LOCK_HELD.with(|held| held.get()));
 
-        // Auto mode probes firmware (asserting inside nv_rs_firmware_installed that
-        // VersionLockGuard is NOT held), then writes the resolved default under lock.
-        let auto = b"auto";
-        unsafe { nv_rs_rmapi_set_driver_version(auto.as_ptr(), auto.len()) };
-        let after_auto = TEST_FIRMWARE_PROBES.load(Ordering::Relaxed);
-        assert!(after_auto > 0, "auto driver_version should probe firmware");
-        assert!(!TEST_VERSION_LOCK_HELD.load(Ordering::Acquire));
+        // Auto mode with 580.196.07-only firmware probes outside the lock and picks 580.196.07.
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(1, Ordering::Release);
+        TEST_FW_196_ONLY.store(true, Ordering::Release);
+        set_version_bytes(b"auto");
+        let after_196 = TEST_FIRMWARE_PROBES.load(Ordering::Relaxed);
+        assert!(after_196 > 0, "auto driver_version should probe firmware");
+        assert_eq!(get_version_vec(), b"580.196.07");
+        assert!(!TEST_VERSION_LOCK_HELD.with(|held| held.get()));
 
         // Reconfiguring GSP ABI in auto mode also probes firmware outside VersionLockGuard.
+        TEST_FW_196_ONLY.store(false, Ordering::Release);
         assert!(nv_rs_rmapi_set_gsp_abi(620));
         assert!(
-            TEST_FIRMWARE_PROBES.load(Ordering::Relaxed) > after_auto,
+            TEST_FIRMWARE_PROBES.load(Ordering::Relaxed) > after_196,
             "set_gsp_abi in auto mode should re-probe firmware outside version lock"
         );
-        assert!(!TEST_VERSION_LOCK_HELD.load(Ordering::Acquire));
+        assert_eq!(get_version_vec(), b"580.178.04");
 
-        let mut ver = [0u8; 64];
-        let n = unsafe { nv_rs_rmapi_get_driver_version(ver.as_mut_ptr(), ver.len()) };
-        assert_eq!(&ver[..n], b"580.178.04");
+        // With `ga10x_gsp` disabled, ABI 580 and ABI 620 resolve distinct auto defaults.
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        assert_eq!(get_version_vec(), b"620.85.02");
+        assert!(nv_rs_rmapi_set_gsp_abi(580));
+        assert_eq!(get_version_vec(), b"580.178.04");
+        assert!(!TEST_VERSION_LOCK_HELD.with(|held| held.get()));
+    }
 
-        // Restore explicit default cleanly for subsequent tests.
-        unsafe { nv_rs_rmapi_set_driver_version(explicit.as_ptr(), explicit.len()) };
+    #[test]
+    fn set_driver_version_auto_retries_after_concurrent_gsp_abi_switch() {
+        let _guard = VersionTestGuard::enter();
+        // Use distinct ABI defaults: R580 -> 580.178.04, R620 -> 620.85.02.
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
+        assert!(nv_rs_rmapi_set_gsp_abi(580));
+        set_version_bytes(b"580.178.04");
+
+        let entered_580_probe = Arc::new(Barrier::new(2));
+        let release_580_probe = Arc::new(Barrier::new(2));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        {
+            let entered = Arc::clone(&entered_580_probe);
+            let release = Arc::clone(&release_580_probe);
+            let calls = Arc::clone(&probe_calls);
+            *TEST_AUTO_PROBE_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    assert_eq!(abi, GspAbiVersion::R580);
+                    entered.wait();
+                    release.wait();
+                } else {
+                    assert_eq!(abi, GspAbiVersion::R620);
+                }
+            }));
+        }
+
+        // Thread A resolves `auto` starting from explicit mode + ABI 580.
+        let thread_a = std::thread::spawn(|| {
+            set_version_bytes(b"auto");
+        });
+
+        // Wait until Thread A is paused inside its unlocked ABI-580 probe, then
+        // switch ABI to 620 on Thread B (which observes explicit mode and returns
+        // without re-probing) before letting Thread A resume.
+        entered_580_probe.wait();
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        release_580_probe.wait();
+        thread_a.join().expect("thread A panicked");
+
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "stale ABI-580 auto probe must retry after concurrent set_gsp_abi(620)"
+        );
+        assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
+        assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert_eq!(get_version_vec(), b"620.85.02");
+    }
+
+    #[test]
+    fn set_gsp_abi_skips_stale_publish_after_concurrent_gsp_abi_switch() {
+        let _guard = VersionTestGuard::enter();
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        set_version_bytes(b"auto");
+        assert_eq!(get_version_vec(), b"620.85.02");
+
+        let entered_580_probe = Arc::new(Barrier::new(2));
+        let release_580_probe = Arc::new(Barrier::new(2));
+        {
+            let entered = Arc::clone(&entered_580_probe);
+            let release = Arc::clone(&release_580_probe);
+            *TEST_AUTO_PROBE_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
+                if abi == GspAbiVersion::R580 {
+                    entered.wait();
+                    release.wait();
+                }
+            }));
+        }
+
+        // Thread A switches to ABI 580 and pauses inside its unlocked probe.
+        let thread_a = std::thread::spawn(|| {
+            assert!(nv_rs_rmapi_set_gsp_abi(580));
+        });
+
+        // While Thread A holds stale ABI-580 resolution, Thread B switches to ABI 620
+        // and publishes 620.85.02 to completion.
+        entered_580_probe.wait();
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        assert_eq!(get_version_vec(), b"620.85.02");
+        release_580_probe.wait();
+        thread_a.join().expect("thread A panicked");
+
+        // Thread A must detect the generation mismatch and NOT overwrite 620.85.02.
+        assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
+        assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert_eq!(get_version_vec(), b"620.85.02");
+    }
+
+    #[test]
+    fn set_gsp_abi_skips_stale_publish_after_concurrent_explicit_version() {
+        let _guard = VersionTestGuard::enter();
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
+        assert!(nv_rs_rmapi_set_gsp_abi(580));
+        set_version_bytes(b"auto");
+        assert_eq!(get_version_vec(), b"580.178.04");
+
+        let entered_620_probe = Arc::new(Barrier::new(2));
+        let release_620_probe = Arc::new(Barrier::new(2));
+        {
+            let entered = Arc::clone(&entered_620_probe);
+            let release = Arc::clone(&release_620_probe);
+            *TEST_AUTO_PROBE_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
+                if abi == GspAbiVersion::R620 {
+                    entered.wait();
+                    release.wait();
+                }
+            }));
+        }
+
+        let thread_a = std::thread::spawn(|| {
+            assert!(nv_rs_rmapi_set_gsp_abi(620));
+        });
+
+        entered_620_probe.wait();
+        set_version_bytes(b"580.178.04");
+        release_620_probe.wait();
+        thread_a.join().expect("thread A panicked");
+
+        assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
+        assert!(!nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert_eq!(get_version_vec(), b"580.178.04");
     }
 }

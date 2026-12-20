@@ -664,21 +664,23 @@ class TestNodeLockOrder(unittest.TestCase):
             probe = body.find("auto_default_version_for_abi")
             self.assertNotEqual(probe, -1, f"{fn_name} missing auto_default_version_for_abi")
             prefix = body[:probe]
-            if fn_name == "nv_rs_rmapi_set_driver_version":
-                self.assertNotIn(
-                    "VersionLockGuard",
-                    prefix,
-                    f"{fn_name} must resolve auto_default_version_for_abi before VersionLockGuard::acquire",
-                )
-            else:
-                # Every VersionLockGuard::acquire before the probe must live in its own
-                # closed `{ ... }` block so the guard has dropped before probing.
-                self.assertEqual(prefix.count("VersionLockGuard::acquire"), 1)
-                self.assertRegex(
-                    prefix,
-                    r"(?s)\{\s*let\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;[^}]*\}\s*;",
-                    "set_gsp_abi must drop initial VersionLockGuard before auto_default_version_for_abi",
-                )
+            # Every VersionLockGuard::acquire before the probe must live in its own
+            # closed `{ ... }` block so the guard has dropped before probing.
+            self.assertEqual(
+                prefix.count("VersionLockGuard::acquire"),
+                1,
+                f"{fn_name} should take VersionLockGuard exactly once before auto_default_version_for_abi",
+            )
+            self.assertRegex(
+                prefix,
+                r"(?s)\{\s*let\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;[^}]*\}\s*;",
+                f"{fn_name} must drop initial VersionLockGuard before auto_default_version_for_abi",
+            )
+            self.assertIn(
+                "VERSION_CONFIG_GEN",
+                body[probe:],
+                f"{fn_name} must revalidate VERSION_CONFIG_GEN before publishing auto version",
+            )
         # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
         for fn_name, body in funcs.items():
             if "nv_rs_firmware_installed" in body and fn_name != "version_lock_tests":
