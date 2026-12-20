@@ -654,6 +654,55 @@ class TestNodeLockOrder(unittest.TestCase):
             )
 
     def test_version_lock_is_leaf_outside_firmware_probe(self):
+        def setter_errors(fn_name, body):
+            errors = []
+            probe = body.find("auto_default_version_for_abi")
+            if probe == -1:
+                return [f"{fn_name} missing auto_default_version_for_abi"]
+            prefix = body[:probe]
+            if prefix.count("VersionLockGuard::acquire") != 1:
+                errors.append(
+                    f"{fn_name} should take VersionLockGuard exactly once before auto_default_version_for_abi"
+                )
+            scoped = re.search(
+                r"(?s)\{\s*let\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;([^}]*)\}\s*;",
+                prefix,
+            )
+            if scoped is None:
+                errors.append(
+                    f"{fn_name} must drop initial VersionLockGuard before auto_default_version_for_abi"
+                )
+            elif re.search(rf"\b{re.escape(scoped[1])}\b", scoped[2]):
+                errors.append(
+                    f"{fn_name} must not move or reuse the initial VersionLockGuard out of its block"
+                )
+            post = body[probe:]
+            publish_call = (
+                "set_driver_version_override"
+                if fn_name == "nv_rs_rmapi_set_driver_version"
+                else "sync_auto_booted_driver_version"
+            )
+            gen_guard = re.search(
+                r"(?s)\bif\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*([A-Za-z_]\w*)"
+                r"(?:\s*&&\s*[^{]+)?\s*\{",
+                post,
+            )
+            if gen_guard is None:
+                errors.append(
+                    f"{fn_name} must compare VERSION_CONFIG_GEN.load(...) == snapshot before publishing"
+                )
+            else:
+                guarded_body = block_body(post, gen_guard.end())
+                if publish_call not in guarded_body:
+                    errors.append(
+                        f"{fn_name} must guard {publish_call} inside VERSION_CONFIG_GEN revalidation block"
+                    )
+                if not re.search(rf"\b{re.escape(gen_guard[1])}\b", prefix):
+                    errors.append(
+                        f"{fn_name} generation snapshot {gen_guard[1]} must be captured before probing"
+                    )
+            return errors
+
         rmapi = without_comments((ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8"))
         funcs = dict(rust_functions(rmapi))
         for fn_name in ("auto_default_version_for_abi", "nv_rs_profile_select"):
@@ -661,25 +710,28 @@ class TestNodeLockOrder(unittest.TestCase):
             self.assertNotIn("nv_rs_version_lock", funcs[fn_name], f"{fn_name} must never take nv_rs_version_lock")
         for fn_name in ("nv_rs_rmapi_set_driver_version", "nv_rs_rmapi_set_gsp_abi"):
             body = funcs[fn_name]
-            probe = body.find("auto_default_version_for_abi")
-            self.assertNotEqual(probe, -1, f"{fn_name} missing auto_default_version_for_abi")
-            prefix = body[:probe]
-            # Every VersionLockGuard::acquire before the probe must live in its own
-            # closed `{ ... }` block so the guard has dropped before probing.
-            self.assertEqual(
-                prefix.count("VersionLockGuard::acquire"),
-                1,
-                f"{fn_name} should take VersionLockGuard exactly once before auto_default_version_for_abi",
+            self.assertEqual(setter_errors(fn_name, body), [])
+            # Mutation 1: moving the guard out of its scoped block must be rejected.
+            moved_guard = re.sub(
+                r"(\{\s*let\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;[^}]*)(\}\s*;)",
+                r"\1 \2 \3",
+                body,
+                count=1,
             )
-            self.assertRegex(
-                prefix,
-                r"(?s)\{\s*let\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;[^}]*\}\s*;",
-                f"{fn_name} must drop initial VersionLockGuard before auto_default_version_for_abi",
+            self.assertTrue(
+                any("move or reuse" in e for e in setter_errors(fn_name, moved_guard)),
+                f"{fn_name} gate must reject moved VersionLockGuard",
             )
-            self.assertIn(
-                "VERSION_CONFIG_GEN",
-                body[probe:],
-                f"{fn_name} must revalidate VERSION_CONFIG_GEN before publishing auto version",
+            # Mutation 2: removing the generation comparison while retaining fetch_add must fail.
+            no_cmp = re.sub(
+                r"VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*[A-Za-z_]\w*",
+                "true",
+                body,
+                count=1,
+            )
+            self.assertTrue(
+                any("compare VERSION_CONFIG_GEN" in e for e in setter_errors(fn_name, no_cmp)),
+                f"{fn_name} gate must reject missing VERSION_CONFIG_GEN comparison even when increment remains",
             )
         # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
         for fn_name, body in funcs.items():
