@@ -370,6 +370,24 @@ fn vid_pt_wr64(_window: &PtWindow, _pa: u64, _v: u64) -> bool {
     false
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
+    vid_mem::uvm_pt_wr64_batch(window, pa, vals)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_wr64_batch(_window: &PtWindow, _pa: u64, _vals: &[u64]) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> bool {
+    vid_mem::uvm_pt_zero64_batch(window, pa, count)
+}
+#[cfg(nv_rs_edu_guest)]
+fn vid_pt_zero64_batch(_window: &PtWindow, _pa: u64, _count: u32) -> bool {
+    false
+}
+
 /// One entry of a video-memory table through the tree's BAR1 window ([`vid_pt_wr64`]). `None`: the window does not
 /// reach `pa`, or the read failed. The `nv_rs_edu_guest` build has no window.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1811,6 +1829,19 @@ impl SysmemPageTree {
         true
     }
 
+    /// Validates a 4 KiB VIDMEM table range and live allocator generation once per write/batch.
+    fn vid_write_area(&self, page: &PtPage, offset: u32, count: u32) -> Option<&VidArea> {
+        let bytes = count.checked_mul(8)?;
+        let end = offset.checked_add(bytes)?;
+        if (offset & 7) != 0 || end > 0x1000 {
+            return None;
+        }
+        self.vid.as_ref().filter(|area| {
+            area.generation == page.vid_gen
+                && (!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen))
+        })
+    }
+
     /// One entry of table `page_idx`. False: not written (no such table, an offset past it, or a video memory table
     /// from another allocator than the tree's live [`VidArea`], or one its BAR1 window does not reach); logged,
     /// rate-limited ([`pt_write_failed`]). Under the RM API lock the allocator's generation now is checked too.
@@ -1820,12 +1851,9 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = offset <= 0x1000 - 8
-                && self.vid.is_some_and(|area| {
-                    area.generation == page.vid_gen
-                        && (!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen))
-                        && vid_pt_wr64(&area.window, page.phys + u64::from(offset), val)
-                });
+            let written = self
+                .vid_write_area(page, offset, 1)
+                .is_some_and(|area| vid_pt_wr64(&area.window, page.phys + u64::from(offset), val));
             if !written {
                 pt_write_failed(self.gpu_id, page.phys, offset);
             }
@@ -1845,11 +1873,16 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let mut ok = true;
-            for (i, &v) in vals.iter().enumerate() {
-                ok &= self.write64(page_idx, first_offset + (i as u32) * 8, v);
+            let written = u32::try_from(vals.len()).ok().is_some_and(|count| {
+                self.vid_write_area(page, first_offset, count)
+                    .is_some_and(|area| {
+                        vid_pt_wr64_batch(&area.window, page.phys + u64::from(first_offset), vals)
+                    })
+            });
+            if !written {
+                pt_write_failed(self.gpu_id, page.phys, first_offset);
             }
-            return ok;
+            return written;
         }
         unsafe {
             nv_rs_uvm_write64_batch_for_dev(
@@ -1873,11 +1906,15 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let mut ok = true;
-            for i in 0..count {
-                ok &= self.write64(page_idx, first_offset + i * 8, 0);
+            let written = self
+                .vid_write_area(page, first_offset, count)
+                .is_some_and(|area| {
+                    vid_pt_zero64_batch(&area.window, page.phys + u64::from(first_offset), count)
+                });
+            if !written {
+                pt_write_failed(self.gpu_id, page.phys, first_offset);
             }
-            return ok;
+            return written;
         }
         unsafe {
             nv_rs_uvm_zero64_batch_for_dev(
@@ -8646,6 +8683,9 @@ mod tests {
             pub(crate) frees: Vec<u64>,
             pub(crate) fail_writes: bool,
             pub(crate) fail_reads: bool,
+            pub(crate) scalar_writes: usize,
+            pub(crate) batch_writes: usize,
+            pub(crate) batch_zeros: usize,
         }
 
         std::thread_local! {
@@ -8670,6 +8710,9 @@ mod tests {
                 frees: Vec::new(),
                 fail_writes: false,
                 fail_reads: false,
+                scalar_writes: 0,
+                batch_writes: 0,
+                batch_zeros: 0,
             };
             FAKE.with(|slot| *slot.borrow_mut() = Some(fake));
             Installed
@@ -8726,8 +8769,53 @@ mod tests {
 
         pub(crate) fn uvm_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
             on(window.gpu, |fake| {
-                let word = usize::try_from(pa.checked_sub(BASE)? / 8).ok().filter(|&word| word < fake.words.len())?;
+                fake.scalar_writes += 1;
+                let word = usize::try_from(pa.checked_sub(BASE)? / 8)
+                    .ok()
+                    .filter(|&word| word < fake.words.len())?;
                 (!fake.fail_writes).then(|| fake.words[word] = v)
+            })
+            .is_some()
+        }
+
+        pub(crate) fn uvm_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
+            if vals.is_empty() {
+                return true;
+            }
+            on(window.gpu, |fake| {
+                fake.batch_writes += 1;
+                let off = pa.checked_sub(BASE)?;
+                if (off & 7) != 0 {
+                    return None;
+                }
+                let start = usize::try_from(off / 8).ok()?;
+                let end = start.checked_add(vals.len())?;
+                if end > fake.words.len() || fake.fail_writes {
+                    return None;
+                }
+                fake.words[start..end].copy_from_slice(vals);
+                Some(())
+            })
+            .is_some()
+        }
+
+        pub(crate) fn uvm_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> bool {
+            if count == 0 {
+                return true;
+            }
+            on(window.gpu, |fake| {
+                fake.batch_zeros += 1;
+                let off = pa.checked_sub(BASE)?;
+                if (off & 7) != 0 {
+                    return None;
+                }
+                let start = usize::try_from(off / 8).ok()?;
+                let end = start.checked_add(count as usize)?;
+                if end > fake.words.len() || fake.fail_writes {
+                    return None;
+                }
+                fake.words[start..end].fill(0);
+                Some(())
             })
             .is_some()
         }
@@ -8806,6 +8894,69 @@ mod tests {
             assert_eq!(fake.frees, tables);
             assert!(fake.used.iter().all(|&used| !used));
         });
+    }
+
+    #[test]
+    fn vidmem_write64_and_zero64_batch_match_scalar_and_hoist_checks() {
+        const GPU: u32 = 17;
+        let _fake = fake_vid_mem::install(GPU, 3, 4);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let base = tree.pages.as_slice()[0].phys;
+        let vals = [0x1111_0001u64, 0x2222_0002, 0x3333_0003, 0x4444_0004];
+
+        // Empty batch/zero is a no-op with zero window calls.
+        assert!(tree.write64_batch(0, 0, &[]));
+        assert!(tree.zero64_batch(0, 0, 0));
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 0, 0));
+        });
+
+        // Batch write dispatches once, matches scalar results, and never loops per entry.
+        assert!(unsafe { with_rmapi_lock(|| tree.write64_batch(0, 16, &vals)) });
+        for (i, &want) in vals.iter().enumerate() {
+            assert_eq!(fake_vid_mem::rd64(base + 16 + i as u64 * 8), want);
+        }
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 0));
+        });
+
+        // Batch zero dispatches once and clears only the targeted slice.
+        assert!(unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 24, 2)) });
+        assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 24), 0);
+        assert_eq!(fake_vid_mem::rd64(base + 32), 0);
+        assert_eq!(fake_vid_mem::rd64(base + 40), vals[3]);
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 1));
+        });
+
+        // Unaligned, out-of-bounds, and stale-generation batches fail without touching memory.
+        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 12, &vals)) });
+        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 0x1000 - 16, &vals)) });
+        assert!(!unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 0x1000 - 8, 2)) });
+        fake_vid_mem::with(|f| f.generation = 4);
+        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 16, &vals)) });
+        assert!(!unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 16, 1)) });
+        assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 40), vals[3]);
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 1));
+        });
+
+        // Matching generation with write failure returns false cleanly.
+        fake_vid_mem::with(|f| {
+            f.generation = 3;
+            f.fail_writes = true;
+        });
+        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 16, &vals)) });
+        assert!(!unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 16, 1)) });
+        fake_vid_mem::with(|f| {
+            f.fail_writes = false;
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 2));
+        });
+
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
     const SENTINEL: u64 = 0x5e47_1e1a_5e47_1e1a;
