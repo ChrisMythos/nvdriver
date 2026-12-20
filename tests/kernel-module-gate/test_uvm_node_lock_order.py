@@ -902,13 +902,42 @@ class TestNodeLockOrder(unittest.TestCase):
             "set_driver_version_override",
         )
 
-        def publish_helper_errors(fn_map, pub_src):
+        def fn_bodies_map(src):
+            by_name = {}
+            for name, body in rust_functions(src):
+                by_name.setdefault(name, []).append(body)
+            return by_name
+
+        def direct_store_errors(src):
+            errs = []
+            # Exempt ONLY the test teardown `impl Drop for VersionTestGuard`, never production `drop`.
+            vtg_drop_bodies = set()
+            vtg_impl = re.search(r"\bimpl\s+Drop\s+for\s+VersionTestGuard\s*\{", src)
+            if vtg_impl is not None:
+                vtg_block = block_body(src, vtg_impl.end())
+                for name, body in rust_functions(vtg_block):
+                    if name == "drop":
+                        vtg_drop_bodies.add(body)
+            for name, body in rust_functions(src):
+                if name == "publish_driver_version_locked":
+                    continue
+                if name == "drop" and body in vtg_drop_bodies:
+                    continue
+                for store_sym in direct_store_syms:
+                    if re.search(rf"\b{store_sym}\s*\(", body):
+                        errs.append(
+                            f"{name} must not call {store_sym} directly outside publish_driver_version_locked"
+                        )
+            return errs
+
+        def publish_helper_errors(fn_bodies, pub_src):
             errs = []
             if not pub_src:
                 return ["missing publish_driver_version_locked helper"]
             if "VersionLockGuard::acquire" in pub_src:
                 errs.append("publish_driver_version_locked must not acquire VersionLockGuard")
-            # Walk transitive callees inside `rmapi_node.rs` to ensure firmware probes are unreachable.
+            # Walk ALL bodies of every transitive callee in `rmapi_node.rs` so duplicate cfg
+            # definitions cannot hide an earlier body reaching `nv_rs_firmware_installed`.
             visited = {"publish_driver_version_locked"}
             queue = [pub_src]
             while queue:
@@ -917,9 +946,9 @@ class TestNodeLockOrder(unittest.TestCase):
                     errs.append("publish_driver_version_locked transitively reaches nv_rs_firmware_installed")
                     break
                 for callee in re.findall(r"\b([A-Za-z_]\w*)\s*\(", cur):
-                    if callee in fn_map and callee not in visited:
+                    if callee in fn_bodies and callee not in visited:
                         visited.add(callee)
-                        queue.append(fn_map[callee])
+                        queue.extend(fn_bodies[callee])
             # Require every store symbol in `expected_order` to appear exactly once and in order.
             positions = []
             for sym in expected_order:
@@ -934,19 +963,12 @@ class TestNodeLockOrder(unittest.TestCase):
                 errs.append(f"publish_driver_version_locked must execute {expected_order} in order")
             return errs
 
-        # Ensure the three client version stores never appear in any other production function
-        # outside `publish_driver_version_locked` (and test teardown `VersionTestGuard::drop`).
-        for fn_name, body in funcs.items():
-            if fn_name in ("publish_driver_version_locked", "drop"):
-                continue
-            for store_sym in direct_store_syms:
-                self.assertIsNone(
-                    re.search(rf"\b{store_sym}\s*\(", body),
-                    f"{fn_name} must not call {store_sym} directly outside publish_driver_version_locked",
-                )
+        all_funcs = list(rust_functions(rmapi))
+        fn_bodies = fn_bodies_map(rmapi)
+        self.assertEqual(direct_store_errors(rmapi), [])
 
         pub_body = funcs.get("publish_driver_version_locked", "")
-        self.assertEqual(publish_helper_errors(funcs, pub_body), [])
+        self.assertEqual(publish_helper_errors(fn_bodies, pub_body), [])
         # Mutation 8: moving publish_driver_version_locked before the generation `if` must fail.
         drv_body = funcs["nv_rs_rmapi_set_driver_version"]
         moved_cfg = re.sub(
@@ -964,17 +986,57 @@ class TestNodeLockOrder(unittest.TestCase):
         # Mutation 9: calling a firmware-probing resolver from publish_driver_version_locked must fail.
         pub_with_probe = pub_body + "\nlet _ = auto_default_version_for_abi(GspAbiVersion::R580);"
         self.assertTrue(
-            any("transitively reaches nv_rs_firmware_installed" in e for e in publish_helper_errors(funcs, pub_with_probe)),
+            any("transitively reaches nv_rs_firmware_installed" in e for e in publish_helper_errors(fn_bodies, pub_with_probe)),
             "publish_driver_version_locked gate must reject transitive firmware probe callees",
         )
         # Mutation 10: appending a repeated out-of-order store in publish_driver_version_locked must fail.
         pub_dup_store = pub_body + "\nnv_rs_core::rmapi::client::set_auto_driver_version(auto);"
         self.assertTrue(
-            any("exactly once" in e for e in publish_helper_errors(funcs, pub_dup_store)),
+            any("exactly once" in e for e in publish_helper_errors(fn_bodies, pub_dup_store)),
             "publish_driver_version_locked gate must reject repeated/out-of-order stores",
         )
+        # Mutation 11: inserting a direct store in an earlier duplicate cfg definition (host
+        # `set_vaspace_page_directory_full`) must be rejected even though a later guest stub exists.
+        self.assertGreaterEqual(
+            len(fn_bodies.get("set_vaspace_page_directory_full", [])),
+            2,
+            "expected host + guest definitions of set_vaspace_page_directory_full",
+        )
+        host_store_mut = re.sub(
+            r"(fn\s+set_vaspace_page_directory_full\b[^{]*\{)",
+            r'\1 nv_rs_core::rmapi::client::set_driver_version_override(b"580.178.04");',
+            rmapi,
+            count=1,
+        )
+        self.assertTrue(
+            any("set_vaspace_page_directory_full" in e for e in direct_store_errors(host_store_mut)),
+            "direct-store ban must inspect earlier duplicate definitions",
+        )
+        # Mutation 12: inserting a direct store in production `VersionLockGuard::drop` must fail.
+        prod_drop_mut = re.sub(
+            r"(impl\s+Drop\s+for\s+VersionLockGuard\s*\{(?:\s*#\[[^\]]*\])*\s*fn\s+drop\s*\([^)]*\)\s*\{)",
+            r'\1 nv_rs_core::rmapi::client::set_driver_version_override(b"580.178.04");',
+            rmapi,
+            count=1,
+            flags=re.S,
+        )
+        self.assertNotEqual(prod_drop_mut, rmapi, "VersionLockGuard::drop anchor missing")
+        self.assertTrue(
+            any("drop must not call set_driver_version_override" in e for e in direct_store_errors(prod_drop_mut)),
+            "direct-store ban must reject stores in production VersionLockGuard::drop",
+        )
+        # Mutation 13: duplicated callee whose earlier body reaches `nv_rs_firmware_installed` must fail.
+        dup_probe_bodies = dict(fn_bodies)
+        dup_probe_bodies["dup_probe_helper"] = ["nv_rs_firmware_installed();", ""]
+        self.assertTrue(
+            any(
+                "transitively reaches nv_rs_firmware_installed" in e
+                for e in publish_helper_errors(dup_probe_bodies, pub_body + "\ndup_probe_helper();")
+            ),
+            "transitive firmware-probe walk must inspect all duplicate bodies of a callee",
+        )
         # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
-        for fn_name, body in funcs.items():
+        for fn_name, body in all_funcs:
             if "nv_rs_firmware_installed" in body and fn_name != "version_lock_tests":
                 self.assertNotIn("VersionLockGuard", body, f"{fn_name} mixes VersionLockGuard and firmware probe")
 
