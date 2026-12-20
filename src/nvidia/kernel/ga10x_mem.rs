@@ -1843,6 +1843,72 @@ impl Ga10xMem {
         self.map4k_flags(root, va, pa, sys, kind, false, false)
     }
 
+    /// Batched context-buffer mapper: maps `bytes` (4 KiB pages) from `pa` at `va` with explicit
+    /// `sys` / `priv_only` / `read_only` flags, caching PD0/PT lookups across 512-entry chunks and
+    /// writing MMU v2 PTEs via BAR1 WC burst writes.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn map4k_range_ctx(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        bytes: u64,
+        sys: bool,
+        priv_only: bool,
+        read_only: bool,
+    ) -> Result<(), i32> {
+        let pages_n = bytes.div_ceil(0x1000);
+        if pages_n == 0 || pa == 0 {
+            return Ok(());
+        }
+        if self.v3 {
+            let mut done = 0u64;
+            while done < pages_n {
+                let cur_va = va.checked_add(done << 12).ok_or(EINVAL)?;
+                let cur_pa = pa.checked_add(done << 12).ok_or(EINVAL)?;
+                let pt_idx = (cur_va >> 12) & 0x1ff;
+                let chunk = (pages_n - done).min(512 - pt_idx);
+                cur_pa.checked_add((chunk - 1) << 12).ok_or(EINVAL)?;
+                let (dirs, n) = self.dirs(cur_va);
+                let mut pt = root;
+                for &off in &dirs[..n] {
+                    pt = self.pde_child_v3(pt, off).ok_or(ENOMEM)?;
+                }
+                for j in 0..chunk {
+                    let pte = self.pte(cur_pa + (j << 12), sys, 0, priv_only, read_only);
+                    self.wr64(pt + (pt_idx + j) * 8, pte);
+                }
+                done += chunk;
+            }
+            return Ok(());
+        }
+        let flags = self.pte(0, sys, 0, priv_only, read_only);
+        let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0 = 0u64;
+        while done < pages_n {
+            let cur_va = va.checked_add(done << 12).ok_or(EINVAL)?;
+            let cur_pa = pa.checked_add(done << 12).ok_or(EINVAL)?;
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let chunk = (pages_n - done).min(512 - pt_idx);
+            cur_pa.checked_add((chunk - 1) << 12).ok_or(EINVAL)?;
+            let pd0_key = cur_va >> 29;
+            let pd0 = if pd0_key == cached_pd0_key {
+                cached_pd0
+            } else {
+                let p = self.ensure_pd0(root, cur_va)?;
+                cached_pd0_key = pd0_key;
+                cached_pd0 = p;
+                p
+            };
+            let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
+            self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
     /// Maps `pages_n` contiguous 4 KiB VRAM pages starting at `(va, phys_start)` using MMU v2
     /// 2 MiB huge pages (PD0 low leaf PTE) and 64 KiB big pages (PD0 low Big-PT) wherever aligned,
     /// falling back to 4 KiB Small-PT entries for unaligned head/tail regions.
@@ -2616,6 +2682,88 @@ mod tests {
         mem.free_sys_pool_after_gsp_stop(&mut sys);
         assert!(!mem.sys_pool.live);
         assert!(sys.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn map4k_range_ctx_matches_scalar_v2_and_v3_across_2m_boundary() {
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let info = fw::StaticInfo {
+            fb_length: 0,
+            heap_base: 0,
+            heap_limit: 0,
+            ..Default::default()
+        };
+        // Cross the 2 MiB boundary (pt_idx = 508..512, then 0..6) with a partial tail length.
+        let va = 0x0000_7ff8_001f_c000u64;
+        let pa = 0x0000_0002_0000_0000u64;
+        let bytes = 9u64 * 0x1000 + 0x123;
+        let pages_n = bytes.div_ceil(0x1000);
+
+        for (v3, sys_flag, priv_only, read_only) in [
+            (false, false, true, false),
+            (false, false, true, true),
+            (false, true, true, true),
+            (false, false, false, false),
+            (true, true, true, true),
+        ] {
+            let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+            sys_pool.open(pci, 0x10000).expect("open test syspool");
+            let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+            mem.init_zero_fb_sized(pci, info, v3, false, &mut sys_pool, 1 << 20)
+                .expect("init_zero_fb");
+            let root_s = mem.alloc(0x1000, 0x1000).unwrap();
+            let root_b = mem.alloc(0x1000, 0x1000).unwrap();
+
+            let mut off = 0u64;
+            while off < bytes {
+                mem.map4k_flags(
+                    root_s,
+                    va + off,
+                    pa + off,
+                    sys_flag,
+                    0,
+                    priv_only,
+                    read_only,
+                )
+                .unwrap();
+                off += 0x1000;
+            }
+            mem.map4k_range_ctx(root_b, va, pa, bytes, sys_flag, priv_only, read_only)
+                .unwrap();
+
+            for i in 0..pages_n {
+                let cur_va = va + (i << 12);
+                let (ls, ps, _) = mem.probe4k(root_s, cur_va);
+                let (lb, pb, _) = mem.probe4k(root_b, cur_va);
+                assert_eq!(lb, ls, "v3={v3} page {i} level mismatch");
+                assert_eq!(pb, ps, "v3={v3} page {i} PTE mismatch");
+            }
+            // No-op on zero bytes or zero pa; EINVAL on va/pa overflow.
+            let used = mem.int_used;
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, 0x2000, 0x4000, 0, false, true, false),
+                Ok(())
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, 0x2000, 0, 0x4000, false, true, false),
+                Ok(())
+            );
+            assert_eq!(mem.int_used, used);
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, 0x2000, u64::MAX - 0x0fff, 0x2000, false, true, false),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(root_b, u64::MAX - 0x0fff, 0x4000, 0x2000, false, true, false),
+                Err(EINVAL)
+            );
+
+            mem.fini();
+            mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+            assert!(sys_pool.close());
+        }
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 }
