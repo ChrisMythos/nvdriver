@@ -2501,6 +2501,71 @@ fn reconcile_cuda_limit(
     }
 }
 
+/// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`ctrl0080internal.h:82`, `paramSize = 0`).
+const CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE: u32 = 0x0080_2004;
+
+/// Mirrors stock `_deviceTeardown` -> `deviceKPerfCudaLimitCliDisable`
+/// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/device.c:510`, `kern_cuda_limit.c:48-77`):
+/// for each live `Device` (`0x0080`) mirror of `(gpu, client)` (or the single `device`
+/// handle when `Some`) whose CUDA limit is active (`cuda_limit_refcnt > 0`) or desynced,
+/// sends `0x0080_2004` on `(internal_client, internal_device)`.
+/// Clears `cuda_limit_refcnt` and `cuda_limit_desynced` once GSP-RM confirms disable (or
+/// reports no active limit remains: `INVALID_REQUEST` / `INVALID_STATE`) so a retried
+/// `RM_FREE` never double-decrements GSP-RM's counter; never aborts teardown on error.
+fn disable_cuda_limit_mirrors_with(
+    gpu: u32,
+    client: u32,
+    device: Option<u32>,
+    internal_client: u32,
+    internal_device: u32,
+    mut send_disable: impl FnMut(u32, u32) -> Result<u32, i32>,
+) {
+    const ST_INVALID_REQUEST: u32 = nv_rs_core::rmapi::status::INVALID_REQUEST.0;
+    if internal_client == 0 || internal_device == 0 {
+        return;
+    }
+    let hi = mirror_hi();
+    for i in 0..hi {
+        let m = table()[i];
+        if !m.used
+            || m.gpu != gpu
+            || m.client != client
+            || !m.is_device()
+            || device.is_some_and(|d| m.object != d)
+        {
+            continue;
+        }
+        if m.cuda_limit_refcnt == 0 && !m.cuda_limit_desynced {
+            continue;
+        }
+        let r = send_disable(internal_client, internal_device);
+        trace(
+            b"cuda limit disable (client, device, status)\0",
+            client,
+            m.object,
+            err(r),
+            0,
+        );
+        if matches!(r, Ok(0 | ST_INVALID_REQUEST | ST_INVALID_STATE)) {
+            table()[i].cuda_limit_refcnt = 0;
+            table()[i].cuda_limit_desynced = false;
+        }
+    }
+}
+
+#[inline(never)]
+fn disable_cuda_limit_for_teardown(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    client: u32,
+    device: Option<u32>,
+) {
+    let (ic, id) = (g.mem.info.client, g.mem.info.device);
+    disable_cuda_limit_mirrors_with(gpu, client, device, ic, id, |c, d| {
+        g.rm_control(c, d, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, &mut [])
+    });
+}
+
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
 /// fell back to native CPU-RM (`GpuProps::cuda_limit_refs`) and succeeded.
 #[inline]
@@ -7872,6 +7937,9 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         drop_subtree(gpu_nice, None, mem, false, m.gpu, root, object);
         return None;
     };
+    if m.is_device() {
+        disable_cuda_limit_for_teardown(g, m.gpu, root, Some(object));
+    }
     let r = g.rm_free(root, parent, object);
     trace(
         b"free (client, object, class, status)\0",
@@ -10467,6 +10535,9 @@ fn pre_free_mirrored_object(
 ) -> Option<u32> {
     match ga10x::get(m.gpu) {
         Some(g) => {
+            if m.is_device() {
+                disable_cuda_limit_for_teardown(g, m.gpu, client, Some(object));
+            }
             let eff_parent = if m.parent != 0 { m.parent } else { parent };
             let r = g.rm_free(client, eff_parent, object);
             trace(
@@ -10718,6 +10789,7 @@ fn free_client_root_on_gpu_raw_mode(
             Err(crate::ga10x_gsp::EBUSY)
         };
     }
+    disable_cuda_limit_for_teardown(g, gpu, client, None);
     let r = g.rm_free(client, 0, client);
     trace(
         b"free client (client, gpu, status)\0",
@@ -12527,6 +12599,7 @@ pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
             let Some(g) = g else {
                 return DetachDeviceOutcome::Unconfirmed { timed_out: false };
             };
+            disable_cuda_limit_for_teardown(g, gpu, client, Some(object));
             let r = g.rm_free(client, parent, object);
             trace(
                 b"free detached device (client, object, status)\0",
@@ -17268,6 +17341,270 @@ mod tests {
         assert!(table()[slot].cuda_limit_desynced);
 
         drop_client(gpu, client);
+    }
+
+    #[test]
+    fn cuda_limit_teardown_disables_active_and_desynced_devices_once() {
+        let _guard = lock_mirror();
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 0xd01;
+        let other_gpu = 0xd02;
+        let owner = 0x7778;
+        let client = 0xc1d0_0010;
+        let other_client = 0xc1d0_0011;
+        let dev_active = 0xd1d0_0010;
+        let dev_desynced = 0xd1d0_0011;
+        let dev_idle = 0xd1d0_0012;
+        let dev_other = 0xd1d0_0013;
+        let (ic, id) = (0xc1d0_f000, 0xcaf0_f000);
+        drop_client(gpu, client);
+        drop_client(gpu, other_client);
+        drop_client(other_gpu, client);
+
+        for m in [
+            Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY },
+            Mirror {
+                gpu,
+                owner,
+                client,
+                parent: client,
+                object: dev_active,
+                class: 0x80,
+                cuda_limit_refcnt: 2,
+                ..EMPTY
+            },
+            Mirror {
+                gpu,
+                owner,
+                client,
+                parent: client,
+                object: dev_desynced,
+                class: 0x80,
+                cuda_limit_desynced: true,
+                ..EMPTY
+            },
+            Mirror {
+                gpu,
+                owner,
+                client,
+                parent: client,
+                object: dev_idle,
+                class: 0x80,
+                ..EMPTY
+            },
+            Mirror {
+                gpu,
+                owner,
+                client: other_client,
+                parent: other_client,
+                object: dev_other,
+                class: 0x80,
+                cuda_limit_refcnt: 1,
+                ..EMPTY
+            },
+            Mirror {
+                gpu: other_gpu,
+                owner,
+                client,
+                parent: client,
+                object: dev_other,
+                class: 0x80,
+                cuda_limit_refcnt: 1,
+                ..EMPTY
+            },
+        ] {
+            assert!(add(m));
+        }
+
+        // Zero internal handles: safe no-op, state untouched.
+        let mut calls = std::vec::Vec::new();
+        disable_cuda_limit_mirrors_with(gpu, client, None, 0, id, |c, d| {
+            calls.push((c, d));
+            Ok(0)
+        });
+        assert!(calls.is_empty());
+
+        // Idle device (refcnt == 0 && !desynced): no RPC.
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_idle), ic, id, |c, d| {
+            calls.push((c, d));
+            Ok(0)
+        });
+        assert!(calls.is_empty());
+
+        // Single-device transport error leaves refcnt set for retry.
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), ic, id, |c, d| {
+            calls.push((c, d));
+            Err(-5)
+        });
+        assert_eq!(calls, std::vec![(ic, id)]);
+        let s_active = find_slot(client, dev_active).unwrap();
+        assert_eq!(table()[s_active].cuda_limit_refcnt, 2);
+
+        // Retry succeeds: clears refcnt so a second teardown pass does not double-send.
+        calls.clear();
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), ic, id, |c, d| {
+            calls.push((c, d));
+            Ok(0)
+        });
+        assert_eq!(calls, std::vec![(ic, id)]);
+        assert_eq!(table()[s_active].cuda_limit_refcnt, 0);
+        calls.clear();
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), ic, id, |c, d| {
+            calls.push((c, d));
+            Ok(0)
+        });
+        assert!(calls.is_empty());
+
+        // Client-wide teardown (`device = None`) disables only remaining desynced device on `(gpu, client)`,
+        // clears desync on `INVALID_REQUEST` (`0x3f`), and does not touch other clients or other GPUs.
+        disable_cuda_limit_mirrors_with(gpu, client, None, ic, id, |c, d| {
+            calls.push((c, d));
+            Ok(nv_rs_core::rmapi::status::INVALID_REQUEST.0)
+        });
+        assert_eq!(calls, std::vec![(ic, id)]);
+        let s_desynced = find_slot(client, dev_desynced).unwrap();
+        assert!(!table()[s_desynced].cuda_limit_desynced);
+        let s_other_cli = find_slot(other_client, dev_other).unwrap();
+        assert_eq!(table()[s_other_cli].cuda_limit_refcnt, 1);
+
+        drop_client(gpu, client);
+        drop_client(gpu, other_client);
+        drop_client(other_gpu, client);
+    }
+
+    #[test]
+    fn cuda_limit_teardown_wire_order_device_and_client_free() {
+        let _guard = lock_mirror();
+        let gpu = 0xd03;
+        let owner = 0x7779;
+        let client = 0xc1d0_0020;
+        let dev = 0xd1d0_0020;
+        let (ic, id) = (0xc1e0_0001, 0xcaf0_0001);
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let ctrl_reply = [0u8; CTRL_HDR];
+        let free_reply = [0u8; 16];
+
+        // 1) Active device (`cuda_limit_refcnt > 0`) on client-root free sends `0x0080_2004`
+        //    on `(internal_client, internal_device)` BEFORE `FREE(client, 0, client)`.
+        let (res, ctrl_sent, free_sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::FREE, &free_reply),
+            ],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.info.client = ic;
+                    g.mem.info.device = id;
+                    drop_client(gpu, client);
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev,
+                        class: 0x80,
+                        cuda_limit_refcnt: 1,
+                        ..EMPTY
+                    }));
+                    let mut budget = objs::ClientRetireBudget::new_synchronous();
+                    let r = free_client_root_on_gpu_raw_mode(None, gpu, client, false, &mut budget);
+                    let slot = find_slot(client, dev).unwrap();
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                    drop_client(gpu, client);
+                    r
+                });
+                (
+                    res,
+                    gsp.test_cmdq_payload(0, CTRL_HDR),
+                    gsp.test_cmdq_payload(1, 12),
+                )
+            },
+        );
+        assert_eq!(res, Ok(0));
+        assert_eq!(
+            [rd(&ctrl_sent, 0), rd(&ctrl_sent, 4), rd(&ctrl_sent, 8), rd(&ctrl_sent, 16)],
+            [ic, id, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0]
+        );
+        assert_eq!([rd(&free_sent, 0), rd(&free_sent, 4), rd(&free_sent, 8)], [client, 0, client]);
+
+        // 2) Explicit device free (`pre_free_mirrored_object`) with `cuda_limit_desynced` sends
+        //    `0x0080_2004` BEFORE `FREE(client, client, dev)`.
+        let mut node = Node::new();
+        let (pre_st, ctrl_sent, free_sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::FREE, &free_reply),
+            ],
+            |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.info.client = ic;
+                    g.mem.info.device = id;
+                    drop_client(gpu, client);
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                    let dev_m = Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev,
+                        class: 0x80,
+                        cuda_limit_desynced: true,
+                        ..EMPTY
+                    };
+                    assert!(add(dev_m));
+                    let st = pre_free_mirrored_object(&mut node, client, client, dev, dev_m);
+                    drop_client(gpu, client);
+                    st
+                });
+                (
+                    st,
+                    gsp.test_cmdq_payload(0, CTRL_HDR),
+                    gsp.test_cmdq_payload(1, 12),
+                )
+            },
+        );
+        assert_eq!(pre_st, None);
+        assert_eq!(
+            [rd(&ctrl_sent, 0), rd(&ctrl_sent, 4), rd(&ctrl_sent, 8), rd(&ctrl_sent, 16)],
+            [ic, id, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0]
+        );
+        assert_eq!(
+            [rd(&free_sent, 0), rd(&free_sent, 4), rd(&free_sent, 8)],
+            [client, client, dev]
+        );
+
+        // 3) Idle device (`cuda_limit_refcnt == 0 && !cuda_limit_desynced`) sends only `FREE`.
+        let (idle_res, free_only) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::FREE, &free_reply)],
+            |gsp| {
+                let r = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.info.client = ic;
+                    g.mem.info.device = id;
+                    drop_client(gpu, client);
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev,
+                        class: 0x80,
+                        ..EMPTY
+                    }));
+                    let mut budget = objs::ClientRetireBudget::new_synchronous();
+                    let r = free_client_root_on_gpu_raw_mode(None, gpu, client, false, &mut budget);
+                    drop_client(gpu, client);
+                    r
+                });
+                (r, gsp.test_cmdq_payload(0, 12))
+            },
+        );
+        assert_eq!(idle_res, Ok(0));
+        assert_eq!([rd(&free_only, 0), rd(&free_only, 4), rd(&free_only, 8)], [client, 0, client]);
     }
 
     #[test]
