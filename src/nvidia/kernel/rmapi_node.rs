@@ -10483,55 +10483,49 @@ mod version_lock_tests {
             })
         }
 
-        fn worker_pause(&self, label: &str) {
-            let mut st = self
-                .state
+        fn lock_state(&self) -> std::sync::MutexGuard<'_, (bool, bool)> {
+            self.state
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.0 = true;
-            self.cv.notify_all();
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn wait_until(
+            &self,
+            mut st: std::sync::MutexGuard<'_, (bool, bool)>,
+            ready: impl Fn(&(bool, bool)) -> bool,
+            label: &str,
+            what: &str,
+        ) {
             let deadline = Instant::now() + PROBE_WAIT_TIMEOUT;
-            while !st.1 {
+            while !ready(&st) {
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    panic!("{label}: timed out waiting for coordinator to release probe");
+                    panic!("{label}: timed out waiting for {what}");
                 };
                 let (next, res) = self
                     .cv
                     .wait_timeout(st, rem)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 st = next;
-                if res.timed_out() && !st.1 {
-                    panic!("{label}: timed out waiting for coordinator to release probe");
+                if res.timed_out() && !ready(&st) {
+                    panic!("{label}: timed out waiting for {what}");
                 }
             }
+        }
+
+        fn worker_pause(&self, label: &str) {
+            let mut st = self.lock_state();
+            st.0 = true;
+            self.cv.notify_all();
+            self.wait_until(st, |s| s.1, label, "coordinator to release probe");
         }
 
         fn wait_entered(&self, label: &str) {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let deadline = Instant::now() + PROBE_WAIT_TIMEOUT;
-            while !st.0 {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    panic!("{label}: timed out waiting for worker to enter probe");
-                };
-                let (next, res) = self
-                    .cv
-                    .wait_timeout(st, rem)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st = next;
-                if res.timed_out() && !st.0 {
-                    panic!("{label}: timed out waiting for worker to enter probe");
-                }
-            }
+            let st = self.lock_state();
+            self.wait_until(st, |s| s.0, label, "worker to enter probe");
         }
 
         fn release(&self) {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut st = self.lock_state();
             st.1 = true;
             self.cv.notify_all();
         }
@@ -10678,8 +10672,15 @@ mod version_lock_tests {
         assert!(nv_rs_rmapi_set_gsp_abi(580));
 
         // Explicit version does not probe firmware and leaves auto mode off.
+        // Measure the delta across the explicit setter so inherited auto mode during the
+        // `nv_rs_rmapi_set_gsp_abi(580)` setup call cannot pollute the assertion.
+        let probes_before_explicit = TEST_FIRMWARE_PROBES.load(Ordering::Relaxed);
         set_version_bytes(b"580.178.04");
-        assert_eq!(TEST_FIRMWARE_PROBES.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            TEST_FIRMWARE_PROBES.load(Ordering::Relaxed),
+            probes_before_explicit,
+            "explicit driver_version must not probe firmware"
+        );
         assert!(!TEST_VERSION_LOCK_HELD.with(|held| held.get()));
 
         // Auto mode with 580.196.07-only firmware probes outside the lock and picks 580.196.07.

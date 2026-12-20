@@ -656,9 +656,20 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_version_lock_is_leaf_outside_firmware_probe(self):
         def setter_errors(fn_name, body):
             errors = []
-            probe = body.find("auto_default_version_for_abi")
-            if probe == -1:
+            probes = list(re.finditer(r"\bauto_default_version_for_abi\s*\(", body))
+            if not probes:
                 return [f"{fn_name} missing auto_default_version_for_abi"]
+            ver_guard_pat = r"\blet\s+([A-Za-z_]\w*)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
+            for probe_match in probes:
+                if guard_covers(body, ver_guard_pat, probe_match):
+                    errors.append(
+                        f"{fn_name} calls auto_default_version_for_abi while holding VersionLockGuard"
+                    )
+            if len(probes) != 1:
+                errors.append(
+                    f"{fn_name} must call auto_default_version_for_abi exactly once (found {len(probes)})"
+                )
+            probe = probes[0].start()
             prefix = body[:probe]
             if prefix.count("VersionLockGuard::acquire") != 1:
                 errors.append(
@@ -888,6 +899,28 @@ class TestNodeLockOrder(unittest.TestCase):
                 any("must not call set_driver_version_override directly" in e for e in setter_errors(fn_name, direct_store)),
                 f"{fn_name} gate must reject direct version stores outside publish_driver_version_locked",
             )
+            # Mutation 7c: inserting a second auto_default_version_for_abi call under the
+            # post-probe VersionLockGuard must be rejected.
+            second_locked_probe = body[:probe_idx] + re.sub(
+                r"(\blet\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;)",
+                r"\1 let _ = auto_default_version_for_abi(GspAbiVersion::R580);",
+                body[probe_idx:],
+                count=1,
+            )
+            self.assertNotEqual(
+                second_locked_probe,
+                body,
+                f"{fn_name} post-probe VersionLockGuard anchor missing",
+            )
+            second_probe_errs = setter_errors(fn_name, second_locked_probe)
+            self.assertTrue(
+                any("while holding VersionLockGuard" in e for e in second_probe_errs),
+                f"{fn_name} gate must reject a second auto_default_version_for_abi under post-probe VersionLockGuard",
+            )
+            self.assertTrue(
+                any("exactly once" in e for e in second_probe_errs),
+                f"{fn_name} gate must reject multiple auto_default_version_for_abi calls",
+            )
         # Verify shared publication helper enforces exact locked store order (each store once,
         # never out-of-order/duplicated) and never reaches firmware probes directly or transitively.
         expected_order = [
@@ -1070,10 +1103,19 @@ class TestNodeLockOrder(unittest.TestCase):
             ),
             "transitive firmware-probe walk must inspect all duplicate bodies extracted by fn_bodies_map",
         )
-        # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
+        # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed
+        # or auto_default_version_for_abi.
+        ver_guard_pat = r"\blet\s+([A-Za-z_]\w*)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
         for fn_name, body in all_funcs:
-            if "nv_rs_firmware_installed" in body and fn_name != "version_lock_tests":
+            if fn_name == "version_lock_tests":
+                continue
+            if "nv_rs_firmware_installed" in body:
                 self.assertNotIn("VersionLockGuard", body, f"{fn_name} mixes VersionLockGuard and firmware probe")
+            for probe_match in re.finditer(r"\bauto_default_version_for_abi\s*\(", body):
+                self.assertFalse(
+                    guard_covers(body, ver_guard_pat, probe_match),
+                    f"{fn_name} calls auto_default_version_for_abi while holding VersionLockGuard",
+                )
 
 
 if __name__ == "__main__":
