@@ -676,30 +676,67 @@ class TestNodeLockOrder(unittest.TestCase):
                 errors.append(
                     f"{fn_name} must not move or reuse the initial VersionLockGuard out of its block"
                 )
-            post = body[probe:]
-            publish_call = (
-                "set_driver_version_override"
+            # Restrict post-probe checks to the enclosing auto-resolution block (`loop { ... }`
+            # or `if need_auto { ... }`) so non-auto `else` branches are not conflated with it.
+            post_tail = body[probe:]
+            auto_post = block_body(post_tail + "}", 0)
+            publish_calls = (
+                (
+                    "set_auto_driver_version",
+                    "set_configured_driver_version",
+                    "set_driver_version_override",
+                )
                 if fn_name == "nv_rs_rmapi_set_driver_version"
-                else "sync_auto_booted_driver_version"
+                else ("sync_auto_booted_driver_version",)
             )
             gen_guard = re.search(
                 r"(?s)\bif\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*([A-Za-z_]\w*)"
                 r"(?:\s*&&\s*[^{]+)?\s*\{",
-                post,
+                auto_post,
             )
             if gen_guard is None:
                 errors.append(
                     f"{fn_name} must compare VERSION_CONFIG_GEN.load(...) == snapshot before publishing"
                 )
             else:
-                guarded_body = block_body(post, gen_guard.end())
-                if publish_call not in guarded_body:
+                guarded_body = block_body(auto_post, gen_guard.end())
+                # Require a post-probe VersionLockGuard whose scope covers both the generation
+                # comparison and its guarded publication block.
+                post_guard_pat = r"\blet\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
+                if not guard_covers(auto_post, post_guard_pat, gen_guard):
                     errors.append(
-                        f"{fn_name} must guard {publish_call} inside VERSION_CONFIG_GEN revalidation block"
+                        f"{fn_name} must hold VersionLockGuard across VERSION_CONFIG_GEN revalidation and publication"
                     )
-                if not re.search(rf"\b{re.escape(gen_guard[1])}\b", prefix):
+                outside_guard = (
+                    auto_post[:gen_guard.start()]
+                    + auto_post[gen_guard.end() + len(guarded_body):]
+                )
+                for publish_call in publish_calls:
+                    if publish_call not in guarded_body:
+                        errors.append(
+                            f"{fn_name} must guard {publish_call} inside VERSION_CONFIG_GEN revalidation block"
+                        )
+                    if re.search(rf"\b{re.escape(publish_call)}\s*\(", outside_guard):
+                        errors.append(
+                            f"{fn_name} must not call {publish_call} outside VERSION_CONFIG_GEN revalidation block"
+                        )
+                    for pub_match in re.finditer(rf"\b{re.escape(publish_call)}\s*\(", auto_post):
+                        if not guard_covers(auto_post, post_guard_pat, pub_match):
+                            errors.append(
+                                f"{fn_name} must hold VersionLockGuard across {publish_call}"
+                            )
+                snap = gen_guard[1]
+                if not re.search(rf"\blet\b[^;]*\b{re.escape(snap)}\b", prefix):
                     errors.append(
-                        f"{fn_name} generation snapshot {gen_guard[1]} must be captured before probing"
+                        f"{fn_name} generation snapshot {snap} must be bound before probing"
+                    )
+                between_probe_and_cmp = auto_post[:gen_guard.start()]
+                if re.search(
+                    rf"\blet\b[^;]*\b{re.escape(snap)}\b|\b{re.escape(snap)}\s*=(?!=)",
+                    between_probe_and_cmp,
+                ):
+                    errors.append(
+                        f"{fn_name} generation snapshot {snap} must not be shadowed or reassigned after probing"
                     )
             return errors
 
@@ -733,6 +770,67 @@ class TestNodeLockOrder(unittest.TestCase):
                 any("compare VERSION_CONFIG_GEN" in e for e in setter_errors(fn_name, no_cmp)),
                 f"{fn_name} gate must reject missing VERSION_CONFIG_GEN comparison even when increment remains",
             )
+            # Mutation 3: removing the post-probe VersionLockGuard::acquire() while retaining
+            # generation comparison and fetch_add must fail.
+            probe_idx = body.find("auto_default_version_for_abi")
+            no_post_lock = body[:probe_idx] + re.sub(
+                r"\blet\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;",
+                "",
+                body[probe_idx:],
+                count=1,
+            )
+            self.assertTrue(
+                any("hold VersionLockGuard across" in e for e in setter_errors(fn_name, no_post_lock)),
+                f"{fn_name} gate must reject missing post-probe VersionLockGuard",
+            )
+            # Mutation 4: acquiring VersionLockGuard only inside the generation `if` body is too late.
+            late_lock = body[:probe_idx] + re.sub(
+                r"\blet\s+_\w+\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;\s*"
+                r"(if\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*[A-Za-z_]\w*(?:\s*&&\s*[^{]+)?\s*\{)",
+                r"\1 let _late = VersionLockGuard::acquire();",
+                body[probe_idx:],
+                count=1,
+            )
+            self.assertTrue(
+                any("hold VersionLockGuard across" in e for e in setter_errors(fn_name, late_lock)),
+                f"{fn_name} gate must reject post-comparison VersionLockGuard",
+            )
+            # Mutation 5: shadowing or reassigning the generation snapshot after probing must fail.
+            snap_name = "gen_before" if fn_name == "nv_rs_rmapi_set_driver_version" else "expected_gen"
+            shadow_snap = re.sub(
+                r"(let\s+default_ver\s*=\s*auto_default_version_for_abi\([^)]*\);)",
+                rf"\1 let {snap_name} = VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed);",
+                body,
+                count=1,
+            )
+            self.assertTrue(
+                any("shadowed or reassigned" in e for e in setter_errors(fn_name, shadow_snap)),
+                f"{fn_name} gate must reject post-probe snapshot shadowing",
+            )
+            reassign_snap = re.sub(
+                r"(let\s+default_ver\s*=\s*auto_default_version_for_abi\([^)]*\);)",
+                rf"\1 {snap_name} = VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed);",
+                body,
+                count=1,
+            )
+            self.assertTrue(
+                any("shadowed or reassigned" in e for e in setter_errors(fn_name, reassign_snap)),
+                f"{fn_name} gate must reject post-probe snapshot reassignment",
+            )
+        # Mutation 6: moving set_configured_driver_version before the generation `if` must fail.
+        drv_body = funcs["nv_rs_rmapi_set_driver_version"]
+        moved_cfg = re.sub(
+            r"(if\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*gen_before\s*\{)(.*?)"
+            r"(nv_rs_core::rmapi::client::set_configured_driver_version\(default_ver\);)",
+            r"\3 \1\2",
+            drv_body,
+            count=1,
+            flags=re.S,
+        )
+        self.assertTrue(
+            any("set_configured_driver_version" in e for e in setter_errors("nv_rs_rmapi_set_driver_version", moved_cfg)),
+            "nv_rs_rmapi_set_driver_version gate must reject unguarded set_configured_driver_version",
+        )
         # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
         for fn_name, body in funcs.items():
             if "nv_rs_firmware_installed" in body and fn_name != "version_lock_tests":
