@@ -681,11 +681,7 @@ class TestNodeLockOrder(unittest.TestCase):
             post_tail = body[probe:]
             auto_post = block_body(post_tail + "}", 0)
             publish_calls = (
-                (
-                    "set_auto_driver_version",
-                    "set_configured_driver_version",
-                    "set_driver_version_override",
-                )
+                ("publish_driver_version_locked",)
                 if fn_name == "nv_rs_rmapi_set_driver_version"
                 else ("sync_auto_booted_driver_version",)
             )
@@ -876,19 +872,35 @@ class TestNodeLockOrder(unittest.TestCase):
                 any("captured inside the pre-probe locked" in e for e in setter_errors(fn_name, unlocked_snap)),
                 f"{fn_name} gate must reject generation snapshot read outside the pre-probe locked block",
             )
-        # Mutation 8: moving set_configured_driver_version before the generation `if` must fail.
+        # Verify shared publication helper enforces the locked store order without firmware probes.
+        pub_body = funcs.get("publish_driver_version_locked", "")
+        self.assertTrue(pub_body, "missing publish_driver_version_locked helper")
+        self.assertNotIn("VersionLockGuard::acquire", pub_body)
+        self.assertNotIn("nv_rs_firmware_installed", pub_body)
+        expected_order = [
+            "VERSION_CONFIG_GEN.fetch_add",
+            "set_auto_driver_version",
+            "set_configured_driver_version",
+            "set_driver_version_override",
+        ]
+        positions = [pub_body.find(sym) for sym in expected_order]
+        self.assertTrue(
+            all(p != -1 for p in positions) and positions == sorted(positions),
+            f"publish_driver_version_locked must execute {expected_order} in order",
+        )
+        # Mutation 8: moving publish_driver_version_locked before the generation `if` must fail.
         drv_body = funcs["nv_rs_rmapi_set_driver_version"]
         moved_cfg = re.sub(
             r"(if\s+VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*==\s*gen_before\s*\{)(.*?)"
-            r"(nv_rs_core::rmapi::client::set_configured_driver_version\(default_ver\);)",
+            r"(publish_driver_version_locked\(&_ver_guard,\s*true,\s*default_ver\);)",
             r"\3 \1\2",
             drv_body,
             count=1,
             flags=re.S,
         )
         self.assertTrue(
-            any("set_configured_driver_version" in e for e in setter_errors("nv_rs_rmapi_set_driver_version", moved_cfg)),
-            "nv_rs_rmapi_set_driver_version gate must reject unguarded set_configured_driver_version",
+            any("publish_driver_version_locked" in e for e in setter_errors("nv_rs_rmapi_set_driver_version", moved_cfg)),
+            "nv_rs_rmapi_set_driver_version gate must reject unguarded publish_driver_version_locked",
         )
         # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed.
         for fn_name, body in funcs.items():

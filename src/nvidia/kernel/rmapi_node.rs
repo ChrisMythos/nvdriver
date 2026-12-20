@@ -9166,6 +9166,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_hint_caller_version(
     }
 }
 
+/// Publishes a driver-version configuration update while holding [`VersionLockGuard`],
+/// advancing [`VERSION_CONFIG_GEN`] and updating auto mode, configured version, and override
+/// in the required order.
+fn publish_driver_version_locked(_guard: &VersionLockGuard, auto: bool, version: &[u8]) {
+    VERSION_CONFIG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    nv_rs_core::rmapi::client::set_auto_driver_version(auto);
+    nv_rs_core::rmapi::client::set_configured_driver_version(version);
+    nv_rs_core::rmapi::client::set_driver_version_override(version);
+}
+
 /// Sets an optional runtime override for the reported NVIDIA driver version string.
 /// Empty or `"auto"` enables auto-selection: 615.71.09 under the 615 interface, else from `gsp_abi`
 /// (`620.73.04` / `580.178.04`)
@@ -9194,7 +9204,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
         // then resolve the automatic default (which probes firmware paths / sysfs
         // `firmware_class.path`) strictly outside the lock so the version mutex remains
         // a zero-inner-lock leaf. Revalidate the generation under the lock before
-        // publishing, retrying if a concurrent configuration change occurred.
+        // publishing, retrying on any concurrent configuration change (ABI switch or
+        // explicit version write) so this direct `set_driver_version("auto")` call
+        // linearizes cleanly at its commit point instead of being silently dropped.
         loop {
             let (gen_before, abi) = {
                 let _ver_guard = VersionLockGuard::acquire();
@@ -9206,19 +9218,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
             let default_ver = auto_default_version_for_abi(abi);
             let _ver_guard = VersionLockGuard::acquire();
             if VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed) == gen_before {
-                VERSION_CONFIG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                nv_rs_core::rmapi::client::set_auto_driver_version(true);
-                nv_rs_core::rmapi::client::set_configured_driver_version(default_ver);
-                nv_rs_core::rmapi::client::set_driver_version_override(default_ver);
+                publish_driver_version_locked(&_ver_guard, true, default_ver);
                 break;
             }
         }
     } else {
         let _ver_guard = VersionLockGuard::acquire();
-        VERSION_CONFIG_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        nv_rs_core::rmapi::client::set_auto_driver_version(false);
-        nv_rs_core::rmapi::client::set_configured_driver_version(raw);
-        nv_rs_core::rmapi::client::set_driver_version_override(raw);
+        publish_driver_version_locked(&_ver_guard, false, raw);
     }
 }
 
@@ -10457,7 +10463,111 @@ mod version_lock_tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const PROBE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Bounded two-way rendezvous for pausing a worker inside `auto_default_version_for_abi`
+    /// without risking an unbounded `Barrier::wait()` hang on regression.
+    struct ProbeGate {
+        state: Mutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl ProbeGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((false, false)),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn worker_pause(&self, label: &str) {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.0 = true;
+            self.cv.notify_all();
+            let deadline = Instant::now() + PROBE_WAIT_TIMEOUT;
+            while !st.1 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("{label}: timed out waiting for coordinator to release probe");
+                };
+                let (next, res) = self
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st = next;
+                if res.timed_out() && !st.1 {
+                    panic!("{label}: timed out waiting for coordinator to release probe");
+                }
+            }
+        }
+
+        fn wait_entered(&self, label: &str) {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = Instant::now() + PROBE_WAIT_TIMEOUT;
+            while !st.0 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("{label}: timed out waiting for worker to enter probe");
+                };
+                let (next, res) = self
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st = next;
+                if res.timed_out() && !st.0 {
+                    panic!("{label}: timed out waiting for worker to enter probe");
+                }
+            }
+        }
+
+        fn release(&self) {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Always releases a paused worker on drop so a failing assertion on the coordinating thread
+    /// never leaves the spawned worker blocked.
+    struct ProbeReleaseGuard(Arc<ProbeGate>);
+
+    impl Drop for ProbeReleaseGuard {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// Installs a `TEST_AUTO_PROBE_HOOK` that pauses the first probe matching `target_abi`
+    /// (recording total probe invocations in the returned counter).
+    fn install_probe_pause_on_abi(
+        target_abi: GspAbiVersion,
+        label: &'static str,
+    ) -> (Arc<ProbeGate>, ProbeReleaseGuard, Arc<AtomicUsize>) {
+        let gate = ProbeGate::new();
+        let release_guard = ProbeReleaseGuard(Arc::clone(&gate));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_gate = Arc::clone(&gate);
+        let hook_calls = Arc::clone(&calls);
+        *TEST_AUTO_PROBE_HOOK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
+            let n = hook_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 && abi == target_abi {
+                hook_gate.worker_pause(label);
+            }
+        }));
+        (gate, release_guard, calls)
+    }
 
     static VERSION_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -10586,26 +10696,8 @@ mod version_lock_tests {
         assert!(nv_rs_rmapi_set_gsp_abi(580));
         set_version_bytes(b"580.178.04");
 
-        let entered_580_probe = Arc::new(Barrier::new(2));
-        let release_580_probe = Arc::new(Barrier::new(2));
-        let probe_calls = Arc::new(AtomicUsize::new(0));
-        {
-            let entered = Arc::clone(&entered_580_probe);
-            let release = Arc::clone(&release_580_probe);
-            let calls = Arc::clone(&probe_calls);
-            *TEST_AUTO_PROBE_HOOK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    assert_eq!(abi, GspAbiVersion::R580);
-                    entered.wait();
-                    release.wait();
-                } else {
-                    assert_eq!(abi, GspAbiVersion::R620);
-                }
-            }));
-        }
+        let (gate, _release_on_drop, probe_calls) =
+            install_probe_pause_on_abi(GspAbiVersion::R580, "auto_retry_abi_switch");
 
         // Thread A resolves `auto` starting from explicit mode + ABI 580.
         let thread_a = std::thread::spawn(|| {
@@ -10615,15 +10707,51 @@ mod version_lock_tests {
         // Wait until Thread A is paused inside its unlocked ABI-580 probe, then
         // switch ABI to 620 on Thread B (which observes explicit mode and returns
         // without re-probing) before letting Thread A resume.
-        entered_580_probe.wait();
+        gate.wait_entered("auto_retry_abi_switch");
         assert!(nv_rs_rmapi_set_gsp_abi(620));
-        release_580_probe.wait();
+        gate.release();
         thread_a.join().expect("thread A panicked");
 
         assert_eq!(
             probe_calls.load(Ordering::SeqCst),
             2,
             "stale ABI-580 auto probe must retry after concurrent set_gsp_abi(620)"
+        );
+        assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
+        assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert_eq!(get_version_vec(), b"620.85.02");
+    }
+
+    #[test]
+    fn set_driver_version_auto_retries_and_linearizes_after_concurrent_explicit_version() {
+        let _guard = VersionTestGuard::enter();
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        set_version_bytes(b"auto");
+        assert_eq!(get_version_vec(), b"620.85.02");
+
+        let (gate, _release_on_drop, probe_calls) =
+            install_probe_pause_on_abi(GspAbiVersion::R620, "auto_retry_explicit_ver");
+
+        // Thread A calls `set_driver_version("auto")` and pauses inside its unlocked probe.
+        let thread_a = std::thread::spawn(|| {
+            set_version_bytes(b"auto");
+        });
+
+        // Thread B concurrently writes an explicit driver version, bumping VERSION_CONFIG_GEN.
+        // Because Thread A is a direct `set_driver_version("auto")` call, it detects the
+        // generation change, retries outside the lock, and linearizes cleanly after Thread B.
+        gate.wait_entered("auto_retry_explicit_ver");
+        set_version_bytes(b"580.178.04");
+        assert!(!nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert_eq!(get_version_vec(), b"580.178.04");
+        gate.release();
+        thread_a.join().expect("thread A panicked");
+
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "auto setter must retry after concurrent explicit version publication"
         );
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
         assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
@@ -10638,20 +10766,8 @@ mod version_lock_tests {
         set_version_bytes(b"auto");
         assert_eq!(get_version_vec(), b"620.85.02");
 
-        let entered_580_probe = Arc::new(Barrier::new(2));
-        let release_580_probe = Arc::new(Barrier::new(2));
-        {
-            let entered = Arc::clone(&entered_580_probe);
-            let release = Arc::clone(&release_580_probe);
-            *TEST_AUTO_PROBE_HOOK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
-                if abi == GspAbiVersion::R580 {
-                    entered.wait();
-                    release.wait();
-                }
-            }));
-        }
+        let (gate, _release_on_drop, _calls) =
+            install_probe_pause_on_abi(GspAbiVersion::R580, "stale_abi_switch");
 
         // Thread A switches to ABI 580 and pauses inside its unlocked probe.
         let thread_a = std::thread::spawn(|| {
@@ -10660,10 +10776,10 @@ mod version_lock_tests {
 
         // While Thread A holds stale ABI-580 resolution, Thread B switches to ABI 620
         // and publishes 620.85.02 to completion.
-        entered_580_probe.wait();
+        gate.wait_entered("stale_abi_switch");
         assert!(nv_rs_rmapi_set_gsp_abi(620));
         assert_eq!(get_version_vec(), b"620.85.02");
-        release_580_probe.wait();
+        gate.release();
         thread_a.join().expect("thread A panicked");
 
         // Thread A must detect the generation mismatch and NOT overwrite 620.85.02.
@@ -10680,28 +10796,16 @@ mod version_lock_tests {
         set_version_bytes(b"auto");
         assert_eq!(get_version_vec(), b"580.178.04");
 
-        let entered_620_probe = Arc::new(Barrier::new(2));
-        let release_620_probe = Arc::new(Barrier::new(2));
-        {
-            let entered = Arc::clone(&entered_620_probe);
-            let release = Arc::clone(&release_620_probe);
-            *TEST_AUTO_PROBE_HOOK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |abi| {
-                if abi == GspAbiVersion::R620 {
-                    entered.wait();
-                    release.wait();
-                }
-            }));
-        }
+        let (gate, _release_on_drop, _calls) =
+            install_probe_pause_on_abi(GspAbiVersion::R620, "stale_explicit_ver");
 
         let thread_a = std::thread::spawn(|| {
             assert!(nv_rs_rmapi_set_gsp_abi(620));
         });
 
-        entered_620_probe.wait();
+        gate.wait_entered("stale_explicit_ver");
         set_version_bytes(b"580.178.04");
-        release_620_probe.wait();
+        gate.release();
         thread_a.join().expect("thread A panicked");
 
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
