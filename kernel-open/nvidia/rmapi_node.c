@@ -2978,6 +2978,8 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
         bool need_flush = false;
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
+        if (own_total)
+            target_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
         total = own_total ? nv_rs_ho_pool_total_pages(pool)
                           : nv_rs_rmapi_total_pool_pages();
         if (total > target_pages) {
@@ -3007,10 +3009,8 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
 
 static void nv_rs_ho_pool_maybe_trim_cap(struct nv_rs_ho_pool *pool)
 {
-    if (smp_load_acquire(&pool->inited) && atomic_read(&pool->cap_trim_pending)) {
-        u64 cap_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
-        nv_rs_ho_pool_trim_to(pool, cap_pages, true, true);
-    }
+    if (smp_load_acquire(&pool->inited) && atomic_read(&pool->cap_trim_pending))
+        nv_rs_ho_pool_trim_to(pool, 0, true, true);
 }
 
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp)
@@ -3024,12 +3024,12 @@ static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *
     if (rc)
         return rc;
     if (smp_load_acquire(&nv_rs_wb_ho_pool.inited)) {
-        u64 cap_pages = ((u64)new_mb << 20) >> PAGE_SHIFT;
-
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
         spin_lock(&nv_rs_wb_ho_pool.lock);
         WRITE_ONCE(wb_highorder_pool_mb, new_mb);
         spin_unlock(&nv_rs_wb_ho_pool.lock);
-        nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, cap_pages, true, true);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, 0, true, true);
     } else {
         WRITE_ONCE(wb_highorder_pool_mb, new_mb);
     }
