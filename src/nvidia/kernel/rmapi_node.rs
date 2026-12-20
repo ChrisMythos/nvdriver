@@ -10537,13 +10537,35 @@ mod version_lock_tests {
         }
     }
 
-    /// Always releases a paused worker on drop so a failing assertion on the coordinating thread
-    /// never leaves the spawned worker blocked.
-    struct ProbeReleaseGuard(Arc<ProbeGate>);
+    /// Joins a spawned probe worker on drop (after releasing its gate) so even a panicking
+    /// coordinator assertion never leaves a detached worker racing against `VersionTestGuard::drop`.
+    struct ProbeWorkerGuard {
+        gate: Arc<ProbeGate>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
 
-    impl Drop for ProbeReleaseGuard {
+    impl ProbeWorkerGuard {
+        fn spawn(gate: &Arc<ProbeGate>, f: impl FnOnce() + Send + 'static) -> Self {
+            Self {
+                gate: Arc::clone(gate),
+                handle: Some(std::thread::spawn(f)),
+            }
+        }
+
+        fn release_and_join(mut self) {
+            self.gate.release();
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("probe worker panicked");
+            }
+        }
+    }
+
+    impl Drop for ProbeWorkerGuard {
         fn drop(&mut self) {
-            self.0.release();
+            self.gate.release();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -10552,9 +10574,8 @@ mod version_lock_tests {
     fn install_probe_pause_on_abi(
         target_abi: GspAbiVersion,
         label: &'static str,
-    ) -> (Arc<ProbeGate>, ProbeReleaseGuard, Arc<AtomicUsize>) {
+    ) -> (Arc<ProbeGate>, Arc<AtomicUsize>) {
         let gate = ProbeGate::new();
-        let release_guard = ProbeReleaseGuard(Arc::clone(&gate));
         let calls = Arc::new(AtomicUsize::new(0));
         let hook_gate = Arc::clone(&gate);
         let hook_calls = Arc::clone(&calls);
@@ -10566,7 +10587,7 @@ mod version_lock_tests {
                 hook_gate.worker_pause(label);
             }
         }));
-        (gate, release_guard, calls)
+        (gate, calls)
     }
 
     static VERSION_TEST_SERIAL: Mutex<()> = Mutex::new(());
@@ -10696,11 +10717,13 @@ mod version_lock_tests {
         assert!(nv_rs_rmapi_set_gsp_abi(580));
         set_version_bytes(b"580.178.04");
 
-        let (gate, _release_on_drop, probe_calls) =
+        let (gate, probe_calls) =
             install_probe_pause_on_abi(GspAbiVersion::R580, "auto_retry_abi_switch");
 
         // Thread A resolves `auto` starting from explicit mode + ABI 580.
-        let thread_a = std::thread::spawn(|| {
+        // Declared after `_guard` so `ProbeWorkerGuard::drop` always releases and joins
+        // Thread A before `VersionTestGuard::drop` restores shared state, even on panic.
+        let worker = ProbeWorkerGuard::spawn(&gate, || {
             set_version_bytes(b"auto");
         });
 
@@ -10709,8 +10732,7 @@ mod version_lock_tests {
         // without re-probing) before letting Thread A resume.
         gate.wait_entered("auto_retry_abi_switch");
         assert!(nv_rs_rmapi_set_gsp_abi(620));
-        gate.release();
-        thread_a.join().expect("thread A panicked");
+        worker.release_and_join();
 
         assert_eq!(
             probe_calls.load(Ordering::SeqCst),
@@ -10730,11 +10752,11 @@ mod version_lock_tests {
         set_version_bytes(b"auto");
         assert_eq!(get_version_vec(), b"620.85.02");
 
-        let (gate, _release_on_drop, probe_calls) =
+        let (gate, probe_calls) =
             install_probe_pause_on_abi(GspAbiVersion::R620, "auto_retry_explicit_ver");
 
         // Thread A calls `set_driver_version("auto")` and pauses inside its unlocked probe.
-        let thread_a = std::thread::spawn(|| {
+        let worker = ProbeWorkerGuard::spawn(&gate, || {
             set_version_bytes(b"auto");
         });
 
@@ -10745,8 +10767,7 @@ mod version_lock_tests {
         set_version_bytes(b"580.178.04");
         assert!(!nv_rs_core::rmapi::client::is_auto_driver_version());
         assert_eq!(get_version_vec(), b"580.178.04");
-        gate.release();
-        thread_a.join().expect("thread A panicked");
+        worker.release_and_join();
 
         assert_eq!(
             probe_calls.load(Ordering::SeqCst),
@@ -10766,11 +10787,11 @@ mod version_lock_tests {
         set_version_bytes(b"auto");
         assert_eq!(get_version_vec(), b"620.85.02");
 
-        let (gate, _release_on_drop, _calls) =
+        let (gate, _calls) =
             install_probe_pause_on_abi(GspAbiVersion::R580, "stale_abi_switch");
 
         // Thread A switches to ABI 580 and pauses inside its unlocked probe.
-        let thread_a = std::thread::spawn(|| {
+        let worker = ProbeWorkerGuard::spawn(&gate, || {
             assert!(nv_rs_rmapi_set_gsp_abi(580));
         });
 
@@ -10779,8 +10800,7 @@ mod version_lock_tests {
         gate.wait_entered("stale_abi_switch");
         assert!(nv_rs_rmapi_set_gsp_abi(620));
         assert_eq!(get_version_vec(), b"620.85.02");
-        gate.release();
-        thread_a.join().expect("thread A panicked");
+        worker.release_and_join();
 
         // Thread A must detect the generation mismatch and NOT overwrite 620.85.02.
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
@@ -10796,17 +10816,16 @@ mod version_lock_tests {
         set_version_bytes(b"auto");
         assert_eq!(get_version_vec(), b"580.178.04");
 
-        let (gate, _release_on_drop, _calls) =
+        let (gate, _calls) =
             install_probe_pause_on_abi(GspAbiVersion::R620, "stale_explicit_ver");
 
-        let thread_a = std::thread::spawn(|| {
+        let worker = ProbeWorkerGuard::spawn(&gate, || {
             assert!(nv_rs_rmapi_set_gsp_abi(620));
         });
 
         gate.wait_entered("stale_explicit_ver");
         set_version_bytes(b"580.178.04");
-        gate.release();
-        thread_a.join().expect("thread A panicked");
+        worker.release_and_join();
 
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
         assert!(!nv_rs_core::rmapi::client::is_auto_driver_version());
