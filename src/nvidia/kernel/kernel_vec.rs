@@ -736,6 +736,8 @@ mod tests {
         // OOM during reallocation leaves existing storage untouched.
         {
             let _oom = test_oom::FailAfterGuard::fail_after(0);
+            // SAFETY: `u64` is a POD integer where all-zero bytes are valid and discarding
+            // replaced elements without running `Drop` is sound.
             let ok = unsafe {
                 v.reallocate_zeroed_with(16, |_old, _new| {
                     panic!("fill must not run on OOM");
@@ -748,18 +750,23 @@ mod tests {
         assert_eq!(v.as_slice()[63], 64);
 
         // Returning None from fill frees the new allocation and leaves old storage intact.
-        assert!(!unsafe { v.reallocate_zeroed_with(16, |_old, _new| None) });
+        // SAFETY: `u64` is valid when zero-initialized and has no `Drop`.
+        let cancelled = unsafe { v.reallocate_zeroed_with(16, |_old, _new| None) };
+        assert!(!cancelled);
         assert_eq!(v.cap(), 64);
         assert_eq!(v.len(), 64);
 
         // Successful shrink replaces the backing slab cleanly.
-        assert!(unsafe {
+        // SAFETY: `u64` is valid when zero-initialized and discarding old elements without
+        // running `Drop` is sound.
+        let shrunk = unsafe {
             v.reallocate_zeroed_with(16, |old, new| {
                 new[0] = old[0];
                 new[1] = old[63];
                 Some(2)
             })
-        });
+        };
+        assert!(shrunk);
         assert_eq!(v.cap(), 16);
         assert_eq!(v.as_slice(), &[1, 64]);
         v.clear_and_free();

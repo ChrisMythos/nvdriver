@@ -3083,6 +3083,192 @@ mod tests {
     }
 
     #[test]
+    fn uvm_cpu_dma_ledger_compact_is_transactional_and_preserves_chain_order() {
+        extern crate alloc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        let mut ledger = UvmCpuDmaLedger::new();
+        let mut slots: Vec<UvmCpuDmaSlot> = Vec::new();
+        let push_rec =
+            |ledger: &mut UvmCpuDmaLedger, slots: &mut Vec<UvmCpuDmaSlot>, rec: UvmCpuDmaRecord| {
+                match ledger.insert_reusing(slots.as_mut_slice(), rec) {
+                    Ok(()) => {}
+                    Err(None) => {
+                        let idx = slots.len();
+                        slots.push(UvmCpuDmaSlot::new_pending(rec));
+                        assert!(ledger.link_appended(slots.as_mut_slice(), idx));
+                    }
+                    Err(Some(_)) => panic!("unexpected duplicate"),
+                }
+            };
+
+        // Pick a target bucket and find distinct cpu_ptrs that collide into the same bucket,
+        // plus three multi-GPU entries sharing the exact same cpu_ptr.
+        let shared_cpu = 0x10_0000usize;
+        let target_bucket = UvmCpuDmaLedger::bucket_index(shared_cpu);
+        let mut colliding_cpus = Vec::new();
+        let mut cand = shared_cpu + 0x1000;
+        while colliding_cpus.len() < 2 {
+            if UvmCpuDmaLedger::bucket_index(cand) == target_bucket {
+                colliding_cpus.push(cand);
+            }
+            cand += 0x1000;
+        }
+
+        // Insert order into `target_bucket` (prepended at head):
+        // gpu 1 (shared), colliding[0], gpu 2 (shared), colliding[1], gpu 3 (shared).
+        // Resulting bucket chain order: gpu 3 -> colliding[1] -> gpu 2 -> colliding[0] -> gpu 1.
+        let r_g1 = UvmCpuDmaRecord {
+            cpu_ptr: shared_cpu,
+            page: 1,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x1000,
+        };
+        let r_c0 = UvmCpuDmaRecord {
+            cpu_ptr: colliding_cpus[0],
+            page: 2,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x2000,
+        };
+        let r_g2 = UvmCpuDmaRecord {
+            cpu_ptr: shared_cpu,
+            page: 3,
+            gpu_id: 2,
+            dev: 0xd2,
+            dma: 0x3000,
+        };
+        let r_c1 = UvmCpuDmaRecord {
+            cpu_ptr: colliding_cpus[1],
+            page: 4,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x4000,
+        };
+        let r_g3 = UvmCpuDmaRecord {
+            cpu_ptr: shared_cpu,
+            page: 5,
+            gpu_id: 3,
+            dev: 0xd3,
+            dma: 0x5000,
+        };
+        let r_other = UvmCpuDmaRecord {
+            cpu_ptr: 0x7777_0000,
+            page: 6,
+            gpu_id: 1,
+            dev: 0xd1,
+            dma: 0x6000,
+        };
+        for r in [r_g1, r_c0, r_g2, r_c1, r_g3, r_other] {
+            push_rec(&mut ledger, &mut slots, r);
+        }
+        assert_eq!(ledger.live_count(), 6);
+
+        // 1. Transactional rejection: passing a truncated `old_slots` slice (omitting later
+        //    live slot indices) must return None and leave `ledger` completely untouched.
+        let mut dst = vec![UvmCpuDmaSlot::default(); 8];
+        assert_eq!(ledger.compact_into(&slots[..3], &mut dst), None);
+        assert_eq!(ledger.live_count(), 6);
+        for r in [r_g1, r_c0, r_g2, r_c1, r_g3, r_other] {
+            assert_eq!(ledger.find(&slots, r.cpu_ptr, r.gpu_id), Some(r.dma));
+        }
+
+        // 2. Transactional rejection on corrupted cycle in `old_slots`.
+        let mut cyclic = slots.clone();
+        cyclic[0].next = 1; // self-loop at slot 0
+        assert_eq!(ledger.compact_into(&cyclic, &mut dst), None);
+        assert_eq!(ledger.live_count(), 6);
+
+        // 3. Successful compaction preserves exact bucket chain and pop_for_cpu removal order.
+        let mut compacted = vec![UvmCpuDmaSlot::default(); 8];
+        assert_eq!(ledger.compact_into(&slots, &mut compacted), Some(6));
+        compacted.truncate(6);
+        assert_eq!(ledger.live_count(), 6);
+
+        // Removing shared_cpu repeatedly must yield gpu 3 -> gpu 2 -> gpu 1 (exact pre-compact order).
+        assert_eq!(ledger.pop_for_cpu(&mut compacted, shared_cpu), Some(r_g3));
+        assert_eq!(ledger.pop_for_cpu(&mut compacted, shared_cpu), Some(r_g2));
+        assert_eq!(ledger.pop_for_cpu(&mut compacted, shared_cpu), Some(r_g1));
+        assert_eq!(ledger.pop_for_cpu(&mut compacted, shared_cpu), None);
+        // Remaining colliding entries stay intact in exact chain order: colliding[1] then colliding[0].
+        assert_eq!(
+            ledger.find(&compacted, r_c1.cpu_ptr, r_c1.gpu_id),
+            Some(r_c1.dma)
+        );
+        assert_eq!(
+            ledger.find(&compacted, r_c0.cpu_ptr, r_c0.gpu_id),
+            Some(r_c0.dma)
+        );
+        assert_eq!(
+            ledger.find(&compacted, r_other.cpu_ptr, r_other.gpu_id),
+            Some(r_other.dma)
+        );
+    }
+
+    #[test]
+    fn uvm_cpu_dma_ledger_two_independent_detached_chains_block_shrink_until_both_drain() {
+        extern crate alloc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        let mut ledger = UvmCpuDmaLedger::new();
+        let mut slots: Vec<UvmCpuDmaSlot> = Vec::new();
+        for (i, dev) in [(1usize, 0xda), (2, 0xda), (3, 0xdb), (4, 0xdb), (5, 0xdc)] {
+            let rec = UvmCpuDmaRecord {
+                cpu_ptr: i * 0x1000,
+                page: 0x1000 + i,
+                gpu_id: 1,
+                dev,
+                dma: (i as u64) << 12,
+            };
+            let idx = slots.len();
+            slots.push(UvmCpuDmaSlot::new_pending(rec));
+            assert!(ledger.link_appended(slots.as_mut_slice(), idx));
+        }
+
+        // Detach two independent device chains (`0xda` and `0xdb`), leaving `0xdc` live.
+        let mut dead_a = ledger.detach_for_dev(&mut slots, 0xda);
+        let mut dead_b = ledger.detach_for_dev(&mut slots, 0xdb);
+        assert_ne!(dead_a, 0);
+        assert_ne!(dead_b, 0);
+        assert_eq!(ledger.live_count(), 1);
+        assert_eq!(ledger.detached_count(), 4);
+
+        // Fully drain chain A: chain B is still in flight, so both shrink_target and compact_into
+        // must remain blocked.
+        let mut drained_a = 0usize;
+        while ledger.pop_detached(&mut slots, &mut dead_a).is_some() {
+            drained_a += 1;
+        }
+        assert_eq!(drained_a, 2);
+        assert_eq!(dead_a, 0);
+        assert_eq!(ledger.detached_count(), 2);
+        assert_eq!(ledger.shrink_target(1_048_576), None);
+        let mut scratch = vec![UvmCpuDmaSlot::default(); 8];
+        assert_eq!(ledger.compact_into(&slots, &mut scratch), None);
+
+        // Pop the first element of chain B: still 1 detached entry in flight -> still blocked.
+        assert!(ledger.pop_detached(&mut slots, &mut dead_b).is_some());
+        assert_ne!(dead_b, 0);
+        assert_eq!(ledger.detached_count(), 1);
+        assert_eq!(ledger.shrink_target(1_048_576), None);
+        assert_eq!(ledger.compact_into(&slots, &mut scratch), None);
+
+        // Drain final element of chain B -> detached_count hits 0 and compaction/shrink unlock.
+        assert!(ledger.pop_detached(&mut slots, &mut dead_b).is_some());
+        assert_eq!(dead_b, 0);
+        assert_eq!(ledger.detached_count(), 0);
+        assert_eq!(
+            ledger.shrink_target(1_048_576),
+            Some(UVM_DMA_SHRINK_FLOOR_CAP)
+        );
+        assert_eq!(ledger.compact_into(&slots, &mut scratch), Some(1));
+        assert_eq!(ledger.find(&scratch[..1], 5 * 0x1000, 1), Some(5u64 << 12));
+    }
+
+    #[test]
     fn bar_validation_and_ledgers_reject_oob_overflow_and_duplicates() {
         let mut ledger = GpuSlotLedger::new();
         let gen0 = ledger
@@ -5075,20 +5261,27 @@ impl UvmCpuDmaLedger {
     }
 
     /// Compacts all live entries from `old_slots` into a freshly zeroed `new_slots` slab in
-    /// `O(UVM_DMA_BUCKETS + live_count)` time, rebuilding bucket chains with contiguous 0-based
-    /// slot indices and resetting `free_head = 0`.
+    /// `O(UVM_DMA_BUCKETS + live_count)` time, rebuilding bucket chains in their original
+    /// traversal order with contiguous 0-based slot indices and resetting `free_head = 0`.
     ///
-    /// Returns `None` without modifying `self` if a detached chain is in flight or `new_slots`
-    /// cannot fit `self.live_count`.
+    /// Transactional: validates every reachable slot index, chain acyclicity, bucket hash,
+    /// and exact `live_count` match before mutating `self`. Returns `None` without modifying
+    /// `self` if a detached chain is in flight, `new_slots` cannot fit `self.live_count`,
+    /// or `old_slots` is inconsistent with `self`.
     #[inline(never)]
     pub fn compact_into(
         &mut self,
         old_slots: &[UvmCpuDmaSlot],
         new_slots: &mut [UvmCpuDmaSlot],
     ) -> Option<usize> {
-        if self.detached_count != 0 || new_slots.len() < self.live_count {
+        if self.detached_count != 0
+            || new_slots.len() < self.live_count
+            || self.live_count >= u32::MAX as usize
+        {
             return None;
         }
+        // Pass 1 (read-only on `self`): validate every bucket chain and copy live entries
+        // into `new_slots` in original bucket/chain order (append via `tail_idx`).
         let mut out_idx = 0usize;
         let mut bucket = 0usize;
         while bucket < UVM_DMA_BUCKETS {
@@ -5108,16 +5301,22 @@ impl UvmCpuDmaLedger {
                     continue;
                 }
             }
-            let mut new_head: u32 = 0;
+            let mut tail_idx: Option<usize> = None;
+            let mut steps = 0usize;
             let mut cur = self.buckets[bucket];
             while cur != 0 {
+                if steps >= old_slots.len() {
+                    return None;
+                }
+                steps += 1;
                 let idx = (cur - 1) as usize;
                 let Some(slot) = old_slots.get(idx).copied() else {
-                    break;
+                    return None;
                 };
                 if slot.occupied {
-                    if out_idx >= new_slots.len() {
-                        break;
+                    if out_idx >= self.live_count || Self::bucket_index(slot.rec.cpu_ptr) != bucket
+                    {
+                        return None;
                     }
                     let dst = &mut new_slots[out_idx];
                     dst.rec.cpu_ptr = slot.rec.cpu_ptr;
@@ -5125,14 +5324,54 @@ impl UvmCpuDmaLedger {
                     dst.rec.gpu_id = slot.rec.gpu_id;
                     dst.rec.dev = slot.rec.dev;
                     dst.rec.dma = slot.rec.dma;
-                    dst.next = new_head;
+                    dst.next = 0;
                     dst.occupied = true;
-                    new_head = (out_idx as u32) + 1;
+                    let new_ref = (out_idx as u32) + 1;
+                    if let Some(prev) = tail_idx {
+                        new_slots[prev].next = new_ref;
+                    }
+                    tail_idx = Some(out_idx);
                     out_idx += 1;
                 }
                 cur = slot.next;
             }
-            self.buckets[bucket] = new_head;
+            bucket += 1;
+        }
+        if out_idx != self.live_count {
+            return None;
+        }
+        // Pass 2 (infallible commit): wire each non-empty bucket head to the first entry of
+        // its contiguous chain in `new_slots`, and clear buckets that only held tombstones.
+        let mut cursor = 0usize;
+        let mut bucket = 0usize;
+        while bucket < UVM_DMA_BUCKETS {
+            if bucket.is_multiple_of(8) {
+                let heads = &self.buckets[bucket..bucket + 8];
+                if heads[0]
+                    | heads[1]
+                    | heads[2]
+                    | heads[3]
+                    | heads[4]
+                    | heads[5]
+                    | heads[6]
+                    | heads[7]
+                    == 0
+                {
+                    bucket += 8;
+                    continue;
+                }
+            }
+            if self.buckets[bucket] != 0 {
+                if cursor < out_idx && Self::bucket_index(new_slots[cursor].rec.cpu_ptr) == bucket {
+                    self.buckets[bucket] = (cursor as u32) + 1;
+                    while new_slots[cursor].next != 0 {
+                        cursor += 1;
+                    }
+                    cursor += 1;
+                } else {
+                    self.buckets[bucket] = 0;
+                }
+            }
             bucket += 1;
         }
         self.free_head = 0;

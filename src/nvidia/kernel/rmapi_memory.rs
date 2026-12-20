@@ -2444,6 +2444,12 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached_batch(
 
 /// Drain a bounded batch of initialized output records under the existing
 /// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
+///
+/// Exclusively invoked from `nv_rs_uvm_drain_cpu_dma_ht()`'s unconditional
+/// full-drain loop during module teardown, so mid-drain compactions are
+/// deliberately skipped (avoiding allocations during teardown) and
+/// `maybe_shrink_uvm_dma_storage()` is only called once `live_count == 0`,
+/// where `shrink_target()` returns either `None` or `Some(0)` (pure free).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
     out: *mut UvmCpuDmaRecord,
@@ -2630,6 +2636,25 @@ mod tests {
         use nv_rs_core::rmapi::alloc_registry::{
             UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP,
         };
+        static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
+        impl Drop for UvmDmaTestCleanup {
+            fn drop(&mut self) {
+                // SAFETY: `UVM_DMA_TEST_SERIAL` exclusively serializes test access to the
+                // global `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` statics.
+                unsafe { nv_rs_uvm_dma_release_storage() };
+            }
+        }
+        let _cleanup = UvmDmaTestCleanup(
+            UVM_DMA_TEST_SERIAL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
+        // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
+        // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to
+        // initialized stack storage while opaque `cpu`/`page`/`dev` pointers are never
+        // dereferenced by the ledger.
         unsafe {
             nv_rs_uvm_dma_release_storage();
             assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
