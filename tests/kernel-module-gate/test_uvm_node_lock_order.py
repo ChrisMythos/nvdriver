@@ -156,6 +156,10 @@ def pin_calls(source):
     return PIN_CALL.findall(re.sub(rf"\bu32\s+{PIN}\s*\(", "", source))
 
 
+def c_pin_calls(source):
+    return pin_calls(without_comments(source, nested_block_comments=False))
+
+
 def pin_window(body):
     prepares = list(re.finditer(r"\bnv_rs_rmapi_prepare\s*\(", body))
     if prepares:
@@ -522,7 +526,16 @@ class TestNodeLockOrder(unittest.TestCase):
                 if path.suffix in (".c", ".h") and path not in (RMAPI_C, exempt):
                     source = path.read_text(encoding="utf-8", errors="replace")
                     if PIN in source:
-                        self.assertFalse(pin_calls(without_comments(source)), str(path.relative_to(ROOT)))
+                        self.assertFalse(c_pin_calls(source), str(path.relative_to(ROOT)))
+
+    def test_c_nested_opener_comment_does_not_hide_pin_call(self):
+        rogue = f"/* outer /* inner */\nvoid rogue(void) {{ {PIN}(NULL, 0, NULL); }}\n"
+        self.assertEqual(len(c_pin_calls(rogue)), 1)
+        raw_rmapi = RMAPI_C.read_text(encoding="utf-8") + "\n" + rogue
+        self.assertIn(
+            "Expected exactly one call",
+            pin_call_error(without_comments(raw_rmapi, nested_block_comments=False)) or "",
+        )
 
     def test_pin_helper_checks_node_lock(self):
         body = c_body(self.rmapi, PIN)
@@ -892,10 +905,13 @@ class TestNodeLockOrder(unittest.TestCase):
                     if drop_stmt.match(stmt):
                         released = True
                         break
-                    if re.match(r"^let\b", stmt):
-                        lhs = stmt.split("=", 1)[0]
-                        if shadow_pat.search(lhs):
-                            break
+                    if any(
+                        shadow_pat.search(let_m[1])
+                        for let_m in re.finditer(
+                            r"\blet\b(.*?)(?:(?<![=!<>])=(?!=)|\Z)", stmt, flags=re.S
+                        )
+                    ):
+                        break
                 if not released:
                     return True
             return False
@@ -1709,22 +1725,41 @@ class TestNodeLockOrder(unittest.TestCase):
             [],
             "executed standalone `drop(_guard);` before probe must be accepted",
         )
-        # Mutation 20c: dropping a shadowing binding (`let _guard = Vec::new(); drop(_guard);`)
-        # leaves the original VersionLockGuard live until scope exit and must be rejected.
-        shadowed_drop_src = (
-            rmapi
-            + "\nfn bad_shadowed_drop_probe(abi: GspAbiVersion) {\n"
-            + "    let _guard = VersionLockGuard::acquire();\n"
-            + "    let _guard = alloc::vec::Vec::<u8>::new();\n"
-            + "    drop(_guard);\n"
-            + "    let _ = auto_default_version_for_abi(abi);\n"
-            + "}\n"
-        )
-        self.assertTrue(
-            any("bad_shadowed_drop_probe" in e and "while holding VersionLockGuard" in e
-                for e in probe_under_lock_errors(shadowed_drop_src)),
-            "dropping a shadowing binding must not release the original VersionLockGuard",
-        )
+        # Mutation 20c/20d/20e/20f: dropping a shadowing binding (`let _guard = ...; drop(_guard);`)
+        # — including after a semicolon-less `if` block, `if x == y {}`, or `if let Some(x) = opt {}`
+        # — leaves the original VersionLockGuard live until scope exit and must be rejected.
+        for bad_fn_name, shadow_stmt in (
+            (
+                "bad_shadowed_drop_probe",
+                "let _guard = alloc::vec::Vec::<u8>::new();",
+            ),
+            (
+                "bad_after_if_shadowed_drop_probe",
+                "if condition {} let _guard = alloc::vec::Vec::<u8>::new();",
+            ),
+            (
+                "bad_after_eq_if_shadowed_drop_probe",
+                "if x == y {} let _guard = alloc::vec::Vec::<u8>::new();",
+            ),
+            (
+                "bad_after_if_let_shadowed_drop_probe",
+                "if let Some(v) = opt {} let _guard = alloc::vec::Vec::<u8>::new();",
+            ),
+        ):
+            shadowed_drop_src = (
+                rmapi
+                + f"\nfn {bad_fn_name}(condition: bool, x: u32, y: u32, opt: Option<u32>, abi: GspAbiVersion) {{\n"
+                + "    let _guard = VersionLockGuard::acquire();\n"
+                + f"    {shadow_stmt}\n"
+                + "    drop(_guard);\n"
+                + "    let _ = auto_default_version_for_abi(abi);\n"
+                + "}\n"
+            )
+            self.assertTrue(
+                any(bad_fn_name in e and "while holding VersionLockGuard" in e
+                    for e in probe_under_lock_errors(shadowed_drop_src)),
+                f"dropping a shadowing binding ({shadow_stmt}) must not release the original VersionLockGuard",
+            )
         # Mutation 21: nested Rust block comments (`/* outer /* inner */ " */`) must not
         # close at the inner `*/` and turn following executable code into a fake string literal;
         # C callers (`nested_block_comments=False`) retain non-nesting C block comments.
