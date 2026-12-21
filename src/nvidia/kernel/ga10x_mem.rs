@@ -209,8 +209,13 @@ impl PtWindow {
     /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
     /// failed).
     pub fn wr64(&self, fb: u64, v: u64) -> bool {
-        self.check_range(fb, 1)
-            .is_some_and(|rel| unsafe { nv_rs_pci_bar1_wc_write64(self.pci, rel, v) } == 0)
+        let Some(rel) = self.check_range(fb, 1) else {
+            return false;
+        };
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
+        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[0, top - floor)`.
+        unsafe { nv_rs_pci_bar1_wc_write64(self.pci, rel, v) == 0 }
     }
 
     /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
@@ -221,9 +226,14 @@ impl PtWindow {
         let Ok(count) = u32::try_from(vals.len()) else {
             return false;
         };
-        self.check_range(fb, count).is_some_and(|rel| {
-            unsafe { nv_rs_pci_bar1_wc_write64_batch(self.pci, rel, vals.as_ptr(), count) == 0 }
-        })
+        let Some(rel) = self.check_range(fb, count) else {
+            return false;
+        };
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
+        // `rel` is 8-byte aligned and `[rel, rel + count * 8)` lies within `[0, top - floor)`;
+        // `vals` is a valid aligned slice of `count` `u64`s readable for the synchronous C call.
+        unsafe { nv_rs_pci_bar1_wc_write64_batch(self.pci, rel, vals.as_ptr(), count) == 0 }
     }
 
     /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
@@ -231,9 +241,13 @@ impl PtWindow {
         if count == 0 {
             return true;
         }
-        self.check_range(fb, count).is_some_and(|rel| {
-            unsafe { nv_rs_pci_bar1_wc_zero64_batch(self.pci, rel, count) == 0 }
-        })
+        let Some(rel) = self.check_range(fb, count) else {
+            return false;
+        };
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
+        // `rel` is 8-byte aligned and `[rel, rel + count * 8)` lies within `[0, top - floor)`.
+        unsafe { nv_rs_pci_bar1_wc_zero64_batch(self.pci, rel, count) == 0 }
     }
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
@@ -241,6 +255,10 @@ impl PtWindow {
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
+        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[0, top - floor)`; `&mut v` is
+        // a valid, uniquely borrowed `u64` out-parameter for the synchronous C call.
         if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, rel, &mut v) } == 0 {
             Some(v)
         } else {

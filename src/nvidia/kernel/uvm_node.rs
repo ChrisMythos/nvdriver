@@ -1305,11 +1305,21 @@ impl SysmemPageTree {
         true
     }
 
+    /// Validates that `count` 8-byte entries starting at `offset` are 8-byte aligned and fit
+    /// within one 4 KiB page-table page (`all-or-nothing`, matching stock `580.178.04`
+    /// `uvm_mmu.c:328-334` and sysmem `nv_rs_uvm_store64_batch_for_dev`).
+    #[inline]
+    fn table_batch_range_valid(offset: u32, count: u32) -> bool {
+        (offset & 7) == 0
+            && count
+                .checked_mul(8)
+                .and_then(|bytes| offset.checked_add(bytes))
+                .is_some_and(|end| end <= 0x1000)
+    }
+
     /// Validates a 4 KiB VIDMEM table range and live allocator generation once per write/batch.
     fn vid_write_area(&self, page: &PtPage, offset: u32, count: u32) -> Option<&VidArea> {
-        let bytes = count.checked_mul(8)?;
-        let end = offset.checked_add(bytes)?;
-        if (offset & 7) != 0 || end > 0x1000 {
+        if !Self::table_batch_range_valid(offset, count) {
             return None;
         }
         self.vid.as_ref().filter(|area| {
@@ -1335,12 +1345,21 @@ impl SysmemPageTree {
             }
             return written;
         }
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page
+        // allocated for this tree; `nv_rs_uvm_write64_for_dev` validates bounds within 4 KiB.
         unsafe {
             nv_rs_uvm_write64_for_dev(self.dev, page.cpu, page.phys, page.coherent, offset, val)
         };
         true
     }
 
+    /// Writes `vals` contiguously starting at `first_offset` within table `page_idx`.
+    ///
+    /// Both VIDMEM and sysmem enforce whole-batch, all-or-nothing alignment and 4 KiB page bounds
+    /// before touching hardware page tables — matching stock `580.178.04` `uvm_mmu.c:328-334`
+    /// (`UVM_ASSERT((start_index + num_entries) * 8 <= phys_alloc->size)`) and sysmem
+    /// `nv_rs_uvm_store64_batch_for_dev`, so invalid offsets never leave torn dual-PDE0 or truncated
+    /// PTE writes. Every `SysmemPageTree` caller clamps batches within a single 4 KiB table.
     fn write64_batch(&self, page_idx: usize, first_offset: u32, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -1348,18 +1367,28 @@ impl SysmemPageTree {
         let Some(page) = self.pages.as_slice().get(page_idx) else {
             return false;
         };
+        let Ok(count) = u32::try_from(vals.len()) else {
+            if page.vid() {
+                pt_write_failed(self.gpu_id, page.phys, first_offset);
+            }
+            return false;
+        };
         if page.vid() {
-            let written = u32::try_from(vals.len()).ok().is_some_and(|count| {
-                self.vid_write_area(page, first_offset, count)
-                    .is_some_and(|area| {
-                        vid_pt_wr64_batch(&area.window, page.phys + u64::from(first_offset), vals)
-                    })
+            let written = self.vid_write_area(page, first_offset, count).is_some_and(|area| {
+                vid_pt_wr64_batch(&area.window, page.phys + u64::from(first_offset), vals)
             });
             if !written {
                 pt_write_failed(self.gpu_id, page.phys, first_offset);
             }
             return written;
         }
+        if !Self::table_batch_range_valid(first_offset, count) {
+            return false;
+        }
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page;
+        // `table_batch_range_valid` verified `first_offset` is 8-byte aligned and
+        // `[first_offset, first_offset + count * 8)` fits in 4 KiB; `vals` is valid for `count`
+        // `u64`s across the synchronous C call.
         unsafe {
             nv_rs_uvm_write64_batch_for_dev(
                 self.dev,
@@ -1368,12 +1397,14 @@ impl SysmemPageTree {
                 page.coherent,
                 first_offset,
                 vals.as_ptr(),
-                vals.len() as u32,
+                count,
             )
         };
         true
     }
 
+    /// Clears `count` contiguous 8-byte entries starting at `first_offset` within table `page_idx`,
+    /// using the same all-or-nothing alignment and 4 KiB page-bounds contract as [`Self::write64_batch`].
     fn zero64_batch(&self, page_idx: usize, first_offset: u32, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -1382,16 +1413,20 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = self
-                .vid_write_area(page, first_offset, count)
-                .is_some_and(|area| {
-                    vid_pt_zero64_batch(&area.window, page.phys + u64::from(first_offset), count)
-                });
+            let written = self.vid_write_area(page, first_offset, count).is_some_and(|area| {
+                vid_pt_zero64_batch(&area.window, page.phys + u64::from(first_offset), count)
+            });
             if !written {
                 pt_write_failed(self.gpu_id, page.phys, first_offset);
             }
             return written;
         }
+        if !Self::table_batch_range_valid(first_offset, count) {
+            return false;
+        }
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page;
+        // `table_batch_range_valid` verified `first_offset` is 8-byte aligned and
+        // `[first_offset, first_offset + count * 8)` fits in 4 KiB.
         unsafe {
             nv_rs_uvm_zero64_batch_for_dev(
                 self.dev,
@@ -6860,22 +6895,26 @@ mod tests {
             .is_some()
         }
 
+        fn batch_slice_mut(fake: &mut Fake, pa: u64, count: usize) -> Option<&mut [u64]> {
+            let off = pa.checked_sub(BASE)?;
+            if (off & 7) != 0 {
+                return None;
+            }
+            let start = usize::try_from(off / 8).ok()?;
+            let end = start.checked_add(count)?;
+            if end > fake.words.len() || fake.fail_writes {
+                return None;
+            }
+            Some(&mut fake.words[start..end])
+        }
+
         pub(crate) fn uvm_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
             if vals.is_empty() {
                 return true;
             }
             on(window.gpu, |fake| {
                 fake.batch_writes += 1;
-                let off = pa.checked_sub(BASE)?;
-                if (off & 7) != 0 {
-                    return None;
-                }
-                let start = usize::try_from(off / 8).ok()?;
-                let end = start.checked_add(vals.len())?;
-                if end > fake.words.len() || fake.fail_writes {
-                    return None;
-                }
-                fake.words[start..end].copy_from_slice(vals);
+                batch_slice_mut(fake, pa, vals.len())?.copy_from_slice(vals);
                 Some(())
             })
             .is_some()
@@ -6887,16 +6926,7 @@ mod tests {
             }
             on(window.gpu, |fake| {
                 fake.batch_zeros += 1;
-                let off = pa.checked_sub(BASE)?;
-                if (off & 7) != 0 {
-                    return None;
-                }
-                let start = usize::try_from(off / 8).ok()?;
-                let end = start.checked_add(count as usize)?;
-                if end > fake.words.len() || fake.fail_writes {
-                    return None;
-                }
-                fake.words[start..end].fill(0);
+                batch_slice_mut(fake, pa, count as usize)?.fill(0);
                 Some(())
             })
             .is_some()
@@ -6980,6 +7010,12 @@ mod tests {
 
     #[test]
     fn vidmem_write64_and_zero64_batch_match_scalar_and_hoist_checks() {
+        fn locked<R>(f: impl FnOnce() -> R) -> R {
+            // SAFETY: This unit test installs and exclusively owns `fake_vid_mem` for `GPU`,
+            // running on a single thread while holding the test RM API lock scope.
+            unsafe { with_rmapi_lock(f) }
+        }
+
         const GPU: u32 = 17;
         let _fake = fake_vid_mem::install(GPU, 3, 4);
         let mut pools = SemaphorePoolTable::new();
@@ -6995,7 +7031,7 @@ mod tests {
         });
 
         // Batch write dispatches once, matches scalar results, and never loops per entry.
-        assert!(unsafe { with_rmapi_lock(|| tree.write64_batch(0, 16, &vals)) });
+        assert!(locked(|| tree.write64_batch(0, 16, &vals)));
         for (i, &want) in vals.iter().enumerate() {
             assert_eq!(fake_vid_mem::rd64(base + 16 + i as u64 * 8), want);
         }
@@ -7004,7 +7040,7 @@ mod tests {
         });
 
         // Batch zero dispatches once and clears only the targeted slice.
-        assert!(unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 24, 2)) });
+        assert!(locked(|| tree.zero64_batch(0, 24, 2)));
         assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
         assert_eq!(fake_vid_mem::rd64(base + 24), 0);
         assert_eq!(fake_vid_mem::rd64(base + 32), 0);
@@ -7013,17 +7049,28 @@ mod tests {
             assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 1));
         });
 
-        // Unaligned, out-of-bounds, and stale-generation batches fail without touching memory.
-        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 12, &vals)) });
-        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 0x1000 - 16, &vals)) });
-        assert!(!unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 0x1000 - 8, 2)) });
+        // Exact end-of-page boundary succeeds in one dispatch.
+        assert!(locked(|| tree.write64_batch(0, 0x1000 - 16, &vals[..2])));
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 8), vals[1]);
+        fake_vid_mem::with(|f| {
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 1));
+        });
+
+        // Unaligned, partially out-of-bounds, and stale-generation batches are rejected
+        // all-or-nothing without mutating the in-bounds tail entries.
+        assert!(!locked(|| tree.write64_batch(0, 12, &vals)));
+        assert!(!locked(|| tree.write64_batch(0, 0x1000 - 16, &vals)));
+        assert!(!locked(|| tree.zero64_batch(0, 0x1000 - 8, 2)));
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 16), vals[0]);
+        assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 8), vals[1]);
         fake_vid_mem::with(|f| f.generation = 4);
-        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 16, &vals)) });
-        assert!(!unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 16, 1)) });
+        assert!(!locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(!locked(|| tree.zero64_batch(0, 16, 1)));
         assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
         assert_eq!(fake_vid_mem::rd64(base + 40), vals[3]);
         fake_vid_mem::with(|f| {
-            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 1, 1));
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 1));
         });
 
         // Matching generation with write failure returns false cleanly.
@@ -7031,14 +7078,14 @@ mod tests {
             f.generation = 3;
             f.fail_writes = true;
         });
-        assert!(!unsafe { with_rmapi_lock(|| tree.write64_batch(0, 16, &vals)) });
-        assert!(!unsafe { with_rmapi_lock(|| tree.zero64_batch(0, 16, 1)) });
+        assert!(!locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(!locked(|| tree.zero64_batch(0, 16, 1)));
         fake_vid_mem::with(|f| {
             f.fail_writes = false;
-            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 2));
+            assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 3, 2));
         });
 
-        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        locked(|| tree.destroy(&mut pools));
     }
 
     const SENTINEL: u64 = 0x5e47_1e1a_5e47_1e1a;
