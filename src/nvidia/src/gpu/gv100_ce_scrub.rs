@@ -72,6 +72,19 @@ pub const LAUNCH_DMA_PHYS_MEMSET: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
 pub const LAUNCH_DMA_PHYS_MEMSET_FLUSH: u32 =
     LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_FLUSH_ENABLE | LAUNCH_DMA_FLUSH_TYPE_SYS;
 
+/// Pipelined physical `LOCAL_FB` memset flags matching OpenRM `mem_scrub.c:1084` /
+/// `channel_utils.c:843-858,1135-1178` (`NV0050_CTRL_MEMSET_FLAGS_PIPELINED`), with
+/// fused 1-word SYS-flushed semaphore release on the final `LAUNCH_DMA`.
+pub const LAUNCH_DMA_PHYS_MEMSET_PIPELINED: u32 = LAUNCH_DMA_TRANSFER_PIPELINED
+    | LAUNCH_DMA_SRC_PITCH
+    | LAUNCH_DMA_DST_PITCH
+    | LAUNCH_DMA_REMAP_ENABLE
+    | LAUNCH_DMA_DST_PHYSICAL;
+pub const LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS: u32 = LAUNCH_DMA_PHYS_MEMSET_PIPELINED
+    | LAUNCH_DMA_FLUSH_ENABLE
+    | LAUNCH_DMA_FLUSH_TYPE_SYS
+    | LAUNCH_DMA_SEMAPHORE_ONE_WORD;
+
 /// Virtual-addressed memset flags (`DST_TYPE_VIRTUAL = 0`, matching OpenRM `bUseVasForCeCopy`
 /// through `KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC` PTEs).
 pub const LAUNCH_DMA_VIRT_MEMSET: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
@@ -147,18 +160,24 @@ fn push_word(out: &mut [u32], len: &mut usize, word: u32) -> bool {
 }
 
 #[inline]
-fn push_semaphore_release(out: &mut [u32], len: &mut usize, sem_va: u64, seq: u32) -> bool {
+fn push_semaphore_setup(out: &mut [u32], len: &mut usize, sem_va: u64, seq: u32) -> bool {
     push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3))
         && push_word(out, len, ((sem_va >> 32) as u32) & 0x1_ffff)
         && push_word(out, len, sem_va as u32)
         && push_word(out, len, seq)
+}
+
+#[inline]
+fn push_semaphore_release(out: &mut [u32], len: &mut usize, sem_va: u64, seq: u32) -> bool {
+    push_semaphore_setup(out, len, sem_va, seq)
         && push_word(out, len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
         && push_word(out, len, LAUNCH_DMA_SEMAPHORE_RELEASE_SYS)
 }
 
 /// The memset launches for `bytes` from `*cur` on, `max_chunk` bytes at most each: `OFFSET_OUT`, `LINE_LENGTH_IN`
-/// (`chunk / elem` elements of the size the remap constants set) and `LAUNCH_DMA` (`launch.1` on the push's last
-/// launch when `ends_push`, else `launch.0`). `*cur` ends past the range.
+/// (`chunk / elem` elements of the size the remap constants set), optional fused `SET_SEMAPHORE_A/B/PAYLOAD` on the
+/// final launch when `fused_sem` is `Some`, and `LAUNCH_DMA` (`launch.1` on the push's last launch when `ends_push`,
+/// else `launch.0`). `*cur` ends past the range.
 #[allow(clippy::too_many_arguments)]
 fn push_memset_lines(
     out: &mut [u32],
@@ -169,6 +188,7 @@ fn push_memset_lines(
     max_chunk: u64,
     launch: (u32, u32),
     ends_push: bool,
+    fused_sem: Option<(u64, u32)>,
 ) -> bool {
     let mut rem = bytes;
     while rem > 0 {
@@ -180,7 +200,17 @@ fn push_memset_lines(
             || !push_word(out, len, *cur as u32)
             || !push_word(out, len, method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1))
             || !push_word(out, len, (chunk / elem) as u32)
-            || !push_word(out, len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+        {
+            return false;
+        }
+        if is_last {
+            if let Some((sem_va, seq)) = fused_sem {
+                if !push_semaphore_setup(out, len, sem_va, seq) {
+                    return false;
+                }
+            }
+        }
+        if !push_word(out, len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
             || !push_word(out, len, word)
         {
             return false;
@@ -204,13 +234,16 @@ fn push_memset_aligned(
     max_chunk: u64,
     launch: (u32, u32),
     ends_push: bool,
+    fused_sem: Option<(u64, u32)>,
 ) -> bool {
     bytes == 0
         || (push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3))
             && push_word(out, len, 0)
             && push_word(out, len, 0)
             && push_word(out, len, components)
-            && push_memset_lines(out, len, cur, bytes, elem, max_chunk, launch, ends_push))
+            && push_memset_lines(
+                out, len, cur, bytes, elem, max_chunk, launch, ends_push, fused_sem,
+            ))
 }
 
 /// The 1-byte tail of a zero-fill: `SET_REMAP_CONST_B` (constant 0, 1-byte elements), then [`push_memset_lines`]
@@ -221,12 +254,23 @@ fn push_memset_tail(
     cur: &mut u64,
     bytes: u64,
     launch: (u32, u32),
+    fused_sem: Option<(u64, u32)>,
 ) -> bool {
     bytes == 0
         || (push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_B, 2))
             && push_word(out, len, 0)
             && push_word(out, len, REMAP_COMPONENTS_1B)
-            && push_memset_lines(out, len, cur, bytes, 1, MAX_CHUNK_BYTES, launch, true))
+            && push_memset_lines(
+                out,
+                len,
+                cur,
+                bytes,
+                1,
+                MAX_CHUNK_BYTES,
+                launch,
+                true,
+                fused_sem,
+            ))
 }
 
 /// Encodes channel initialization: `SET_OBJECT(copy_class)` on CE subchannel 4 + 1-word semaphore release.
@@ -299,7 +343,8 @@ pub fn encode_virtual_memset_zero_push(
         MAX_CHUNK_16B_BYTES,
         launch,
         tail_bytes == 0,
-    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
+        None,
+    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch, None)
     {
         return None;
     }
@@ -310,21 +355,15 @@ pub fn encode_virtual_memset_zero_push(
     Some((len, total))
 }
 
-/// Encodes a physical `LOCAL_FB` zero-fill with optional Turing+ `DISABLE_PLC` (bit 26)
-/// and 16-byte remap (`REMAP_COMPONENTS_16B`), falling back to 8-byte and 1-byte remap for
-/// unaligned addresses or tails, followed by a SYS-flushed 1-word semaphore release.
-///
-/// Matches stock 580.178.04 `channel_utils.c:1069-1166` (`SET_DST_PHYS_MODE = LOCAL_FB`,
-/// `LAUNCH_DMA_DST_TYPE_PHYSICAL | REMAP_ENABLE | DISABLE_PLC`).
-///
-/// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
-pub fn encode_phys_memset_zero_push(
+#[allow(clippy::too_many_arguments)]
+fn encode_phys_memset_zero_push_inner(
     dst_phys: u64,
     bytes: u64,
     sem_va: u64,
     seq: u32,
     disable_plc: bool,
     use_16b: bool,
+    pipelined_fused_sem: bool,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
     if bytes == 0 {
@@ -354,8 +393,19 @@ pub fn encode_phys_memset_zero_push(
     } else {
         0
     };
-    let launch_mid = LAUNCH_DMA_PHYS_MEMSET | plc_bit;
-    let launch_last = LAUNCH_DMA_PHYS_MEMSET_FLUSH | plc_bit;
+    let (launch_mid, launch_last, fused_sem) = if pipelined_fused_sem {
+        (
+            LAUNCH_DMA_PHYS_MEMSET_PIPELINED | plc_bit,
+            LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | plc_bit,
+            Some((sem_va, seq)),
+        )
+    } else {
+        (
+            LAUNCH_DMA_PHYS_MEMSET | plc_bit,
+            LAUNCH_DMA_PHYS_MEMSET_FLUSH | plc_bit,
+            None,
+        )
+    };
 
     let mut len = 0usize;
     if !push_word(
@@ -379,15 +429,72 @@ pub fn encode_phys_memset_zero_push(
         max_chunk,
         launch,
         tail_bytes == 0,
-    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
+        fused_sem,
+    ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch, fused_sem)
     {
         return None;
     }
 
-    if !push_semaphore_release(out, &mut len, sem_va, seq) {
+    if fused_sem.is_none() && !push_semaphore_release(out, &mut len, sem_va, seq) {
         return None;
     }
     Some((len, total))
+}
+
+/// Encodes a physical `LOCAL_FB` zero-fill with optional Turing+ `DISABLE_PLC` (bit 26)
+/// and 16-byte remap (`REMAP_COMPONENTS_16B`), falling back to 8-byte and 1-byte remap for
+/// unaligned addresses or tails, followed by a SYS-flushed 1-word semaphore release.
+///
+/// Matches stock 580.178.04 `channel_utils.c:1069-1166` (`SET_DST_PHYS_MODE = LOCAL_FB`,
+/// `LAUNCH_DMA_DST_TYPE_PHYSICAL | REMAP_ENABLE | DISABLE_PLC`).
+///
+/// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
+pub fn encode_phys_memset_zero_push(
+    dst_phys: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    disable_plc: bool,
+    use_16b: bool,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    encode_phys_memset_zero_push_inner(
+        dst_phys,
+        bytes,
+        sem_va,
+        seq,
+        disable_plc,
+        use_16b,
+        false,
+        out,
+    )
+}
+
+/// Pipelined physical `LOCAL_FB` zero-fill with a fused 1-word SYS-flushed semaphore release
+/// on the final `LAUNCH_DMA`, matching OpenRM `mem_scrub.c:1084` (`NV0050_CTRL_MEMSET_FLAGS_PIPELINED`)
+/// and `channel_utils.c:801-865,1115-1180` (`channelFillCePb`): one pipelined launch + one
+/// trailing `FLUSH_TYPE_SYS` instead of `NON_PIPELINED` + a duplicate trailing semaphore launch.
+///
+/// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
+pub fn encode_phys_memset_zero_push_pipelined(
+    dst_phys: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    disable_plc: bool,
+    use_16b: bool,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    encode_phys_memset_zero_push_inner(
+        dst_phys,
+        bytes,
+        sem_va,
+        seq,
+        disable_plc,
+        use_16b,
+        true,
+        out,
+    )
 }
 
 /// Physical `LOCAL_FB` zero-fill used by the GV100 scrubber: 8-byte remap, no `DISABLE_PLC`.
@@ -1421,6 +1528,8 @@ mod tests {
         assert_eq!(REMAP_COMPONENTS_1B, 0x0000_0005);
         assert_eq!(LAUNCH_DMA_PHYS_MEMSET, 0x0000_2582);
         assert_eq!(LAUNCH_DMA_PHYS_MEMSET_FLUSH, 0x0000_2586);
+        assert_eq!(LAUNCH_DMA_PHYS_MEMSET_PIPELINED, 0x0000_2581);
+        assert_eq!(LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS, 0x0000_258d);
         assert_eq!(LAUNCH_DMA_PHYS_MEMCOPY, 0x0000_3182);
         assert_eq!(LAUNCH_DMA_PHYS_MEMCOPY_FLUSH, 0x0000_3186);
         assert_eq!(LAUNCH_DMA_SEMAPHORE_RELEASE_SYS, 0x0000_000c);
@@ -1764,6 +1873,119 @@ mod tests {
                 0x2000,
                 0x2_0000_2000,
                 15,
+                true,
+                true,
+                &mut untouched,
+            ),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xfeed_face));
+    }
+
+    #[test]
+    fn phys_memset_pipelined_fuses_single_sys_flush_semaphore() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+
+        // Single 2 MiB chunk: 1 pipelined LAUNCH_DMA with fused 1-word SYS-flushed semaphore.
+        let (n1, cov1) = encode_phys_memset_zero_push_pipelined(
+            0x2_0000_0000,
+            0x20_0000,
+            0x2_0000_2000,
+            21,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cov1, 0x20_0000);
+        assert_eq!(n1, 17);
+        assert_eq!(buf[0], method_inc(SUBCH_CE, METHOD_SET_DST_PHYS_MODE, 1));
+        assert_eq!(buf[1], PHYS_MODE_LOCAL_FB);
+        assert_eq!(buf[2], method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3));
+        assert_eq!(buf[5], REMAP_COMPONENTS_16B);
+        assert_eq!(buf[6], method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2));
+        assert_eq!(buf[7], 2);
+        assert_eq!(buf[8], 0);
+        assert_eq!(buf[9], method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1));
+        assert_eq!(buf[10], 0x2_0000); // 2 MiB / 16B
+        assert_eq!(buf[11], method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3));
+        assert_eq!(buf[12], 2);
+        assert_eq!(buf[13], 0x2000);
+        assert_eq!(buf[14], 21);
+        assert_eq!(buf[15], method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1));
+        assert_eq!(
+            buf[16],
+            LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | LAUNCH_DMA_DISABLE_PLC
+        );
+        assert_eq!(buf[16], 0x0400_258d);
+
+        // 1 GiB (2 x 512 MiB): chunk 0 is pipelined without flush/sem; chunk 1 fuses sem+flush.
+        let (n2, cov2) = encode_phys_memset_zero_push_pipelined(
+            0x2_0000_0000,
+            0x4000_0000,
+            0x2_0000_2000,
+            22,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cov2, 0x4000_0000);
+        assert_eq!(n2, 24);
+        assert_eq!(buf[10], 0x0200_0000);
+        assert_eq!(
+            buf[12],
+            LAUNCH_DMA_PHYS_MEMSET_PIPELINED | LAUNCH_DMA_DISABLE_PLC
+        );
+        assert_eq!(buf[12], 0x0400_2581);
+        assert_eq!(buf[18], method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3));
+        assert_eq!(buf[21], 22);
+        assert_eq!(buf[22], method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1));
+        assert_eq!(
+            buf[23],
+            LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | LAUNCH_DMA_DISABLE_PLC
+        );
+
+        // 16B aligned + 4B tail: bulk chunk is non-flush pipelined, tail fuses sem+flush.
+        let (nt, covt) = encode_phys_memset_zero_push_pipelined(
+            0x10_0000,
+            0x1004,
+            0x2_0000_2000,
+            23,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(covt, 0x1004);
+        assert_eq!(nt, 27);
+        assert_eq!(buf[12], 0x0400_2581);
+        assert_eq!(buf[15], REMAP_COMPONENTS_1B);
+        assert_eq!(buf[20], 4);
+        assert_eq!(buf[21], method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3));
+        assert_eq!(buf[24], 23);
+        assert_eq!(buf[26], 0x0400_258d);
+
+        // 0-byte no-op and 49-bit overflow fail closed before touching `out`.
+        assert_eq!(
+            encode_phys_memset_zero_push_pipelined(
+                0x10_0000,
+                0,
+                0x2_0000_2000,
+                24,
+                true,
+                true,
+                &mut buf
+            ),
+            Some((0, 0))
+        );
+        let mut untouched = [0xfeed_faceu32; MAX_PUSH_DWORDS];
+        assert_eq!(
+            encode_phys_memset_zero_push_pipelined(
+                (1u64 << 49) - 0x1000,
+                0x2000,
+                0x2_0000_2000,
+                25,
                 true,
                 true,
                 &mut untouched,

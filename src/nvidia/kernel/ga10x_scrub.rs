@@ -516,7 +516,15 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
         let encoded = unsafe {
             let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
+            ce::encode_phys_memset_zero_push_pipelined(
+                cur,
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                true,
+                true,
+                words,
+            )
         };
         let Some((dwords, covered)) = encoded else {
             return g.mem.zero(cur, rem);
@@ -727,7 +735,15 @@ pub(crate) fn submit_ranges(g: &mut Ga10xGpu, ranges: &[(u64, u64)]) -> Result<(
             let seq = staged_seq.wrapping_add(1).max(1);
             let encoded = unsafe {
                 let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-                ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
+                ce::encode_phys_memset_zero_push_pipelined(
+                    cur,
+                    rem,
+                    SCRUB_SEM_VA,
+                    seq,
+                    true,
+                    true,
+                    words,
+                )
             };
             let Some((dwords, covered)) = encoded else {
                 unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
