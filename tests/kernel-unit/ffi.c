@@ -398,12 +398,41 @@ void nv_rs_uvm_schedule_deferred_drain(void) {}
         abort(); \
     }
 
+static _Thread_local struct {
+    bool active;
+    u32 tgid;
+    u64 start_time;
+    u32 uid;
+    int nice;
+    bool has_desktop_cap;
+} test_current_task;
+
+void nv_rs_test_set_current_task(
+    bool active, u32 tgid, u64 start_time, u32 uid, int nice, bool has_desktop_cap)
+{
+    test_current_task.active = active;
+    test_current_task.tgid = tgid;
+    test_current_task.start_time = start_time;
+    test_current_task.uid = uid;
+    test_current_task.nice = nice;
+    test_current_task.has_desktop_cap = has_desktop_cap;
+}
+
+#define CURRENT_TASK_STUB(result, name, field) \
+    result name(void) \
+    { \
+        if (test_current_task.active) \
+            return test_current_task.field; \
+        fputs("unexpected kernel call: " #name "\n", stderr); \
+        abort(); \
+    }
+
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
+CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
+CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
+CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
+CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
+CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
 void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)

@@ -19098,6 +19098,175 @@ mod tests {
     }
 
     #[test]
+    fn post_alloc_tsg_skips_default_scheduling_rpcs_and_emits_both_for_non_default() {
+        use core::ffi::c_void;
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH};
+        use nv_rs_core::gpu_nice::{
+            InterleaveLevel, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
+        };
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn nv_rs_test_set_current_task(
+                active: bool,
+                tgid: u32,
+                start_time: u64,
+                uid: u32,
+                nice: i32,
+                has_desktop_cap: bool,
+            );
+        }
+        struct CurrentTaskGuard;
+        impl CurrentTaskGuard {
+            fn enter(tgid: u32, nice: i32) -> Self {
+                // SAFETY: sets thread-local host test stub state for the current test thread only.
+                unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
+                Self
+            }
+        }
+        impl Drop for CurrentTaskGuard {
+            fn drop(&mut self) {
+                // SAFETY: clears thread-local host test stub state on exit/unwind.
+                unsafe { nv_rs_test_set_current_task(false, 0, 0, 0, 0, false) };
+            }
+        }
+
+        let gpu = 0x0007_009au32;
+        let mut ce_size_ok = std::vec![0u8; CH + 4];
+        wr(&mut ce_size_ok, 8, 0x2080_2a08);
+        wr(&mut ce_size_ok, 16, 4);
+        wr(&mut ce_size_ok, CH, 0x1000);
+        let alloc_ok = [0u8; AH];
+        let mut promote_ok = std::vec![0u8; CH + 0x58];
+        wr(&mut promote_ok, 8, 0xa06c_010a);
+        wr(&mut promote_ok, 16, 0x58);
+
+        let run_tsg_post_alloc = |client: u32,
+                                  device: u32,
+                                  tsg: u32,
+                                  tgid: u32,
+                                  nice: i32,
+                                  replies: &[(u32, &[u8])]| {
+            let _task = CurrentTaskGuard::enter(tgid, nice);
+            assert!(add(Mirror {
+                gpu,
+                owner: 1,
+                client,
+                parent: client,
+                object: device,
+                class: 0x80,
+                ..EMPTY
+            }));
+            let mut node = Node::new();
+            let mut params = [0u8; 32];
+            wr(&mut params, 12, 1); // engineType = GR0
+            let (st, writes, ctrl3, ctrl4) = crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    // SAFETY: host test fixture creates a mock PCI handle closed below after `g.sys.close()`.
+                    let pci = unsafe { fixture_pci_create() };
+                    assert!(!pci.is_null());
+                    g.sys.open(pci, 0x2000).expect("open test syspool");
+                    let st = post_alloc(&mut node, client, device, tsg, 0xa06c, &mut params, 1);
+                    objs::obj_free(g, client, tsg);
+                    assert!(g.sys.close());
+                    // SAFETY: `g.sys` has been closed and released all DMA buffers referencing `pci`.
+                    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+                    st
+                });
+                let writes = gsp.test_cmdq_writes();
+                let ctrl3 = if writes > 3 {
+                    Some(gsp.test_cmdq_payload(3, CH + 4))
+                } else {
+                    None
+                };
+                let ctrl4 = if writes > 4 {
+                    Some(gsp.test_cmdq_payload(4, CH + 8))
+                } else {
+                    None
+                };
+                (st, writes, ctrl3, ctrl4)
+            });
+            drop_client(gpu, client);
+            (node, st, writes, ctrl3, ctrl4)
+        };
+
+        // 1. Default-policy (`nice = 0`) allocation through `post_alloc` emits ONLY
+        //    `ce_mthd_buf_size(0x2080_2a08)`, `GSP_RM_ALLOC(0xa06c)`, and
+        //    `PROMOTE_FAULT_METHOD_BUFFERS(0xa06c_010a)` — zero scheduling controls —
+        //    and confirms cleanly while still tracking later renices.
+        let (mut node_def, st_def, writes_def, ctrl3_def, ctrl4_def) = run_tsg_post_alloc(
+            0xc1d0_9101,
+            0x8001,
+            0xa001,
+            510_001,
+            0,
+            &[
+                (fw::function::GSP_RM_CONTROL, &ce_size_ok),
+                (fw::function::GSP_RM_ALLOC, &alloc_ok),
+                (fw::function::GSP_RM_CONTROL, &promote_ok),
+            ],
+        );
+        assert_eq!(st_def, Some(0));
+        assert_eq!(
+            writes_def, 3,
+            "default post_alloc must emit only ce_mthd_buf_size + GSP_RM_ALLOC + promote_fault_method_buffers"
+        );
+        assert!(ctrl3_def.is_none() && ctrl4_def.is_none());
+        assert!(node_def.gpu_nice.pop_next_sync().is_none());
+        assert_eq!(
+            node_def
+                .gpu_nice
+                .update_linux_nice(510_001, 510_001, 19, None),
+            1
+        );
+        let demote = node_def
+            .gpu_nice
+            .pop_next_sync()
+            .expect("renice after default post_alloc must emit sync");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+
+        // 2. Non-default (`nice = -15`) allocation through `post_alloc` emits BOTH
+        //    `CMD_TSG_SET_INTERLEAVE_LEVEL` and `CMD_TSG_SET_TIMESLICE` after promotion.
+        let mut il_ok = std::vec![0u8; CH + 4];
+        wr(&mut il_ok, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
+        wr(&mut il_ok, 16, 4);
+        let mut ts_ok = std::vec![0u8; CH + 8];
+        wr(&mut ts_ok, 8, CMD_TSG_SET_TIMESLICE);
+        wr(&mut ts_ok, 16, 8);
+        let (mut node_hi, st_hi, writes_hi, ctrl3_hi, ctrl4_hi) = run_tsg_post_alloc(
+            0xc1d0_9102,
+            0x8002,
+            0xa002,
+            510_002,
+            -15,
+            &[
+                (fw::function::GSP_RM_CONTROL, &ce_size_ok),
+                (fw::function::GSP_RM_ALLOC, &alloc_ok),
+                (fw::function::GSP_RM_CONTROL, &promote_ok),
+                (fw::function::GSP_RM_CONTROL, &il_ok),
+                (fw::function::GSP_RM_CONTROL, &ts_ok),
+            ],
+        );
+        assert_eq!(st_hi, Some(0));
+        assert_eq!(
+            writes_hi, 5,
+            "non-default post_alloc must emit size query + alloc + promote + SET_INTERLEAVE_LEVEL + SET_TIMESLICE"
+        );
+        let c3 = ctrl3_hi.expect("SET_INTERLEAVE_LEVEL control payload");
+        let c4 = ctrl4_hi.expect("SET_TIMESLICE control payload");
+        assert_eq!(rd(&c3, 8), CMD_TSG_SET_INTERLEAVE_LEVEL);
+        assert_eq!(rd(&c3, CH), InterleaveLevel::High as u32);
+        assert_eq!(rd(&c4, 8), CMD_TSG_SET_TIMESLICE);
+        assert_ne!(
+            fw::rd64(&c4, CH).expect("timeslice payload"),
+            nv_rs_core::gpu_nice::TsgSchedulePolicy::HW_DEFAULT_TIMESLICE_US
+        );
+        assert!(node_hi.gpu_nice.pop_next_sync().is_none());
+    }
+
+    #[test]
     fn mem_mapper_table_scales_past_128_per_uid_with_bounded_bss() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         struct MemMapperCleanup;

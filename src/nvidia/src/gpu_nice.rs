@@ -421,23 +421,50 @@ impl TsgSchedulePolicy {
     }
 
     /// GSP-RM fresh-TSG (`0xa06c`) hardware default interleave level across all supported
-    /// GSP-RM branches (`580.178.04`, `615.71.09`, `620.73.04`, `620.85.02`, `621.73.07`):
-    /// stock `kchangrpapiConstruct_IMPL` (`kernel_channel_group_api.c:293-298` in 580.178.04,
-    /// `:305-310` in 615.71.09, `:304-309` in 620.73.04/620.85.02/621.73.07) sends only
-    /// `NV_RM_RPC_ALLOC_OBJECT(0xa06c)` (never `SET_INTERLEAVE_LEVEL`) and initializes CPU-RM's
-    /// local mirror directly to `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM` /
-    /// `KCHANGRP_DEFAULT_INTERLEAVE_LEVEL` (`g_kernel_channel_group_nvoc.h:96`).
+    /// discrete GSP-RM branches (`580.178.04`, `615.71.09`, `620.73.04`, `620.85.02`, `621.73.07`):
+    ///
+    /// - **No allocation-parameter override exists in the `0xa06c` ABI**:
+    ///   `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (`src/common/sdk/nvidia/inc/nvos.h:2913-2923`,
+    ///   32 bytes) carries only `{hObjectError, hObjectEccError, hVASpace, engineType,
+    ///   bIsCallingContextVgpuPlugin, reserved, reserved2, internalFlags}` (where `internalFlags`
+    ///   carries only `TSG_ID_VALID`, `TSG_ID`, `GSP_OWNED` and is cleared before forwarding to
+    ///   GSP-RM per `kernel_channel_group_api.c:124-125,275-280`) — zero interleave fields.
+    /// - **Shared CPU-RM and GSP-RM (`RMCFG_FEATURE_PLATFORM_GSP`) constructor**:
+    ///   `kernel_channel_group_api.c` and `kernel_channel_group.c` compile into BOTH CPU-RM and
+    ///   GSP-RM firmware (`kernel_channel_group_api.c:246` `if (!RMCFG_FEATURE_PLATFORM_GSP)`,
+    ///   `:272` `// On GSP: decode tsgID and flags`). On every `0xa06c` construction,
+    ///   `kchangrpapiConstruct_IMPL` (`kernel_channel_group_api.c:293-298` in `580.178.04`,
+    ///   `:305-310` in `615.71.09`, `:304-309` in `620.73.04/620.85.02/621.73.07`) unconditionally
+    ///   programs `NVA06C_CTRL_INTERLEAVE_LEVEL_MEDIUM` via `kchangrpSetInterleaveLevel` /
+    ///   `kchangrpSetInterleaveLevelInternal` -> `kchangrpSetInterleaveLevelSched`
+    ///   (`kernel_channel_group.c:667-694` in `580.178.04`, `:696-729` in `620+`), with zero
+    ///   registry overrides or per-allocation branches. CPU-RM therefore never sends
+    ///   `SET_INTERLEAVE_LEVEL` on alloc and serves `GET_INTERLEAVE_LEVEL` directly from its
+    ///   local mirror (`kernel_channel_group_api.c:1424` / `:1452`).
     pub const HW_DEFAULT_INTERLEAVE: InterleaveLevel = InterleaveLevel::Medium;
 
-    /// GSP-RM fresh-TSG (`0xa06c`) hardware default timeslice (`1024 us`) across all non-Tegra-display
-    /// GPUs (Turing/Ampere/Ada/Hopper/Blackwell) in `580.178.04`, `615.71.09`, `620.73.04`,
-    /// `620.85.02`, and `621.73.07`: in every branch `g_kernel_fifo_nvoc.c` has only two HALs for
-    /// `kfifoChannelGroupGetDefaultTimeslice` — a zero stub for Tegra display-only SoCs
-    /// (`T234D | T238D/T239D | T264D`) and the universal `else` branch
-    /// `kfifoChannelGroupGetDefaultTimeslice_GV100` (`kernel_fifo_gv100.c:46-52`), returning
-    /// `NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 (0x80) << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3 (3)`.
-    /// Stock `kchangrpapiConstruct_IMPL` sends no `SET_TIMESLICE` RPC on alloc and serves
-    /// `GET_TIMESLICE` from `pKernelChannelGroup->timesliceUs` without querying GSP-RM.
+    /// GSP-RM fresh-TSG (`0xa06c`) hardware default timeslice (`1024 us`) across all discrete
+    /// non-Tegra-display GPUs (Turing/Ampere/Ada/Hopper/Blackwell) in `580.178.04`, `615.71.09`,
+    /// `620.73.04`, `620.85.02`, and `621.73.07`:
+    ///
+    /// - **No allocation-parameter override exists in the `0xa06c` ABI** (`nvos.h:2913-2923`).
+    /// - **Shared CPU-RM and GSP-RM (`RMCFG_FEATURE_PLATFORM_GSP`) constructor**:
+    ///   `kchangrpInit_IMPL` (`kernel_channel_group.c:176-181` in `580.178.04`, `:190` in `620+`)
+    ///   unconditionally sets `pKernelChannelGroup->timesliceUs =
+    ///   kfifoChannelGroupGetDefaultTimeslice_HAL(pKernelFifo)` (and in `580.178.04` commits it
+    ///   immediately via `kfifoChannelGroupSetTimeslice(..., timesliceUs, NV_TRUE)` ->
+    ///   `kfifoChannelGroupSetTimesliceSched` at `kernel_fifo.c:1674-1705`). In every branch,
+    ///   `g_kernel_fifo_nvoc.c` has only two HALs for `kfifoChannelGroupGetDefaultTimeslice`: a
+    ///   zero stub for Tegra display-only SoCs (`T234D | T238D/T239D | T264D`) and the universal
+    ///   discrete `else` branch `kfifoChannelGroupGetDefaultTimeslice_GV100`
+    ///   (`kernel_fifo_gv100.c:46-52`), returning
+    ///   `NV_RAMRL_ENTRY_TSG_TIMESLICE_TIMEOUT_128 (0x80) << NV_RAMRL_ENTRY_TSG_TIMESLICE_SCALE_3 (3)`
+    ///   (`1024 us`), with zero registry overrides. Stock CPU-RM sends no `SET_TIMESLICE` RPC on
+    ///   alloc and serves `GET_TIMESLICE` from `pKernelChannelGroup->timesliceUs`
+    ///   (`kernel_channel_group_api.c:1290` / `:1308`).
+    ///
+    /// Scope: applies exclusively to discrete GSP-RM TSG allocations (`gsp_route` / `gsp_bringup`),
+    /// never Tegra display-only SoCs or native GV100 runlists.
     pub const HW_DEFAULT_TIMESLICE_US: u64 = 1024;
 
     /// Returns `true` when `self`'s hardware scheduling (`interleave` and `timeslice_us`)
@@ -3008,7 +3035,11 @@ impl GpuNiceTable {
         self.confirm_tsg_applied_with_fallback(client, handle, policy, false);
     }
 
-    /// Records the scheduling sync outcome of an initial `0xa06c` TSG allocation.
+    /// Records the scheduling sync outcome of an initial `0xa06c` GSP-RM TSG allocation,
+    /// preserving the exact pre-existing caller contract (`Applied` confirms, `PartialUnknown`
+    /// marks partial unknown with conservative baseline, and any other outcome — including
+    /// `AppliedUnweightedFallback` and `UnchangedFailed` — schedules a retry via
+    /// `mark_tsg_needs_sync`).
     pub fn record_initial_tsg_sync(
         &mut self,
         client: u32,
@@ -3018,13 +3049,12 @@ impl GpuNiceTable {
     ) {
         match outcome {
             SchedSyncOutcome::Applied => self.confirm_tsg_applied(client, handle, policy),
-            SchedSyncOutcome::AppliedUnweightedFallback => {
-                self.confirm_tsg_applied_with_fallback(client, handle, policy, true);
-            }
             SchedSyncOutcome::PartialUnknown => {
                 self.mark_tsg_partial_unknown(client, handle, policy);
             }
-            SchedSyncOutcome::UnchangedFailed => self.mark_tsg_needs_sync(client, handle),
+            SchedSyncOutcome::AppliedUnweightedFallback | SchedSyncOutcome::UnchangedFailed => {
+                self.mark_tsg_needs_sync(client, handle);
+            }
         }
     }
 
@@ -6897,8 +6927,8 @@ mod tests {
         );
         assert!(called);
 
-        // `record_initial_tsg_sync` handles all four `SchedSyncOutcome` variants consistently
-        // with `finish_tsg_sync_result` (confirming AppliedUnweightedFallback with fallback flag).
+        // `record_initial_tsg_sync` preserves the original initial-allocation contract:
+        // `AppliedUnweightedFallback` is treated like an unconfirmed sync and marked for retry.
         let fb_pol = tbl
             .register_tsg(
                 300_001,
@@ -6921,15 +6951,16 @@ mod tests {
             fb_pol,
             SchedSyncOutcome::AppliedUnweightedFallback,
         );
-        assert!(
-            tbl.pop_next_sync().is_none(),
-            "AppliedUnweightedFallback confirms applied policy instead of leaving TSG pending"
-        );
+        let retry_fb = tbl
+            .pop_next_sync()
+            .expect("AppliedUnweightedFallback on initial alloc must remain pending for retry");
+        assert!(retry_fb.sched_now);
+        assert_eq!(retry_fb.policy, fb_pol);
         assert!(
             tbl.tsgs
                 .iter()
-                .any(|t| t.active && t.handle == 0x11 && t.interleave_fallback),
-            "AppliedUnweightedFallback must record interleave_fallback = true"
+                .any(|t| t.active && t.handle == 0x11 && !t.interleave_fallback),
+            "AppliedUnweightedFallback on initial alloc must not confirm interleave_fallback"
         );
     }
 }
