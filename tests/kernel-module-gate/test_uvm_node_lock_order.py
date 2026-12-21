@@ -2911,12 +2911,14 @@ class TestNodeLockOrder(unittest.TestCase):
                             cur_guards.discard(d_name)
                         for d_name in uncond_local_defs:
                             cur_drop_traits.discard(d_name)
-                        # Non-cfg `use ... as alias` items unconditionally rebind `alias` in this
-                        # block, shadowing any outer `VersionLockGuard` or `Drop` alias before
-                        # the fixed-point loop adds this block's own matches.
-                        for is_cfg, _path_segs, orig, alias in hoisted_uses:
-                            if not is_cfg and strip_raw(orig) != "*":
-                                alias_n = strip_raw(alias)
+                        # Non-cfg `use` items that rebind `alias` from a different or qualified
+                        # source shadow any outer `VersionLockGuard` or `Drop` alias before the
+                        # fixed-point loop adds this block's own matches; pathless self-reimports
+                        # (`use Guard;` / `use D;`) keep their resolved outer identity.
+                        for is_cfg, path_segs, orig, alias in hoisted_uses:
+                            orig_n = strip_raw(orig)
+                            alias_n = strip_raw(alias)
+                            if not is_cfg and orig_n != "*" and (path_segs or orig_n != alias_n):
                                 if alias_n != "VersionLockGuard":
                                     cur_guards.discard(alias_n)
                                 cur_drop_traits.discard(alias_n)
@@ -4895,6 +4897,40 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertTrue(
             any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(nested_fn_drop_alias_src)),
             "outer-function `Drop` alias used in nested function destructor must be rejected",
+        )
+        # Pathless block-local re-imports (`use Guard;` / `use D;`) preserve the resolved outer
+        # `VersionLockGuard` and `Drop` aliases instead of clearing them.
+        pathless_reimport_guard_src = (
+            rmapi
+            + "\nuse VersionLockGuard as Guard;\n"
+            + "fn bad_pathless_reimport_guard_probe(abi: GspAbiVersion) {\n"
+            + "    use Guard;\n"
+            + "    let _g = Guard::acquire();\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any(
+                "bad_pathless_reimport_guard_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(pathless_reimport_guard_src)
+            ),
+            "pathless block-local `use Guard;` must preserve module-level guard alias",
+        )
+        pathless_reimport_drop_src = (
+            rmapi
+            + "\nuse core::ops::Drop as ReimportedDrop;\n"
+            + "fn bad_pathless_reimport_drop_fn() {\n"
+            + "    use ReimportedDrop;\n"
+            + "    impl ReimportedDrop for VersionLockGuard {\n"
+            + "        fn drop(&mut self) {\n"
+            + "            let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "        }\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(pathless_reimport_drop_src)),
+            "pathless block-local `use ReimportedDrop;` must preserve module-level Drop alias",
         )
         unrelated_drop_alias_ctrl = (
             rmapi
