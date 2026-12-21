@@ -756,7 +756,7 @@ class TestNodeLockOrder(unittest.TestCase):
         }
         use_stmt_pat = re.compile(r"\buse\s+([^;]+);", flags=re.S)
         type_alias_pat = re.compile(
-            r"\btype\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*=\s*([^;]+);",
+            r"\btype\s+((?:r#)?[A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*=\s*([^;]+);",
             flags=re.S,
         )
 
@@ -853,7 +853,10 @@ class TestNodeLockOrder(unittest.TestCase):
             guard_names = {"VersionLockGuard"}
             use_entries = parse_use_stmts(clean_text)
             type_entries = [
-                (tm[1], re.findall(r"\b([A-Za-z_]\w*)\b", tm[2]))
+                (
+                    tm[1][2:] if tm[1].startswith("r#") else tm[1],
+                    re.findall(r"(?:r#)?([A-Za-z_]\w*)", tm[2]),
+                )
                 for tm in type_alias_pat.finditer(clean_text)
             ]
             g_changed = True
@@ -2083,13 +2086,21 @@ class TestNodeLockOrder(unittest.TestCase):
                     return bool(args) and all(cfg_requires_test(a) for a in args)
                 return False
 
-            def mod_has_cfg_test_only(text, mod_pos):
-                """Return True iff `mod` at `mod_pos` carries an outer `#[cfg(...)]` that
-                unconditionally requires `test` (skipping optional `pub(...)` visibility)."""
-                j = mod_pos - 1
+            def preceding_outer_attrs(text, item_pos):
+                """Return the list of outer `#[...]` attribute texts immediately preceding
+                an item at `item_pos` (skipping optional `unsafe` and `pub`/`pub(...)`)."""
+                j = item_pos - 1
                 while j >= 0 and text[j].isspace():
                     j -= 1
-                # Optional `pub` or `pub(...)` directly before `mod`.
+                if (
+                    j >= 5
+                    and text[j - 5:j + 1] == "unsafe"
+                    and (j == 5 or not (text[j - 6].isalnum() or text[j - 6] == "_"))
+                ):
+                    j -= 6
+                    while j >= 0 and text[j].isspace():
+                        j -= 1
+                # Optional `pub` or `pub(...)` directly before the item.
                 if j >= 0 and text[j] == ")":
                     depth = 1
                     k = j - 1
@@ -2105,6 +2116,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         j = k - 3
                 elif j >= 2 and text[j - 2:j + 1] == "pub" and (j == 2 or not (text[j - 3].isalnum() or text[j - 3] == "_")):
                     j -= 3
+                attrs = []
                 while j >= 0:
                     while j >= 0 and text[j].isspace():
                         j -= 1
@@ -2120,14 +2132,21 @@ class TestNodeLockOrder(unittest.TestCase):
                         k -= 1
                     if depth != 0 or k < 0 or text[k] != "#":
                         break
-                    # Inner attributes `#![...]` belong to the enclosing module, not this `mod`.
+                    # Inner attributes `#![...]` belong to the enclosing module, not this item.
                     if k + 1 < len(text) and text[k + 1] == "!":
                         break
-                    inner = text[k + 2:j].strip()
+                    attrs.append(text[k:j + 1])
+                    j = k - 1
+                return attrs
+
+            def mod_has_cfg_test_only(text, mod_pos):
+                """Return True iff `mod` at `mod_pos` carries an outer `#[cfg(...)]` that
+                unconditionally requires `test` (skipping optional `pub(...)` visibility)."""
+                for attr in preceding_outer_attrs(text, mod_pos):
+                    inner = attr[2:-1].strip()
                     m_cfg = re.match(r"^(?:r#)?cfg\s*\((.*)\)$", inner, flags=re.S)
                     if m_cfg and cfg_requires_test(m_cfg[1]):
                         return True
-                    j = k - 1
                 return False
 
             clean_src = strip_string_literals(src)
@@ -2222,6 +2241,9 @@ class TestNodeLockOrder(unittest.TestCase):
                 local_defs = {
                     (dm[1][2:] if dm[1].startswith("r#") else dm[1])
                     for dm in local_type_def_pat.finditer(direct_txt)
+                    if not has_removing_cfg_attr(
+                        " ".join(preceding_outer_attrs(direct_txt, dm.start()))
+                    )
                 }
                 local_defs.discard("VersionLockGuard")
                 mod_direct_items[m["id"]] = {
@@ -3780,6 +3802,27 @@ class TestNodeLockOrder(unittest.TestCase):
                 "}\n",
             ),
             (
+                "bad_raw_type_guard_alias_probe",
+                "\ntype r#GuardTy = crate::rmapi_node::VersionLockGuard;\n"
+                "fn bad_raw_type_guard_alias_probe(abi: GspAbiVersion) {\n"
+                "    let _g = r#GuardTy::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_cfg_removed_local_struct_glob_guard_probe",
+                "\nuse crate::rmapi_node::VersionLockGuard as CfgGlobGuard;\n"
+                "mod cfg_glob_child {\n"
+                "    use super::*;\n"
+                "    #[cfg(any())]\n"
+                "    struct CfgGlobGuard;\n"
+                "    fn bad_cfg_removed_local_struct_glob_guard_probe(abi: GspAbiVersion) {\n"
+                "        let _g = CfgGlobGuard::acquire();\n"
+                "        let _ = auto_default_version_for_abi(abi);\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
                 "bad_angle_bracket_guard_probe",
                 "\nfn bad_angle_bracket_guard_probe(abi: GspAbiVersion) {\n"
                 "    let _g = <VersionLockGuard>::acquire();\n"
@@ -4066,6 +4109,19 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    { use crate::rmapi_node::VersionLockGuard as LocalGuard; let _ = LocalGuard::acquire(); }\n"
                 "    let _g = LocalGuard::acquire();\n"
                 "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "ok_unconditional_local_struct_shadows_glob_guard_control",
+                "\nuse crate::rmapi_node::VersionLockGuard as ShadowedGlobGuard;\n"
+                "mod shadowed_glob_child {\n"
+                "    use super::*;\n"
+                "    struct ShadowedGlobGuard;\n"
+                "    impl ShadowedGlobGuard { fn acquire() -> Self { Self } }\n"
+                "    fn ok_unconditional_local_struct_shadows_glob_guard_control(abi: GspAbiVersion) {\n"
+                "        let _g = ShadowedGlobGuard::acquire();\n"
+                "        let _ = auto_default_version_for_abi(abi);\n"
+                "    }\n"
                 "}\n",
             ),
         ):
