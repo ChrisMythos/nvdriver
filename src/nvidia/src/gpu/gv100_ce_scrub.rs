@@ -480,8 +480,8 @@ pub fn encode_phys_memset_zero_push(
 /// - `ce_utils.c:573,646-662` (`ceutilsMemset_IMPL`: `bPipelined = NV_TRUE` for all chunks;
 ///   `bInsertFinishPayload = (memsetSizeContig == memsetLength)` only on the final chunk)
 /// - `channel_utils.c:830-847,1108-1174` (`channelFillCePb` / `channelPushMethod`: single
-///   pipelined `LAUNCH_DMA` per chunk, fusing `SET_SEMAPHORE_A/B/PAYLOAD` + `FLUSH_ENABLE_TRUE`
-///   + `FLUSH_TYPE_SYS` + `RELEASE_ONE_WORD_SEMAPHORE` onto the final launch so L2/SYS writes
+///   pipelined `LAUNCH_DMA` per chunk, fusing `SET_SEMAPHORE_A/B/PAYLOAD`, `FLUSH_ENABLE_TRUE`,
+///   `FLUSH_TYPE_SYS`, and `RELEASE_ONE_WORD_SEMAPHORE` onto the final launch so L2/SYS writes
 ///   from all preceding chunks are flushed before the semaphore becomes visible).
 ///
 /// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
