@@ -1867,13 +1867,20 @@ impl Ga10xMem {
         va.checked_add(last_off).ok_or(EINVAL)?;
         pa.checked_add(bytes - 1).ok_or(EINVAL)?;
         pa.checked_add(last_off).ok_or(EINVAL)?;
-        if self.v3 {
-            let mut done = 0u64;
-            while done < pages_n {
-                let cur_va = va + (done << 12);
-                let cur_pa = pa + (done << 12);
-                let pt_idx = (cur_va >> 12) & 0x1ff;
-                let chunk = (pages_n - done).min(512 - pt_idx);
+        let flags = if self.v3 {
+            0
+        } else {
+            self.pte(0, sys, 0, priv_only, read_only)
+        };
+        let mut done = 0u64;
+        let mut cached_pd0_key = u64::MAX;
+        let mut cached_pd0 = 0u64;
+        while done < pages_n {
+            let cur_va = va + (done << 12);
+            let cur_pa = pa + (done << 12);
+            let pt_idx = (cur_va >> 12) & 0x1ff;
+            let chunk = (pages_n - done).min(512 - pt_idx);
+            if self.v3 {
                 let (dirs, n) = self.dirs(cur_va);
                 let mut pt = root;
                 for &off in &dirs[..n] {
@@ -1883,30 +1890,19 @@ impl Ga10xMem {
                     let pte = self.pte(cur_pa + (j << 12), sys, 0, priv_only, read_only);
                     self.wr64(pt + (pt_idx + j) * 8, pte);
                 }
-                done += chunk;
-            }
-            return Ok(());
-        }
-        let flags = self.pte(0, sys, 0, priv_only, read_only);
-        let mut done = 0u64;
-        let mut cached_pd0_key = u64::MAX;
-        let mut cached_pd0 = 0u64;
-        while done < pages_n {
-            let cur_va = va + (done << 12);
-            let cur_pa = pa + (done << 12);
-            let pt_idx = (cur_va >> 12) & 0x1ff;
-            let chunk = (pages_n - done).min(512 - pt_idx);
-            let pd0_key = cur_va >> 29;
-            let pd0 = if pd0_key == cached_pd0_key {
-                cached_pd0
             } else {
-                let p = self.ensure_pd0(root, cur_va)?;
-                cached_pd0_key = pd0_key;
-                cached_pd0 = p;
-                p
-            };
-            let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
-            self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+                let pd0_key = cur_va >> 29;
+                let pd0 = if pd0_key == cached_pd0_key {
+                    cached_pd0
+                } else {
+                    let p = self.ensure_pd0(root, cur_va)?;
+                    cached_pd0_key = pd0_key;
+                    cached_pd0 = p;
+                    p
+                };
+                let pt = self.prepare_small_pt_with_pd0(pd0, cur_va, pt_idx, chunk)?;
+                self.write_vram_ptes(pt, pt_idx, cur_pa, 0x1000, flags, chunk)?;
+            }
             done += chunk;
         }
         Ok(())
@@ -2690,6 +2686,8 @@ mod tests {
 
     #[test]
     fn map4k_range_ctx_matches_scalar_v2_and_v3_across_2m_boundary() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null,
+        // checked below) paired with `fixture_pci_close` at the end of this test.
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
         let info = fw::StaticInfo {
@@ -2711,8 +2709,15 @@ mod tests {
             (false, false, false, false),
             (true, true, true, true),
         ] {
+            // SAFETY: `SysPool` consists solely of raw pointers, integers, booleans, and
+            // zero-valid POD structs/arrays (`LinuxDma`, `[DmaBuf; _]`, `[[u64; _]; _]`) where
+            // all-zeros represents a closed empty pool before `SysPool::open`.
             let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
             sys_pool.open(pci, 0x10000).expect("open test syspool");
+            // SAFETY: `Ga10xMem` consists solely of raw pointers, integers, booleans, arrays,
+            // zero-valid POD structs (`Regs`, `StaticInfo`, `DmaBuf`), and `#[repr(u8)]` enums
+            // with valid 0 discriminants (`SysmembarFlush`, `Bar1Invalidate`), initialized via
+            // `init_zero_fb_sized` immediately below.
             let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
             mem.init_zero_fb_sized(pci, info, v3, false, &mut sys_pool, 1 << 20)
                 .expect("init_zero_fb");
@@ -2772,6 +2777,39 @@ mod tests {
                 assert_eq!(lb, ls, "v3={v3} 512M-crossing page {i} level mismatch");
                 assert_eq!(pb, ps, "v3={v3} 512M-crossing page {i} PTE mismatch");
             }
+            // Exercise a full 512-entry (2 MiB aligned) burst plus a 5-page partial following
+            // chunk and verify adjacent unmapped entries on both sides remain untouched.
+            let va_2m = 0x0000_7ff8_4000_0000u64;
+            let pa_2m = 0x0000_0002_2000_0000u64;
+            let pages_2m = 517u64;
+            let bytes_2m = pages_2m * 0x1000;
+            for i in 0..pages_2m {
+                mem.map4k_flags(
+                    root_s,
+                    va_2m + (i << 12),
+                    pa_2m + (i << 12),
+                    sys_flag,
+                    0,
+                    priv_only,
+                    read_only,
+                )
+                .unwrap();
+            }
+            mem.map4k_range_ctx(
+                root_b, va_2m, pa_2m, bytes_2m, sys_flag, priv_only, read_only,
+            )
+            .unwrap();
+            for i in 0..pages_2m {
+                let cur_va = va_2m + (i << 12);
+                let (ls, ps, _) = mem.probe4k(root_s, cur_va);
+                let (lb, pb, _) = mem.probe4k(root_b, cur_va);
+                assert_eq!(lb, ls, "v3={v3} 2M+tail page {i} level mismatch");
+                assert_eq!(pb, ps, "v3={v3} 2M+tail page {i} PTE mismatch");
+            }
+            let (_, before_pte, _) = mem.probe4k(root_b, va_2m - 0x1000);
+            let (_, after_pte, _) = mem.probe4k(root_b, va_2m + (pages_2m << 12));
+            assert_eq!(before_pte, 0, "v3={v3} entry before 2M burst must stay unmapped");
+            assert_eq!(after_pte, 0, "v3={v3} entry after 2M+tail burst must stay unmapped");
             // No-op on zero bytes or zero pa; EINVAL on aligned or unaligned va/pa overflow
             // with zero partial table allocations.
             let used = mem.int_used;
@@ -2833,6 +2871,8 @@ mod tests {
             mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
             assert!(sys_pool.close());
         }
+        // SAFETY: `pci` is the live fixture handle created above and all pools/mappings using it
+        // have been torn down.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 }
