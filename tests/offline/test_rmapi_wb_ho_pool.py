@@ -160,12 +160,18 @@ static void spin_lock(spinlock_t *s)
     s->locked = true;
     g_spin_depth++;
 }
+static void (*g_on_spin_unlock)(spinlock_t *s);
 static void spin_unlock(spinlock_t *s)
 {
+    void (*hook)(spinlock_t *) = g_on_spin_unlock;
     if (!s->locked || g_spin_depth <= 0)
         g_lock_order_violation = true;
     s->locked = false;
     g_spin_depth--;
+    if (hook) {
+        g_on_spin_unlock = NULL;
+        hook(s);
+    }
 }
 
 struct page {
@@ -311,6 +317,23 @@ static void nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve
             return 1;                                                          \
         }                                                                      \
     } while (0)
+#define CHECK_VOID(cond)                                                       \
+    do {                                                                       \
+        if (!(cond))                                                           \
+            g_lock_order_violation = true;                                     \
+    } while (0)
+
+static struct nv_rs_ho_chunk *g_race_scrub_chunk;
+static bool g_race_hook_ran;
+static void race_finish_scrub_on_unlock(spinlock_t *s)
+{
+    if (s == &nv_rs_wb_ho_pool.lock && g_race_scrub_chunk) {
+        struct nv_rs_ho_chunk *c = g_race_scrub_chunk;
+        g_race_scrub_chunk = NULL;
+        g_race_hook_ran = true;
+        CHECK_VOID(nv_rs_ho_pool_scrub_finish(&nv_rs_wb_ho_pool, c, true));
+    }
+}
 
 static u64 ho_avail(const struct nv_rs_ho_pool *p)
 {
@@ -717,6 +740,37 @@ int main(void)
         push_chunk(&nv_rs_pat_pool, 64, 32);
         nv_rs_ho_scrub_work_fn(&nv_rs_pat_pool.scrub_work);
         CHECK(g_wc_mb_calls == 1, "sc5: WC PAT scrub issued trailing mb()");
+    }
+
+    /* =========================================================================
+     * Scenario 6: Cap lowered to 0 while the sole WB chunk is in scrub AND
+     * scrub_finish returns the chunk to clean_list right after detach_locked's
+     * spin_unlock(&pool->lock) (before trim_to checks in_scrub).
+     * saw_in_scrub captured atomically under pool->lock must still flush/retry
+     * and leave zero pages cached.
+     * ========================================================================= */
+    reset_all();
+    push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+    {
+        struct nv_rs_ho_chunk *taken = nv_rs_ho_pool_scrub_take(&nv_rs_wb_ho_pool);
+        CHECK(taken != NULL && taken->nr_pages == 16, "sc6: took sole chunk for scrub");
+        CHECK(atomic64_read(&nv_rs_wb_ho_pool.in_scrub_total) == 16, "sc6: in_scrub == 16");
+
+        WRITE_ONCE(wb_highorder_pool_mb, 0);
+        g_race_scrub_chunk = taken;
+        g_race_hook_ran = false;
+        g_on_spin_unlock = race_finish_scrub_on_unlock;
+        nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, 0, true, true);
+        g_on_spin_unlock = NULL;
+
+        CHECK(g_race_hook_ran, "sc6: race hook ran scrub_finish right after detach spin_unlock");
+        CHECK(g_flush_work_calls == 1, "sc6: trim_to flushed scrub work via saw_in_scrub");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc6: sole WB chunk drained to 0 despite scrub_finish race");
+        CHECK(g_free_page_calls == 16, "sc6: all 16 pages freed");
+        CHECK(atomic_read(&nv_rs_wb_ho_pool.cap_trim_pending) == 0,
+              "sc6: cap_trim_pending cleared");
+        CHECK(check_invariants("sc6 done") == 0, "sc6 done invariants");
     }
 
     return 0;

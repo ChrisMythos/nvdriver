@@ -2667,11 +2667,14 @@ static u64 nv_rs_ho_chunk_free_list(struct nv_rs_ho_pool *pool, struct list_head
  * completes release. */
 static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
                                        struct list_head *reclaim,
-                                       u64 target_pages, u64 min_keep_avail)
+                                       u64 target_pages, u64 min_keep_avail,
+                                       bool *out_in_scrub)
 {
     u64 detached = 0, avail_after;
     unsigned int dirty_pass;
 
+    if (out_in_scrub)
+        *out_in_scrub = false;
     if (!target_pages)
         return 0;
 
@@ -2703,6 +2706,8 @@ static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
     }
     if (detached)
         atomic64_add((s64)detached, &pool->pending_free_total);
+    if (out_in_scrub)
+        *out_in_scrub = pool->in_scrub_pages > 0;
     spin_unlock(&pool->lock);
 
     if (detached)
@@ -3015,11 +3020,14 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
                           : nv_rs_rmapi_total_pool_pages();
         if (total > target_pages) {
             u64 keep = preserve_claims ? nv_rs_pool_claims[pool->cfg->kind] : 0;
+            bool saw_in_scrub = false;
             detached = nv_rs_ho_pool_detach_locked(pool, &reclaim,
-                                                   total - target_pages, keep);
-            if (!detached && !flushed_scrub && atomic64_read(&pool->in_scrub_total) > 0)
+                                                   total - target_pages, keep,
+                                                   &saw_in_scrub);
+            if (!detached && !flushed_scrub && saw_in_scrub)
                 need_flush = true;
-            if (!detached && !need_flush && own_total && preserve_claims && keep > 0)
+            if (!detached && !need_flush && own_total && preserve_claims &&
+                (keep > 0 || saw_in_scrub))
                 atomic_set(&pool->cap_trim_pending, 1);
         } else if (own_total) {
             atomic_set(&pool->cap_trim_pending, 0);
@@ -3104,7 +3112,7 @@ static unsigned long nv_rs_ho_shrinker_scan(struct shrinker *s, struct shrink_co
      * runs under nv_rs_rmapi_alloc_lock. */
     if (!mutex_trylock(&nv_rs_rmapi_alloc_lock))
         return SHRINK_STOP;
-    detached = nv_rs_ho_pool_detach_locked(pool, &reclaim, (u64)target, 0);
+    detached = nv_rs_ho_pool_detach_locked(pool, &reclaim, (u64)target, 0, NULL);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
     if (!detached)
@@ -3213,7 +3221,7 @@ static void nv_rs_ho_pool_exit(struct nv_rs_ho_pool *pool)
     cancel_work_sync(&pool->scrub_work);
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    (void)nv_rs_ho_pool_detach_locked(pool, &reclaim, U64_MAX, 0);
+    (void)nv_rs_ho_pool_detach_locked(pool, &reclaim, U64_MAX, 0, NULL);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
     (void)nv_rs_ho_chunk_free_list(pool, &reclaim);
