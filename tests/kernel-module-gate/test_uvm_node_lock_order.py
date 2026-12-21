@@ -2947,11 +2947,28 @@ class TestNodeLockOrder(unittest.TestCase):
                                 gset.add(t_alias)
                                 g_mod_changed = True
 
-            # Record every `impl` span together with whether its target is `VersionLockGuard`
-            # (using each `impl`'s own module scope) so `in_guard_impl(pos)` inspects the
-            # innermost enclosing `impl` and resolves `Self` accurately even with nested `impl`s.
+            # Record every `impl` item span (excluding argument/return-position `impl Trait`
+            # types) together with whether its target is `VersionLockGuard` and whether it is
+            # `impl Drop for VersionLockGuard` (using each `impl`'s own module scope) so
+            # `in_guard_impl(pos)` inspects the innermost enclosing `impl` and resolves `Self`
+            # accurately even with nested `impl`s.
+            def is_impl_item_start(src, pos):
+                j = pos
+                for _ in range(2):
+                    while j > 0 and src[j - 1].isspace():
+                        j -= 1
+                    m_kw = re.search(r"\b(?:unsafe|default)$", src[:j])
+                    if not m_kw:
+                        break
+                    j = m_kw.start()
+                while j > 0 and src[j - 1].isspace():
+                    j -= 1
+                return j == 0 or src[j - 1] in "{};]"
+
             all_impl_spans = []
             for im in re.finditer(r"\bimpl\b([^{;]*)\{", clean_src):
+                if not is_impl_item_start(clean_src, im.start()):
+                    continue
                 im_mod = mod_of(im.start())
                 hdr = im[1]
                 for_split = re.split(r"\bfor\b", hdr, maxsplit=1)
@@ -2969,17 +2986,34 @@ class TestNodeLockOrder(unittest.TestCase):
                         None,
                     )
                 )
+                is_guard_drop_impl = False
+                if is_guard_target and len(for_split) == 2:
+                    trait_hdr = re.sub(r"^\s*<[^>]*>\s*", "", for_split[0]).strip()
+                    trait_hdr = re.sub(r"^(?:const\s+|!\s*)", "", trait_hdr).strip()
+                    is_guard_drop_impl = bool(
+                        re.search(r"(?:^|::)(?:r#)?Drop$", trait_hdr)
+                    )
                 ib = block_body(clean_src, im.end())
-                all_impl_spans.append((im.end(), im.end() + len(ib), is_guard_target))
+                all_impl_spans.append(
+                    (im.end(), im.end() + len(ib), is_guard_target, is_guard_drop_impl)
+                )
 
-            def in_guard_impl(pos):
+            def enclosing_impl_flags(pos):
                 innermost = None
-                for lo, hi, is_g in all_impl_spans:
+                for lo, hi, is_g, is_drop in all_impl_spans:
                     if lo <= pos <= hi:
                         span = hi - lo
                         if innermost is None or span < innermost[0]:
-                            innermost = (span, is_g)
-                return innermost is not None and innermost[1]
+                            innermost = (span, is_g, is_drop)
+                if innermost is None:
+                    return (False, False)
+                return (innermost[1], innermost[2])
+
+            def in_guard_impl(pos):
+                return enclosing_impl_flags(pos)[0]
+
+            def in_guard_drop_impl(pos):
+                return enclosing_impl_flags(pos)[1]
 
             all_fn_names = {fn_n for _, fn_n in fn_probers}
             all_known = set(all_fn_names)
@@ -2991,6 +3025,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     continue
                 fn_body_start = fn_spans[idx_f][0]
                 fn_in_guard_impl = in_guard_impl(fn_start)
+                is_guard_drop = name == "drop" and in_guard_drop_impl(fn_start)
                 is_guard_ctor = name == "acquire" and fn_in_guard_impl
                 scoped_guard_acqs = []
                 has_bare_guard_acq = False
@@ -3047,13 +3082,15 @@ class TestNodeLockOrder(unittest.TestCase):
                             f"{name} uses unsupported VersionLockGuard acquisition form (returns guard wrapper)"
                         )
                 if (
-                    not scoped_guard_acqs
+                    not is_guard_drop
+                    and not scoped_guard_acqs
                     and not (fn_tokens[idx_f] & mod_guards[fn_mod])
                     and not (fn_in_guard_impl and "Self" in fn_tokens[idx_f])
                 ):
                     continue
                 if "nv_rs_firmware_installed" in clean and (
-                    scoped_guard_acqs
+                    is_guard_drop
+                    or scoped_guard_acqs
                     or text_names_guard_type(
                         clean,
                         fn_mod,
@@ -3063,7 +3100,9 @@ class TestNodeLockOrder(unittest.TestCase):
                     )
                 ):
                     errs.append(f"{name} mixes VersionLockGuard and firmware probe")
-                if not scoped_guard_acqs or not (fn_tokens[idx_f] & all_known):
+                if (not is_guard_drop and not scoped_guard_acqs) or not (
+                    fn_tokens[idx_f] & all_known
+                ):
                     continue
                 base_vis = mod_probers[fn_mod] - fn_params
                 val_src = get_val_src(idx_f)
@@ -3072,7 +3111,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", val_src
                 ):
                     callee = call_m[1]
-                    if not version_guard_may_cover(
+                    if not is_guard_drop and not version_guard_may_cover(
                         clean, call_m, guard_acq_matches=scoped_guard_acqs
                     ):
                         continue
@@ -3087,8 +3126,11 @@ class TestNodeLockOrder(unittest.TestCase):
                 # `invoke(auto_default_version_for_abi, abi)` or `let f = prober;` under lock).
                 for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", val_src):
                     sym = ref_m[1]
-                    if ref_m.start() in reported_starts or not version_guard_may_cover(
-                        clean, ref_m, guard_acq_matches=scoped_guard_acqs
+                    if ref_m.start() in reported_starts or (
+                        not is_guard_drop
+                        and not version_guard_may_cover(
+                            clean, ref_m, guard_acq_matches=scoped_guard_acqs
+                        )
                     ):
                         continue
                     if is_prober_sym_at(
@@ -4381,6 +4423,14 @@ class TestNodeLockOrder(unittest.TestCase):
             + "    fn bad_self_bare_acquire() {\n"
             + "        let _f = Self::acquire;\n"
             + "    }\n"
+            + "    fn bad_arg_impl_trait_self_acquire(_arg: impl Sized, abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "    fn bad_ret_impl_trait_self_acquire(abi: GspAbiVersion) -> impl Sized {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
             + "}\n"
         )
         self_errs = probe_under_lock_errors(self_acquire_probe_src)
@@ -4396,6 +4446,14 @@ class TestNodeLockOrder(unittest.TestCase):
             any("bad_self_bare_acquire" in e and "non-call acquire reference" in e for e in self_errs),
             f"bare `Self::acquire` inside `impl VersionLockGuard` must be caught: {self_errs}",
         )
+        self.assertTrue(
+            any("bad_arg_impl_trait_self_acquire" in e and "while holding VersionLockGuard" in e for e in self_errs),
+            f"arg-position `impl Trait` must not hide `Self::acquire()` inside `impl VersionLockGuard`: {self_errs}",
+        )
+        self.assertTrue(
+            any("bad_ret_impl_trait_self_acquire" in e and "while holding VersionLockGuard" in e for e in self_errs),
+            f"return-position `impl Trait` must not hide `Self::acquire()` inside `impl VersionLockGuard`: {self_errs}",
+        )
         unrelated_self_src = (
             rmapi
             + "\nstruct UnrelatedSelfGuard;\n"
@@ -4406,11 +4464,56 @@ class TestNodeLockOrder(unittest.TestCase):
             + "        let _ = auto_default_version_for_abi(abi);\n"
             + "    }\n"
             + "}\n"
+            + "impl VersionLockGuard {\n"
+            + "    fn ok_nested_unrelated_impl_control(abi: GspAbiVersion) {\n"
+            + "        struct NestedOther;\n"
+            + "        impl NestedOther {\n"
+            + "            fn acquire() -> Self { Self }\n"
+            + "            fn ok_inner_self_acquire(abi: GspAbiVersion) {\n"
+            + "                let _g = Self::acquire();\n"
+            + "                let _ = auto_default_version_for_abi(abi);\n"
+            + "            }\n"
+            + "        }\n"
+            + "        NestedOther::ok_inner_self_acquire(abi);\n"
+            + "    }\n"
+            + "}\n"
         )
         self.assertEqual(
             probe_under_lock_errors(unrelated_self_src),
             [],
-            "`Self::acquire()` inside an unrelated `impl` must not false-positive",
+            "`Self::acquire()` inside an unrelated or nested unrelated `impl` must not false-positive",
+        )
+        # Mutation 23: `Drop for VersionLockGuard` executes while `nv_rs_version_lock_mtx` is still
+        # held; both direct and transitive firmware probes inserted before `nv_rs_version_unlock()`
+        # must be rejected.
+        drop_unlock_stmt = "            nv_rs_version_unlock();"
+        self.assertEqual(rmapi.count(drop_unlock_stmt), 1)
+        drop_direct_probe_src = rmapi.replace(
+            drop_unlock_stmt,
+            "            let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + drop_unlock_stmt,
+            1,
+        )
+        drop_direct_errs = probe_under_lock_errors(drop_direct_probe_src)
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in drop_direct_errs),
+            f"direct firmware probe inside `Drop for VersionLockGuard` must be rejected: {drop_direct_errs}",
+        )
+        drop_transitive_probe_src = (
+            rmapi.replace(
+                drop_unlock_stmt,
+                "            drop_probe_wrapper(GspAbiVersion::R580);\n"
+                + drop_unlock_stmt,
+                1,
+            )
+            + "\nfn drop_probe_wrapper(abi: GspAbiVersion) {\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
+        )
+        drop_trans_errs = probe_under_lock_errors(drop_transitive_probe_src)
+        self.assertTrue(
+            any("drop" in e and "drop_probe_wrapper" in e for e in drop_trans_errs),
+            f"transitive firmware probe inside `Drop for VersionLockGuard` must be rejected: {drop_trans_errs}",
         )
 
 
