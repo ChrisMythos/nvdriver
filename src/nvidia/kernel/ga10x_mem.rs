@@ -1862,14 +1862,17 @@ impl Ga10xMem {
         if pages_n == 0 || pa == 0 {
             return Ok(());
         }
+        let last_off = (pages_n - 1).checked_mul(0x1000).ok_or(EINVAL)?;
+        va.checked_add(bytes - 1).ok_or(EINVAL)?;
+        va.checked_add(last_off).ok_or(EINVAL)?;
+        pa.checked_add(last_off).ok_or(EINVAL)?;
         if self.v3 {
             let mut done = 0u64;
             while done < pages_n {
-                let cur_va = va.checked_add(done << 12).ok_or(EINVAL)?;
-                let cur_pa = pa.checked_add(done << 12).ok_or(EINVAL)?;
+                let cur_va = va + (done << 12);
+                let cur_pa = pa + (done << 12);
                 let pt_idx = (cur_va >> 12) & 0x1ff;
                 let chunk = (pages_n - done).min(512 - pt_idx);
-                cur_pa.checked_add((chunk - 1) << 12).ok_or(EINVAL)?;
                 let (dirs, n) = self.dirs(cur_va);
                 let mut pt = root;
                 for &off in &dirs[..n] {
@@ -1888,11 +1891,10 @@ impl Ga10xMem {
         let mut cached_pd0_key = u64::MAX;
         let mut cached_pd0 = 0u64;
         while done < pages_n {
-            let cur_va = va.checked_add(done << 12).ok_or(EINVAL)?;
-            let cur_pa = pa.checked_add(done << 12).ok_or(EINVAL)?;
+            let cur_va = va + (done << 12);
+            let cur_pa = pa + (done << 12);
             let pt_idx = (cur_va >> 12) & 0x1ff;
             let chunk = (pages_n - done).min(512 - pt_idx);
-            cur_pa.checked_add((chunk - 1) << 12).ok_or(EINVAL)?;
             let pd0_key = cur_va >> 29;
             let pd0 = if pd0_key == cached_pd0_key {
                 cached_pd0
@@ -2740,7 +2742,37 @@ mod tests {
                 assert_eq!(lb, ls, "v3={v3} page {i} level mismatch");
                 assert_eq!(pb, ps, "v3={v3} page {i} PTE mismatch");
             }
-            // No-op on zero bytes or zero pa; EINVAL on va/pa overflow.
+            // Cross a 512 MiB PD0 boundary (`cur_va >> 29` changes mid-call) so cached PD0
+            // refresh is exercised against scalar `map4k_flags`.
+            let va_512m = 0x0000_7ff8_1fff_c000u64;
+            let pa_512m = 0x0000_0002_1000_0000u64;
+            let bytes_512m = 8u64 * 0x1000;
+            assert_ne!(va_512m >> 29, (va_512m + bytes_512m - 1) >> 29);
+            for i in 0..8u64 {
+                mem.map4k_flags(
+                    root_s,
+                    va_512m + (i << 12),
+                    pa_512m + (i << 12),
+                    sys_flag,
+                    0,
+                    priv_only,
+                    read_only,
+                )
+                .unwrap();
+            }
+            mem.map4k_range_ctx(
+                root_b, va_512m, pa_512m, bytes_512m, sys_flag, priv_only, read_only,
+            )
+            .unwrap();
+            for i in 0..8u64 {
+                let cur_va = va_512m + (i << 12);
+                let (ls, ps, _) = mem.probe4k(root_s, cur_va);
+                let (lb, pb, _) = mem.probe4k(root_b, cur_va);
+                assert_eq!(lb, ls, "v3={v3} 512M-crossing page {i} level mismatch");
+                assert_eq!(pb, ps, "v3={v3} 512M-crossing page {i} PTE mismatch");
+            }
+            // No-op on zero bytes or zero pa; EINVAL on aligned or unaligned va/pa overflow
+            // with zero partial table allocations.
             let used = mem.int_used;
             assert_eq!(
                 mem.map4k_range_ctx(root_b, 0x2000, 0x4000, 0, false, true, false),
@@ -2750,7 +2782,6 @@ mod tests {
                 mem.map4k_range_ctx(root_b, 0x2000, 0, 0x4000, false, true, false),
                 Ok(())
             );
-            assert_eq!(mem.int_used, used);
             assert_eq!(
                 mem.map4k_range_ctx(root_b, 0x2000, u64::MAX - 0x0fff, 0x2000, false, true, false),
                 Err(EINVAL)
@@ -2759,6 +2790,19 @@ mod tests {
                 mem.map4k_range_ctx(root_b, u64::MAX - 0x0fff, 0x4000, 0x2000, false, true, false),
                 Err(EINVAL)
             );
+            assert_eq!(
+                mem.map4k_range_ctx(
+                    root_b,
+                    0xffff_ffff_ffff_e800,
+                    0x4000,
+                    0x2000,
+                    false,
+                    true,
+                    false
+                ),
+                Err(EINVAL)
+            );
+            assert_eq!(mem.int_used, used);
 
             mem.fini();
             mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
