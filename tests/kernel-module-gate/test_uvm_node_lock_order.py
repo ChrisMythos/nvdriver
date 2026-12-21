@@ -3021,7 +3021,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     fs, fe = fn_spans[idx_f]
                     if fn_mod == im_mod and fs <= pos <= fe:
                         span = fe - fs
-                        if best is None or span < best[0]:
+                        if best is None or span > best[0]:
                             best = (span, fs, fn_body)
                 return (best[1], best[2]) if best is not None else None
 
@@ -4855,6 +4855,25 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertTrue(
             any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(fn_block_drop_alias_src)),
             "function-block-scoped `Drop` alias destructor probe must be rejected",
+        )
+        # An `impl` inside a nested function also inherits item-level `use` aliases from
+        # enclosing outer functions in the same module.
+        nested_fn_drop_alias_src = (
+            rmapi
+            + "\nfn outer_scoped_drop_alias() {\n"
+            + "    use core::ops::Drop as OuterDrop;\n"
+            + "    fn inner_scoped_drop_impl() {\n"
+            + "        impl OuterDrop for VersionLockGuard {\n"
+            + "            fn drop(&mut self) {\n"
+            + "                let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "            }\n"
+            + "        }\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(nested_fn_drop_alias_src)),
+            "outer-function `Drop` alias used in nested function destructor must be rejected",
         )
         unrelated_drop_alias_ctrl = (
             rmapi
