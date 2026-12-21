@@ -2476,6 +2476,16 @@ class TestNodeLockOrder(unittest.TestCase):
                         cur.append(ch_b)
                 return items
 
+            def merge_effective_mod_imp(outer_mod_imp, local_mod_imp, uncond_mod_aliases):
+                eff = {
+                    k: set(v)
+                    for k, v in outer_mod_imp.items()
+                    if k not in uncond_mod_aliases
+                }
+                for k, v in local_mod_imp.items():
+                    eff.setdefault(k, set()).update(v)
+                return eff
+
             def eval_block_state(blk_text, stop_pos, cur_mod, active, outer_mod_imp, all_fn_names, is_enclosing):
                 """Evaluate block-hoisted items (`use`/`const`/`static`) and sequential
                 statements (`let` shadows, assignments, nested blocks) up to `stop_pos`.
@@ -2505,22 +2515,13 @@ class TestNodeLockOrder(unittest.TestCase):
                 # cfg-alternative targets so mutually exclusive cfg imports converge).
                 block_mod_imp = {}
                 uncond_mod_aliases = set()
-
-                def build_effective_mod_imp():
-                    eff = {
-                        k: set(v)
-                        for k, v in outer_mod_imp.items()
-                        if k not in uncond_mod_aliases
-                    }
-                    for k, v in block_mod_imp.items():
-                        eff.setdefault(k, set()).update(v)
-                    return eff
-
                 mod_changed = True
                 while mod_changed:
                     mod_changed = False
                     for is_cfg, path_segs, orig, alias in hoisted_uses:
-                        eff_mod_imp = build_effective_mod_imp()
+                        eff_mod_imp = merge_effective_mod_imp(
+                            outer_mod_imp, block_mod_imp, uncond_mod_aliases
+                        )
                         prog, matched_mod = apply_use_mod_entry(
                             path_segs, orig, alias, cur_mod, block_mod_imp, eff_mod_imp
                         )
@@ -2529,7 +2530,9 @@ class TestNodeLockOrder(unittest.TestCase):
                         if matched_mod and not is_cfg and alias not in uncond_mod_aliases:
                             uncond_mod_aliases.add(alias)
                             mod_changed = True
-                local_mod_imp = build_effective_mod_imp()
+                local_mod_imp = merge_effective_mod_imp(
+                    outer_mod_imp, block_mod_imp, uncond_mod_aliases
+                )
 
                 # 1b. Clear outer value bindings unconditionally shadowed in this block,
                 # then propagate block-local value imports and consts monotonically.
@@ -2695,9 +2698,18 @@ class TestNodeLockOrder(unittest.TestCase):
             # Compute per-module visible `VersionLockGuard` names without leaking aliases across sibling modules.
             mod_guards = {m["id"]: {"VersionLockGuard"} for m in modules}
 
-            def is_guard_type_ref(prefix_segs, type_name, cur_mod, cur_guards, cur_mod_imp):
+            def is_guard_type_ref(
+                prefix_segs,
+                type_name,
+                cur_mod,
+                cur_guards,
+                cur_mod_imp,
+                in_self_guard_impl=False,
+            ):
                 if type_name in kw_skip:
                     return False
+                if not prefix_segs and type_name == "Self" and in_self_guard_impl:
+                    return True
                 if prefix_segs:
                     target_mods = resolve_mod_path(prefix_segs, cur_mod, cur_mod_imp)
                     if target_mods:
@@ -2705,10 +2717,17 @@ class TestNodeLockOrder(unittest.TestCase):
                     return type_name == "VersionLockGuard"
                 return type_name in cur_guards
 
-            def text_names_guard_type(text, cur_mod, cur_guards, cur_mod_imp):
+            def text_names_guard_type(
+                text, cur_mod, cur_guards, cur_mod_imp, in_self_guard_impl=False
+            ):
                 for tm in type_path_pat.finditer(text):
                     if is_guard_type_ref(
-                        path_prefix_segs(tm[1]), strip_raw(tm[2]), cur_mod, cur_guards, cur_mod_imp
+                        path_prefix_segs(tm[1]),
+                        strip_raw(tm[2]),
+                        cur_mod,
+                        cur_guards,
+                        cur_mod_imp,
+                        in_self_guard_impl=in_self_guard_impl,
                     ):
                         return True
                 return False
@@ -2721,10 +2740,12 @@ class TestNodeLockOrder(unittest.TestCase):
                     out.setdefault(mname, set()).update(mids)
                 return out
 
-            def local_guards_at(clean, cur_mod, pos):
+            def local_guards_at(clean, cur_mod, pos, in_self_guard_impl=False):
                 """Resolve `(guard_names, mod_imports)` visible at `pos` inside function body
                 `clean`, hoisting only direct `use`/`type` items of blocks that enclose `pos`."""
                 cur_guards = set(mod_guards[cur_mod])
+                if in_self_guard_impl:
+                    cur_guards.add("Self")
                 cur_mod_imp = base_mod_imp_of(cur_mod)
                 if not re.search(r"\b(?:use|type|struct|enum|union|trait)\b", clean):
                     return cur_guards, cur_mod_imp
@@ -2772,23 +2793,15 @@ class TestNodeLockOrder(unittest.TestCase):
                         blk_mod_imp = {}
                         uncond_mod_aliases = set()
 
-                        def eff_mod_imp():
-                            eff = {
-                                k: set(v)
-                                for k, v in cur_mod_imp.items()
-                                if k not in uncond_mod_aliases
-                            }
-                            for k, v in blk_mod_imp.items():
-                                eff.setdefault(k, set()).update(v)
-                            return eff
-
                         # Shadow outer non-VersionLockGuard guard aliases unconditionally redefined
                         # by non-guard `use`/`type` items in this block, then converge guard additions.
                         local_g_changed = True
                         while local_g_changed:
                             local_g_changed = False
                             for is_cfg, path_segs, orig, alias in hoisted_uses:
-                                emi = eff_mod_imp()
+                                emi = merge_effective_mod_imp(
+                                    cur_mod_imp, blk_mod_imp, uncond_mod_aliases
+                                )
                                 prog, matched_mod = apply_use_mod_entry(
                                     path_segs, orig, alias, cur_mod, blk_mod_imp, emi
                                 )
@@ -2818,18 +2831,34 @@ class TestNodeLockOrder(unittest.TestCase):
                                     if is_g and alias_n not in kw_skip and alias_n not in cur_guards:
                                         cur_guards.add(alias_n)
                                         local_g_changed = True
-                            emi = eff_mod_imp()
+                            emi = merge_effective_mod_imp(
+                                cur_mod_imp, blk_mod_imp, uncond_mod_aliases
+                            )
                             for is_cfg, t_alias, t_rhs in hoisted_types:
                                 if t_alias not in kw_skip and t_alias not in cur_guards:
-                                    if text_names_guard_type(t_rhs, cur_mod, cur_guards, emi):
+                                    if text_names_guard_type(
+                                        t_rhs,
+                                        cur_mod,
+                                        cur_guards,
+                                        emi,
+                                        in_self_guard_impl=in_self_guard_impl,
+                                    ):
                                         cur_guards.add(t_alias)
                                         local_g_changed = True
-                        cur_mod_imp = eff_mod_imp()
+                        cur_mod_imp = merge_effective_mod_imp(
+                            cur_mod_imp, blk_mod_imp, uncond_mod_aliases
+                        )
                         for is_cfg, t_alias, t_rhs in hoisted_types:
                             if (
                                 not is_cfg
                                 and t_alias != "VersionLockGuard"
-                                and not text_names_guard_type(t_rhs, cur_mod, cur_guards, cur_mod_imp)
+                                and not text_names_guard_type(
+                                    t_rhs,
+                                    cur_mod,
+                                    cur_guards,
+                                    cur_mod_imp,
+                                    in_self_guard_impl=in_self_guard_impl,
+                                )
                             ):
                                 cur_guards.discard(t_alias)
 
@@ -2918,9 +2947,10 @@ class TestNodeLockOrder(unittest.TestCase):
                                 gset.add(t_alias)
                                 g_mod_changed = True
 
-            # Identify `impl <Guard> { ... }` (including `impl Trait for <Guard> { ... }`) using
-            # each `impl`'s own module scope so unrelated sibling `impl Guard` is never conflated.
-            guard_impl_spans = []
+            # Record every `impl` span together with whether its target is `VersionLockGuard`
+            # (using each `impl`'s own module scope) so `in_guard_impl(pos)` inspects the
+            # innermost enclosing `impl` and resolves `Self` accurately even with nested `impl`s.
+            all_impl_spans = []
             for im in re.finditer(r"\bimpl\b([^{;]*)\{", clean_src):
                 im_mod = mod_of(im.start())
                 hdr = im[1]
@@ -2929,18 +2959,27 @@ class TestNodeLockOrder(unittest.TestCase):
                 target_hdr = re.split(r"\bwhere\b", target_hdr, maxsplit=1)[0]
                 target_hdr = re.sub(r"^\s*<[^>]*>\s*", "", target_hdr).strip()
                 tm_impl = type_path_pat.match(target_hdr)
-                if tm_impl and is_guard_type_ref(
-                    path_prefix_segs(tm_impl[1]),
-                    strip_raw(tm_impl[2]),
-                    im_mod,
-                    mod_guards[im_mod],
-                    None,
-                ):
-                    ib = block_body(clean_src, im.end())
-                    guard_impl_spans.append((im.end(), im.end() + len(ib)))
+                is_guard_target = bool(
+                    tm_impl
+                    and is_guard_type_ref(
+                        path_prefix_segs(tm_impl[1]),
+                        strip_raw(tm_impl[2]),
+                        im_mod,
+                        mod_guards[im_mod],
+                        None,
+                    )
+                )
+                ib = block_body(clean_src, im.end())
+                all_impl_spans.append((im.end(), im.end() + len(ib), is_guard_target))
 
             def in_guard_impl(pos):
-                return any(lo <= pos <= hi for lo, hi in guard_impl_spans)
+                innermost = None
+                for lo, hi, is_g in all_impl_spans:
+                    if lo <= pos <= hi:
+                        span = hi - lo
+                        if innermost is None or span < innermost[0]:
+                            innermost = (span, is_g)
+                return innermost is not None and innermost[1]
 
             all_fn_names = {fn_n for _, fn_n in fn_probers}
             all_known = set(all_fn_names)
@@ -2950,20 +2989,42 @@ class TestNodeLockOrder(unittest.TestCase):
             for idx_f, (name, fn_mod, clean, fn_params, fn_start, fn_ret) in enumerate(fn_records):
                 if in_version_lock_tests_mod(fn_mod):
                     continue
-                is_guard_ctor = name == "acquire" and in_guard_impl(fn_start)
+                fn_body_start = fn_spans[idx_f][0]
+                fn_in_guard_impl = in_guard_impl(fn_start)
+                is_guard_ctor = name == "acquire" and fn_in_guard_impl
                 scoped_guard_acqs = []
                 has_bare_guard_acq = False
                 if "acquire" in fn_tokens[idx_f]:
                     for m_acq in any_acq_call_pat.finditer(clean):
                         p_segs, t_name = split_acq_match(m_acq)
-                        loc_g, loc_mi = local_guards_at(clean, fn_mod, m_acq.start())
-                        if is_guard_type_ref(p_segs, t_name, fn_mod, loc_g, loc_mi):
+                        self_is_guard = in_guard_impl(fn_body_start + m_acq.start())
+                        loc_g, loc_mi = local_guards_at(
+                            clean, fn_mod, m_acq.start(), in_self_guard_impl=self_is_guard
+                        )
+                        if is_guard_type_ref(
+                            p_segs,
+                            t_name,
+                            fn_mod,
+                            loc_g,
+                            loc_mi,
+                            in_self_guard_impl=self_is_guard,
+                        ):
                             scoped_guard_acqs.append(m_acq)
                     if not is_guard_ctor:
                         for m_bare in any_acq_bare_pat.finditer(clean):
                             p_segs, t_name = split_acq_match(m_bare)
-                            loc_g, loc_mi = local_guards_at(clean, fn_mod, m_bare.start())
-                            if is_guard_type_ref(p_segs, t_name, fn_mod, loc_g, loc_mi):
+                            self_is_guard = in_guard_impl(fn_body_start + m_bare.start())
+                            loc_g, loc_mi = local_guards_at(
+                                clean, fn_mod, m_bare.start(), in_self_guard_impl=self_is_guard
+                            )
+                            if is_guard_type_ref(
+                                p_segs,
+                                t_name,
+                                fn_mod,
+                                loc_g,
+                                loc_mi,
+                                in_self_guard_impl=self_is_guard,
+                            ):
                                 has_bare_guard_acq = True
                                 break
                 if not is_guard_ctor:
@@ -2975,18 +3036,31 @@ class TestNodeLockOrder(unittest.TestCase):
                         errs.append(
                             f"{name} uses unsupported VersionLockGuard acquisition form (non-call acquire reference)"
                         )
-                    if fn_ret and (
-                        text_names_guard_type(fn_ret, fn_mod, mod_guards[fn_mod], None)
-                        or (in_guard_impl(fn_start) and re.search(r"\bSelf\b", fn_ret))
+                    if fn_ret and text_names_guard_type(
+                        fn_ret,
+                        fn_mod,
+                        mod_guards[fn_mod],
+                        None,
+                        in_self_guard_impl=fn_in_guard_impl,
                     ):
                         errs.append(
                             f"{name} uses unsupported VersionLockGuard acquisition form (returns guard wrapper)"
                         )
-                if not scoped_guard_acqs and not (fn_tokens[idx_f] & mod_guards[fn_mod]):
+                if (
+                    not scoped_guard_acqs
+                    and not (fn_tokens[idx_f] & mod_guards[fn_mod])
+                    and not (fn_in_guard_impl and "Self" in fn_tokens[idx_f])
+                ):
                     continue
                 if "nv_rs_firmware_installed" in clean and (
                     scoped_guard_acqs
-                    or text_names_guard_type(clean, fn_mod, mod_guards[fn_mod], None)
+                    or text_names_guard_type(
+                        clean,
+                        fn_mod,
+                        mod_guards[fn_mod],
+                        None,
+                        in_self_guard_impl=fn_in_guard_impl,
+                    )
                 ):
                     errs.append(f"{name} mixes VersionLockGuard and firmware probe")
                 if not scoped_guard_acqs or not (fn_tokens[idx_f] & all_known):
@@ -4288,6 +4362,55 @@ class TestNodeLockOrder(unittest.TestCase):
             "kept_c_call()",
             c_non_nested,
             "C without_comments(nested_block_comments=False) must close at first `*/`",
+        )
+        # Mutation 22: `Self::acquire()` (and `type Alias = Self;` / bare `Self::acquire`)
+        # inside `impl VersionLockGuard` must resolve `Self` to the enclosing guard type,
+        # while `Self::acquire()` inside an unrelated `impl OtherType` must not false-positive.
+        self_acquire_probe_src = (
+            rmapi
+            + "\nimpl VersionLockGuard {\n"
+            + "    fn bad_self_acquire_probe(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "    fn bad_self_alias_acquire_probe(abi: GspAbiVersion) {\n"
+            + "        type LocalSelf = Self;\n"
+            + "        let _g = LocalSelf::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "    fn bad_self_bare_acquire() {\n"
+            + "        let _f = Self::acquire;\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self_errs = probe_under_lock_errors(self_acquire_probe_src)
+        self.assertTrue(
+            any("bad_self_acquire_probe" in e and "while holding VersionLockGuard" in e for e in self_errs),
+            f"`Self::acquire()` inside `impl VersionLockGuard` must be caught: {self_errs}",
+        )
+        self.assertTrue(
+            any("bad_self_alias_acquire_probe" in e and "while holding VersionLockGuard" in e for e in self_errs),
+            f"`type LocalSelf = Self; LocalSelf::acquire()` inside `impl VersionLockGuard` must be caught: {self_errs}",
+        )
+        self.assertTrue(
+            any("bad_self_bare_acquire" in e and "non-call acquire reference" in e for e in self_errs),
+            f"bare `Self::acquire` inside `impl VersionLockGuard` must be caught: {self_errs}",
+        )
+        unrelated_self_src = (
+            rmapi
+            + "\nstruct UnrelatedSelfGuard;\n"
+            + "impl UnrelatedSelfGuard {\n"
+            + "    fn acquire() -> Self { Self }\n"
+            + "    fn ok_other_self_acquire_probe(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertEqual(
+            probe_under_lock_errors(unrelated_self_src),
+            [],
+            "`Self::acquire()` inside an unrelated `impl` must not false-positive",
         )
 
 
