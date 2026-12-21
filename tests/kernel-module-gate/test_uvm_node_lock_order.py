@@ -752,7 +752,7 @@ class TestNodeLockOrder(unittest.TestCase):
                                 and paren_d == 0
                                 and brack_d == 0
                                 and not re.match(
-                                    r"\s*(?:else\b|\.|,|&&|\|\||\?)", code[cur + 1:pos]
+                                    r"\s*(?:else\b|\.|,|&&|\|\||\?|=|:)", code[cur + 1:pos]
                                 )
                             ):
                                 stmt_start = cur + 1
@@ -790,6 +790,18 @@ class TestNodeLockOrder(unittest.TestCase):
                     )
                     if m:
                         owning_let = (m[1], stmt_start + m.start())
+                        break
+                    m_pat = re.match(
+                        r"\s*(?:#\[[^\]]*\]\s*)*let\s+.+?(?<![=!<>])=(?!=)",
+                        prefix_stmt,
+                        flags=re.S,
+                    )
+                    if m_pat:
+                        # Non-identifier `let` pattern (tuple, `let Some(_g) = ... else`,
+                        # struct pattern, etc.): record with a non-droppable sentinel (`None`)
+                        # so `version_guard_may_cover` keeps the guard held until scope exit
+                        # and a later `drop(...)` on a sibling binding cannot release it.
+                        owning_let = (None, stmt_start + m_pat.start())
                         break
                     # No `let` on this statement: if `acq` is part of the tail expression of the
                     # enclosing `{ ... }` block (no top-level `;` between `pos` and that block's
@@ -858,44 +870,73 @@ class TestNodeLockOrder(unittest.TestCase):
             return bindings
 
         def top_level_statements(segment):
-            """Split `segment` into top-level `;`-terminated statements outside nested `{}`/`()`/`[]`."""
+            """Split `segment` into top-level statements outside nested `{}`/`()`/`[]`,
+            preserving statement boundaries at closing `}` of block statements (such as
+            `if let Some(_g) = opt {}`) while keeping struct patterns on the LHS of `let`."""
             stmts = []
             cur = []
             bd = pd = kd = 0
+            in_let_pat_brace = False
             for ch in segment:
                 if ch == "{":
+                    if bd == 0:
+                        prefix = "".join(cur).strip()
+                        if re.match(r"^let\b", prefix) and not re.search(
+                            r"(?<![=!<>])=(?!=)", prefix
+                        ):
+                            in_let_pat_brace = True
+                            cur.append(ch)
+                    elif in_let_pat_brace:
+                        cur.append(ch)
                     bd += 1
                 elif ch == "}":
-                    bd = max(0, bd - 1)
-                elif bd == 0:
-                    if ch == "(":
-                        pd += 1
-                        cur.append(ch)
-                    elif ch == ")":
-                        pd = max(0, pd - 1)
-                        cur.append(ch)
-                    elif ch == "[":
-                        kd += 1
-                        cur.append(ch)
-                    elif ch == "]":
-                        kd = max(0, kd - 1)
-                        cur.append(ch)
-                    elif ch == ";" and pd == 0 and kd == 0:
-                        stmts.append("".join(cur).strip())
-                        cur = []
+                    if bd > 0:
+                        bd -= 1
+                        if in_let_pat_brace:
+                            cur.append(ch)
+                            if bd == 0:
+                                in_let_pat_brace = False
+                        elif bd == 0 and pd == 0 and kd == 0:
+                            s = "".join(cur).strip()
+                            if s:
+                                stmts.append(s)
+                            cur = []
+                elif bd == 0 or in_let_pat_brace:
+                    if bd == 0:
+                        if ch == "(":
+                            pd += 1
+                            cur.append(ch)
+                        elif ch == ")":
+                            pd = max(0, pd - 1)
+                            cur.append(ch)
+                        elif ch == "[":
+                            kd += 1
+                            cur.append(ch)
+                        elif ch == "]":
+                            kd = max(0, kd - 1)
+                            cur.append(ch)
+                        elif ch == ";" and pd == 0 and kd == 0:
+                            s = "".join(cur).strip()
+                            if s:
+                                stmts.append(s)
+                            cur = []
+                        else:
+                            cur.append(ch)
                     else:
                         cur.append(ch)
             return stmts
 
         def version_guard_may_cover(code, call):
-            """Fail-closed probe check: tracks direct and optional/wrapped `VersionLockGuard`
-            bindings; borrowing (`&_g`), shadowing (`let _g = ...; drop(_g);`), or capturing
-            inside a closure (`|| drop(g)`) does not release the lock — only an executed
-            standalone top-level `drop(g);` statement before any shadowing binding of `g` ends
-            coverage before `call`."""
+            """Fail-closed probe check: tracks direct, optional/wrapped, and destructured
+            `VersionLockGuard` bindings; borrowing (`&_g`), shadowing (`let _g = ...; drop(_g);`),
+            or capturing inside a closure (`|| drop(g)`) does not release the lock — only an
+            executed standalone top-level `drop(g);` statement on a single-identifier binding
+            before any enclosing-scope shadowing binding of `g` ends coverage before `call`."""
             for var_name, guard_end, scope_end in find_version_guard_bindings(code):
                 if guard_end > call.start() or call.end() > scope_end:
                     continue
+                if var_name is None:
+                    return True
                 drop_stmt = re.compile(
                     rf"^(?:(?:core|std)::mem::)?drop\s*\(\s*{re.escape(var_name)}\s*\)$"
                 )
@@ -905,12 +946,10 @@ class TestNodeLockOrder(unittest.TestCase):
                     if drop_stmt.match(stmt):
                         released = True
                         break
-                    if any(
-                        shadow_pat.search(let_m[1])
-                        for let_m in re.finditer(
-                            r"\blet\b(.*?)(?:(?<![=!<>])=(?!=)|\Z)", stmt, flags=re.S
-                        )
-                    ):
+                    let_m = re.match(
+                        r"^let\b(.*?)(?:(?<![=!<>])=(?!=)|\Z)", stmt, flags=re.S
+                    )
+                    if let_m and shadow_pat.search(let_m[1]):
                         break
                 if not released:
                     return True
@@ -1725,9 +1764,10 @@ class TestNodeLockOrder(unittest.TestCase):
             [],
             "executed standalone `drop(_guard);` before probe must be accepted",
         )
-        # Mutation 20c/20d/20e/20f: dropping a shadowing binding (`let _guard = ...; drop(_guard);`)
-        # — including after a semicolon-less `if` block, `if x == y {}`, or `if let Some(x) = opt {}`
-        # — leaves the original VersionLockGuard live until scope exit and must be rejected.
+        # Mutation 20c/20d/20e/20f/20g: dropping a shadowing binding (`let _guard = ...; drop(_guard);`)
+        # — including after a semicolon-less `if` block, `if x == y {}`, `if let Some(v) = opt {}`,
+        # or struct-pattern shadowing `let Holder { g: _guard } = h;` — leaves the original
+        # VersionLockGuard live until scope exit and must be rejected.
         for bad_fn_name, shadow_stmt in (
             (
                 "bad_shadowed_drop_probe",
@@ -1745,6 +1785,10 @@ class TestNodeLockOrder(unittest.TestCase):
                 "bad_after_if_let_shadowed_drop_probe",
                 "if let Some(v) = opt {} let _guard = alloc::vec::Vec::<u8>::new();",
             ),
+            (
+                "bad_struct_pat_shadowed_drop_probe",
+                "let Holder { g: _guard } = Holder { g: 1 };",
+            ),
         ):
             shadowed_drop_src = (
                 rmapi
@@ -1759,6 +1803,59 @@ class TestNodeLockOrder(unittest.TestCase):
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
                     for e in probe_under_lock_errors(shadowed_drop_src)),
                 f"dropping a shadowing binding ({shadow_stmt}) must not release the original VersionLockGuard",
+            )
+        # Control 20h: a conditional-scope `if let Some(_guard) = opt {}` does NOT shadow
+        # `_guard` in the enclosing scope, so a subsequent standalone `drop(_guard);` releases it.
+        cond_if_let_drop_src = (
+            rmapi
+            + "\nfn ok_if_let_then_drop_probe(opt: Option<u32>, abi: GspAbiVersion) {\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    if let Some(_guard) = opt {}\n"
+            + "    drop(_guard);\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
+        )
+        self.assertEqual(
+            probe_under_lock_errors(cond_if_let_drop_src),
+            [],
+            "conditional-scope `if let Some(_guard) = opt {}` must not mask subsequent `drop(_guard);`",
+        )
+        # Mutation 20i/20j/20k/20l: destructured `VersionLockGuard` bindings (tuple, `Some(...)`
+        # let-else, struct pattern, and tuple with `drop(_x)` on a non-guard element) must stay
+        # tracked fail-closed until scope exit without letting `drop(...)` release them.
+        for bad_fn_name, body_lines in (
+            (
+                "bad_tuple_guard_probe",
+                "    let (_g, _x) = (VersionLockGuard::acquire(), 1);\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_tuple_drop_sibling_probe",
+                "    let (_g, _x) = (VersionLockGuard::acquire(), 1);\n"
+                "    drop(_x);\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_let_else_guard_probe",
+                "    let Some(_g) = Some(VersionLockGuard::acquire()) else { return; };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_struct_pat_guard_probe",
+                "    let Holder { g: _g } = Holder { g: VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+        ):
+            destr_src = (
+                rmapi
+                + f"\nfn {bad_fn_name}(abi: GspAbiVersion) {{\n"
+                + body_lines
+                + "}\n"
+            )
+            self.assertTrue(
+                any(bad_fn_name in e and "while holding VersionLockGuard" in e
+                    for e in probe_under_lock_errors(destr_src)),
+                f"destructured guard binding in {bad_fn_name} must remain tracked across probe",
             )
         # Mutation 21: nested Rust block comments (`/* outer /* inner */ " */`) must not
         # close at the inner `*/` and turn following executable code into a fake string literal;
