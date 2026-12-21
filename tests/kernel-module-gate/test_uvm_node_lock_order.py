@@ -872,21 +872,25 @@ class TestNodeLockOrder(unittest.TestCase):
                             g_changed = True
             return guard_names
 
-        def build_guard_acquire_pat(guard_names):
+        def _guard_head_pat(guard_names):
             alt = "|".join(re.escape(g) for g in sorted(guard_names, key=len, reverse=True))
-            return re.compile(rf"\b(?:r#)?(?:{alt})\s*::\s*(?:r#)?acquire\s*\(\s*\)")
+            return rf"(?:\b(?:r#)?(?:{alt})|<\s*(?:(?:r#)?[A-Za-z_]\w*\s*::\s*)*(?:r#)?(?:{alt})(?:\s+as\s+[^>]*)?\s*>)"
 
-        def find_version_guard_bindings(code, guard_names=None):
+        def build_guard_acquire_pat(guard_names):
+            return re.compile(rf"{_guard_head_pat(guard_names)}\s*::\s*(?:r#)?acquire\s*\(\s*\)")
+
+        def find_version_guard_bindings(code, guard_names=None, guard_acq_matches=None):
             """Return `(var_name, stmt_end, scope_end)` for every `let` binding whose value
             holds a `VersionLockGuard::acquire()` (or aliased guard `acquire()`) directly or
             wrapped (e.g. `Some(...)` or `if cond { Some(Guard::acquire()) } else { None }`),
             without conflating inner-scoped guards dropped inside a block expression."""
-            if guard_names is None:
-                guard_names = collect_guard_type_names(code)
-            guard_acq_pat = build_guard_acquire_pat(guard_names)
+            if guard_acq_matches is None:
+                if guard_names is None:
+                    guard_names = collect_guard_type_names(code)
+                guard_acq_matches = list(build_guard_acquire_pat(guard_names).finditer(code))
             bindings = []
             seen = set()
-            for acq in guard_acq_pat.finditer(code):
+            for acq in guard_acq_matches:
                 # Walk backward from `acq` to locate the statement that owns `acq`'s value.
                 # Stop at `;` OR at a completed top-level block statement `}` (unless followed by
                 # an expression continuation such as `else`, `.`, `,`, `&&`, `||`, `?`). If `acq`
@@ -1412,14 +1416,16 @@ class TestNodeLockOrder(unittest.TestCase):
                         cur.append(ch)
             return stmts
 
-        def version_guard_may_cover(code, call, guard_names=None):
+        def version_guard_may_cover(code, call, guard_names=None, guard_acq_matches=None):
             """Fail-closed probe check: tracks direct, optional/wrapped, and destructured
             `VersionLockGuard` (and aliased guard) bindings; borrowing (`&_g`), shadowing
             (`let _g = ...; drop(_g);`), or capturing inside a closure (`|| drop(g)`) does
             not release the lock — only an executed standalone top-level `drop(g);` statement
             on a single-identifier binding before any enclosing-scope shadowing binding of `g`
             ends coverage before `call`."""
-            for var_name, guard_end, scope_end in find_version_guard_bindings(code, guard_names):
+            for var_name, guard_end, scope_end in find_version_guard_bindings(
+                code, guard_names, guard_acq_matches=guard_acq_matches
+            ):
                 if guard_end > call.start() or call.end() > scope_end:
                     continue
                 if var_name is None:
@@ -1496,7 +1502,7 @@ class TestNodeLockOrder(unittest.TestCase):
             code = strip_string_literals(body)
             guard_names = collect_guard_type_names(code)
             guard_acq_pat = build_guard_acquire_pat(guard_names)
-            guard_alt = "|".join(re.escape(g) for g in sorted(guard_names, key=len, reverse=True))
+            guard_head = _guard_head_pat(guard_names)
             probes = list(re.finditer(r"\bauto_default_version_for_abi\s*\(", code))
             if not probes:
                 return [f"{fn_name} missing auto_default_version_for_abi"]
@@ -1516,7 +1522,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     f"{fn_name} should take VersionLockGuard exactly once before auto_default_version_for_abi"
                 )
             scoped = re.search(
-                rf"(?s)\{{\s*let\s+(_\w+)\s*=\s*(?:{guard_alt})\s*::\s*acquire\s*\(\s*\)\s*;([^}}]*)\}}\s*;",
+                rf"(?s)\{{\s*let\s+(_\w+)\s*=\s*{guard_head}\s*::\s*(?:r#)?acquire\s*\(\s*\)\s*;([^}}]*)\}}\s*;",
                 prefix,
             )
             if scoped is None:
@@ -2065,13 +2071,72 @@ class TestNodeLockOrder(unittest.TestCase):
                         chars[k_l] = " "
                 return "".join(chars)
 
+            def cfg_requires_test(expr):
+                """True only when a `#[cfg(...)]` predicate unconditionally requires `test`."""
+                expr = expr.strip()
+                if expr == "test":
+                    return True
+                if expr.startswith("all(") and expr.endswith(")"):
+                    return any(cfg_requires_test(a) for a in split_top_level_commas(expr[4:-1]))
+                if expr.startswith("any(") and expr.endswith(")"):
+                    args = split_top_level_commas(expr[4:-1])
+                    return bool(args) and all(cfg_requires_test(a) for a in args)
+                return False
+
+            def mod_has_cfg_test_only(text, mod_pos):
+                """Return True iff `mod` at `mod_pos` carries an outer `#[cfg(...)]` that
+                unconditionally requires `test` (skipping optional `pub(...)` visibility)."""
+                j = mod_pos - 1
+                while j >= 0 and text[j].isspace():
+                    j -= 1
+                # Optional `pub` or `pub(...)` directly before `mod`.
+                if j >= 0 and text[j] == ")":
+                    depth = 1
+                    k = j - 1
+                    while k >= 0 and depth > 0:
+                        if text[k] == ")":
+                            depth += 1
+                        elif text[k] == "(":
+                            depth -= 1
+                        k -= 1
+                    while k >= 0 and text[k].isspace():
+                        k -= 1
+                    if k >= 2 and text[k - 2:k + 1] == "pub" and (k == 2 or not (text[k - 3].isalnum() or text[k - 3] == "_")):
+                        j = k - 3
+                elif j >= 2 and text[j - 2:j + 1] == "pub" and (j == 2 or not (text[j - 3].isalnum() or text[j - 3] == "_")):
+                    j -= 3
+                while j >= 0:
+                    while j >= 0 and text[j].isspace():
+                        j -= 1
+                    if j < 0 or text[j] != "]":
+                        break
+                    depth = 1
+                    k = j - 1
+                    while k >= 0 and depth > 0:
+                        if text[k] == "]":
+                            depth += 1
+                        elif text[k] == "[":
+                            depth -= 1
+                        k -= 1
+                    if depth != 0 or k < 0 or text[k] != "#":
+                        break
+                    # Inner attributes `#![...]` belong to the enclosing module, not this `mod`.
+                    if k + 1 < len(text) and text[k + 1] == "!":
+                        break
+                    inner = text[k + 2:j].strip()
+                    m_cfg = re.match(r"^(?:r#)?cfg\s*\((.*)\)$", inner, flags=re.S)
+                    if m_cfg and cfg_requires_test(m_cfg[1]):
+                        return True
+                    j = k - 1
+                return False
+
             clean_src = strip_string_literals(src)
-            # Build module tree `(id, name, start, end, parent, children)` so `use ... as`
-            # aliases, plain `use` imports, `const`/`static` bindings, and `fn` definitions
-            # resolve against their exact module path.
+            # Build module tree `(id, name, start, end, parent, children, cfg_test_only)` so
+            # `use ... as` aliases, plain `use` imports, `const`/`static`/`type` bindings,
+            # `#[cfg(test)]` guards, and `fn` definitions resolve against their exact module path.
             modules = [{
                 "id": 0, "name": None, "start": 0, "end": len(clean_src),
-                "parent": None, "children": {},
+                "parent": None, "children": {}, "cfg_test_only": False,
             }]
             for mm in re.finditer(r"\bmod\s+([A-Za-z_]\w*)\s*\{", clean_src):
                 mb = block_body(clean_src, mm.end())
@@ -2084,6 +2149,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     "end": m_end,
                     "parent": 0,
                     "children": {},
+                    "cfg_test_only": mod_has_cfg_test_only(clean_src, mm.start()),
                 })
             # Assign exact innermost parent module and populate direct children map.
             for m in modules[1:]:
@@ -2123,19 +2189,6 @@ class TestNodeLockOrder(unittest.TestCase):
                 return params
 
             # Collect all functions with their exact module IDs, parameter names, spans, and return types.
-            guard_names = collect_guard_type_names(clean_src)
-            guard_alt = "|".join(re.escape(g) for g in sorted(guard_names, key=len, reverse=True))
-            guard_bare_acq_pat = re.compile(
-                rf"\b(?:r#)?(?:{guard_alt})\s*::\s*(?:r#)?acquire\b(?!\s*\(\s*\))"
-            )
-            guard_impl_spans = []
-            for im in re.finditer(
-                rf"\bimpl\s+(?:[A-Za-z_]\w*\s*::\s*)*(?:r#)?(?:{guard_alt})\s*\{{",
-                clean_src,
-            ):
-                ib = block_body(clean_src, im.end())
-                guard_impl_spans.append((im.end(), im.end() + len(ib)))
-
             fn_records = []
             fn_spans = []
             for fn_m in re.finditer(RUST_FN_SIGNATURE, clean_src):
@@ -2148,7 +2201,11 @@ class TestNodeLockOrder(unittest.TestCase):
                 fn_spans.append((fn_m.end(), fn_m.end() + len(fn_body)))
 
             # For each module, extract its own direct item text (excluding child modules
-            # and function bodies) to read module-scoped `use` imports and `const`/`static`.
+            # and function bodies) to read module-scoped `use` imports, `type` aliases,
+            # local type definitions, and `const`/`static`.
+            local_type_def_pat = re.compile(
+                r"\b(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b"
+            )
             mod_direct_items = {}
             for m in modules:
                 m_chars = list(clean_src[m["start"]:m["end"]])
@@ -2162,8 +2219,21 @@ class TestNodeLockOrder(unittest.TestCase):
                         for k_f in range(fs - m_off, fe - m_off):
                             m_chars[k_f] = " "
                 direct_txt = "".join(m_chars)
+                local_defs = {
+                    (dm[1][2:] if dm[1].startswith("r#") else dm[1])
+                    for dm in local_type_def_pat.finditer(direct_txt)
+                }
+                local_defs.discard("VersionLockGuard")
                 mod_direct_items[m["id"]] = {
                     "use_entries": parse_use_stmts(direct_txt),
+                    "type_entries": [
+                        (
+                            tm[1][2:] if tm[1].startswith("r#") else tm[1],
+                            tm[2],
+                        )
+                        for tm in type_alias_pat.finditer(direct_txt)
+                    ],
+                    "local_type_defs": local_defs,
                     "const_binds": [
                         (cm[1], cm[2])
                         for cm in const_bind_pat.finditer(direct_txt)
@@ -2572,13 +2642,197 @@ class TestNodeLockOrder(unittest.TestCase):
             def in_version_lock_tests_mod(mid):
                 cur_m = mid
                 while cur_m is not None:
-                    if modules[cur_m]["name"] == "version_lock_tests":
+                    if modules[cur_m]["name"] == "version_lock_tests" and modules[cur_m]["cfg_test_only"]:
                         return True
                     cur_m = modules[cur_m]["parent"]
                 return False
 
-            def in_guard_impl(pos):
-                return any(lo <= pos <= hi for lo, hi in guard_impl_spans)
+            def strip_raw(ident):
+                return ident[2:] if ident.startswith("r#") else ident
+
+            def path_prefix_segs(prefix_text):
+                return [strip_raw(s) for s in re.findall(r"(?:r#)?[A-Za-z_]\w*", prefix_text)]
+
+            type_path_pat = re.compile(
+                r"(?:::\s*)?((?:(?:r#)?[A-Za-z_]\w*\s*::\s*)*)((?:r#)?[A-Za-z_]\w*)"
+            )
+            any_acq_head = (
+                r"(?:"
+                r"<\s*(?:::\s*)?((?:(?:r#)?[A-Za-z_]\w*\s*::\s*)*)((?:r#)?[A-Za-z_]\w*)(?:\s+as\s+[^>]*)?\s*>"
+                r"|(?:::\s*)?((?:(?:r#)?[A-Za-z_]\w*\s*::\s*)*)((?:r#)?[A-Za-z_]\w*)"
+                r")"
+            )
+            any_acq_call_pat = re.compile(rf"{any_acq_head}\s*::\s*(?:r#)?acquire\s*\(\s*\)")
+            any_acq_bare_pat = re.compile(rf"{any_acq_head}\s*::\s*(?:r#)?acquire\b(?!\s*\(\s*\))")
+
+            def split_acq_match(m_acq):
+                if m_acq[2] is not None:
+                    return path_prefix_segs(m_acq[1] or ""), strip_raw(m_acq[2])
+                return path_prefix_segs(m_acq[3] or ""), strip_raw(m_acq[4])
+
+            # Compute per-module visible `VersionLockGuard` names without leaking aliases across sibling modules.
+            mod_guards = {m["id"]: {"VersionLockGuard"} for m in modules}
+
+            def is_guard_type_ref(prefix_segs, type_name, cur_mod, cur_guards, cur_mod_imp):
+                if type_name in kw_skip:
+                    return False
+                if prefix_segs:
+                    target_mods = resolve_mod_path(prefix_segs, cur_mod, cur_mod_imp)
+                    if target_mods:
+                        return any(type_name in mod_guards[tm] for tm in target_mods)
+                    return type_name == "VersionLockGuard"
+                return type_name in cur_guards
+
+            def text_names_guard_type(text, cur_mod, cur_guards, cur_mod_imp):
+                for tm in type_path_pat.finditer(text):
+                    if is_guard_type_ref(
+                        path_prefix_segs(tm[1]), strip_raw(tm[2]), cur_mod, cur_guards, cur_mod_imp
+                    ):
+                        return True
+                return False
+
+            def base_mod_imp_of(cur_mod):
+                out = {}
+                for mname, mids in modules[cur_mod]["children"].items():
+                    out.setdefault(mname, set()).update(mids)
+                for mname, mids in mod_imports[cur_mod].items():
+                    out.setdefault(mname, set()).update(mids)
+                return out
+
+            def local_guards_at(clean, cur_mod, pos):
+                """Resolve `(guard_names, mod_imports)` visible at `pos` inside function body
+                `clean`, hoisting only direct `use`/`type` items of blocks that enclose `pos`."""
+                cur_guards = set(mod_guards[cur_mod])
+                cur_mod_imp = base_mod_imp_of(cur_mod)
+                if not re.search(r"\b(?:use|type|struct|enum|union|trait)\b", clean):
+                    return cur_guards, cur_mod_imp
+
+                blk_s, blk_e = 0, len(clean)
+                while True:
+                    blk_text = clean[blk_s:blk_e]
+                    hoisted_uses = []
+                    hoisted_types = []
+                    uncond_non_guard_defs = set()
+                    for item in direct_block_items(blk_text):
+                        um = re.match(
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);$",
+                            item,
+                            flags=re.S,
+                        )
+                        if um:
+                            is_cfg = has_removing_cfg_attr(um[1])
+                            for path_segs, orig, alias in parse_use_tree([], um[2]):
+                                hoisted_uses.append((is_cfg, path_segs, orig, alias))
+                            continue
+                        tm = re.match(
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?type\s+((?:r#)?[A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*=\s*([^;]+);$",
+                            item,
+                            flags=re.S,
+                        )
+                        if tm:
+                            hoisted_types.append(
+                                (has_removing_cfg_attr(tm[1]), strip_raw(tm[2]), tm[3])
+                            )
+                            continue
+                        dm = re.match(
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b",
+                            item,
+                            flags=re.S,
+                        )
+                        if dm and not has_removing_cfg_attr(dm[1]):
+                            d_name = strip_raw(dm[2])
+                            if d_name != "VersionLockGuard":
+                                uncond_non_guard_defs.add(d_name)
+
+                    if hoisted_uses or hoisted_types or uncond_non_guard_defs:
+                        for d_name in uncond_non_guard_defs:
+                            cur_guards.discard(d_name)
+                        blk_mod_imp = {}
+                        uncond_mod_aliases = set()
+
+                        def eff_mod_imp():
+                            eff = {
+                                k: set(v)
+                                for k, v in cur_mod_imp.items()
+                                if k not in uncond_mod_aliases
+                            }
+                            for k, v in blk_mod_imp.items():
+                                eff.setdefault(k, set()).update(v)
+                            return eff
+
+                        # Shadow outer non-VersionLockGuard guard aliases unconditionally redefined
+                        # by non-guard `use`/`type` items in this block, then converge guard additions.
+                        local_g_changed = True
+                        while local_g_changed:
+                            local_g_changed = False
+                            for is_cfg, path_segs, orig, alias in hoisted_uses:
+                                emi = eff_mod_imp()
+                                prog, matched_mod = apply_use_mod_entry(
+                                    path_segs, orig, alias, cur_mod, blk_mod_imp, emi
+                                )
+                                if prog:
+                                    local_g_changed = True
+                                if matched_mod and not is_cfg and alias not in uncond_mod_aliases:
+                                    uncond_mod_aliases.add(alias)
+                                    local_g_changed = True
+                                orig_n = strip_raw(orig)
+                                alias_n = strip_raw(alias)
+                                src_mods = resolve_mod_path(path_segs, cur_mod, emi)
+                                if orig_n == "*":
+                                    for sm in src_mods:
+                                        for g in mod_guards[sm]:
+                                            if g not in uncond_non_guard_defs and g not in cur_guards:
+                                                cur_guards.add(g)
+                                                local_g_changed = True
+                                else:
+                                    if path_segs:
+                                        is_g = (
+                                            any(orig_n in mod_guards[sm] for sm in src_mods)
+                                            if src_mods
+                                            else orig_n == "VersionLockGuard"
+                                        )
+                                    else:
+                                        is_g = orig_n in cur_guards
+                                    if is_g and alias_n not in kw_skip and alias_n not in cur_guards:
+                                        cur_guards.add(alias_n)
+                                        local_g_changed = True
+                            emi = eff_mod_imp()
+                            for is_cfg, t_alias, t_rhs in hoisted_types:
+                                if t_alias not in kw_skip and t_alias not in cur_guards:
+                                    if text_names_guard_type(t_rhs, cur_mod, cur_guards, emi):
+                                        cur_guards.add(t_alias)
+                                        local_g_changed = True
+                        cur_mod_imp = eff_mod_imp()
+                        for is_cfg, t_alias, t_rhs in hoisted_types:
+                            if (
+                                not is_cfg
+                                and t_alias != "VersionLockGuard"
+                                and not text_names_guard_type(t_rhs, cur_mod, cur_guards, cur_mod_imp)
+                            ):
+                                cur_guards.discard(t_alias)
+
+                    # Find the direct child `{ ... }` block enclosing `pos`, if any.
+                    next_blk = None
+                    bd = 0
+                    child_open = None
+                    for idx_c in range(blk_s, blk_e):
+                        ch_c = clean[idx_c]
+                        if ch_c == "{":
+                            if bd == 0:
+                                child_open = idx_c + 1
+                            bd += 1
+                        elif ch_c == "}":
+                            if bd > 0:
+                                bd -= 1
+                                if bd == 0 and child_open is not None:
+                                    if child_open <= pos <= idx_c:
+                                        next_blk = (child_open, idx_c)
+                                        break
+                                    child_open = None
+                    if next_blk is None:
+                        break
+                    blk_s, blk_e = next_blk
+                return cur_guards, cur_mod_imp
 
             changed = True
             while changed:
@@ -2605,36 +2859,115 @@ class TestNodeLockOrder(unittest.TestCase):
                             changed = True
                             break
 
+            # Propagate per-module `VersionLockGuard` aliases once `mod_imports` has converged.
+            g_mod_changed = True
+            while g_mod_changed:
+                g_mod_changed = False
+                for m in modules:
+                    mid = m["id"]
+                    info = mod_direct_items[mid]
+                    local_defs = info["local_type_defs"]
+                    gset = mod_guards[mid]
+                    for path_segs, orig, alias in info["use_entries"]:
+                        orig_n = strip_raw(orig)
+                        alias_n = strip_raw(alias)
+                        src_mods = resolve_mod_path(path_segs, mid, None)
+                        if orig_n == "*":
+                            for sm in src_mods:
+                                for g in mod_guards[sm]:
+                                    if g not in local_defs and g not in gset:
+                                        gset.add(g)
+                                        g_mod_changed = True
+                            continue
+                        if path_segs:
+                            is_g = (
+                                any(orig_n in mod_guards[sm] for sm in src_mods)
+                                if src_mods
+                                else orig_n == "VersionLockGuard"
+                            )
+                        else:
+                            is_g = orig_n in gset
+                        if is_g and alias_n not in kw_skip and alias_n not in gset:
+                            gset.add(alias_n)
+                            g_mod_changed = True
+                    for t_alias, t_rhs in info["type_entries"]:
+                        if t_alias not in kw_skip and t_alias not in gset:
+                            if text_names_guard_type(t_rhs, mid, gset, None):
+                                gset.add(t_alias)
+                                g_mod_changed = True
+
+            # Identify `impl <Guard> { ... }` (including `impl Trait for <Guard> { ... }`) using
+            # each `impl`'s own module scope so unrelated sibling `impl Guard` is never conflated.
+            guard_impl_spans = []
+            for im in re.finditer(r"\bimpl\b([^{;]*)\{", clean_src):
+                im_mod = mod_of(im.start())
+                hdr = im[1]
+                for_split = re.split(r"\bfor\b", hdr, maxsplit=1)
+                target_hdr = for_split[1] if len(for_split) == 2 else hdr
+                target_hdr = re.split(r"\bwhere\b", target_hdr, maxsplit=1)[0]
+                target_hdr = re.sub(r"^\s*<[^>]*>\s*", "", target_hdr).strip()
+                tm_impl = type_path_pat.match(target_hdr)
+                if tm_impl and is_guard_type_ref(
+                    path_prefix_segs(tm_impl[1]),
+                    strip_raw(tm_impl[2]),
+                    im_mod,
+                    mod_guards[im_mod],
+                    None,
+                ):
+                    ib = block_body(clean_src, im.end())
+                    guard_impl_spans.append((im.end(), im.end() + len(ib)))
+
+            def in_guard_impl(pos):
+                return any(lo <= pos <= hi for lo, hi in guard_impl_spans)
+
             all_fn_names = {fn_n for _, fn_n in fn_probers}
             all_known = set(all_fn_names)
             for vis_s in mod_probers.values():
                 all_known.update(vis_s)
             errs = []
             for idx_f, (name, fn_mod, clean, fn_params, fn_start, fn_ret) in enumerate(fn_records):
-                if name == "version_lock_tests" or in_version_lock_tests_mod(fn_mod):
+                if in_version_lock_tests_mod(fn_mod):
                     continue
                 is_guard_ctor = name == "acquire" and in_guard_impl(fn_start)
+                scoped_guard_acqs = []
+                has_bare_guard_acq = False
+                if "acquire" in fn_tokens[idx_f]:
+                    for m_acq in any_acq_call_pat.finditer(clean):
+                        p_segs, t_name = split_acq_match(m_acq)
+                        loc_g, loc_mi = local_guards_at(clean, fn_mod, m_acq.start())
+                        if is_guard_type_ref(p_segs, t_name, fn_mod, loc_g, loc_mi):
+                            scoped_guard_acqs.append(m_acq)
+                    if not is_guard_ctor:
+                        for m_bare in any_acq_bare_pat.finditer(clean):
+                            p_segs, t_name = split_acq_match(m_bare)
+                            loc_g, loc_mi = local_guards_at(clean, fn_mod, m_bare.start())
+                            if is_guard_type_ref(p_segs, t_name, fn_mod, loc_g, loc_mi):
+                                has_bare_guard_acq = True
+                                break
                 if not is_guard_ctor:
                     if re.search(r"\bnv_rs_version_lock\s*\(", clean):
                         errs.append(
                             f"{name} uses unsupported VersionLockGuard acquisition form (direct nv_rs_version_lock)"
                         )
-                    if guard_bare_acq_pat.search(clean):
+                    if has_bare_guard_acq:
                         errs.append(
                             f"{name} uses unsupported VersionLockGuard acquisition form (non-call acquire reference)"
                         )
                     if fn_ret and (
-                        (set(re.findall(r"\b([A-Za-z_]\w*)\b", fn_ret)) & guard_names)
+                        text_names_guard_type(fn_ret, fn_mod, mod_guards[fn_mod], None)
                         or (in_guard_impl(fn_start) and re.search(r"\bSelf\b", fn_ret))
                     ):
                         errs.append(
                             f"{name} uses unsupported VersionLockGuard acquisition form (returns guard wrapper)"
                         )
-                if not (fn_tokens[idx_f] & guard_names):
+                if not scoped_guard_acqs and not (fn_tokens[idx_f] & mod_guards[fn_mod]):
                     continue
-                if "nv_rs_firmware_installed" in clean:
+                if "nv_rs_firmware_installed" in clean and (
+                    scoped_guard_acqs
+                    or text_names_guard_type(clean, fn_mod, mod_guards[fn_mod], None)
+                ):
                     errs.append(f"{name} mixes VersionLockGuard and firmware probe")
-                if not (fn_tokens[idx_f] & all_known):
+                if not scoped_guard_acqs or not (fn_tokens[idx_f] & all_known):
                     continue
                 base_vis = mod_probers[fn_mod] - fn_params
                 val_src = get_val_src(idx_f)
@@ -2643,7 +2976,9 @@ class TestNodeLockOrder(unittest.TestCase):
                     r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", val_src
                 ):
                     callee = call_m[1]
-                    if not version_guard_may_cover(clean, call_m, guard_names):
+                    if not version_guard_may_cover(
+                        clean, call_m, guard_acq_matches=scoped_guard_acqs
+                    ):
                         continue
                     if is_prober_sym_at(
                         val_src, call_m.start(), callee, fn_mod, base_vis, clean, all_fn_names
@@ -2656,7 +2991,9 @@ class TestNodeLockOrder(unittest.TestCase):
                 # `invoke(auto_default_version_for_abi, abi)` or `let f = prober;` under lock).
                 for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", val_src):
                     sym = ref_m[1]
-                    if ref_m.start() in reported_starts or not version_guard_may_cover(clean, ref_m, guard_names):
+                    if ref_m.start() in reported_starts or not version_guard_may_cover(
+                        clean, ref_m, guard_acq_matches=scoped_guard_acqs
+                    ):
                         continue
                     if is_prober_sym_at(
                         val_src, ref_m.start(), sym, fn_mod, base_vis, clean, all_fn_names
@@ -3442,6 +3779,44 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _ = auto_default_version_for_abi(abi);\n"
                 "}\n",
             ),
+            (
+                "bad_angle_bracket_guard_probe",
+                "\nfn bad_angle_bracket_guard_probe(abi: GspAbiVersion) {\n"
+                "    let _g = <VersionLockGuard>::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_qualified_sibling_guard_alias_probe",
+                "\nmod guard_export_a {\n"
+                "    pub use super::VersionLockGuard as Guard;\n"
+                "}\n"
+                "mod guard_caller_b {\n"
+                "    fn bad_qualified_sibling_guard_alias_probe(abi: super::GspAbiVersion) {\n"
+                "        let _g = <super::guard_export_a::Guard>::acquire();\n"
+                "        let _ = super::auto_default_version_for_abi(abi);\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "bad_nontest_version_lock_tests_mod_probe",
+                "\nmod version_lock_tests {\n"
+                "    fn bad_nontest_version_lock_tests_mod_probe(abi: super::GspAbiVersion) {\n"
+                "        let _g = super::VersionLockGuard::acquire();\n"
+                "        let _ = super::auto_default_version_for_abi(abi);\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "bad_any_cfg_version_lock_tests_mod_probe",
+                "\n#[cfg(any(test, feature = \"extra\"))]\n"
+                "mod version_lock_tests {\n"
+                "    fn bad_any_cfg_version_lock_tests_mod_probe(abi: super::GspAbiVersion) {\n"
+                "        let _g = super::VersionLockGuard::acquire();\n"
+                "        let _ = super::auto_default_version_for_abi(abi);\n"
+                "    }\n"
+                "}\n",
+            ),
         ):
             self.assertTrue(
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
@@ -3456,6 +3831,14 @@ class TestNodeLockOrder(unittest.TestCase):
                 "bad_guard_acquire_fn_ptr_probe",
                 "\nfn bad_guard_acquire_fn_ptr_probe(abi: GspAbiVersion) {\n"
                 "    let acq = VersionLockGuard::acquire;\n"
+                "    let _g = acq();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_angle_bracket_guard_acquire_fn_ptr_probe",
+                "\nfn bad_angle_bracket_guard_acquire_fn_ptr_probe(abi: GspAbiVersion) {\n"
+                "    let acq = <VersionLockGuard>::acquire;\n"
                 "    let _g = acq();\n"
                 "    let _ = auto_default_version_for_abi(abi);\n"
                 "}\n",
@@ -3652,6 +4035,36 @@ class TestNodeLockOrder(unittest.TestCase):
                 "fn ok_guard_alias_dropped_before_probe(abi: GspAbiVersion) {\n"
                 "    let _g = Guard::acquire();\n"
                 "    drop(_g);\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "ok_sibling_module_unrelated_guard_control",
+                "\nmod guard_alias_a {\n"
+                "    use super::VersionLockGuard as Guard;\n"
+                "    fn use_alias() { let _ = Guard::acquire(); }\n"
+                "}\n"
+                "mod unrelated_guard_b {\n"
+                "    struct Guard;\n"
+                "    impl Guard {\n"
+                "        fn acquire() -> Self { Self }\n"
+                "        fn helper() -> Self { Self::acquire() }\n"
+                "    }\n"
+                "    fn make_guard() -> Guard { Guard::acquire() }\n"
+                "    fn ok_sibling_unrelated_guard_probe(abi: super::GspAbiVersion) {\n"
+                "        let _g = Guard::acquire();\n"
+                "        let _f = <Guard>::acquire;\n"
+                "        let _ = super::auto_default_version_for_abi(abi);\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "ok_sibling_block_guard_alias_control",
+                "\nstruct LocalGuard;\n"
+                "impl LocalGuard { fn acquire() -> Self { Self } }\n"
+                "fn ok_sibling_block_guard_alias_control(abi: GspAbiVersion) {\n"
+                "    { use crate::rmapi_node::VersionLockGuard as LocalGuard; let _ = LocalGuard::acquire(); }\n"
+                "    let _g = LocalGuard::acquire();\n"
                 "    let _ = auto_default_version_for_abi(abi);\n"
                 "}\n",
             ),
