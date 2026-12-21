@@ -1865,6 +1865,7 @@ impl Ga10xMem {
         let last_off = (pages_n - 1).checked_mul(0x1000).ok_or(EINVAL)?;
         va.checked_add(bytes - 1).ok_or(EINVAL)?;
         va.checked_add(last_off).ok_or(EINVAL)?;
+        pa.checked_add(bytes - 1).ok_or(EINVAL)?;
         pa.checked_add(last_off).ok_or(EINVAL)?;
         if self.v3 {
             let mut done = 0u64;
@@ -2795,6 +2796,30 @@ mod tests {
                     root_b,
                     0xffff_ffff_ffff_e800,
                     0x4000,
+                    0x2000,
+                    false,
+                    true,
+                    false
+                ),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(
+                    root_b,
+                    0x2000,
+                    0xffff_ffff_ffff_f800,
+                    0x1000,
+                    false,
+                    true,
+                    false
+                ),
+                Err(EINVAL)
+            );
+            assert_eq!(
+                mem.map4k_range_ctx(
+                    root_b,
+                    0x2000,
+                    0xffff_ffff_ffff_e800,
                     0x2000,
                     false,
                     true,
