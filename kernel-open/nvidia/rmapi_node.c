@@ -61,6 +61,9 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+#include <linux/vmstat.h>
+#endif
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #ifdef NV_RS_HAVE_PAT_WC_POOL
@@ -1273,7 +1276,7 @@ MODULE_PARM_DESC(pat_page_pool_mb,
  * reclaimed under memory pressure, when lowered via sysfs, or on module exit).
  * Distinct from `system_memory_pool_retain_mb` (unshrinkable order-0 pool).
  */
-static unsigned int wb_highorder_pool_mb = 512;
+static unsigned int wb_highorder_pool_mb = 256;
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp);
 static const struct kernel_param_ops nv_rs_wb_ho_pool_cap_ops = {
     .set = nv_rs_wb_ho_pool_cap_set,
@@ -1281,7 +1284,7 @@ static const struct kernel_param_ops nv_rs_wb_ho_pool_cap_ops = {
 };
 module_param_cb(wb_highorder_pool_mb, &nv_rs_wb_ho_pool_cap_ops, &wb_highorder_pool_mb, 0644);
 MODULE_PARM_DESC(wb_highorder_pool_mb,
-                 "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (0=disabled, default 512)");
+                 "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (0=disabled, default 256)");
 
 /*
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
@@ -2350,9 +2353,9 @@ struct nv_rs_ho_pool_cfg {
 
 /* Parameterized shrinker-backed high-order page pool shared by WC PAT
  * (`NV_RS_POOL_PAT`, orders 5..9) and WB (`NV_RS_POOL_WB_HO`, orders 4..9).
- * `NR_KERNEL_MISC_RECLAIMABLE` accounting is intentionally omitted here because
- * it is an enum rather than a preprocessor macro, keeping this single-file and
- * portable across older kernel headers without adding a compat probe. */
+ * Pooled pages are accounted via `NR_KERNEL_MISC_RECLAIMABLE` when probed
+ * (`NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE`), matching Stock `nv-vm.c:410-418`
+ * so `si_mem_available()` includes shrinkable pool memory in `MemAvailable`. */
 struct nv_rs_ho_pool {
     const struct nv_rs_ho_pool_cfg *cfg;
     spinlock_t lock;
@@ -2425,6 +2428,21 @@ static inline u64 nv_rs_ho_pool_total_pages(const struct nv_rs_ho_pool *pool)
 {
     s64 n = atomic64_read(&pool->total);
     return n > 0 ? (u64)n : 0ULL;
+}
+
+/* Accounts pooled high-order pages in `NR_KERNEL_MISC_RECLAIMABLE` so
+ * `si_mem_available()` includes them in `/proc/meminfo` `MemAvailable`,
+ * matching Stock 620.85.02 `nv_mem_pool_mod_misc_reclaimable` (`nv-vm.c:410-418`).
+ * Must be called while `head` is still alive/owned (before `__free_page`). */
+static inline void nv_rs_ho_pool_mod_reclaimable(struct page *head, long delta_pages)
+{
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+    if (delta_pages != 0 && head)
+        mod_node_page_state(page_pgdat(head), NR_KERNEL_MISC_RECLAIMABLE, delta_pages);
+#else
+    (void)head;
+    (void)delta_pages;
+#endif
 }
 
 static inline u64 nv_rs_rmapi_total_pool_pages(void)
@@ -2540,6 +2558,7 @@ static u64 nv_rs_ho_chunk_free_list(struct nv_rs_ho_pool *pool, struct list_head
         int rc = 0;
 
         list_del(&chunk->node);
+        nv_rs_ho_pool_mod_reclaimable(chunk->head, -(long)nr);
         if (pool->cfg->is_wc) {
 #ifdef CONFIG_X86
             rc = set_pages_wb(chunk->head, (int)nr);
@@ -2726,7 +2745,9 @@ static bool nv_rs_ho_pool_try_push_chunk(struct nv_rs_ho_pool *pool, u8 order_id
     }
     spin_unlock(&pool->lock);
 
-    if (!pushed)
+    if (pushed)
+        nv_rs_ho_pool_mod_reclaimable(head, (long)span);
+    else
         kfree(chunk);
     return pushed;
 }
@@ -2854,6 +2875,7 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
             continue;
         }
         list_del(&chunk->node);
+        nv_rs_ho_pool_mod_reclaimable(chunk->head, -(long)chunk->nr_pages);
         for (k = 0; k < chunk->nr_pages; k++)
             out_pages[filled++] = chunk->head + k;
         kfree(chunk);
