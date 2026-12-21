@@ -1,0 +1,341 @@
+"""Offline behavioral check for bounded order-9 compaction retry in rmapi_node.c.
+
+Extracts `nv_rs_alloc_noncontig_fresh_pages` directly from
+`kernel-open/nvidia/rmapi_node.c`, compiles it against a deterministic scripted
+page-allocator harness, and verifies all retry-budget state transitions:
+1. Immediate retry failure aborts budget to 0 and falls back to lower orders.
+2. Two successful retries followed by a fast-path miss latch order-9 off with
+   no third retry and fall back cleanly.
+3. Continued fast-path (`__GFP_NORETRY`) order-9 success after budget exhaustion
+   keeps harvesting 2 MiB blocks until the first miss.
+4. Per-allocation budget resets cleanly across independent allocation calls.
+5. Requests below 512 pages never attempt order-9 and fall through orders 8..4
+   and order-0 with exact GFP flags.
+6. Pooled prefix (`start > 0`) and mid-allocation order-0 OOM preserve filled
+   indices accurately.
+"""
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
+
+HARNESS = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint64_t u64;
+typedef unsigned int gfp_t;
+
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define GFP_KERNEL         0x01u
+#define __GFP_NORETRY      0x02u
+#define __GFP_RETRY_MAYFAIL 0x04u
+#define __GFP_NOWARN       0x08u
+#define __GFP_ZERO         0x10u
+
+#define GFP_FAST  (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN)
+#define GFP_RETRY (GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+#define GFP_O0    (GFP_KERNEL | __GFP_ZERO)
+
+struct page {
+    unsigned int id;
+};
+
+#define PAGE_POOL_CAP 8192
+static struct page g_fake_pages[PAGE_POOL_CAP];
+static size_t g_next_page;
+
+struct alloc_event {
+    unsigned int order;
+    gfp_t gfp;
+    bool succeeded;
+};
+
+#define MAX_EVENTS 1024
+static struct alloc_event g_events[MAX_EVENTS];
+static size_t g_event_count;
+
+/* Scripted outcomes: each step specifies whether the next call to
+ * `nv_rs_alloc_zeroed_order` succeeds (true) or fails (false). When the
+ * script is exhausted, `g_default_ho_ok` decides. */
+static const bool *g_ho_script;
+static size_t g_ho_script_len;
+static size_t g_ho_script_pos;
+static bool g_default_ho_ok;
+static int g_o0_fail_after = -1;
+static int g_o0_calls;
+
+static void reset_harness(const bool *script, size_t script_len,
+                          bool default_ho_ok, int o0_fail_after)
+{
+    g_next_page = 0;
+    g_event_count = 0;
+    g_ho_script = script;
+    g_ho_script_len = script_len;
+    g_ho_script_pos = 0;
+    g_default_ho_ok = default_ho_ok;
+    g_o0_fail_after = o0_fail_after;
+    g_o0_calls = 0;
+    for (size_t i = 0; i < PAGE_POOL_CAP; i++)
+        g_fake_pages[i].id = (unsigned int)(i + 1);
+}
+
+static void record_event(unsigned int order, gfp_t gfp, bool ok)
+{
+    if (g_event_count < MAX_EVENTS) {
+        g_events[g_event_count].order = order;
+        g_events[g_event_count].gfp = gfp;
+        g_events[g_event_count].succeeded = ok;
+        g_event_count++;
+    }
+}
+
+static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t gfp)
+{
+    bool ok = g_default_ho_ok;
+    size_t span = (size_t)1U << order;
+
+    if (g_ho_script_pos < g_ho_script_len)
+        ok = g_ho_script[g_ho_script_pos++];
+
+    record_event(order, gfp, ok);
+    if (!ok)
+        return NULL;
+    if (g_next_page + span > PAGE_POOL_CAP)
+        return NULL;
+    struct page *head = &g_fake_pages[g_next_page];
+    g_next_page += span;
+    return head;
+}
+
+static struct page *alloc_page(gfp_t gfp)
+{
+    bool ok = (g_o0_fail_after < 0) || (g_o0_calls < g_o0_fail_after);
+    g_o0_calls++;
+    record_event(0, gfp, ok);
+    if (!ok || g_next_page + 1 > PAGE_POOL_CAP)
+        return NULL;
+    return &g_fake_pages[g_next_page++];
+}
+
+/* PRODUCTION_SLICE */
+
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL line %d: %s\n", __LINE__, (msg));            \
+            return 1;                                                          \
+        }                                                                      \
+    } while (0)
+
+static size_t count_events(unsigned int order, gfp_t gfp)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < g_event_count; i++) {
+        if (g_events[i].order == order && g_events[i].gfp == gfp)
+            n++;
+    }
+    return n;
+}
+
+static int check_filled(struct page **pages, u64 start, u64 count)
+{
+    for (u64 i = start; i < count; i++) {
+        if (!pages[i]) {
+            fprintf(stderr, "FAIL: NULL page at index %llu\n", (unsigned long long)i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(void)
+{
+    static struct page *pages[4096];
+
+    /* Case 1: Immediate retry failure.
+     * count = 1024 (2x order-9).
+     * Expect: (9, FAST) fail -> (9, RETRY) fail -> budget drops to 0, order-9 latched off,
+     * falls back to 4x (8, FAST) with ZERO second retry. */
+    {
+        const bool script[] = { false, false };
+        memset(pages, 0, sizeof(pages));
+        reset_harness(script, ARRAY_SIZE(script), true, -1);
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1024);
+        CHECK(got == 1024, "case 1 filled 1024 pages");
+        CHECK(check_filled(pages, 0, 1024) == 0, "case 1 all non-null");
+        CHECK(g_event_count == 6, "case 1 exact event count (2 o9 + 4 o8)");
+        CHECK(g_events[0].order == 9 && g_events[0].gfp == GFP_FAST && !g_events[0].succeeded,
+              "case 1 event 0: o9 fast fail");
+        CHECK(g_events[1].order == 9 && g_events[1].gfp == GFP_RETRY && !g_events[1].succeeded,
+              "case 1 event 1: o9 retry fail");
+        for (size_t i = 2; i < 6; i++) {
+            CHECK(g_events[i].order == 8 && g_events[i].gfp == GFP_FAST && g_events[i].succeeded,
+                  "case 1 fallback to o8 fast");
+        }
+        CHECK(count_events(9, GFP_RETRY) == 1, "case 1 aborts budget after first retry miss");
+        CHECK(count_events(0, GFP_O0) == 0, "case 1 no order-0 needed");
+    }
+
+    /* Case 2: Two successful retries followed by a fast-path miss.
+     * count = 1536 (3x order-9).
+     * Chunk 1: (9, FAST) fail -> (9, RETRY) ok (budget 2->1)
+     * Chunk 2: (9, FAST) fail -> (9, RETRY) ok (budget 1->0)
+     * Chunk 3: (9, FAST) fail -> budget 0 => NO 3rd retry, latches o9 off, falls back to o8 x2. */
+    {
+        const bool script[] = {
+            false, true,  /* chunk 1: fast fail, retry 1 ok */
+            false, true,  /* chunk 2: fast fail, retry 2 ok */
+            false,        /* chunk 3: fast fail, budget 0 -> fallback */
+        };
+        memset(pages, 0, sizeof(pages));
+        reset_harness(script, ARRAY_SIZE(script), true, -1);
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1536);
+        CHECK(got == 1536, "case 2 filled 1536 pages");
+        CHECK(check_filled(pages, 0, 1536) == 0, "case 2 all non-null");
+        CHECK(count_events(9, GFP_FAST) == 3, "case 2 three o9 fast attempts");
+        CHECK(count_events(9, GFP_RETRY) == 2, "case 2 exactly two o9 retry attempts");
+        CHECK(count_events(8, GFP_FAST) == 2, "case 2 falls back to two o8 fast chunks");
+        CHECK(g_event_count == 7, "case 2 exact total events");
+        CHECK(g_events[4].order == 9 && g_events[4].gfp == GFP_FAST && !g_events[4].succeeded,
+              "case 2 event 4: third chunk fast miss");
+        CHECK(g_events[5].order == 8 && g_events[5].gfp == GFP_FAST && g_events[5].succeeded,
+              "case 2 event 5: immediate o8 fallback without 3rd retry");
+    }
+
+    /* Case 3: Continued fast-path success after budget exhaustion.
+     * count = 2560 (5x order-9).
+     * Chunk 1 & 2 exhaust budget via retries; chunks 3 & 4 succeed via cheap __GFP_NORETRY;
+     * chunk 5 misses fast path -> latches off with no 3rd retry -> falls back to o8 x2. */
+    {
+        const bool script[] = {
+            false, true,  /* chunk 1: retry 1 ok (budget 1) */
+            false, true,  /* chunk 2: retry 2 ok (budget 0) */
+            true,         /* chunk 3: fast ok! */
+            true,         /* chunk 4: fast ok! */
+            false,        /* chunk 5: fast miss -> fallback to o8 */
+        };
+        memset(pages, 0, sizeof(pages));
+        reset_harness(script, ARRAY_SIZE(script), true, -1);
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 2560);
+        CHECK(got == 2560, "case 3 filled 2560 pages");
+        CHECK(check_filled(pages, 0, 2560) == 0, "case 3 all non-null");
+        CHECK(count_events(9, GFP_FAST) == 5, "case 3 five o9 fast attempts");
+        CHECK(count_events(9, GFP_RETRY) == 2, "case 3 exactly two o9 retries");
+        CHECK(count_events(8, GFP_FAST) == 2, "case 3 two o8 fallback chunks");
+        CHECK(g_events[4].order == 9 && g_events[4].gfp == GFP_FAST && g_events[4].succeeded,
+              "case 3 chunk 3 harvested via fast path after budget 0");
+        CHECK(g_events[5].order == 9 && g_events[5].gfp == GFP_FAST && g_events[5].succeeded,
+              "case 3 chunk 4 harvested via fast path after budget 0");
+        CHECK(g_events[6].order == 9 && g_events[6].gfp == GFP_FAST && !g_events[6].succeeded,
+              "case 3 chunk 5 fast miss");
+        CHECK(g_events[7].order == 8 && g_events[7].gfp == GFP_FAST && g_events[7].succeeded,
+              "case 3 chunk 5 falls back to o8");
+    }
+
+    /* Case 4: Budget resets cleanly between independent allocation calls.
+     * First call hits immediate retry failure; second call gets a fresh budget of 2. */
+    {
+        const bool first_script[] = { false, false };
+        const bool second_script[] = { false, true, false, true };
+        memset(pages, 0, sizeof(pages));
+        reset_harness(first_script, ARRAY_SIZE(first_script), true, -1);
+        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 512) == 512, "case 4a filled");
+        CHECK(count_events(9, GFP_RETRY) == 1, "case 4a aborted on immediate fail");
+
+        memset(pages, 0, sizeof(pages));
+        reset_harness(second_script, ARRAY_SIZE(second_script), true, -1);
+        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1024) == 1024, "case 4b filled");
+        CHECK(count_events(9, GFP_FAST) == 2, "case 4b two o9 fast attempts");
+        CHECK(count_events(9, GFP_RETRY) == 2, "case 4b fresh budget allowed 2 retries");
+        CHECK(count_events(8, GFP_FAST) == 0, "case 4b no fallback needed");
+    }
+
+    /* Case 5: Requests below 512 pages never attempt order-9 or __GFP_RETRY_MAYFAIL.
+     * count = 511 => 256 (o8) + 128 (o7) + 64 (o6) + 32 (o5) + 16 (o4) + 15x order-0. */
+    {
+        memset(pages, 0, sizeof(pages));
+        reset_harness(NULL, 0, true, -1);
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 511);
+        CHECK(got == 511, "case 5a filled 511 pages");
+        CHECK(check_filled(pages, 0, 511) == 0, "case 5a all non-null");
+        CHECK(count_events(9, GFP_FAST) == 0 && count_events(9, GFP_RETRY) == 0,
+              "case 5a never tries order-9");
+        CHECK(count_events(8, GFP_FAST) == 1, "case 5a one o8");
+        CHECK(count_events(7, GFP_FAST) == 1, "case 5a one o7");
+        CHECK(count_events(6, GFP_FAST) == 1, "case 5a one o6");
+        CHECK(count_events(5, GFP_FAST) == 1, "case 5a one o5");
+        CHECK(count_events(4, GFP_FAST) == 1, "case 5a one o4");
+        CHECK(count_events(0, GFP_O0) == 15, "case 5a 15 order-0 pages with GFP_KERNEL|__GFP_ZERO");
+
+        /* Also verify full lower-order failure cascade down to order-0 (orders 8..4 fail). */
+        memset(pages, 0, sizeof(pages));
+        reset_harness(NULL, 0, false, -1);
+        got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 300);
+        CHECK(got == 300, "case 5b filled 300 pages via order-0 fallback");
+        CHECK(count_events(9, GFP_FAST) == 0 && count_events(9, GFP_RETRY) == 0,
+              "case 5b never tries order-9");
+        CHECK(count_events(8, GFP_FAST) == 1 && count_events(7, GFP_FAST) == 1 &&
+              count_events(6, GFP_FAST) == 1 && count_events(5, GFP_FAST) == 1 &&
+              count_events(4, GFP_FAST) == 1,
+              "case 5b tries each lower order once before latching off");
+        CHECK(count_events(0, GFP_O0) == 300, "case 5b 300 order-0 allocations");
+    }
+
+    /* Case 6: Pooled prefix (`start > 0`) and mid-allocation order-0 OOM. */
+    {
+        struct page sentinel = { .id = 0xdeadbeefU };
+        memset(pages, 0, sizeof(pages));
+        for (size_t i = 0; i < 10; i++)
+            pages[i] = &sentinel;
+        reset_harness(NULL, 0, false, 3);
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 10, 20);
+        CHECK(got == 13, "case 6 returns exact partial fill index on OOM");
+        for (size_t i = 0; i < 10; i++)
+            CHECK(pages[i] == &sentinel, "case 6 preserves pooled prefix");
+        CHECK(check_filled(pages, 10, 13) == 0, "case 6 filled 3 fresh pages");
+        CHECK(pages[13] == NULL, "case 6 stops at OOM");
+    }
+
+    return 0;
+}
+"""
+
+
+class RmapiO9CompactRetryTests(unittest.TestCase):
+    def test_o9_compact_retry_state_machine(self):
+        cc = shutil.which("cc") or shutil.which("gcc")
+        if cc is None:
+            self.skipTest("no C compiler")
+        text = SOURCE.read_text(encoding="utf-8")
+        match = re.search(
+            r"^static u64 nv_rs_alloc_noncontig_fresh_pages\(.*?^\}",
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(match, "failed to extract nv_rs_alloc_noncontig_fresh_pages")
+        harness = HARNESS.replace("/* PRODUCTION_SLICE */", match.group(0))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "o9_retry.c"
+            binary = Path(directory) / "o9_retry"
+            source.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
+                check=True,
+            )
+            result = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
