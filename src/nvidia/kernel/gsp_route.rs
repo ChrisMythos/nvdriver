@@ -2503,6 +2503,8 @@ fn reconcile_cuda_limit(
 
 /// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`ctrl0080internal.h:82`, `paramSize = 0`).
 const CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE: u32 = 0x0080_2004;
+/// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL` (`ctrl0080internal.h:74`, `paramSize = 1`).
+const CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL: u32 = 0x0080_2009;
 
 /// Mirrors stock `_deviceTeardown` -> `deviceKPerfCudaLimitCliDisable`
 /// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/device.c:510`, `kern_cuda_limit.c:48-77`):
@@ -4096,8 +4098,16 @@ pub(crate) fn pre(
             }
         }
     }
+    // Stock CPU-RM (`deviceCtrlCmdKPerfCudaLimitSetControl_IMPL`, `kern_cuda_limit.c:128-133`)
+    // validates user `0x0080_1909` (`flags=0x118`, no `ROUTE_TO_PHYSICAL`) and translates `0 <-> 1`
+    // transitions into internal `0x0080_2009` (`flags=0x1d8`, identical 1-byte `bCudaLimit` param).
+    let wire_cmd = if cmd == 0x0080_1909 && m.is_device() && params.len() == 1 {
+        CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL
+    } else {
+        cmd
+    };
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
-    let mut r = g.rm_control_with_copyback_staged(client, object, cmd, params);
+    let mut r = g.rm_control_with_copyback_staged(client, object, wire_cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
         if let Some((retry, eff_idx)) =
@@ -4130,10 +4140,18 @@ pub(crate) fn pre(
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
         object,
-        cmd,
+        wire_cmd,
         params.len() as u32,
         err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
     );
+    // `0x0080_2009` carries a 1-byte input-only `bCudaLimit` parameter; GSP-RM may omit
+    // parameter copyback on `NV_OK` (`copied == false`), which `route_control_copyback`
+    // would otherwise turn into `NOT_SUPPORTED`.
+    if wire_cmd == CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL && matches!(r, Ok((0, false))) {
+        invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
+        wr(top, 28, 0);
+        return Some(0);
+    }
     if cmd == 0x2080_e61e && m.class == 0x2080 && matches!(r, Ok((0, _))) {
         let from_remap = remapped_policy_idx.is_some();
         let eff_idx =
@@ -10730,6 +10748,10 @@ fn finish_newly_confirmed_gpu_client_root(
     defer_local_retire: bool,
     budget: &mut objs::ClientRetireBudget,
 ) -> Result<u32, i32> {
+    // Runs only after firmware confirms the client root FREE (so GSP-RM is alive and
+    // `start_async_rm_free` remains strictly non-blocking). Emits 0 RPCs when sync
+    // teardown already cleared `cuda_limit_refcnt`/`cuda_limit_desynced`.
+    disable_cuda_limit_for_teardown(g, gpu, client, None);
     finish_newly_confirmed_gpu_client_root_with(
         g,
         gpu,
@@ -17942,6 +17964,158 @@ mod tests {
             })
         });
         let _ = result;
+    }
+
+    #[test]
+    fn cuda_limit_control_translates_1909_to_2009_and_cleans_up_async_retained() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let _guard = lock_mirror();
+        let gpu = 0xd05;
+        let owner = 0x777b;
+        let client = 0xc1d0_0022;
+        let dev = 0xd1d0_0022;
+        let (ic, id) = (0xc1e0_0003, 0xcaf0_0003);
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        // Reply 0: header-only NV_OK (`copied == false`); Reply 1: NV_OK with 1-byte param copyback.
+        let hdr_only_ok = [0u8; CTRL_HDR];
+        let mut copyback_ok = [0u8; CTRL_HDR + 1];
+        wr(&mut copyback_ok, 16, 1);
+
+        let mut node = Node::new();
+        let (rpc0, rpc1) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &hdr_only_ok),
+                (fw::function::GSP_RM_CONTROL, &copyback_ok),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    drop_client(gpu, client);
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev,
+                        class: 0x80,
+                        ..EMPTY
+                    }));
+                    let slot = find_slot(client, dev).unwrap();
+
+                    let run = |node: &mut Node, enable: u8| {
+                        let mut top = [0u8; 32];
+                        wr(&mut top, 0, client);
+                        wr(&mut top, 4, dev);
+                        wr(&mut top, 8, 0x0080_1909);
+                        wr(&mut top, 16, 0x1000);
+                        wr(&mut top, 24, 1);
+                        let mut params = [enable];
+                        let res = pre(
+                            node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut [],
+                        );
+                        (res, rd(&top, 28))
+                    };
+
+                    // 0 -> 1: wires 0x0080_2009 and accepts header-only NV_OK (`copied == false`).
+                    assert_eq!(run(&mut node, 1), (Some(0), 0));
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 1);
+                    assert!(!table()[slot].cuda_limit_desynced);
+
+                    // 1 -> 2 and 2 -> 1: handled purely in host refcount without any GSP-RM RPC.
+                    assert_eq!(run(&mut node, 1), (Some(0), 0));
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 2);
+                    assert_eq!(run(&mut node, 0), (Some(0), 0));
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 1);
+
+                    // 1 -> 0: wires 0x0080_2009 and accepts NV_OK with copyback (`copied == true`).
+                    assert_eq!(run(&mut node, 0), (Some(0), 0));
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+
+                    drop_client(gpu, client);
+                });
+                (
+                    gsp.test_cmdq_payload(0, CTRL_HDR + 1),
+                    gsp.test_cmdq_payload(1, CTRL_HDR + 1),
+                )
+            },
+        );
+        assert_eq!(
+            [rd(&rpc0, 0), rd(&rpc0, 4), rd(&rpc0, 8), rd(&rpc0, 16)],
+            [client, dev, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL, 1]
+        );
+        assert_eq!(rpc0[CTRL_HDR], 1);
+        assert_eq!(
+            [rd(&rpc1, 0), rd(&rpc1, 4), rd(&rpc1, 8), rd(&rpc1, 16)],
+            [client, dev, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL, 1]
+        );
+        assert_eq!(rpc1[CTRL_HDR], 0);
+
+        // Async retained-client confirmation (`finish_newly_confirmed_gpu_client_root`) disables
+        // any still-active/desynced Device CUDA limit via `0x0080_2004` on `(ic, id)`.
+        let (fin_res, disable_sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &hdr_only_ok)],
+            |gsp| {
+                let r = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.info.client = ic;
+                    g.mem.info.device = id;
+                    drop_client(gpu, client);
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: dev,
+                        class: 0x80,
+                        cuda_limit_refcnt: 1,
+                        cuda_limit_desynced: true,
+                        ..EMPTY
+                    }));
+                    let mut budget = objs::ClientRetireBudget::new_synchronous();
+                    let r =
+                        finish_newly_confirmed_gpu_client_root(g, None, gpu, client, false, &mut budget);
+                    let slot = find_slot(client, dev).unwrap();
+                    assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                    assert!(!table()[slot].cuda_limit_desynced);
+                    drop_client(gpu, client);
+                    r
+                });
+                (r, gsp.test_cmdq_payload(0, CTRL_HDR))
+            },
+        );
+        assert_eq!(fin_res, Ok(0));
+        assert_eq!(
+            [
+                rd(&disable_sent, 0),
+                rd(&disable_sent, 4),
+                rd(&disable_sent, 8),
+                rd(&disable_sent, 16),
+            ],
+            [ic, id, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, 0]
+        );
     }
 
     #[test]
