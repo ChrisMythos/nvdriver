@@ -408,6 +408,10 @@ struct SysmemPageTree {
     closed_owner: u16,
     /// Scratch flag set during `drain_deferred_tlb_and_frees` when this tree's flush failed.
     drain_flush_failed: bool,
+    /// An invalidate of this tree could not be confirmed (an eager managed mapping, a removed
+    /// managed range), or PTEs were removed from it for a range that stays held: the drain
+    /// flushes the trees that owe one, not every tree ([`Self::owes_tlb_flush`]).
+    tlb_flush_needed: bool,
 }
 
 impl SysmemPageTree {
@@ -441,6 +445,7 @@ impl SysmemPageTree {
             quarantine_unset_pending: false,
             closed_owner: 0,
             drain_flush_failed: false,
+            tlb_flush_needed: false,
         }
     }
 
@@ -768,8 +773,10 @@ impl SysmemPageTree {
         self.ga10x_leaf = ga10x_leaf(gpu_id);
         self.vid = None;
         self.vid_lost = false;
-        self.channel_tlb_dirty = false;
         self.closed_owner = 0;
+        self.drain_flush_failed = false;
+        self.tlb_flush_needed = false;
+        self.channel_tlb_dirty = false;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -907,6 +914,12 @@ impl SysmemPageTree {
         }
         self.token = 0;
         self.rm_space_id = 0;
+        self.owner = 0;
+        // A range held for this tree can stay pending past it (behind another kept tree), and
+        // the slot's next tree belongs to another file: it must not carry this retirement id.
+        self.closed_owner = 0;
+        self.drain_flush_failed = false;
+        self.tlb_flush_needed = false;
         self.gsp_backed = false;
         self.gpu_id = 0;
         self.ga10x_leaf = false;
@@ -916,9 +929,6 @@ impl SysmemPageTree {
         self.active = false;
         self.globals_mapped = false;
         self.hold = TreeHold::Normal;
-        // A range held for this tree can stay pending past it (behind another kept tree), and
-        // the slot's next tree belongs to another file: it must not carry this retirement id.
-        self.closed_owner = 0;
     }
 
     fn semaphore_mapping_index(&self, pool: usize) -> Option<usize> {
@@ -1067,6 +1077,13 @@ impl SysmemPageTree {
         }
         self.owner = KEPT_OWNER;
         self.removal_pending()
+    }
+
+    /// A deferred invalidate is still open ([`Self::tlb_flush_needed`]). A kept tree's mappings
+    /// stay as they are, so it is never flushed for one; an `Unstopped` tree still serves a live
+    /// process and keeps its flushes.
+    fn owes_tlb_flush(&self) -> bool {
+        self.active && self.tlb_flush_needed && self.hold != TreeHold::Kept
     }
 
     fn removal_pending(&self) -> bool {
@@ -2598,11 +2615,16 @@ fn takes_eager_managed_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     takes_owner_mappings(tree, owner) && !gpu_can_service_eager_replayable_faults(tree.gpu_id)
 }
 
-fn flush_eager_managed_trees_trylock(trees: &[SysmemPageTree], owner: usize) {
-    for tree in trees.iter() {
+fn flush_eager_managed_trees_trylock(trees: &mut [SysmemPageTree], owner: usize) {
+    let mut deferred = false;
+    for tree in trees.iter_mut() {
         if takes_eager_managed_mappings(tree, owner) && !managed_tlb_flushed(tree, false) {
-            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            tree.tlb_flush_needed = true;
+            deferred = true;
         }
+    }
+    if deferred {
+        publish_and_schedule_deferred_tlb_drain();
     }
 }
 
@@ -3194,6 +3216,7 @@ fn alloc_tree(
     let client = (token >> 32) as u32;
     let handle = token as u32;
     let rm_space_id = unsafe { rmapi_node::uvm_rm_space_id(client, handle) };
+    // SAFETY: Caller holds `nv_rs_uvm_lock`; no other reference to `PAGE_TREES` is live.
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(tree) = trees.iter_mut().find(|t| t.active && t.token == token) {
         if tree.hold.takes_new_mappings() {
@@ -4809,8 +4832,8 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         }
         // SAFETY: caller holds `nv_rs_uvm_lock`; `trees` and `MANAGED_RANGES` are disjoint.
-        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-        flush_eager_managed_trees_trylock(trees.as_slice(), owner);
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        flush_eager_managed_trees_trylock(trees.as_mut_slice(), owner);
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
@@ -5179,6 +5202,16 @@ fn arm_managed_flush_worker() {
     );
 }
 
+/// Publishes a deferred managed-range TLB flush/reclaim, re-arms the retry worker, and
+/// schedules the deferred drain work item. Callers must update any `pending_free` slot
+/// fields before calling this helper so `Acquire` loads observe the updated slot state.
+fn publish_and_schedule_deferred_tlb_drain() {
+    TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+    arm_managed_flush_worker();
+    // SAFETY: Scheduling the deferred drain work item is safe under `nv_rs_uvm_lock`.
+    unsafe { nv_rs_uvm_schedule_deferred_drain() };
+}
+
 /// True when the worker should come back for an unconfirmed managed flush that still has a try left.
 fn managed_flush_worker_retry() -> bool {
     if !TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) {
@@ -5216,7 +5249,7 @@ fn managed_tlb_flushed(tree: &SysmemPageTree, rmapi_lock_held: bool) -> bool {
             // crate does not link, and the tests do not take that path.
             return unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
-        return tests::managed_tlb_flush(tree.gpu_id, rmapi_lock_held);
+        return tests::managed_tlb_flush(tree.owner, tree.gpu_id, rmapi_lock_held);
     }
     #[cfg(not(test))]
     unsafe {
@@ -5232,6 +5265,9 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     let has_pending_free = ranges.iter().any(|s| s.pending_free);
     let tlb_pending = TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire);
+    // A clear flag alone does not end the pass: a range that waits only for a held tree
+    // (`managed_slot_held`) leaves it clear, and whichever drain runs next has to notice that
+    // the hold is gone.
     if !tlb_pending && !has_pending_free {
         return;
     }
@@ -5241,7 +5277,6 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     } else {
         SplitTlb::TryLock
     };
-    let mut tlb_pending = tlb_pending;
     let mut unheld_left = false;
     if has_pending_free {
         for slot in ranges.iter_mut() {
@@ -5250,7 +5285,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
             if managed_slot_held(slot, trees.as_slice()) {
                 // The hold keeps the backing and the held trees' PTEs; a non-blocked tree's
-                // removal that failed before is retried now, and flushed below once it is done.
+                // removal that failed before is retried now. A removal that fails again can have
+                // cleared part of the range, so the tree is flushed below either way.
                 if slot.unheld_unmap_pending {
                     let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
                     let mut done = true;
@@ -5258,14 +5294,13 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                         if tree.active
                             && slot.matches_tree(tree)
                             && !managed_teardown_blocked(tree)
-                            && !tree.unmap_range_in(slot.base, total_len, split_tlb)
                         {
-                            done = false;
+                            done &= tree.unmap_range_in(slot.base, total_len, split_tlb);
+                            tree.tlb_flush_needed = true;
                         }
                     }
                     if done {
                         slot.unheld_unmap_pending = false;
-                        tlb_pending = true;
                     } else {
                         unheld_left = true;
                     }
@@ -5296,19 +5331,17 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
         }
     }
-    // Flush each active tree at most once per drain pass and store per-tree completion on
-    // the tree itself (unbounded tree count) so an unrelated GPU whose flush fails cannot
-    // block another file's pending_free backing.
+    // Flush only active trees that actually owe invalidation (`tlb_flush_needed` or a matching
+    // `pending_free` range) at most once per drain pass, so repeated background sweeps never
+    // revisit unrelated healthy trees whose flushes already succeeded.
     let mut all_flushed = true;
     for index in 0..trees.len() {
         let needed = {
             let all = trees.as_slice();
             let tree = &all[index];
-            // A kept tree's mappings stay as they are, so the global fallback never flushes it;
-            // an Unstopped tree still serves a live process and keeps its flushes.
-            tree.active
-                && ((tlb_pending && tree.hold != TreeHold::Kept)
-                    || ranges.iter().any(|s| {
+            tree.owes_tlb_flush()
+                || (tree.active
+                    && ranges.iter().any(|s| {
                         s.pending_free && s.matches_tree(tree) && !managed_slot_held(s, all)
                     }))
         };
@@ -5317,9 +5350,14 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         if !needed {
             continue;
         }
-        if !managed_tlb_flushed(tree, rmapi_lock_held) {
+        if managed_tlb_flushed(tree, rmapi_lock_held) {
+            tree.tlb_flush_needed = false;
+        } else {
+            // The debt stays on the tree: a hold on another tree of the file can take the range
+            // that asked for this flush out of the next pass.
             all_flushed = false;
             tree.drain_flush_failed = true;
+            tree.tlb_flush_needed = true;
         }
     }
     let mut any_pending_failed = false;
@@ -5339,10 +5377,13 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
         }
     }
-    TLB_FLUSH_PENDING.store(
-        !all_flushed || any_pending_failed || unheld_left,
-        core::sync::atomic::Ordering::Release,
-    );
+    let left = !all_flushed || any_pending_failed || unheld_left;
+    if left && !tlb_pending {
+        // Work this pass found itself (a hold was lifted): nothing else has woken the worker.
+        publish_and_schedule_deferred_tlb_drain();
+    } else {
+        TLB_FLUSH_PENDING.store(left, core::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Managed-range teardown leaves a tree's mappings alone while a channel in it may still run:
@@ -5393,17 +5434,18 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
     //    keeps its pages until the hold is gone, but every tree whose PTEs were removed above is
     //    still invalidated now: a cached translation on a healthy GPU must not outlive its PTEs
-    //    because another GPU's tree is held. One that cannot be confirmed sets the global flush
-    //    flag, whose fallback in the drain flushes every tree but a kept one.
+    //    because another GPU's tree is held. A tree whose invalidate cannot be confirmed keeps
+    //    owing it (`tlb_flush_needed`), whatever holds the range later.
     let held = managed_slot_held(slot, trees.as_slice());
     let mut all_flushed = !held;
     let mut flush_failed = false;
-    for tree in trees.iter() {
+    for tree in trees.iter_mut() {
         if tree.active
             && tree.owner == owner
             && !managed_teardown_blocked(tree)
             && !managed_tlb_flushed(tree, rmapi_lock_held)
         {
+            tree.tlb_flush_needed = true;
             all_flushed = false;
             flush_failed = true;
         }
@@ -5428,9 +5470,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         // A range that waits only for a held tree waits for its retirement, not for a flush
         // (unless a healthy tree's flush failed).
         if !held || flush_failed || slot.unheld_unmap_pending {
-            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-            arm_managed_flush_worker();
-            unsafe { nv_rs_uvm_schedule_deferred_drain() };
+            publish_and_schedule_deferred_tlb_drain();
         }
     }
 }
@@ -5892,6 +5932,58 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
     }
 }
 
+/// Returns `true` when `owner` (or `other_owner`, if non-zero) still has an unconfirmed
+/// deferred TLB flush on one of its active page trees or a `pending_free` managed range.
+/// A range that waits only for a held tree does not count: the RM lock cannot lift the hold.
+///
+/// Unrelated files whose own trees and managed ranges have no pending flushes return `false`
+/// so a persistent flush failure on file A never forces file B's RM-free fast paths (such as
+/// `UVM_VALIDATE_VA_RANGE` `0x48` or empty `UVM_FREE`) onto the global RM mutex.
+fn owner_has_pending_deferred_flush(owner: usize, other_owner: usize) -> bool {
+    if !TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let matches_owner = |entry_owner: usize, closed_owner: u16| -> bool {
+        closed_owner == 0
+            && (entry_owner == owner || (other_owner != 0 && entry_owner == other_owner))
+    };
+    // SAFETY: Caller holds `nv_rs_uvm_lock`, exclusively serializing `PAGE_TREES` and
+    // `MANAGED_RANGES`.
+    unsafe {
+        let trees = &*ptr::addr_of!(PAGE_TREES);
+        if trees
+            .iter()
+            .any(|t| t.owes_tlb_flush() && matches_owner(t.owner, t.closed_owner))
+        {
+            return true;
+        }
+        let ranges = &*ptr::addr_of!(MANAGED_RANGES);
+        ranges.iter().any(|s| {
+            s.pending_free
+                && matches_owner(s.owner, s.closed_owner)
+                && (s.unheld_unmap_pending || !managed_slot_held(s, trees.as_slice()))
+        })
+    }
+}
+
+/// Drains any deferred managed-range TLB invalidations / backing frees.
+///
+/// Returns `true` ONLY when `!rm_lock_held` AND the calling file (`owner`, or `other_owner`
+/// when cross-file `mm_other` is supplied) still has its own pending deferred TLB flush or
+/// `pending_free` managed range after the non-blocking trylock drain. That instructs the C
+/// caller to drop `nv_rs_uvm_lock` and re-enter through the canonical `RM -> UVM` lock path
+/// (`rm_lock_held = true`) for that owner, while keeping unrelated files' RM-free ioctls
+/// (including `UVM_VALIDATE_VA_RANGE` `0x48`) completely independent of other owners' flushes.
+#[inline]
+fn drain_deferred_tlb_needs_escalation(
+    owner: usize,
+    other_owner: usize,
+    rm_lock_held: bool,
+) -> bool {
+    drain_deferred_tlb_and_frees(rm_lock_held);
+    !rm_lock_held && owner_has_pending_deferred_flush(owner, other_owner)
+}
+
 /// `mm_live` (`UVM_MM_INITIALIZE` only): the C side took a user reference (`mmget_not_zero`) on the
 /// mm `UVM_INITIALIZE` grabbed for `mm_other`'s VA space.
 ///
@@ -5914,23 +6006,41 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
         }
-        drain_deferred_tlb_and_frees(rm_lock_held);
+        let other_valid = !mm_other.is_null() && valid(mm_other) && mm_other != file;
+        let other_owner = if other_valid { mm_other as usize } else { 0 };
+        if drain_deferred_tlb_needs_escalation(file as usize, other_owner, rm_lock_held) {
+            return 1;
+        }
         let slice = if length == 0 {
             &mut []
         } else {
             slice::from_raw_parts_mut(block, length)
         };
-        let other = if !mm_other.is_null() && valid(mm_other) && mm_other != file {
+        let other = if other_valid {
             Some(&mut *mm_other)
         } else {
             None
         };
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        // Safe on the pass without the RM node lock too: the profile and the module parameters are set
+        // before `/dev/nvidia-uvm` exists, and each file's negotiated major is latched before its open
+        // returns (`nv_rs_uvm_file_init`, under the RM node lock); nothing changes them afterwards.
+        let env = environment(&*file);
         let target_environment = other.as_deref().map(environment);
-        let rc = with_rmapi_lock(|| {
-            let env = environment(&*file);
-            match (&mut *file).ioctl(
+        let rc = if !rm_lock_held
+            && let Some(fast) = (&mut *file).try_ioctl_without_rm(
+                &env,
+                command,
+                slice,
+            ) {
+            match fast {
+                Ok(Some(rc)) => rc,
+                Ok(None) => 1,
+                Err(_) => EOPNOTSUPP,
+            }
+        } else {
+            let call_ioctl = || match (&mut *file).ioctl(
                 &env,
                 &mut backend,
                 command,
@@ -5942,8 +6052,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             ) {
                 Ok(rc) => rc,
                 Err(_) => EOPNOTSUPP,
+            };
+            if rm_lock_held {
+                with_rmapi_lock(call_ioctl)
+            } else {
+                call_ioctl()
             }
-        });
+        };
         ptr::write(diagnostic, backend.diagnostic);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
@@ -8178,14 +8293,19 @@ mod tests {
         static TLB_FLUSHES: core::cell::RefCell<std::vec::Vec<(u32, bool)>> =
             const { core::cell::RefCell::new(std::vec::Vec::new()) };
         static TLB_FLUSH_OK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+        static TLB_FLUSH_FAIL_OWNER: core::cell::Cell<Option<usize>> =
+            const { core::cell::Cell::new(None) };
         /// When set, [`managed_tlb_flushed`] calls `flush_gpu_tlb` instead of the stub.
         pub(super) static REAL_GPU_TLB_FLUSH: core::cell::Cell<bool> =
             const { core::cell::Cell::new(false) };
     }
 
     /// [`managed_tlb_flushed`]: records the flush and returns what the test set.
-    pub(super) fn managed_tlb_flush(gpu_id: u32, rmapi_lock_held: bool) -> bool {
+    pub(super) fn managed_tlb_flush(owner: usize, gpu_id: u32, rmapi_lock_held: bool) -> bool {
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().push((gpu_id, rmapi_lock_held)));
+        if let Some(fail_owner) = TLB_FLUSH_FAIL_OWNER.with(core::cell::Cell::get) {
+            return owner != fail_owner;
+        }
         TLB_FLUSH_OK.with(core::cell::Cell::get)
     }
 
@@ -8527,6 +8647,664 @@ mod tests {
         let mut pools = SemaphorePoolTable::new();
         trees.as_mut_slice()[0].destroy(&mut pools);
         trees.clear_and_free();
+    }
+
+    #[test]
+    fn uvm_ioctl_without_rm_lock_escalates_when_deferred_tlb_flush_remains_pending() {
+        struct FreeUvmFile(*mut UvmFile);
+        impl Drop for FreeUvmFile {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was allocated by `nv_rs_uvm_kvzalloc` below and is freed once.
+                unsafe { nv_rs_uvm_kvfree(self.0.cast()) };
+            }
+        }
+        let alloc_uvm_file = || -> FreeUvmFile {
+            // Heap-allocate `UvmFile` (as the kernel C driver does via `kvzalloc`) so we do not
+            // overflow the test thread's stack.
+            // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed storage of `nv_rs_uvm_file_size()`
+            // bytes (matching `UvmFile`'s alignment) freed once in `FreeUvmFile::drop`.
+            let f = unsafe { nv_rs_uvm_kvzalloc(nv_rs_uvm_file_size()) }.cast::<UvmFile>();
+            assert!(!f.is_null());
+            // SAFETY: `f` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes, which the
+            // template also has; the copy is what the C driver hands to `nv_rs_uvm_file_init`.
+            unsafe {
+                ptr::copy_nonoverlapping(nv_rs_uvm_file_template(), f, 1);
+                assert_eq!(nv_rs_uvm_file_init(f), 0);
+            }
+            FreeUvmFile(f)
+        };
+        let file_uninit = alloc_uvm_file();
+        let file_init = alloc_uvm_file();
+        let owner_uninit = file_uninit.0 as usize;
+        let owner_init = file_init.0 as usize;
+
+        // Pre-initialize `file_init` and create an empty external range so we verify
+        // `UVM_UNMAP_EXTERNAL` and `UVM_FREE` cleanup keep working identically to master
+        // even while another file's tree on GPU 3 persistently fails deferred TLB flush.
+        TLB_FLUSH_FAIL_OWNER.with(|o| o.set(None));
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        let ext_base = 0x4_0000_0000u64;
+        let ext_len = 0x10_0000u64;
+        struct StubRegBackend {
+            uuid: [u8; 16],
+            token: u64,
+        }
+        impl Backend for StubRegBackend {
+            fn table<T: 'static>(
+                &mut self,
+                len: usize,
+                fill: impl Fn() -> T,
+            ) -> Option<&'static mut [T]> {
+                Some((0..len).map(|_| fill()).collect::<std::vec::Vec<_>>().leak())
+            }
+            fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {}
+            fn retain_gpu(
+                &mut self,
+                uuid: &[u8; 16],
+                _: &RmUserObject,
+            ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
+                if uuid == &self.uuid {
+                    Ok(Ok(GpuProperties::for_arch_impl(3, *uuid, 0x170, 0x2)))
+                } else {
+                    Ok(Err(NvStatus(0x12)))
+                }
+            }
+            fn release_gpu(&mut self, _: u8, _: &[u8; 16]) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn create_gpu_va_space(
+                &mut self,
+                _: u8,
+                _: &RmUserObject,
+            ) -> Result<Result<nv_rs_core::uvm::va_space::CreatedGpuVaSpace, NvStatus>, Unavailable>
+            {
+                Ok(Ok(nv_rs_core::uvm::va_space::CreatedGpuVaSpace::New(
+                    self.token,
+                )))
+            }
+            fn set_page_directory(&mut self, _: u64) -> Result<NvStatus, Unavailable> {
+                Ok(status::OK)
+            }
+            fn destroy_gpu_va_space(&mut self, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn hold_gpu_va_space(&mut self, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn keep_gpu_va_space(&mut self, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn map_external(
+                &mut self,
+                _: u64,
+                _: &RmUserObject,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &MappingAttributes,
+            ) -> Result<NvStatus, Unavailable> {
+                Ok(status::OK)
+            }
+            fn unmap_external(&mut self, _: u64, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+                Ok(status::OK)
+            }
+            fn pin_external(
+                &mut self,
+                _: u32,
+                _: u32,
+            ) -> Result<Result<u32, NvStatus>, Unavailable> {
+                Ok(Ok(1))
+            }
+            fn unpin_external(&mut self, _: u32) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn retain_channel(
+                &mut self,
+                _: u64,
+                _: &RmUserObject,
+            ) -> Result<Result<ChannelInfo, NvStatus>, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn map_channel_resource(
+                &mut self,
+                _: u64,
+                _: &ChannelResource,
+                _: u64,
+            ) -> Result<NvStatus, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn unmap_channel_resource(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn bind_channel(&mut self, _: u64, _: &[(u32, u64)]) -> Result<NvStatus, Unavailable> {
+                Ok(status::OK)
+            }
+            fn stop_channel(
+                &mut self,
+                _: u64,
+                _: bool,
+            ) -> Result<nv_rs_core::uvm::va_space::ChannelStop, Unavailable> {
+                Ok(nv_rs_core::uvm::va_space::ChannelStop::Stopped)
+            }
+            fn release_channel(&mut self, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn semaphore_pool_alloc(&mut self, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn semaphore_pool_map_kernel(&mut self, _: u64, _: u8) -> Result<NvStatus, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn semaphore_pool_map_user(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: Protection,
+                _: bool,
+            ) -> Result<NvStatus, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn semaphore_pool_unmap_user(&mut self, _: u64, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+            fn semaphore_pool_map_cpu(&mut self, _: u64) -> Result<NvStatus, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn semaphore_pool_free(&mut self, _: u64) -> Result<NvStatus, Unavailable> {
+                Ok(status::OK)
+            }
+            fn map_sked_reflected(&mut self, _: u64, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+                Err(Unavailable("unused in test"))
+            }
+            fn unmap_sked_reflected(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
+        }
+
+        let gpu3_uuid = [0x33u8; 16];
+        let tok_init = (0xc1d0_1111u64 << 32) | 0x0001_0003u64;
+        let _tlb_inval_ok = TlbInvalidateGuard::completes();
+        {
+            let mut init_blk = [0u8; 0x10];
+            let mut diag = ExternalMapDiagnostic::default();
+            // SAFETY: `file_init.0`, `init_blk`, and `diag` are valid pointers.
+            let rc = unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_INITIALIZE,
+                    init_blk.as_mut_ptr(),
+                    init_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    true,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(u32::from_le_bytes(init_blk[8..12].try_into().unwrap()), 0);
+            // SAFETY: `file_init.0` is initialized and exclusive to this single-threaded test.
+            assert!(unsafe { (&*file_init.0).is_va_space() });
+
+            let mut stub = StubRegBackend {
+                uuid: gpu3_uuid,
+                token: tok_init,
+            };
+            let mut reg_gpu = [0u8; 0x28];
+            reg_gpu[0..16].copy_from_slice(&gpu3_uuid);
+            // SAFETY: `file_init.0` is valid and exclusive to this single-threaded test.
+            assert_eq!(
+                unsafe {
+                    (&mut *file_init.0).ioctl(
+                        &Environment::PROPRIETARY_BUILD,
+                        &mut stub,
+                        ioctl::UVM_REGISTER_GPU,
+                        &mut reg_gpu,
+                        true,
+                        None,
+                        None,
+                        false,
+                    )
+                },
+                Ok(0)
+            );
+            assert_eq!(u32::from_le_bytes(reg_gpu[0x24..0x28].try_into().unwrap()), 0);
+
+            let mut reg_vas = [0u8; 0x20];
+            reg_vas[0..16].copy_from_slice(&gpu3_uuid);
+            reg_vas[0x14..0x18].copy_from_slice(&0xc1d0_1111u32.to_le_bytes());
+            reg_vas[0x18..0x1c].copy_from_slice(&0x0001_0003u32.to_le_bytes());
+            // SAFETY: `file_init.0` is valid and exclusive to this single-threaded test.
+            assert_eq!(
+                unsafe {
+                    (&mut *file_init.0).ioctl(
+                        &Environment::PROPRIETARY_BUILD,
+                        &mut stub,
+                        ioctl::UVM_REGISTER_GPU_VASPACE,
+                        &mut reg_vas,
+                        true,
+                        None,
+                        None,
+                        false,
+                    )
+                },
+                Ok(0)
+            );
+            assert_eq!(u32::from_le_bytes(reg_vas[0x1c..0x20].try_into().unwrap()), 0);
+
+            let mut ext_blk = [0u8; 0x18];
+            ext_blk[0..8].copy_from_slice(&ext_base.to_le_bytes());
+            ext_blk[8..16].copy_from_slice(&ext_len.to_le_bytes());
+            // SAFETY: `file_init.0`, `ext_blk`, and `diag` are valid pointers.
+            let rc_ext = unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                    ext_blk.as_mut_ptr(),
+                    ext_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    false,
+                )
+            };
+            assert_eq!(rc_ext, 0);
+            assert_eq!(u32::from_le_bytes(ext_blk[16..20].try_into().unwrap()), 0);
+
+            let map_route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+            let mut map_blk = std::vec![0u8; map_route.size];
+            map_blk[0..8].copy_from_slice(&ext_base.to_le_bytes());
+            map_blk[8..16].copy_from_slice(&ext_len.to_le_bytes());
+            map_blk[0x18..0x28].copy_from_slice(&gpu3_uuid);
+            map_blk[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes()); // ReadWrite
+            map_blk[0x2418..0x2420].copy_from_slice(&1u64.to_le_bytes());
+            map_blk[0x2424..0x2428].copy_from_slice(&0xc1d0_1111u32.to_le_bytes());
+            map_blk[0x2428..0x242c].copy_from_slice(&0x0002_0003u32.to_le_bytes());
+            // SAFETY: `file_init.0` is valid and exclusive to this single-threaded test.
+            assert_eq!(
+                unsafe {
+                    (&mut *file_init.0).ioctl(
+                        &Environment::PROPRIETARY_BUILD,
+                        &mut stub,
+                        ioctl::UVM_MAP_EXTERNAL_ALLOCATION,
+                        &mut map_blk,
+                        true,
+                        None,
+                        None,
+                        false,
+                    )
+                },
+                Ok(0)
+            );
+            assert_eq!(
+                u32::from_le_bytes(
+                    map_blk[map_route.status..map_route.status + 4]
+                        .try_into()
+                        .unwrap()
+                ),
+                0
+            );
+            // SAFETY: `file_init.0` is valid and exclusive to this single-threaded test.
+            assert!(unsafe { (&*file_init.0).external_object(ext_base, ext_len).is_some() });
+        }
+
+        // Scope every borrow of global `PAGE_TREES` / `MANAGED_RANGES` strictly outside calls
+        // to `free_managed_range_slot`, `drain_deferred_tlb_needs_escalation`, and
+        // `nv_rs_uvm_file_ioctl` so mutable references never overlap.
+        let (slot, cpu_pages) = {
+            // SAFETY: Kernel unit tests run serially (`--test-threads=1`); no other reference
+            // to `PAGE_TREES` or `MANAGED_RANGES` is live in this block.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            // SAFETY: Same single-threaded exclusivity invariant for `MANAGED_RANGES`.
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            for (idx, (owner, gpu_id, token)) in
+                [(owner_uninit, 3u32, 0u64), (owner_init, 3u32, tok_init)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let mut tree = SysmemPageTree::new();
+                tree.active = true;
+                tree.owner = owner;
+                tree.gpu_id = gpu_id;
+                tree.token = token;
+                assert_eq!(tree.alloc_page(0), Some(0));
+                assert_eq!(trees.push(tree), Some(idx));
+            }
+            push_managed_page(ranges, owner_uninit, 0x2_0000_0000)
+        };
+
+        // Simulate `vma_close` / `.mmap` deferring a GPU TLB flush on `owner_uninit`'s tree on
+        // GPU 3 (e.g. trylock contended while another thread holds the RM lock).
+        TLB_FLUSH_FAIL_OWNER.with(|o| o.set(Some(owner_uninit)));
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        {
+            // SAFETY: Single-threaded test; `free_managed_range_slot` accesses `PAGE_TREES`
+            // (not `MANAGED_RANGES`), and the `ranges` borrow ends at the closing brace.
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], false);
+            assert!(ranges.as_slice()[slot].pending_free);
+        }
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        // Phase 1 (`rm_lock_held = false`): `owner_uninit` owns the pending deferred TLB flush,
+        // so `owner_uninit` escalates (`rc == 1`) without mutating file state or freeing its
+        // quarantined backing — whereas distinct owner `owner_init` does NOT escalate for
+        // `owner_uninit`'s persistent flush failure.
+        assert!(drain_deferred_tlb_needs_escalation(owner_uninit, 0, false));
+        assert!(
+            !drain_deferred_tlb_needs_escalation(owner_init, 0, false),
+            "unrelated owner must not escalate for another owner's persistent flush failure"
+        );
+        // Cross-file `mm_other = owner_uninit` DOES escalate because the referenced file has a
+        // pending flush.
+        assert!(drain_deferred_tlb_needs_escalation(
+            owner_init,
+            owner_uninit,
+            false
+        ));
+        let mut init_blk = [0u8; 0x10];
+        let mut diag = ExternalMapDiagnostic::default();
+        // SAFETY: `file_uninit.0`, `init_blk`, and `diag` are valid pointers.
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_uninit.0,
+                    ioctl::UVM_INITIALIZE,
+                    init_blk.as_mut_ptr(),
+                    init_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    false,
+                )
+            },
+            1,
+            "contended deferred TLB flush on owning file's RM-lock-free pass must escalate to RM lock"
+        );
+        // SAFETY: `file_uninit.0` is valid and exclusive to this single-threaded test.
+        assert!(!unsafe { (&*file_uninit.0).is_va_space() });
+        {
+            // SAFETY: Single-threaded test; no drain call is active during this read.
+            let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+            assert!(ranges.as_slice()[slot].pending_free);
+            assert_eq!(ranges.as_slice()[slot].cpu_pages, cpu_pages);
+        }
+
+        // Regression: an already-unlocked metadata ioctl (`0x48` UVM_VALIDATE_VA_RANGE) on
+        // distinct owner `file_init` completes immediately under `rm_lock_held = false` WITHOUT
+        // escalating to the global RM lock, even while `owner_uninit` has a persistent flush
+        // failure on GPU 3 and trylock flushes are contended.
+        let mut val_blk = [0u8; 0x18];
+        val_blk[0..8].copy_from_slice(&ext_base.to_le_bytes());
+        val_blk[8..16].copy_from_slice(&ext_len.to_le_bytes());
+        // SAFETY: `file_init.0`, `val_blk`, and `diag` are valid pointers.
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_VALIDATE_VA_RANGE,
+                    val_blk.as_mut_ptr(),
+                    val_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    false,
+                )
+            },
+            0,
+            "unrelated owner's UVM_VALIDATE_VA_RANGE (0x48) must complete without RM escalation"
+        );
+        assert_eq!(
+            u32::from_le_bytes(val_blk[16..20].try_into().unwrap()),
+            status::OK.0
+        );
+
+        // Persistent sibling flush failure on GPU 3: `file_init`'s `UVM_UNMAP_EXTERNAL` on its
+        // active external mapping escalates strictly because `try_unmap_external_without_rm`
+        // detects the overlapping mapping, then succeeds under `rm_lock_held = true` (`OK`,
+        // removing `external_object()`). Afterward, `UVM_FREE` on the now-empty range completes
+        // directly on the RM-free fast path (`rm_lock_held = false`) without escalating, while
+        // `owner_uninit`'s quarantined backing stays protected and `owner_init`'s unrelated tree
+        // is never spuriously swept by deferred drains.
+        let mut unmap_blk = [0u8; 0x28];
+        unmap_blk[0..8].copy_from_slice(&ext_base.to_le_bytes());
+        unmap_blk[8..16].copy_from_slice(&ext_len.to_le_bytes());
+        unmap_blk[16..32].copy_from_slice(&gpu3_uuid);
+        // SAFETY: `file_init.0`, `unmap_blk`, and `diag` are valid pointers.
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_UNMAP_EXTERNAL,
+                    unmap_blk.as_mut_ptr(),
+                    unmap_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    false,
+                )
+            },
+            1,
+            "active external mapping escalates UVM_UNMAP_EXTERNAL to RM lock"
+        );
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        // SAFETY: `file_init.0`, `unmap_blk`, and `diag` are valid pointers.
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_UNMAP_EXTERNAL,
+                    unmap_blk.as_mut_ptr(),
+                    unmap_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    true,
+                )
+            },
+            0,
+            "escalated UVM_UNMAP_EXTERNAL must succeed instead of failing with -EIO"
+        );
+        assert_eq!(
+            u32::from_le_bytes(unmap_blk[32..36].try_into().unwrap()),
+            status::OK.0,
+            "valid UVM_UNMAP_EXTERNAL must return NV_OK"
+        );
+        // SAFETY: `file_init.0` is valid and exclusive to this single-threaded test.
+        assert!(
+            unsafe { (&*file_init.0).external_object(ext_base, ext_len).is_none() },
+            "valid UVM_UNMAP_EXTERNAL must remove the external mapping"
+        );
+        // Deferred drain only revisited `owner_uninit`'s tree (which owns `pending_free`), never
+        // `owner_init`'s unrelated healthy tree (so exactly 1 flush attempt, not 2).
+        assert_eq!(
+            TLB_FLUSHES.with(|flushes| flushes.take()),
+            std::vec![(3, true)],
+            "unrelated healthy tree must not be swept by deferred drain retry"
+        );
+
+        let mut free_blk = [0u8; 0x18];
+        free_blk[0..8].copy_from_slice(&ext_base.to_le_bytes());
+        free_blk[8..16].copy_from_slice(&ext_len.to_le_bytes());
+        // SAFETY: `file_init.0`, `free_blk`, and `diag` are valid pointers.
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_FREE,
+                    free_blk.as_mut_ptr(),
+                    free_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    false,
+                )
+            },
+            0,
+            "RM-free UVM_FREE on emptied external range must succeed without escalating when only another owner's flush fails"
+        );
+        assert_eq!(u32::from_le_bytes(free_blk[16..20].try_into().unwrap()), 0);
+        // Second UVM_FREE confirms the range was genuinely removed (also RM-lock-free).
+        // SAFETY: `file_init.0`, `free_blk`, and `diag` are valid pointers.
+        assert_eq!(
+            unsafe {
+                nv_rs_uvm_file_ioctl(
+                    file_init.0,
+                    ioctl::UVM_FREE,
+                    free_blk.as_mut_ptr(),
+                    free_blk.len(),
+                    true,
+                    ptr::null_mut(),
+                    false,
+                    &mut diag,
+                    false,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(free_blk[16..20].try_into().unwrap()),
+            status::INVALID_ADDRESS.0
+        );
+
+        let tok_gpu3 = (0xc1d0_9903u64 << 32) | 0x0001_0003u64;
+        assert!(matches!(
+            alloc_tree(tok_gpu3, 3),
+            Ok(nv_rs_core::uvm::va_space::CreatedGpuVaSpace::New(t)) if t == tok_gpu3
+        ));
+        {
+            // Quarantined backing from `owner_uninit` MUST stay pinned while flush still fails.
+            // SAFETY: Single-threaded test; no drain call is active during this read.
+            let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+            assert!(ranges.as_slice()[slot].pending_free);
+            assert_eq!(ranges.as_slice()[slot].cpu_pages, cpu_pages);
+        }
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        // Phase 2 (`rm_lock_held = true`) once GPU 3 recovers: blocking flush succeeds, frees
+        // `pending_free` backing, clears `TLB_FLUSH_PENDING`, and completes `UVM_INITIALIZE`.
+        TLB_FLUSH_FAIL_OWNER.with(|o| o.set(None));
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        // SAFETY: `file_uninit.0`, `init_blk`, and `diag` are valid pointers.
+        let rc_ok = unsafe {
+            nv_rs_uvm_file_ioctl(
+                file_uninit.0,
+                ioctl::UVM_INITIALIZE,
+                init_blk.as_mut_ptr(),
+                init_blk.len(),
+                true,
+                ptr::null_mut(),
+                false,
+                &mut diag,
+                true,
+            )
+        };
+        assert_eq!(rc_ok, 0);
+        assert_eq!(u32::from_le_bytes(init_blk[8..12].try_into().unwrap()), 0);
+        // SAFETY: `file_uninit.0` is valid and exclusive to this single-threaded test.
+        assert!(unsafe { (&*file_uninit.0).is_va_space() });
+        {
+            // SAFETY: Single-threaded test; no drain call is active during this read.
+            let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+            assert!(!ranges.as_slice()[slot].pending_free);
+            assert!(ranges.as_slice()[slot].cpu_pages.is_null());
+        }
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+
+        // Fast path: with `TLB_FLUSH_PENDING == false`, an RM-free ioctl skips scanning/flushing.
+        TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+        assert!(!drain_deferred_tlb_needs_escalation(owner_uninit, 0, false));
+        assert!(TLB_FLUSHES.with(|flushes| flushes.take()).is_empty());
+
+        // Non-blocking drain success: when a tree owes a deferred flush and trylock succeeds,
+        // `tlb_flush_needed` and `TLB_FLUSH_PENDING` clear with no RM-lock escalation.
+        {
+            // SAFETY: Single-threaded test; no other reference to `PAGE_TREES` exists.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            trees.as_mut_slice()[0].tlb_flush_needed = true;
+        }
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert!(!drain_deferred_tlb_needs_escalation(owner_uninit, 0, false));
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        {
+            // SAFETY: Single-threaded test; no other reference to `PAGE_TREES` exists.
+            let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+            assert!(!trees.as_slice()[0].tlb_flush_needed);
+        }
+        assert_eq!(
+            TLB_FLUSHES.with(|flushes| flushes.take()),
+            std::vec![(3, false)],
+            "non-blocking drain must flush only the single tree marked tlb_flush_needed"
+        );
+
+        // Slot-reuse regression: a tree closed while retiring (`closed_owner != 0`) that is
+        // later destroyed and reused via `SysmemPageTree::init` for a new live owner must reset
+        // `closed_owner` to 0 so the reused slot receives blocking flush escalation on failure,
+        // while still excluding genuinely closed (`closed_owner != 0`) retiring trees.
+        {
+            let mut pools = SemaphorePoolTable::new();
+            // SAFETY: Single-threaded test; no other reference to `PAGE_TREES` or
+            // `CURRENT_UVM_FILE` exists.
+            unsafe {
+                let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+                trees.as_mut_slice()[0].closed_owner = 77;
+                trees.as_mut_slice()[0].tlb_flush_needed = true;
+                trees.as_mut_slice()[0].drain_flush_failed = true;
+                trees.as_mut_slice()[0].destroy(&mut pools);
+                assert_eq!(trees.as_slice()[0].closed_owner, 0);
+                assert_eq!(trees.as_slice()[0].owner, 0);
+                assert!(!trees.as_slice()[0].tlb_flush_needed);
+                assert!(!trees.as_slice()[0].drain_flush_failed);
+
+                // Even if an inactive slot still carried a nonzero `closed_owner`, `init`
+                // itself must clear it when starting a new tree lifetime.
+                trees.as_mut_slice()[0].closed_owner = 91;
+                *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner_init;
+                assert!(trees.as_mut_slice()[0].init(0xfeed_c0de, 3, 0));
+                *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+                assert_eq!(trees.as_slice()[0].owner, owner_init);
+                assert_eq!(trees.as_slice()[0].closed_owner, 0);
+                trees.as_mut_slice()[0].tlb_flush_needed = true;
+            }
+        }
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        assert!(
+            drain_deferred_tlb_needs_escalation(owner_init, 0, false),
+            "reused page-tree slot must escalate blocking flush retry for its new live owner"
+        );
+        // Marking the slot closed (`closed_owner != 0`) excludes it from live-owner escalation.
+        {
+            // SAFETY: Single-threaded test; no other reference to `PAGE_TREES` exists.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            trees.as_mut_slice()[0].closed_owner = 92;
+        }
+        assert!(
+            !drain_deferred_tlb_needs_escalation(owner_init, 0, false),
+            "tree belonging to a closed retiring file must remain excluded from live-owner escalation"
+        );
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+
+        {
+            // SAFETY: Single-threaded test cleanup; no other references to `MANAGED_RANGES`
+            // or `PAGE_TREES` exist.
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            ranges.clear_and_free();
+            // SAFETY: Same single-threaded test cleanup invariant for `PAGE_TREES`.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            let mut pools = SemaphorePoolTable::new();
+            for tree in trees.as_mut_slice().iter_mut() {
+                tree.destroy(&mut pools);
+            }
+            trees.clear_and_free();
+        }
     }
 
     fn push_managed_page(

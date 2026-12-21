@@ -114,6 +114,14 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
+void *nv_rs_uvm_dev_get(u32) { return NULL; }
+void nv_rs_uvm_write32(void *cpu, u32 offset, u32 value)
+{
+    if (cpu) {
+        u32 *p = (u32 *)((uint8_t *)cpu + offset);
+        *p = value;
+    }
+}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
 bool nv_rs_ga10x_events_enabled(void) { return false; }
@@ -230,6 +238,12 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
+static int nv_rs_test_tgid_sentinel;
+void *nv_rs_rmapi_current_tgid(bool retain)
+{
+    (void)retain;
+    return &nv_rs_test_tgid_sentinel;
+}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
