@@ -654,40 +654,314 @@ class TestNodeLockOrder(unittest.TestCase):
             )
 
     def test_version_lock_is_leaf_outside_firmware_probe(self):
-        ver_guard_pat = r"\blet\s+([A-Za-z_]\w*)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
-
         def strip_string_literals(code):
-            return re.sub(
-                r'"(?:\\.|[^"\\])*"',
-                lambda m: '"' + " " * (len(m.group(0)) - 2) + '"',
-                code,
-            )
+            """Offset-preserving Rust literal scrubber: blanks ordinary, byte, C, and raw
+            string contents (plus char/byte-char literals like `'\"'`) so embedded quotes or
+            identifier text inside literals never fool regex scans or mask subsequent code."""
+            out = list(code)
+            n = len(code)
+            i = 0
+            while i < n:
+                ch = code[i]
+                # Raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+                if ch in ("r", "b", "c") and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_")):
+                    j = i + 1 if ch in ("b", "c") else i
+                    if j < n and code[j] == "r":
+                        k = j + 1
+                        while k < n and code[k] == "#":
+                            k += 1
+                        if k < n and code[k] == '"':
+                            hashes = k - (j + 1)
+                            end_delim = '"' + "#" * hashes
+                            close = code.find(end_delim, k + 1)
+                            if close == -1:
+                                for p in range(k + 1, n):
+                                    out[p] = " "
+                                break
+                            for p in range(k + 1, close):
+                                out[p] = " "
+                            i = close + len(end_delim)
+                            continue
+                # Char / byte-char literals (e.g. `'"'` or `b'"'`), skipping lifetimes like `'a`.
+                if ch == "'" or (ch == "b" and i + 1 < n and code[i + 1] == "'" and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_"))):
+                    q = i + 1 if ch == "b" else i
+                    cm = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'", code[q:])
+                    if cm:
+                        for p in range(q + 1, q + cm.end() - 1):
+                            out[p] = " "
+                        i = q + cm.end()
+                        continue
+                # Ordinary / byte / C string literals (`"..."`, `b"..."`, `c"..."`).
+                if ch == '"':
+                    p = i + 1
+                    while p < n:
+                        if code[p] == "\\":
+                            out[p] = " "
+                            if p + 1 < n:
+                                out[p + 1] = " "
+                            p += 2
+                            continue
+                        if code[p] == '"':
+                            p += 1
+                            break
+                        out[p] = " "
+                        p += 1
+                    i = p
+                    continue
+                i += 1
+            return "".join(out)
+
+        def find_version_guard_bindings(code):
+            """Return `(var_name, stmt_end, scope_end)` for every `let` binding whose value
+            holds a `VersionLockGuard::acquire()` directly or wrapped (e.g. `Some(...)` or
+            `if cond { Some(VersionLockGuard::acquire()) } else { None }`), without conflating
+            inner-scoped guards dropped inside a block expression."""
+            bindings = []
+            seen = set()
+            for acq in re.finditer(r"\bVersionLockGuard::acquire\s*\(\s*\)", code):
+                # Walk backward from `acq` to locate the statement that owns `acq`'s value.
+                # If `acq` is a tail expression of an inner block `{ ... }` (no `;` before its
+                # closing `}`), step out of that block into the enclosing expression/statement.
+                pos = acq.start()
+                owning_let = None
+                while pos > 0:
+                    # Find start of the statement containing `pos` inside its current `{}` block.
+                    cur = pos - 1
+                    brace_d = paren_d = brack_d = 0
+                    stmt_start = 0
+                    enclosing_open_brace = None
+                    while cur >= 0:
+                        c = code[cur]
+                        if c == "}":
+                            brace_d += 1
+                        elif c == "{":
+                            if brace_d == 0:
+                                enclosing_open_brace = cur
+                                stmt_start = cur + 1
+                                break
+                            brace_d -= 1
+                        elif c == ")":
+                            paren_d += 1
+                        elif c == "(":
+                            paren_d = max(0, paren_d - 1)
+                        elif c == "]":
+                            brack_d += 1
+                        elif c == "[":
+                            brack_d = max(0, brack_d - 1)
+                        elif c == ";" and brace_d == 0 and paren_d == 0 and brack_d == 0:
+                            stmt_start = cur + 1
+                            break
+                        cur -= 1
+                    prefix_stmt = code[stmt_start:pos]
+                    m = re.match(
+                        r"\s*let\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=;{]+)?\s*=",
+                        prefix_stmt,
+                    )
+                    if m:
+                        owning_let = (m[1], stmt_start + m.start())
+                        break
+                    # No `let` on this statement: if `acq` is part of the tail expression of the
+                    # enclosing `{ ... }` block (no top-level `;` between `pos` and that block's
+                    # closing `}`), keep walking out of `enclosing_open_brace`.
+                    if enclosing_open_brace is None:
+                        break
+                    tail_block = block_body(code, enclosing_open_brace + 1)
+                    rel = pos - (enclosing_open_brace + 1)
+                    after_pos = tail_block[rel:]
+                    # Check whether a top-level `;` terminates `acq`'s statement inside this block.
+                    has_semi = False
+                    bd = pd = kd = 0
+                    for c in after_pos:
+                        if c == "{":
+                            bd += 1
+                        elif c == "}":
+                            bd = max(0, bd - 1)
+                        elif c == "(":
+                            pd += 1
+                        elif c == ")":
+                            pd = max(0, pd - 1)
+                        elif c == "[":
+                            kd += 1
+                        elif c == "]":
+                            kd = max(0, kd - 1)
+                        elif c == ";" and bd == 0 and pd == 0 and kd == 0:
+                            has_semi = True
+                            break
+                    if has_semi:
+                        break
+                    pos = enclosing_open_brace
+                if owning_let is None:
+                    continue
+                var_name, let_start = owning_let
+                if var_name == "_" or let_start in seen:
+                    continue
+                # Find terminating `;` of this `let` statement at balanced depth 0.
+                i = let_start
+                bd = pd = kd = 0
+                stmt_end = None
+                while i < len(code):
+                    c = code[i]
+                    if c == "{":
+                        bd += 1
+                    elif c == "}":
+                        if bd == 0:
+                            break
+                        bd -= 1
+                    elif c == "(":
+                        pd += 1
+                    elif c == ")":
+                        pd = max(0, pd - 1)
+                    elif c == "[":
+                        kd += 1
+                    elif c == "]":
+                        kd = max(0, kd - 1)
+                    elif c == ";" and bd == 0 and pd == 0 and kd == 0:
+                        stmt_end = i + 1
+                        break
+                    i += 1
+                if stmt_end is None:
+                    continue
+                scope = block_body(code + "}", stmt_end)
+                seen.add(let_start)
+                bindings.append((var_name, stmt_end, stmt_end + len(scope)))
+            return bindings
+
+        def top_level_statements(segment):
+            """Split `segment` into top-level `;`-terminated statements outside nested `{}`/`()`/`[]`."""
+            stmts = []
+            cur = []
+            bd = pd = kd = 0
+            for ch in segment:
+                if ch == "{":
+                    bd += 1
+                elif ch == "}":
+                    bd = max(0, bd - 1)
+                elif bd == 0:
+                    if ch == "(":
+                        pd += 1
+                        cur.append(ch)
+                    elif ch == ")":
+                        pd = max(0, pd - 1)
+                        cur.append(ch)
+                    elif ch == "[":
+                        kd += 1
+                        cur.append(ch)
+                    elif ch == "]":
+                        kd = max(0, kd - 1)
+                        cur.append(ch)
+                    elif ch == ";" and pd == 0 and kd == 0:
+                        stmts.append("".join(cur).strip())
+                        cur = []
+                    else:
+                        cur.append(ch)
+            return stmts
 
         def version_guard_may_cover(code, call):
-            """Fail-closed probe check: borrowing the guard (`&_g`) does not release it;
-            only an explicit unconditional top-level `drop(g);` before `call` ends coverage."""
-            for guard in re.finditer(ver_guard_pat, code):
-                if guard[1] == "_" or guard.end() > call.start():
+            """Fail-closed probe check: tracks direct and optional/wrapped `VersionLockGuard`
+            bindings; borrowing (`&_g`) or capturing inside a closure (`|| drop(g)`) does not
+            release the lock — only an executed standalone top-level `drop(g);` statement ends
+            coverage before `call`."""
+            for var_name, guard_end, scope_end in find_version_guard_bindings(code):
+                if guard_end > call.start() or call.end() > scope_end:
                     continue
-                scope = block_body(code + "}", guard.end())
-                if call.end() > guard.end() + len(scope):
-                    continue
-                before_call = code[guard.end():call.start()]
-                top_before = []
-                depth = 0
-                for ch in before_call:
-                    if ch == "{":
-                        depth += 1
-                    elif ch == "}":
-                        depth = max(0, depth - 1)
-                    elif depth == 0:
-                        top_before.append(ch)
-                if not re.search(
-                    rf"\b(?:core::mem::)?drop\s*\(\s*{re.escape(guard[1])}\s*\)\s*;",
-                    "".join(top_before),
-                ):
+                drop_stmt = re.compile(
+                    rf"^(?:(?:core|std)::mem::)?drop\s*\(\s*{re.escape(var_name)}\s*\)$"
+                )
+                if not any(drop_stmt.match(stmt) for stmt in top_level_statements(code[guard_end:call.start()])):
                     return True
             return False
+
+        def split_top_level_commas(expr):
+            elems = []
+            cur = []
+            bd = pd = kd = 0
+            for ch in expr:
+                if ch == "{":
+                    bd += 1
+                elif ch == "}":
+                    bd = max(0, bd - 1)
+                elif ch == "(":
+                    pd += 1
+                elif ch == ")":
+                    pd = max(0, pd - 1)
+                elif ch == "[":
+                    kd += 1
+                elif ch == "]":
+                    kd = max(0, kd - 1)
+                if ch == "," and bd == 0 and pd == 0 and kd == 0:
+                    elems.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+            tail = "".join(cur).strip()
+            if tail:
+                elems.append(tail)
+            return elems
+
+        def locked_block_returns_gen_snapshot(lhs_pat, block_src, snap):
+            """Verify that the tuple element bound to `snap` in `let (...) = { ... };` is
+            actually produced from `VERSION_CONFIG_GEN.(load|fetch_add)` (directly or via a
+            local variable initialized from `VERSION_CONFIG_GEN` and not reassigned)."""
+            lhs_m = re.match(r"^\s*\((.*)\)\s*$", lhs_pat.strip(), flags=re.S)
+            if lhs_m is None:
+                return False
+            pat_elems = [
+                re.sub(r"^\s*mut\s+", "", e.strip())
+                for e in split_top_level_commas(lhs_m[1])
+            ]
+            if snap not in pat_elems:
+                return False
+            snap_idx = pat_elems.index(snap)
+            # Split `block_src` into top-level `;`-terminated statements plus trailing expression.
+            stmts = []
+            cur = []
+            bd = pd = kd = 0
+            for ch in block_src:
+                if ch == "{":
+                    bd += 1
+                elif ch == "}":
+                    bd = max(0, bd - 1)
+                elif ch == "(":
+                    pd += 1
+                elif ch == ")":
+                    pd = max(0, pd - 1)
+                elif ch == "[":
+                    kd += 1
+                elif ch == "]":
+                    kd = max(0, kd - 1)
+                if ch == ";" and bd == 0 and pd == 0 and kd == 0:
+                    stmts.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+            tail_expr = "".join(cur).strip()
+            ret_m = re.match(r"^\((.*)\)$", tail_expr, flags=re.S)
+            if ret_m is None:
+                return False
+            ret_elems = split_top_level_commas(ret_m[1])
+            if snap_idx >= len(ret_elems):
+                return False
+            elem = ret_elems[snap_idx].strip()
+            gen_expr_pat = re.compile(r"^VERSION_CONFIG_GEN\s*\.\s*(?:load|fetch_add)\b")
+            if gen_expr_pat.match(elem):
+                return True
+            # Otherwise `elem` must be a local variable bound to `VERSION_CONFIG_GEN.(load|fetch_add)`
+            # inside this locked block (e.g. `let next_gen = VERSION_CONFIG_GEN.fetch_add(...).wrapping_add(1);`)
+            # and never shadowed or reassigned to another value before the returned tuple.
+            if not re.match(r"^[A-Za-z_]\w*$", elem):
+                return False
+            bound_from_gen = False
+            let_pat = re.compile(rf"^let\s+(?:mut\s+)?{re.escape(elem)}(?:\s*:[^=]+)?\s*=\s*(.+)$", flags=re.S)
+            assign_pat = re.compile(rf"^{re.escape(elem)}\s*=(?!=)\s*(.+)$", flags=re.S)
+            for stmt in stmts:
+                lm = let_pat.match(stmt)
+                if lm:
+                    bound_from_gen = bool(gen_expr_pat.match(lm[1].strip()))
+                    continue
+                am = assign_pat.match(stmt)
+                if am:
+                    bound_from_gen = bool(gen_expr_pat.match(am[1].strip()))
+            return bound_from_gen
 
         def setter_errors(fn_name, body):
             errors = []
@@ -802,14 +1076,14 @@ class TestNodeLockOrder(unittest.TestCase):
                     else "set_gsp_abi"
                 )
                 locked_snap = re.search(
-                    rf"(?s)\blet\b[^;={{}}]*\b{re.escape(snap)}\b[^;={{}}]*=\s*\{{\s*"
+                    rf"(?s)\blet\s+([^;={{}}]*\b{re.escape(snap)}\b[^;={{}}]*)=\s*\{{\s*"
                     r"let\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;([^}]*)\}\s*;",
                     prefix,
                 )
                 if (
                     locked_snap is None
-                    or not re.search(r"VERSION_CONFIG_GEN\s*\.\s*(?:load|fetch_add)\s*\(", locked_snap[2])
-                    or abi_expr not in locked_snap[2]
+                    or not locked_block_returns_gen_snapshot(locked_snap[1], locked_snap[3], snap)
+                    or abi_expr not in locked_snap[3]
                 ):
                     errors.append(
                         f"{fn_name} generation snapshot {snap} must be captured inside the pre-probe locked {abi_expr} block"
@@ -955,6 +1229,27 @@ class TestNodeLockOrder(unittest.TestCase):
             self.assertTrue(
                 any("exactly once" in e for e in second_probe_errs),
                 f"{fn_name} gate must reject multiple auto_default_version_for_abi calls",
+            )
+            # Mutation 7d: reading VERSION_CONFIG_GEN inside the locked block while returning a
+            # constant `0` in the snapshot tuple element must be rejected.
+            if fn_name == "nv_rs_rmapi_set_driver_version":
+                const_ret = re.sub(
+                    r"(?s)(let\s+_ver_guard\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;\s*)\("
+                    r"\s*VERSION_CONFIG_GEN\.load\s*\([^)]*\)\s*,",
+                    r"\1let _seen = VERSION_CONFIG_GEN.load(core::sync::atomic::Ordering::Relaxed); (0,",
+                    body,
+                    count=1,
+                )
+            else:
+                const_ret = body.replace(
+                    "(next_gen, nv_rs_core::rmapi::client::is_auto_driver_version())",
+                    "(0, nv_rs_core::rmapi::client::is_auto_driver_version())",
+                    1,
+                )
+            self.assertNotEqual(const_ret, body, f"{fn_name} constant-return mutation anchor missing")
+            self.assertTrue(
+                any("captured inside the pre-probe locked" in e for e in setter_errors(fn_name, const_ret)),
+                f"{fn_name} gate must reject locked block that loads VERSION_CONFIG_GEN but returns 0",
             )
         # Verify shared publication helper enforces exact locked store order (each store once,
         # never out-of-order/duplicated) and never reaches firmware probes directly or transitively.
@@ -1212,6 +1507,69 @@ class TestNodeLockOrder(unittest.TestCase):
             any("bad_guarded_transitive_caller" in e and "unguarded_probe_wrapper" in e
                 for e in probe_under_lock_errors(transitive_probe_src)),
             "global probe-under-lock gate must reject guarded calls to transitive probe wrappers",
+        )
+        # Mutation 18: Rust raw string containing an embedded `"` must not mask a following
+        # VersionLockGuard acquisition and probe call.
+        raw_string_probe_src = (
+            rmapi
+            + '\nfn bad_raw_string_guard_probe() {\n'
+            + '    let _msg = r#"a " b"#;\n'
+            + '    let _guard = VersionLockGuard::acquire();\n'
+            + '    let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n'
+            + '    let _end = "done";\n'
+            + '}\n'
+        )
+        self.assertTrue(
+            any("bad_raw_string_guard_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(raw_string_probe_src)),
+            "raw string literal with embedded quote must not mask locked probe call",
+        )
+        # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
+        # as used in production ioctl dispatch must still be tracked as held across a following probe.
+        prod_opt_anchor = (
+            "let _ver_guard = if is_build_version_escape(escape, top) {\n"
+            "            Some(VersionLockGuard::acquire())\n"
+            "        } else {\n"
+            "            None\n"
+            "        };"
+        )
+        self.assertIn(prod_opt_anchor, rmapi, "production optional VersionLockGuard anchor missing")
+        prod_opt_mut = rmapi.replace(
+            prod_opt_anchor,
+            prod_opt_anchor + "\n        let _ = auto_default_version_for_abi(GspAbiVersion::R580);",
+            1,
+        )
+        self.assertTrue(
+            any("while holding VersionLockGuard" in e for e in probe_under_lock_errors(prod_opt_mut)),
+            "production optional Some(VersionLockGuard::acquire()) binding must reject a following probe",
+        )
+        # Mutation 20a/20b: a closure capturing `drop(_guard)` does not execute before the probe
+        # and must be rejected, while an executed standalone `drop(_guard);` statement must pass.
+        closure_drop_src = (
+            rmapi
+            + "\nfn bad_closure_drop_probe() {\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    let _release = || drop(_guard);\n"
+            + "    let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("bad_closure_drop_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(closure_drop_src)),
+            "uninvoked closure `|| drop(_guard)` must not count as releasing VersionLockGuard",
+        )
+        standalone_drop_src = (
+            rmapi
+            + "\nfn ok_standalone_drop_probe() {\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    drop(_guard);\n"
+            + "    let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "}\n"
+        )
+        self.assertEqual(
+            probe_under_lock_errors(standalone_drop_src),
+            [],
+            "executed standalone `drop(_guard);` before probe must be accepted",
         )
 
 
