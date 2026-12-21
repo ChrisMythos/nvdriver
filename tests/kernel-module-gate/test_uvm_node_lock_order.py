@@ -1981,13 +1981,13 @@ class TestNodeLockOrder(unittest.TestCase):
                 r"^((?:#\[[^\]]*\]\s*)*)([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)(.+);$",
                 flags=re.S,
             )
+            attr_path_prefix = r"^(?:::\s*)?(?:(?:r#)?[A-Za-z_]\w*\s*::\s*)*(?:r#)?"
+
             def attr_may_remove_item(attr_body):
                 body = attr_body.strip()
-                if re.match(r"^(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*cfg\s*\(", body):
+                if re.match(attr_path_prefix + r"cfg\s*\(", body):
                     return True
-                m_ca = re.match(
-                    r"^(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*cfg_attr\s*\(", body
-                )
+                m_ca = re.match(attr_path_prefix + r"cfg_attr\s*\(", body)
                 if not m_ca:
                     return False
                 close_p = body.rfind(")")
@@ -3331,6 +3331,36 @@ class TestNodeLockOrder(unittest.TestCase):
                 "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
                 "fn bad_cfg_attr_nested_cfg_shadow_retains_prober(abi: GspAbiVersion) {\n"
                 "    #[cfg_attr(test, cfg(unix))]\n"
+                "    let probe = |x: GspAbiVersion| x;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_cfg_attr_nested_raw_cfg_shadow_retains_prober",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn bad_cfg_attr_nested_raw_cfg_shadow_retains_prober(abi: GspAbiVersion) {\n"
+                "    #[cfg_attr(all(), r#cfg(any()))]\n"
+                "    let probe = |x: GspAbiVersion| x;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_direct_raw_cfg_shadow_retains_prober",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn bad_direct_raw_cfg_shadow_retains_prober(abi: GspAbiVersion) {\n"
+                "    #[r#cfg(test)]\n"
+                "    let probe = |x: GspAbiVersion| x;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_direct_raw_cfg_attr_shadow_retains_prober",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn bad_direct_raw_cfg_attr_shadow_retains_prober(abi: GspAbiVersion) {\n"
+                "    #[r#cfg_attr(test, cfg(unix))]\n"
                 "    let probe = |x: GspAbiVersion| x;\n"
                 "    let _g = VersionLockGuard::acquire();\n"
                 "    let _ = probe(abi);\n"
