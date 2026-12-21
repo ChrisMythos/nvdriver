@@ -50,7 +50,7 @@ RM_STEP = {
 
 _LITERAL_TOKEN = re.compile(
     r"""(?<![A-Za-z0-9_])[bc]?r(#*)".*?"\1"""
-    r"""|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"""
+    r"""|(?<![A-Za-z0-9_])(?:[bLuU]|u8)?'(?:\\(?:x[0-9a-fA-F]+|u\{[0-9a-fA-F_]+\}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3}|.)|[^'\\\n])'"""
     r"""|"(?:\\.|[^"\\])*\"""" ,
     flags=re.S,
 )
@@ -531,6 +531,28 @@ class TestNodeLockOrder(unittest.TestCase):
                     source = path.read_text(encoding="utf-8", errors="replace")
                     if PIN in source:
                         self.assertFalse(c_pin_calls(source), str(path.relative_to(ROOT)))
+        # Wide and Unicode C char literals containing `"` (e.g. `L'"'`, `u'"'`, `U'"'`, `u8'"'`)
+        # must not desync string scanning in `without_comments` / `strip_string_literals` and
+        # mask a following pin call.
+        for prefix in ("L", "u", "U", "u8"):
+            rogue_comment = (
+                f'void rogue(void) {{ int q = {prefix}\'"\'; const char *a = "/*"; '
+                f'{PIN}(NULL, 0, NULL); const char *b = "*/"; }}\n'
+            )
+            self.assertEqual(
+                len(c_pin_calls(rogue_comment)),
+                1,
+                f"C char literal {prefix}'\"' must not desync comment stripping and hide {PIN}",
+            )
+            rogue_strip = (
+                f'void rogue(void) {{ int q = {prefix}\'"\'; '
+                f'{PIN}(NULL, 0, NULL); const char *s = "x"; }}\n'
+            )
+            self.assertEqual(
+                len(pin_calls(strip_string_literals(rogue_strip))),
+                1,
+                f"C char literal {prefix}'\"' must not open a bogus string that strips {PIN}",
+            )
 
     def test_c_nested_opener_comment_does_not_hide_pin_call(self):
         rogue = f"/* outer /* inner */\nvoid rogue(void) {{ {PIN}(NULL, 0, NULL); }}\n"
