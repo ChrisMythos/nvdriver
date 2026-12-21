@@ -3901,7 +3901,9 @@ static u64 nv_rs_sg_amdv1_nl7_bytes(const struct sg_table *sgt, u64 init_off,
  * Zen 3 / AMD-Vi IOTLB capacity (~32-64 MiB) suffer a severe DMA / SM zero-copy cliff
  * (-18% to -29%). Prepending one private 4 KiB guard page at `SG[0]` flips bit 12 of
  * `(iova ^ phys)` for every real page without altering any physical address, forcing native
- * 4 KiB PTEs when doing so strictly reduces `8 KiB .. 256 KiB` `NextLevel=7` coverage. */
+ * 4 KiB PTEs when doing so strictly reduces `8 KiB .. 256 KiB` `NextLevel=7` coverage.
+ * Buffers smaller than 32 MiB (`< 8192` pages, e.g. 1-2 MiB CUDA staging/copy buffers) cannot
+ * thrash the IOTLB and are left unpadded so they retain 2 MiB/64 KiB GPU PTE alignment. */
 static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
                                               struct page **pages, u64 *bytes_nl7_out)
 {
@@ -3915,7 +3917,7 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7;
 
         if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
-            dm->count < 256 || dm->count > UINT_MAX - 1 ||
+            dm->count < 8192 || dm->count > UINT_MAX - 1 ||
             dm->sgt.orig_nents == 0 || dm->sgt.orig_nents >= UINT_MAX)
             return false;
 
