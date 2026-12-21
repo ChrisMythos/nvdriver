@@ -179,7 +179,10 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         "static unsigned int uvm_managed = 2;",
         "static unsigned int uvm_r620_vram_cap_mb = 4096;",
         "static unsigned int uvm_r620_fault_irq = 1;",
-        "queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_vram_refill_work);",
+        "static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_vram_refill_work, nv_rs_uvm_r620_vram_refill_work_fn);",
+        "mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_vram_refill_work, 0);",
+        "queue_delayed_work(NV_RS_SYSTEM_DFL_WQ,",
+        "cancel_delayed_work_sync(&nv_rs_uvm_r620_vram_refill_work);",
     ] {
         assert!(c.contains(def), "uvm_node.c lacks `{def}`");
     }
@@ -258,6 +261,27 @@ fn the_fault_servicer_takes_no_global_lock() {
             !refill_body.contains(forbidden),
             "`vram_refill_run` names `{forbidden}`"
         );
+    }
+    // Stage S5: RM VRAM OOM drain hooks run under caller's RmapiNode lock and take ONLY leaf
+    // VramPool spinlock — NEVER re-locking RmapiNode or taking any UVM lock.
+    for oom_fn in ["drain_pending_for_oom", "note_pending_released_for_oom"] {
+        let oom_body = body(&managed, oom_fn);
+        for forbidden in [
+            "rmapi_node_lock",
+            "nv_rs_uvm_lock",
+            "ManagedRead",
+            "ManagedWrite",
+            "BlockGuard",
+            "PtGuard",
+            "Svc::lock",
+            "nv_rs_uvm_r620_fault_lock",
+            "Producer::lock",
+        ] {
+            assert!(
+                !oom_body.contains(forbidden),
+                "`{oom_fn}` names `{forbidden}`"
+            );
+        }
     }
     // Stage S5: UvmCh::Invalid quarantine runs under Producer -> VramPool ONLY, never taking RM or UVM locks.
     let quarantine_body = body(&managed, "vram_pool_quarantine_all");

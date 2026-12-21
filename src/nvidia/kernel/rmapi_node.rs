@@ -6696,9 +6696,10 @@ fn static_bar1_mappable(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-const INTERNAL_CLIENT_UVM_VRAM: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_FIRST + 2;
+const INTERNAL_CLIENT_UVM_VRAM: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_UVM_VRAM;
 #[cfg(not(nv_rs_edu_guest))]
-const INTERNAL_CLIENT_UVM_VRAM_QUARANTINED: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_FIRST + 3;
+const INTERNAL_CLIENT_UVM_VRAM_QUARANTINED: u32 =
+    nv_rs_core::rmapi::server::INTERNAL_CLIENT_UVM_VRAM_QUARANTINED;
 #[cfg(not(nv_rs_edu_guest))]
 static UVM_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 
@@ -6842,45 +6843,6 @@ static mut UVM_VRAM_SCRUB_EXTENTS: [(u64, u64); UVM_VRAM_BATCH_CAP] = [(0, 0); U
 #[cfg(not(nv_rs_edu_guest))]
 static mut UVM_VRAM_RECYCLE_SLABS: [(u32, u64); UVM_VRAM_BATCH_CAP] = [(0, 0); UVM_VRAM_BATCH_CAP];
 
-#[cfg(not(nv_rs_edu_guest))]
-fn take_uvm_vram_object(
-    node: &mut Node,
-    gpu_id: u32,
-    slab_id: u32,
-) -> Option<nv_rs_core::rmapi::memory::Object> {
-    let obj = node.classes.memory.find(INTERNAL_CLIENT_UVM_VRAM, slab_id)?;
-    if obj.gpu != gpu_id {
-        return None;
-    }
-    node.classes.memory.remove(INTERNAL_CLIENT_UVM_VRAM, slab_id)
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-fn release_uvm_vram_object(
-    node: &mut Node,
-    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
-    gpu_id: u32,
-    slab_id: u32,
-    quarantine: bool,
-) {
-    let Some(removed) = take_uvm_vram_object(node, gpu_id, slab_id) else {
-        return;
-    };
-    if quarantine {
-        let _ = node.classes.memory.insert(nv_rs_core::rmapi::memory::Object {
-            client: INTERNAL_CLIENT_UVM_VRAM_QUARANTINED,
-            ..removed
-        });
-        return;
-    }
-    nv_rs_core::rmapi::channel::release_video_if_unreferenced(
-        &mut node.classes.memory,
-        engine,
-        gpu_id,
-        removed.backing,
-    );
-}
-
 /// Releases or quarantines a 2 MiB UVM VRAM chunk granted by [`uvm_vram_grant_2m_locked`].
 /// Caller holds `nv_rs_rmapi_node_lock()`.
 pub(crate) unsafe fn uvm_vram_release_2m_locked(
@@ -6894,7 +6856,13 @@ pub(crate) unsafe fn uvm_vram_release_2m_locked(
             return Err(-19);
         };
         let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        release_uvm_vram_object(node, engine, gpu_id, slab_id, quarantine);
+        let _ = nv_rs_core::rmapi::channel::release_uvm_vram_object(
+            &mut node.classes.memory,
+            engine,
+            gpu_id,
+            slab_id,
+            quarantine,
+        );
         Ok(())
     }
     #[cfg(nv_rs_edu_guest)]
@@ -6914,49 +6882,22 @@ unsafe fn release_uvm_vram_batch_with_node(
 ) {
     unsafe {
         let extents = &mut *ptr::addr_of_mut!(UVM_VRAM_SCRUB_EXTENTS);
-        let mut base_idx = 0usize;
-        while base_idx < slab_ids.len() {
-            let chunk_end = (base_idx + UVM_VRAM_BATCH_CAP).min(slab_ids.len());
-            let mut ext_n = 0usize;
-            let mut i = base_idx;
-            while i < chunk_end {
-                let slab_id = slab_ids[i];
-                i += 1;
-                let Some(removed) = take_uvm_vram_object(node, gpu_id, slab_id) else {
-                    continue;
-                };
-                if let nv_rs_core::rmapi::memory::Backing::Video {
-                    offset,
-                    bytes,
-                    scatter_id: 0,
-                    ..
-                } = removed.backing
-                {
-                    if bytes != 0 && !node.classes.memory.has_backing_ref(gpu_id, removed.backing) {
-                        extents[ext_n] = (offset, bytes);
-                        ext_n += 1;
-                        continue;
-                    }
+        let mut idx = 0usize;
+        let _ = nv_rs_core::rmapi::channel::release_uvm_vram_slabs(
+            &mut node.classes.memory,
+            engine,
+            gpu_id,
+            extents,
+            &mut || {
+                if idx < slab_ids.len() {
+                    let slab_id = slab_ids[idx];
+                    idx += 1;
+                    Some((slab_id, false))
+                } else {
+                    None
                 }
-                nv_rs_core::rmapi::channel::release_video_if_unreferenced(
-                    &mut node.classes.memory,
-                    engine,
-                    gpu_id,
-                    removed.backing,
-                );
-            }
-            if ext_n > 0 {
-                let coalesced =
-                    nv_rs_core::gpu::gv100_ce_scrub::coalesce_extents(&mut extents[..ext_n]);
-                nv_rs_core::rmapi::channel::scrub_freed_extents(
-                    &mut node.classes.memory,
-                    engine,
-                    gpu_id,
-                    &mut extents[..coalesced],
-                );
-            }
-            base_idx = chunk_end;
-        }
+            },
+        );
     }
 }
 
@@ -7080,7 +7021,13 @@ pub(crate) unsafe fn uvm_vram_zero_for_recycle_2m_batch_locked(
                 extents[rec_n] = (offset, bytes);
                 rec_n += 1;
             } else {
-                release_uvm_vram_object(node, engine, gpu_id, slab_id, false);
+                let _ = nv_rs_core::rmapi::channel::release_uvm_vram_object(
+                    &mut node.classes.memory,
+                    engine,
+                    gpu_id,
+                    slab_id,
+                    false,
+                );
             }
         }
         if rec_n == 0 {
@@ -7099,7 +7046,11 @@ pub(crate) unsafe fn uvm_vram_zero_for_recycle_2m_batch_locked(
             crate::gsp_route::ScrubBatchZero::TimedOutInFlight => {
                 let mut k = 0usize;
                 while k < rec_n {
-                    let _ = take_uvm_vram_object(node, gpu_id, recycled[k].0);
+                    let _ = nv_rs_core::rmapi::channel::take_uvm_vram_object(
+                        &mut node.classes.memory,
+                        gpu_id,
+                        recycled[k].0,
+                    );
                     k += 1;
                 }
                 let chunks_n = crate::gsp_route::scrub_chunks();
@@ -7153,7 +7104,11 @@ pub(crate) unsafe fn uvm_vram_zero_for_recycle_2m_batch_locked(
             crate::gsp_route::ScrubBatchZero::Failed => {
                 let mut k = 0usize;
                 while k < rec_n {
-                    let _ = take_uvm_vram_object(node, gpu_id, recycled[k].0);
+                    let _ = nv_rs_core::rmapi::channel::take_uvm_vram_object(
+                        &mut node.classes.memory,
+                        gpu_id,
+                        recycled[k].0,
+                    );
                     k += 1;
                 }
                 nv_rs_core::rmapi::channel::scrub_freed_extents(

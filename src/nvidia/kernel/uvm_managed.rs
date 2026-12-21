@@ -85,6 +85,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_r620_vram_refill_arm_locked();
     fn nv_rs_uvm_r620_vram_refill_kick_locked();
+    fn nv_rs_uvm_r620_vram_refill_kick_deferred_locked();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_r620_vram_refill_disarm_locked();
     /// Monotonic clock in nanoseconds (`clock_adapter.c`), for stage S6 thrashing lapse/epoch/pin windows.
@@ -3124,18 +3125,31 @@ impl VramPoolState {
         }
     }
 
+    /// Removes up to `limit` entries matching `gpu_id` in FIFO order, passing each removed
+    /// `(slab_id, quarantine)` to `on_pop`, and compacts all remaining entries in place.
     #[cfg(not(nv_rs_edu_guest))]
-    fn clear_pending_for_gpu(&mut self, gpu_id: u32) {
-        if self.pending_buf.is_null() || self.pending_len == 0 {
-            return;
+    fn take_pending_for_gpu<F: FnMut(u32, bool)>(
+        &mut self,
+        gpu_id: u32,
+        limit: usize,
+        mut on_pop: F,
+    ) -> usize {
+        if self.pending_buf.is_null() || self.pending_len == 0 || limit == 0 {
+            return 0;
         }
+        let mut taken = 0usize;
         let mut kept = 0u32;
         let total = self.pending_len as usize;
         let old_head = self.pending_head as usize;
         for off in 0..total {
             let src = (old_head + off) % PENDING_CHUNK_CAP;
             let item = unsafe { ptr::read(self.pending_buf.add(src)) };
-            if item.gpu_id != gpu_id {
+            if item.gpu_id == gpu_id && taken < limit {
+                let slab_id = item.slab_and_flags & PENDING_SLAB_MASK;
+                let quarantine = (item.slab_and_flags & PENDING_QUARANTINE_BIT) != 0;
+                on_pop(slab_id, quarantine);
+                taken += 1;
+            } else {
                 let dst = (old_head + kept as usize) % PENDING_CHUNK_CAP;
                 unsafe { ptr::write(self.pending_buf.add(dst), item) };
                 kept += 1;
@@ -3145,6 +3159,21 @@ impl VramPoolState {
         if kept == 0 {
             self.pending_head = 0;
         }
+        taken
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn pop_pending_for_gpu(&mut self, gpu_id: u32, out: &mut [(u32, bool)]) -> usize {
+        let mut n = 0usize;
+        self.take_pending_for_gpu(gpu_id, out.len(), |slab_id, quarantine| {
+            out[n] = (slab_id, quarantine);
+            n += 1;
+        })
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn clear_pending_for_gpu(&mut self, gpu_id: u32) {
+        let _ = self.take_pending_for_gpu(gpu_id, usize::MAX, |_, _| {});
     }
 }
 
@@ -3266,8 +3295,13 @@ pub(super) fn s5_module_exit() {
     }
 }
 
+/// Pending-ring high-water threshold above which normal deferred frees escalate to an immediate
+/// refill/release kick so burst frees never overflow `pending_buf`.
+const PENDING_PRESSURE_THRESHOLD: usize = PENDING_CHUNK_CAP - 128;
+
 /// Enqueues an in-use VRAM chunk for RM release or permanent quarantine under `VramPoolGuard`, unregisters its S6 LRU
-/// slot if tracked, and kicks the worker. Never takes any RM lock inline.
+/// slot if tracked, and kicks the worker (deferred on normal release below ring pressure; immediate on quarantine or
+/// ring pressure). Never takes any RM lock inline.
 fn release_or_quarantine_vram_chunk_with_lru(
     chunk: mm::VramChunk,
     lru_slot: Option<&mut u32>,
@@ -3287,7 +3321,11 @@ fn release_or_quarantine_vram_chunk_with_lru(
     match action {
         mm::ChunkReleaseAction::ReleaseToRm(c) => {
             let _ = st.push_pending(c.gpu_id, c.slab_id, false);
-            unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
+            if (st.pending_len as usize) >= PENDING_PRESSURE_THRESHOLD {
+                unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
+            } else {
+                unsafe { nv_rs_uvm_r620_vram_refill_kick_deferred_locked() };
+            }
         }
         mm::ChunkReleaseAction::QuarantineForever => {
             S5_QUARANTINED.fetch_add(1, Ordering::Relaxed);
@@ -3295,6 +3333,31 @@ fn release_or_quarantine_vram_chunk_with_lru(
             unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
         }
         mm::ChunkReleaseAction::DeferUntilFlush => {}
+    }
+}
+
+/// RM VRAM OOM hook (`gpu::grant_client_video`, caller already holds `RmapiNode` lock rank 0):
+/// pops up to `out.len()` deferred pending-release slabs for `gpu_id` under strict leaf
+/// `VramPoolGuard` (rank 10) only, never taking RM or UVM locks.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(super) fn drain_pending_for_oom(gpu_id: u32, out: &mut [(u32, bool)]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut g = VramPoolGuard::lock();
+    vram_pool(&mut g).pop_pending_for_gpu(gpu_id, out)
+}
+
+/// RM VRAM OOM hook: clears `rm_oom` after RM has reclaimed deferred pending slabs for `gpu_id`
+/// under strict leaf `VramPoolGuard` (rank 10) only.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(super) fn note_pending_released_for_oom(gpu_id: u32) {
+    let mut g = VramPoolGuard::lock();
+    let st = vram_pool(&mut g);
+    if st.active && st.gpu_id == gpu_id {
+        st.rm_oom = false;
     }
 }
 
@@ -5259,7 +5322,11 @@ fn execute_make_resident_gpu_inner(
                             && (st.pool.at_cap_and_empty()
                                 || (st.rm_oom && !st.pool.is_invalid() && st.pool.free_count() == 0))
                             && st.lru.evictable_count() > 0;
-                        if st.active && st.gpu_id == gpu_id && st.pool.try_arm_refill() {
+                        if st.active
+                            && st.gpu_id == gpu_id
+                            && (st.pool.try_arm_refill()
+                                || (st.pool.free_count() == 0 && st.pending_len > 0))
+                        {
                             unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
                         }
                         (c, slot, need_evict)
@@ -7868,5 +7935,81 @@ mod r13_tests {
         assert!(!s6_counters_advance(&last, [2, 0, 0, 4, 0]));
         assert_eq!(last[0].load(Ordering::Relaxed), 2);
         assert_eq!(last[3].load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn vram_free_drain_defers_normal_releases_expedites_quarantine_and_pressure_and_drains_on_oom() {
+        unsafe extern "C" {
+            fn nv_rs_test_vram_refill_kicks_reset();
+            fn nv_rs_test_vram_refill_kicks_now() -> u32;
+            fn nv_rs_test_vram_refill_kicks_deferred() -> u32;
+        }
+
+        s5_module_exit();
+        assert!(ensure_pending_buf());
+        {
+            let mut g = VramPoolGuard::lock();
+            let st = vram_pool(&mut g);
+            st.gpu_id = 7;
+            st.pool.init_in_place(4096);
+            st.active = true;
+            st.rm_oom = true;
+        }
+        unsafe { nv_rs_test_vram_refill_kicks_reset() };
+
+        // 1) Normal ReleaseToRm below pressure threshold uses deferred kick ONLY.
+        release_or_quarantine_vram_chunk(mm::VramChunk::new(7, 11, 0x20_0000), FlushOutcome::Done);
+        assert_eq!(unsafe { nv_rs_test_vram_refill_kicks_deferred() }, 1);
+        assert_eq!(unsafe { nv_rs_test_vram_refill_kicks_now() }, 0);
+
+        // 2) QuarantineForever (FlushOutcome::Failed) always expedites immediately.
+        release_or_quarantine_vram_chunk(mm::VramChunk::new(7, 22, 0x40_0000), FlushOutcome::Failed);
+        assert_eq!(unsafe { nv_rs_test_vram_refill_kicks_deferred() }, 1);
+        assert_eq!(unsafe { nv_rs_test_vram_refill_kicks_now() }, 1);
+
+        // 3) Enqueue another GPU's slab, then drain gpu 7 for OOM: only gpu 7 pops in FIFO order,
+        // preserving quarantine flags, leaving gpu 9 intact, and clearing rm_oom on gpu 7 only.
+        {
+            let mut g = VramPoolGuard::lock();
+            let st = vram_pool(&mut g);
+            assert!(st.push_pending(9, 99, false));
+            assert!(st.push_pending(7, 33, false));
+        }
+        let mut batch = [(0u32, false); 2];
+        assert_eq!(drain_pending_for_oom(7, &mut batch), 2);
+        assert_eq!(batch, [(11, false), (22, true)]);
+        assert_eq!(drain_pending_for_oom(7, &mut batch), 1);
+        assert_eq!(batch[0], (33, false));
+        assert_eq!(drain_pending_for_oom(7, &mut batch), 0);
+
+        note_pending_released_for_oom(9); // wrong GPU leaves gpu 7 rm_oom set
+        {
+            let mut g = VramPoolGuard::lock();
+            assert!(vram_pool(&mut g).rm_oom);
+        }
+        note_pending_released_for_oom(7);
+        {
+            let mut g = VramPoolGuard::lock();
+            assert!(!vram_pool(&mut g).rm_oom);
+        }
+        // gpu 9 entry survived untouched.
+        assert_eq!(drain_pending_for_oom(9, &mut batch), 1);
+        assert_eq!(batch[0], (99, false));
+
+        // 4) Ring pressure (>= PENDING_PRESSURE_THRESHOLD) escalates normal ReleaseToRm to immediate kick.
+        unsafe { nv_rs_test_vram_refill_kicks_reset() };
+        {
+            let mut g = VramPoolGuard::lock();
+            let st = vram_pool(&mut g);
+            for i in 0..(PENDING_PRESSURE_THRESHOLD - 1) {
+                assert!(st.push_pending(7, i as u32 + 100, false));
+            }
+        }
+        release_or_quarantine_vram_chunk(mm::VramChunk::new(7, 7777, 0x60_0000), FlushOutcome::Done);
+        assert_eq!(unsafe { nv_rs_test_vram_refill_kicks_now() }, 1);
+        assert_eq!(unsafe { nv_rs_test_vram_refill_kicks_deferred() }, 0);
+
+        s5_module_exit();
     }
 }

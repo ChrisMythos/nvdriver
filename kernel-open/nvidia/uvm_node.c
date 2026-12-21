@@ -539,8 +539,14 @@ void nv_rs_uvm_r620_nr_work_stop(void)
 static DEFINE_SPINLOCK(nv_rs_uvm_vram_pool_lock);
 static bool nv_rs_uvm_r620_vram_refill_armed;
 static void nv_rs_uvm_r620_vram_refill_work_fn(struct work_struct *work);
-static DECLARE_WORK(nv_rs_uvm_r620_vram_refill_work, nv_rs_uvm_r620_vram_refill_work_fn);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_vram_refill_work, nv_rs_uvm_r620_vram_refill_work_fn);
 extern void nv_rs_uvm_r620_vram_refill_run(void);
+
+/* Delay normal managed-free CE scrub drain so short post-free workloads (such as
+ * event/sync microbenchmarks right after a large cuMemFree) do not contend with
+ * background COPY2 scrubbing; demand refills, quarantine, ring pressure, and RM
+ * VRAM OOM still expedite or drain immediately. */
+#define NV_RS_UVM_VRAM_FREE_DRAIN_DELAY_MS 100U
 
 static void nv_rs_uvm_r620_vram_refill_work_fn(struct work_struct *work)
 {
@@ -577,7 +583,16 @@ void nv_rs_uvm_r620_vram_refill_kick_locked(void);
 void nv_rs_uvm_r620_vram_refill_kick_locked(void)
 {
     if (nv_rs_uvm_r620_vram_refill_armed)
-        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_vram_refill_work);
+        mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_vram_refill_work, 0);
+}
+
+void nv_rs_uvm_r620_vram_refill_kick_deferred_locked(void);
+void nv_rs_uvm_r620_vram_refill_kick_deferred_locked(void)
+{
+    if (nv_rs_uvm_r620_vram_refill_armed)
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ,
+                           &nv_rs_uvm_r620_vram_refill_work,
+                           msecs_to_jiffies(NV_RS_UVM_VRAM_FREE_DRAIN_DELAY_MS));
 }
 
 void nv_rs_uvm_r620_vram_refill_disarm_locked(void);
@@ -592,7 +607,7 @@ void nv_rs_uvm_r620_vram_refill_stop(void)
     spin_lock(&nv_rs_uvm_vram_pool_lock);
     nv_rs_uvm_r620_vram_refill_armed = false;
     spin_unlock(&nv_rs_uvm_vram_pool_lock);
-    cancel_work_sync(&nv_rs_uvm_r620_vram_refill_work);
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_vram_refill_work);
 }
 
 static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work);

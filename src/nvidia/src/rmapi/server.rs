@@ -38,9 +38,11 @@ pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
 pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
 pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
 /// Client handles the driver uses outside this server: the GSP-RM golden-context client
-/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+/// (`ga10x_objects`), modeset scanout records (`rmapi_node`), and UVM managed VRAM slabs.
 pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
 pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_UVM_VRAM: u32 = INTERNAL_CLIENT_FIRST + 2;
+pub const INTERNAL_CLIENT_UVM_VRAM_QUARANTINED: u32 = INTERNAL_CLIENT_FIRST + 3;
 
 /// Returns `true` if `handle` falls in the driver's reserved internal client range (including
 /// the legacy `0xc1d0_f000` modeset handle).

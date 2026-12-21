@@ -7737,6 +7737,16 @@ pub(crate) fn r620_s5_refill_stop_unlocked() {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_drain_pending_vram_for_oom(gpu_id: u32, out: &mut [(u32, bool)]) -> usize {
+    uvm_managed::drain_pending_for_oom(gpu_id, out)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_note_pending_vram_released(gpu_id: u32) {
+    uvm_managed::note_pending_released_for_oom(gpu_id);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_service_fault(
     gpu_id: u32,
     pdb: u64,

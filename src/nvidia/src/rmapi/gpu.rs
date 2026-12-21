@@ -9247,15 +9247,8 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
     pub nested: &'a mut [u8],
 }
 
-/// Fault latch, then a scrubbed alloc. `Clean` is already zeroed. `Fallback` is the
-/// synchronous path (scrubber down). A wait that times out returns
-/// `INSUFFICIENT_RESOURCES` and leaves the spans to the running CE (stock
-/// `_waitForPayload`). A clean stop CPU-zeros at most
-/// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
-/// the last one, then re-arms; this call still returns the alloc error (stock step 17).
-/// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
 #[inline(never)]
-pub fn grant_client_video<A: RmAlloc>(
+fn try_grant_client_video<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu_id: u32,
@@ -9295,6 +9288,78 @@ pub fn grant_client_video<A: RmAlloc>(
             let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
             Err(st)
         }
+    }
+}
+
+/// Cold OOM path: synchronously drains any deferred UVM VRAM pending-release slabs for
+/// `gpu_id` (submitted through CE scrub-on-free to preserve CWE-226 and I4 quarantine) so
+/// a deferred managed free never causes a spurious `NO_MEMORY` on RM VRAM allocations.
+/// Caller already holds `nv_rs_rmapi_node_lock` (rank 0); `engine.drain_uvm_pending_vram`
+/// takes only leaf `VramPool` (rank 10).
+#[inline(never)]
+fn drain_uvm_pending_vram_on_oom<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+) -> bool {
+    // Keep stack scratch <= 64 B per array so x86-64 soft-float LLVM never lowers zero-init
+    // into a `memset` libcall (`check_kernel_module.py`).
+    const BATCH: usize = 4;
+    let mut slabs = [(0u32, false); BATCH];
+    let mut extents = [(0u64, 0u64); BATCH];
+    let mut released_any = false;
+    // Bounded upper iteration count (> PENDING_CHUNK_CAP / BATCH) guards against a buggy mock.
+    for _ in 0..8192 {
+        let n = engine.drain_uvm_pending_vram(gpu_id, &mut slabs).min(BATCH);
+        if n == 0 {
+            break;
+        }
+        let mut idx = 0usize;
+        if channel::release_uvm_vram_slabs(memory, engine, gpu_id, &mut extents, &mut || {
+            if idx < n {
+                let item = slabs[idx];
+                idx += 1;
+                Some(item)
+            } else {
+                None
+            }
+        }) {
+            released_any = true;
+        }
+    }
+    if released_any {
+        engine.note_uvm_pending_vram_released(gpu_id);
+    }
+    released_any
+}
+
+/// Fault latch, then a scrubbed alloc. `Clean` is already zeroed. `Fallback` is the
+/// synchronous path (scrubber down). A wait that times out returns
+/// `INSUFFICIENT_RESOURCES` and leaves the spans to the running CE (stock
+/// `_waitForPayload`). A clean stop CPU-zeros at most
+/// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
+/// the last one, then re-arms; this call still returns the alloc error (stock step 17).
+/// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
+/// On `NO_MEMORY` (or `INVALID_ARGUMENT` from heap fragmentation), synchronously drains
+/// any deferred UVM VRAM pending-release slabs for `gpu_id` and retries once.
+#[inline(never)]
+pub fn grant_client_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    match try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus) {
+        Ok(grant) => Ok(grant),
+        Err(st)
+            if (st == status::NO_MEMORY || st == status::INVALID_ARGUMENT)
+                && drain_uvm_pending_vram_on_oom(memory, engine, gpu_id) =>
+        {
+            try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus)
+        }
+        Err(st) => Err(st),
     }
 }
 

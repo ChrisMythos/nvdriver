@@ -12880,6 +12880,29 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn drain_uvm_pending_vram(&mut self, gpu: u32, out: &mut [(u32, bool)]) -> usize {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            return crate::uvm_node::r620_drain_pending_vram_for_oom(gpu, out);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, out);
+            0
+        }
+    }
+
+    fn note_uvm_pending_vram_released(&mut self, gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::uvm_node::r620_note_pending_vram_released(gpu);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+        }
+    }
+
     fn retry_bar1_pending_unmaps(&mut self, gpu: u32) {
         if let Some(e) = self.by_gpu_mut(gpu) {
             LiveEngine::retry_bar1_pending_unmaps(e);

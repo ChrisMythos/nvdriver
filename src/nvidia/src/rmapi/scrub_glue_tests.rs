@@ -38,6 +38,10 @@ struct Scripted {
     unpin_on_retry: bool,
     /// Number of batched CE scrub submits accepted or attempted via `video_scrub_submit_batch`.
     batch_submits: u32,
+    /// Deferred UVM VRAM pending-release slabs `(gpu_id, slab_id, quarantine)` drained on OOM.
+    uvm_pending: Vec<(u32, u32, bool)>,
+    /// Count of `note_uvm_pending_vram_released` notifications received.
+    uvm_released_notes: u32,
 }
 
 impl Scripted {
@@ -62,6 +66,8 @@ impl Scripted {
             pins: Vec::new(),
             unpin_on_retry: false,
             batch_submits: 0,
+            uvm_pending: Vec::new(),
+            uvm_released_notes: 0,
         }
     }
 }
@@ -308,6 +314,23 @@ impl Engine for Scripted {
     }
     fn visit_bar1_pinned_vram(&self, _: u32, visit: &mut dyn FnMut(u64, u64) -> bool) -> bool {
         self.pins.iter().all(|&(b, l)| visit(b, l))
+    }
+    fn drain_uvm_pending_vram(&mut self, gpu: u32, out: &mut [(u32, bool)]) -> usize {
+        let mut n = 0usize;
+        let mut kept = Vec::new();
+        for item in self.uvm_pending.drain(..) {
+            if item.0 == gpu && n < out.len() {
+                out[n] = (item.1, item.2);
+                n += 1;
+            } else {
+                kept.push(item);
+            }
+        }
+        self.uvm_pending = kept;
+        n
+    }
+    fn note_uvm_pending_vram_released(&mut self, _: u32) {
+        self.uvm_released_notes += 1;
     }
 }
 
@@ -1817,4 +1840,73 @@ fn scrub_freed_extents_fails_closed_on_submit_failure_and_inactive_channel() {
     assert!(table3.has_pinned(7));
     assert!(table3.has_parked(7));
     assert!(!overlaps_any(&engine3.zeros, PAGE_64K, PAGE_64K));
+}
+
+#[test]
+fn grant_client_video_drains_deferred_uvm_pending_vram_on_oom_with_cwe226_and_quarantine() {
+    use super::server::{INTERNAL_CLIENT_UVM_VRAM, INTERNAL_CLIENT_UVM_VRAM_QUARANTINED};
+
+    // 1) All VRAM occupied by a deferred UVM pending slab -> grant_client_video hits NO_MEMORY,
+    // drains the slab, CE-scrubs it (CWE-226), waits for the scrub seq, notifies UVM, and
+    // returns Clean VRAM without failing with NO_MEMORY.
+    let (mut table, mut engine) = armed();
+    table
+        .insert(memory::Object {
+            client: INTERNAL_CLIENT_UVM_VRAM,
+            handle: 101,
+            gpu: 7,
+            size: PAGE_64K,
+            backing: memory::Backing::Video {
+                offset: 0,
+                bytes: PAGE_64K,
+                page: PAGE_64K,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+    engine.uvm_pending.push((7, 101, false));
+    engine.uvm_pending.push((9, 202, false)); // another GPU stays untouched
+
+    let g = grant(&mut table, &mut engine).expect("OOM drain must scrub and grant Clean VRAM");
+    assert_clean_at(g, 0);
+    assert_eq!(engine.batch_submits, 1);
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(engine.waits, [1]);
+    assert_eq!(engine.uvm_released_notes, 1);
+    assert_eq!(engine.uvm_pending, [(9, 202, false)]);
+    assert!(table.find(INTERNAL_CLIENT_UVM_VRAM, 101).is_none());
+
+    // 2) A quarantined slab in the deferred queue MUST move to INTERNAL_CLIENT_UVM_VRAM_QUARANTINED
+    // (invariant I4), NEVER be scrubbed or re-granted, so grant_client_video still returns NO_MEMORY.
+    let (mut table2, mut engine2) = armed();
+    table2
+        .insert(memory::Object {
+            client: INTERNAL_CLIENT_UVM_VRAM,
+            handle: 303,
+            gpu: 7,
+            size: PAGE_64K,
+            backing: memory::Backing::Video {
+                offset: 0,
+                bytes: PAGE_64K,
+                page: PAGE_64K,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+    engine2.uvm_pending.push((7, 303, true));
+    assert_eq!(grant(&mut table2, &mut engine2), Err(status::NO_MEMORY));
+    assert!(engine2.submitted.is_empty());
+    assert_eq!(engine2.uvm_released_notes, 0);
+    assert!(table2.find(INTERNAL_CLIENT_UVM_VRAM, 303).is_none());
+    assert!(table2
+        .find(INTERNAL_CLIENT_UVM_VRAM_QUARANTINED, 303)
+        .is_some());
 }

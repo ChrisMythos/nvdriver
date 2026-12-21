@@ -112,8 +112,8 @@ pub enum Step {
     QuiesceFaultIrq,
     /// `cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work)`: waits for an in-flight NR service pass (managed plan S7).
     StopNrWork,
-    /// `cancel_work_sync` of `vram_pool_refill_work`: waits for an in-flight refill pass, which takes `RmapiNode`
-    /// and `VramPool` (managed plan S5).
+    /// `cancel_delayed_work_sync` of `vram_pool_refill_work`: waits for an in-flight refill pass,
+    /// which takes `RmapiNode` and `VramPool` (managed plan S5).
     StopRefillWork,
 }
 
@@ -873,9 +873,21 @@ pub const PATHS: &[Path] = &[
         steps: &[Take(Producer), Take(VramPool), Drop(VramPool), Drop(Producer)],
     },
     Path {
-        name: "uvm_s5_refill_stop (managed S5: cancel_work_sync of vram_pool_refill_work outside RmapiNode and VramPool)",
+        name: "uvm_s5_refill_stop (managed S5: cancel_delayed_work_sync of vram_pool_refill_work outside RmapiNode and VramPool)",
         servicer: false,
         steps: &[StopRefillWork],
+    },
+    Path {
+        name: "rm_alloc_video_oom_drain_uvm_pending (RM VRAM OOM under RmapiNode drains deferred UVM pending slabs under leaf VramPool only, never re-locking RmapiNode or taking any UVM lock)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(VramPool),
+            Drop(VramPool),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(RmapiNode),
+        ],
     },
     // ---- managed plan S6: LRU VRAM eviction, oversubscription & thrashing heuristics (`uvm_managed=4`) ----
     Path {

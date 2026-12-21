@@ -759,8 +759,18 @@ u32 nv_rs_uvm_r620_faults(void) { return 3; }
 u32 nv_rs_uvm_r620_fault_irq(void) { return 1; }
 u32 nv_rs_uvm_managed_param(void) { return 2; }
 u32 nv_rs_uvm_r620_test_revoke(void) { return 0; }
+static u32 test_vram_refill_kick_now;
+static u32 test_vram_refill_kick_deferred;
+void nv_rs_test_vram_refill_kicks_reset(void)
+{
+    test_vram_refill_kick_now = 0;
+    test_vram_refill_kick_deferred = 0;
+}
+u32 nv_rs_test_vram_refill_kicks_now(void) { return test_vram_refill_kick_now; }
+u32 nv_rs_test_vram_refill_kicks_deferred(void) { return test_vram_refill_kick_deferred; }
 void nv_rs_uvm_r620_vram_refill_arm_locked(void) {}
-void nv_rs_uvm_r620_vram_refill_kick_locked(void) {}
+void nv_rs_uvm_r620_vram_refill_kick_locked(void) { test_vram_refill_kick_now++; }
+void nv_rs_uvm_r620_vram_refill_kick_deferred_locked(void) { test_vram_refill_kick_deferred++; }
 void nv_rs_uvm_r620_vram_refill_disarm_locked(void) {}
 void nv_rs_uvm_r620_vram_refill_stop(void) {}
 void nv_rs_uvm_r620_kill_schedule(void) {}

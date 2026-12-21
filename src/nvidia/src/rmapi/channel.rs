@@ -741,6 +741,16 @@ pub trait Engine {
         false
     }
 
+    /// Pops up to `out.len()` deferred UVM VRAM slabs queued for release on `gpu` (`(slab_id,
+    /// quarantine)`) so RM VRAM allocation can reclaim them on `NO_MEMORY` without re-acquiring
+    /// `RmapiNode` or aliasing `ControlNode`.
+    fn drain_uvm_pending_vram(&mut self, _gpu: u32, _out: &mut [(u32, bool)]) -> usize {
+        0
+    }
+
+    /// Notifies the UVM VRAM pool that RM reclaimed deferred pending slabs for `gpu`.
+    fn note_uvm_pending_vram_released(&mut self, _gpu: u32) {}
+
     /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
     /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
     fn retry_bar1_pending_unmaps(&mut self, _gpu: u32) {}
@@ -1691,6 +1701,96 @@ pub fn release_video_if_unreferenced<A: RmAlloc>(
     }
     release_video_final(memory, engine, gpu, backing);
     true
+}
+
+/// Removes a UVM-owned 2 MiB VRAM slab object from `memory` if present on `gpu`.
+pub fn take_uvm_vram_object<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    slab_id: u32,
+) -> Option<memory::Object> {
+    let obj = memory.find(super::server::INTERNAL_CLIENT_UVM_VRAM, slab_id)?;
+    if obj.gpu != gpu {
+        return None;
+    }
+    memory.remove(super::server::INTERNAL_CLIENT_UVM_VRAM, slab_id)
+}
+
+/// Releases or quarantines a single UVM-owned VRAM slab (`CWE-226` scrub-on-free on release,
+/// permanent `INTERNAL_CLIENT_UVM_VRAM_QUARANTINED` retention on quarantine). Returns `true`
+/// if a non-quarantined slab was removed and handed to release/scrub.
+pub fn release_uvm_vram_object<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    slab_id: u32,
+    quarantine: bool,
+) -> bool {
+    let Some(removed) = take_uvm_vram_object(memory, gpu, slab_id) else {
+        return false;
+    };
+    if quarantine {
+        let _ = memory.insert(memory::Object {
+            client: super::server::INTERNAL_CLIENT_UVM_VRAM_QUARANTINED,
+            ..removed
+        });
+        return false;
+    }
+    release_video_if_unreferenced(memory, engine, gpu, removed.backing);
+    true
+}
+
+/// Releases or quarantines a stream of `(slab_id, quarantine)` entries for `gpu`, coalescing
+/// contiguous unreferenced single-extent video backings into batched async CE scrubs via
+/// caller-provided `extents` scratch. Returns `true` if at least one non-quarantined slab
+/// was removed and handed to release/scrub.
+#[inline(never)]
+pub fn release_uvm_vram_slabs<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+    extents: &mut [(u64, u64)],
+    next_slab: &mut dyn FnMut() -> Option<(u32, bool)>,
+) -> bool {
+    let mut released_any = false;
+    let mut ext_n = 0usize;
+    let cap = extents.len();
+    while let Some((slab_id, quarantine)) = next_slab() {
+        if quarantine {
+            let _ = release_uvm_vram_object(memory, engine, gpu, slab_id, true);
+            continue;
+        }
+        let Some(removed) = take_uvm_vram_object(memory, gpu, slab_id) else {
+            continue;
+        };
+        if cap > 0
+            && let Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            } = removed.backing
+            && bytes != 0
+            && !memory.has_backing_ref(gpu, removed.backing)
+        {
+            if ext_n == cap {
+                let coalesced = crate::gpu::gv100_ce_scrub::coalesce_extents(&mut extents[..ext_n]);
+                scrub_freed_extents(memory, engine, gpu, &mut extents[..coalesced]);
+                ext_n = 0;
+            }
+            extents[ext_n] = (offset, bytes);
+            ext_n += 1;
+            released_any = true;
+            continue;
+        }
+        release_video_if_unreferenced(memory, engine, gpu, removed.backing);
+        released_any = true;
+    }
+    if ext_n > 0 {
+        let coalesced = crate::gpu::gv100_ce_scrub::coalesce_extents(&mut extents[..ext_n]);
+        scrub_freed_extents(memory, engine, gpu, &mut extents[..coalesced]);
+    }
+    released_any
 }
 
 /// Synchronous zero of every physical piece of a granted video range for `pte_kind`.
