@@ -123,6 +123,8 @@ typedef struct { s64 counter; } atomic64_t;
 #define ATOMIC64_INIT(v) { (v) }
 static inline int atomic_read(const atomic_t *v) { return v->counter; }
 static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
+static inline void atomic_inc(atomic_t *v) { v->counter++; }
+static inline void atomic_dec(atomic_t *v) { v->counter--; }
 static inline s64 atomic64_read(const atomic64_t *v) { return v->counter; }
 static inline void atomic64_set(atomic64_t *v, s64 i) { v->counter = i; }
 static inline void atomic64_add(s64 i, atomic64_t *v) { v->counter += i; }
@@ -326,6 +328,9 @@ static void __attribute__((unused)) flush_work(struct work_struct *w)
 static unsigned int pat_page_pool_mb = 160;
 static int wb_highorder_pool_mb = -1;
 static unsigned int gsp_abi = 620;
+static bool g_ga10x_gsp = false;
+static char nv_rs_profile_version[32];
+static bool nv_rs_ga10x_gsp_enabled(void) { return g_ga10x_gsp; }
 static int system_memory_pool_retain_mb;
 static u64 nv_rs_rmapi_total_atomic_pins;
 static void *nv_rs_ext_release_wq;
@@ -767,6 +772,9 @@ static void reset_all(void)
     g_set_pages_wb_rc = 0;
     pat_page_pool_mb = 160;
     gsp_abi = 620;
+    g_ga10x_gsp = false;
+    nv_rs_profile_version[0] = '\0';
+    atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 1);
     wb_highorder_pool_mb = -1;
     init_pool(&nv_rs_wb_ho_pool);
     init_pool(&nv_rs_pat_pool);
@@ -1323,74 +1331,136 @@ int main(void)
     }
 
     /* =========================================================================
-     * Scenario 10: gsp_abi-gated -1 (auto) default & runtime cap transitions.
-     * - gsp_abi=580 + -1 (auto): effective cap 0, zero retention (580.178.04 parity).
-     * - gsp_abi=580 + explicit "256": enables retention; setting "-1" returns to
-     *   auto (0 on R580) and immediately drains idle WB_HO pages.
-     * - gsp_abi=620 + -1 (auto): effective cap 256 MiB, retains & reuses WB chunks.
+     * Scenario 10: Active GPU/driver-path -1 (auto) default & runtime cap transitions.
+     * - Pre-GSP / GV100 (live_gsp_gpus == 0): auto = 0 even with gsp_abi=620.
+     * - Default GA10x R580 (ga10x_gsp=1, profile="", gsp_abi=620): auto = 0.
+     * - GA10x R615 profile (ga10x_gsp=1, profile="615.71.09"): auto = 0.
+     * - GA10x R620+ profile (ga10x_gsp=1, profile="620.73.04"): auto = 256 MiB.
+     * - gsp_bringup R580 (ga10x_gsp=0, gsp_abi=580): auto = 0.
+     * - gsp_bringup R620 (ga10x_gsp=0, gsp_abi=620): auto = 256 MiB; dropping
+     *   the last live GSP GPU immediately drains idle WB_HO chunks under auto.
+     * - Explicit 0 and > 0 overrides work identically on all paths.
      * ========================================================================= */
     reset_all();
     {
         struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
-        u64 tok1 = 0, tok2 = 0, tok3 = 0, tok4 = 0;
+        u64 tok1 = 0, tok2 = 0, tok3 = 0, tok4 = 0, tok5 = 0, tok6 = 0;
         unsigned int frees_before;
 
-        /* 10a. R580 auto default (-1) -> disabled (0 MiB), direct buddy free. */
-        gsp_abi = 580;
-        CHECK(READ_ONCE(wb_highorder_pool_mb) == -1, "sc10a: default param is -1 (auto)");
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0, "sc10a: auto resolves to 0 on gsp_abi=580");
-        CHECK(!nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10a: WB_HO disabled under auto on gsp_abi=580");
+        /* 10a. boot0 GSP-RM classification across Kepler–Rubin. */
+        CHECK(!nv_rs_boot0_uses_gsp_rm(0x0e4000a1U), "sc10a: Kepler GK104 is pre-GSP");
+        CHECK(!nv_rs_boot0_uses_gsp_rm(0x124000a1U), "sc10a: Maxwell GM204 is pre-GSP");
+        CHECK(!nv_rs_boot0_uses_gsp_rm(0x134000a1U), "sc10a: Pascal GP104 is pre-GSP");
+        CHECK(!nv_rs_boot0_uses_gsp_rm(0x140000a1U), "sc10a: Volta GV100 is pre-GSP");
+        CHECK(!nv_rs_boot0_uses_gsp_rm(0x15b000a1U), "sc10a: Volta GV11B is pre-GSP");
+        CHECK(nv_rs_boot0_uses_gsp_rm(0x162000a1U), "sc10a: Turing TU102 uses GSP-RM");
+        CHECK(nv_rs_boot0_uses_gsp_rm(0x172000a1U), "sc10a: Ampere GA102 uses GSP-RM");
+        CHECK(nv_rs_boot0_uses_gsp_rm(0x180000a1U), "sc10a: Hopper GH100 uses GSP-RM");
+        CHECK(nv_rs_boot0_uses_gsp_rm(0x192000a1U), "sc10a: Ada AD102 uses GSP-RM");
+        CHECK(nv_rs_boot0_uses_gsp_rm(0x1b2000a1U), "sc10a: Blackwell GB202 uses GSP-RM");
+        CHECK(nv_rs_boot0_uses_gsp_rm(0x1c0000a1U), "sc10a: Rubin GR100 uses GSP-RM");
+
+        /* 10b. GV100 / pre-GSP (live_gsp_gpus == 0), even with gsp_abi=620 -> auto = 0. */
+        atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 0);
+        g_ga10x_gsp = false;
+        gsp_abi = 620;
+        CHECK(READ_ONCE(wb_highorder_pool_mb) == -1, "sc10b: default param is -1 (auto)");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10b: GV100/pre-GSP auto resolves to 0 even when gsp_abi=620");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok1) == 0,
-              "sc10a: WB 32p alloc on R580 auto succeeds");
+              "sc10b: WB 32p alloc on GV100 auto succeeds");
         frees_before = g_free_page_calls;
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok1], 32);
-        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
-              "sc10a: R580 auto retains 0 pages in WB_HO");
-        CHECK(g_free_page_calls == frees_before + 32,
-              "sc10a: R580 auto returns all 32 WB pages directly to buddy");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              g_free_page_calls == frees_before + 32,
+              "sc10b: GV100 auto returns all 32 WB pages directly to buddy");
 
-        /* 10b. Explicit > 0 override enables WB_HO on R580; returning to "-1" drains it. */
-        CHECK(nv_rs_wb_ho_pool_cap_set("256", &kp) == 0,
-              "sc10b: explicit cap_set(\"256\") on R580 succeeds");
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10b: explicit cap enables WB_HO on R580");
-        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok2) == 0,
-              "sc10b: WB 32p alloc succeeds");
-        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok2], 32);
-        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
-              "sc10b: explicit override retains 32p on R580");
-        frees_before = g_free_page_calls;
-        CHECK(nv_rs_wb_ho_pool_cap_set("-1", &kp) == 0,
-              "sc10b: cap_set(\"-1\") returns to auto on R580");
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10b: returning to auto disables WB_HO on R580");
-        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
-              "sc10b: returning to auto immediately drained idle WB_HO chunks on R580");
-        CHECK(g_free_page_calls == frees_before + 32,
-              "sc10b: returning to auto freed all 32 idle pages on R580");
-
-        /* 10c. R620 auto default (-1) -> 256 MiB enabled, retains & reuses cleanly. */
+        /* 10c. Default GA10x R580 path (ga10x_gsp=1, profile="", gsp_abi=620) -> auto = 0;
+         * R615 profile ("615.71.09") -> auto = 0. */
+        atomic_inc(&nv_rs_wb_ho_live_gsp_gpus);
+        g_ga10x_gsp = true;
+        nv_rs_profile_version[0] = '\0';
         gsp_abi = 620;
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10c: default GA10x R580 auto resolves to 0 despite gsp_abi=620");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok2) == 0,
+              "sc10c: WB 32p alloc on default GA10x R580 auto succeeds");
+        frees_before = g_free_page_calls;
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok2], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              g_free_page_calls == frees_before + 32,
+              "sc10c: default GA10x R580 auto returns all 32 WB pages directly to buddy");
+        strcpy(nv_rs_profile_version, "615.71.09");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10c: GA10x R615 profile auto resolves to 0");
+
+        /* 10d. Explicit > 0 override works on default GA10x R580; returning to "-1" drains. */
+        nv_rs_profile_version[0] = '\0';
+        CHECK(nv_rs_wb_ho_pool_cap_set("256", &kp) == 0,
+              "sc10d: explicit cap_set(\"256\") on GA10x R580 succeeds");
         CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10c: auto resolves to 256 MiB on gsp_abi=620");
-        CHECK(nv_rs_wb_ho_pool_cap_set("-999", &kp) == -EINVAL,
-              "sc10c: negative values < -1 rejected");
-        CHECK(READ_ONCE(wb_highorder_pool_mb) == -1,
-              "sc10c: rejected cap leaves -1 intact");
+              "sc10d: explicit cap enables WB_HO on GA10x R580");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok3) == 0,
-              "sc10c: fresh WB 32p alloc on R620 auto succeeds");
+              "sc10d: WB 32p alloc succeeds");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok3], 32);
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
-              "sc10c: R620 auto retains 32p in WB_HO");
+              "sc10d: explicit override retains 32p on GA10x R580");
+        frees_before = g_free_page_calls;
+        CHECK(nv_rs_wb_ho_pool_cap_set("-1", &kp) == 0,
+              "sc10d: cap_set(\"-1\") returns to auto on GA10x R580");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10d: returning to auto disables WB_HO on GA10x R580");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              g_free_page_calls == frees_before + 32,
+              "sc10d: returning to auto drained all 32 idle pages on GA10x R580");
+
+        /* 10e. GA10x R620+ driver profile (ga10x_gsp=1, profile="620.73.04") -> auto = 256. */
+        strcpy(nv_rs_profile_version, "620.73.04");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10e: GA10x R620 profile auto resolves to 256 MiB");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok4) == 0,
-              "sc10c: second WB 32p alloc on R620 auto succeeds");
-        CHECK(g_last_telem.ho_pooled == 32 && g_last_telem.o4_8 == 0,
-              "sc10c: second WB alloc reused all 32p from WB_HO");
+              "sc10e: WB 32p alloc on GA10x R620 profile succeeds");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok4], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc10e: GA10x R620 profile auto retains 32p in WB_HO");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok5) == 0,
+              "sc10e: second WB 32p alloc on GA10x R620 profile succeeds");
+        CHECK(g_last_telem.ho_pooled == 32 && g_last_telem.o4_8 == 0,
+              "sc10e: second WB alloc reused all 32p from WB_HO");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok5], 32);
+
+        /* 10f. gsp_bringup R580 vs R620 and live GSP GPU unplug drain. */
+        nv_rs_profile_version[0] = '\0';
+        g_ga10x_gsp = false;
+        gsp_abi = 580;
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10f: gsp_bringup R580 auto resolves to 0");
+        gsp_abi = 620;
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10f: gsp_bringup R620 auto resolves to 256 MiB");
+        CHECK(nv_rs_wb_ho_pool_cap_set("-999", &kp) == -EINVAL &&
+              READ_ONCE(wb_highorder_pool_mb) == -1,
+              "sc10f: negative values < -1 rejected leaving -1 intact");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc10f: 32p still pooled before last GSP GPU leaves");
+        frees_before = g_free_page_calls;
+        nv_rs_wb_ho_drop_live_gsp_gpu();
+        CHECK(atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 0 &&
+              nv_rs_wb_ho_pool_cap_mb() == 0 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              g_free_page_calls == frees_before + 32,
+              "sc10f: removing last GSP GPU drops auto cap to 0 and drains idle WB_HO");
+        /* Explicit > 0 cap still works with 0 GSP GPUs (e.g. GV100 operator opt-in),
+         * and explicit 0 disables and drains on R620. */
+        atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 1);
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok6) == 0,
+              "sc10f: WB 32p alloc on gsp_bringup R620 succeeds");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok6], 32);
         CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0 &&
               nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
-              "sc10c: explicit 0 disables and drains on R620");
+              "sc10f: explicit 0 disables and drains on R620");
+        CHECK(g_may_release_calls > 0, "sc10f: may_release invoked on WB direct-free paths");
+        (void)g_o0_pool_push_calls;
         CHECK(check_invariants("sc10 done") == 0, "sc10 done invariants");
     }
 
@@ -1412,7 +1482,13 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         text = SOURCE.read_text(encoding="utf-8")
         self.assertIn("#define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U", text)
         self.assertIn("static int wb_highorder_pool_mb = -1;", text)
-        self.assertIn(".get = param_get_int,", text)
+        cap_ops = self._extract(
+            text,
+            r"^static const struct kernel_param_ops nv_rs_wb_ho_pool_cap_ops = \{.*?\};",
+            "nv_rs_wb_ho_pool_cap_ops",
+        )
+        self.assertIn(".set = nv_rs_wb_ho_pool_cap_set,", cap_ops)
+        self.assertIn(".get = param_get_int,", cap_ops)
         slice_pool = self._extract(
             text,
             r"^enum nv_rs_pool_kind \{.*?^static unsigned long nv_rs_ho_shrinker_scan\(struct shrinker \*s, struct shrink_control \*sc\)\n\{.*?^\}",

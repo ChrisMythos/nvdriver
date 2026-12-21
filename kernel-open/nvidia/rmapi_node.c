@@ -169,6 +169,7 @@ extern int nv_rs_rmapi_hint_caller_version(void *node, u64 file_owner, u32 pid,
 extern bool nv_rs_rmapi_driver_version_supported(void);
 #ifndef NV_RS_PCI_TEST_EDU
 extern int nv_rs_profile_select(const u8 *value, size_t len, u8 *version, size_t version_len, u32 *open_items);
+extern bool nv_rs_ga10x_gsp_enabled(void);
 extern const char *nv_rs_ga10x_gsp_rm(void);
 #endif
 /* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
@@ -800,6 +801,7 @@ struct nv_rs_rmapi_gpu_node {
     char name[32];
     char bdf[32];
     bool live;
+    bool gsp_rm_gpu;
     bool pascal_userd_gpu;
     bool userd_runtime_live;
     bool userd_pm_lost;
@@ -1194,7 +1196,7 @@ static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 static int system_memory_pool_retain_mb = 0;
 module_param(system_memory_pool_retain_mb, int, 0644);
 MODULE_PARM_DESC(system_memory_pool_retain_mb,
-                 "MiB of freed system memory pages to retain in pool on client close (0=trim all, -1=disable trim)");
+                 "MiB of freed order-0 system memory pages to retain in pool on client close (0=trim all order-0, -1=disable trim; see wb_highorder_pool_mb for high-order WB pool)");
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
 /*
@@ -1226,9 +1228,12 @@ MODULE_PARM_DESC(pat_page_pool_mb,
  *   background `clear_page()` scrubbing, retained across client closes and
  *   reclaimed under memory pressure).
  * - Default `-1` (auto) preserves exact 580.178.04 zero-retention buddy-free
- *   behavior on `gsp_abi < 620` (R580 / GV100) and enables a 256 MiB shrinker-backed
- *   WB pool on `gsp_abi >= 620` (matching Stock 620.85.02). Setting `0` disables
- *   WB retention everywhere; setting `> 0` sets an explicit MiB cap everywhere.
+ *   behavior on pre-GSP GPUs (Kepler–Volta / GV100), EDU test builds, and R580/R615
+ *   GSP-RM paths (including the default `ga10x_gsp=1, ga10x_gsp_rm=580` path), and
+ *   enables a 256 MiB shrinker-backed WB pool only when a live GSP-RM GPU (Turing+)
+ *   is running an active R620+ release (`ga10x_gsp=1` with a >=620 driver profile,
+ *   or `ga10x_gsp=0` with `gsp_abi >= 620`, matching Stock 620.85.02). Setting `0`
+ *   disables WB retention everywhere; setting `> 0` sets an explicit MiB cap everywhere.
  * Distinct from `system_memory_pool_retain_mb` (unshrinkable order-0 pool, default 0).
  */
 #define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U
@@ -1240,7 +1245,7 @@ static const struct kernel_param_ops nv_rs_wb_ho_pool_cap_ops = {
 };
 module_param_cb(wb_highorder_pool_mb, &nv_rs_wb_ho_pool_cap_ops, &wb_highorder_pool_mb, 0644);
 MODULE_PARM_DESC(wb_highorder_pool_mb,
-                 "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (-1=auto: 0 on gsp_abi<620, 256 on gsp_abi>=620; 0=disabled; >0=explicit MiB)");
+                 "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (-1=auto: 256 on live GSP-RM GPU with active R620+ release, 0 on pre-GSP/R580; 0=disabled; >0=explicit MiB)");
 
 /*
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
@@ -2471,12 +2476,52 @@ static u64 nv_rs_pat_pool_cap_mb(void)
     return (u64)READ_ONCE(pat_page_pool_mb);
 }
 
+static atomic_t nv_rs_wb_ho_live_gsp_gpus = ATOMIC_INIT(0);
+
+/* Matches GpuFacts::arch() + GpuFacts::uses_gsp_rm() (src/nvidia/src/rmapi/gpu.rs):
+ * Turing (0x160) through Rubin (0x1c0+) use GSP-RM; Kepler–Volta (<=0x150) are pre-GSP. */
+static inline bool nv_rs_boot0_uses_gsp_rm(u32 boot0)
+{
+    u32 architecture = (((boot0 >> 3) & 0x20U) | ((boot0 >> 24) & 0x1fU)) << 4;
+    return architecture >= 0x160U;
+}
+
+#ifndef NV_RS_PCI_TEST_EDU
+static unsigned int nv_rs_parse_major_version(const char *s)
+{
+    unsigned int major = 0;
+
+    if (!s)
+        return 0;
+    while (*s >= '0' && *s <= '9') {
+        if (major > UINT_MAX / 10U)
+            return UINT_MAX;
+        major = major * 10U + (unsigned int)(*s - '0');
+        s++;
+    }
+    return major;
+}
+#endif
+
+static bool nv_rs_wb_ho_r620_auto_active(void)
+{
+#ifdef NV_RS_PCI_TEST_EDU
+    return false;
+#else
+    if (atomic_read(&nv_rs_wb_ho_live_gsp_gpus) <= 0)
+        return false;
+    if (nv_rs_ga10x_gsp_enabled())
+        return nv_rs_parse_major_version(nv_rs_profile_version) >= 620U;
+    return READ_ONCE(gsp_abi) >= 620U;
+#endif
+}
+
 static u64 nv_rs_wb_ho_pool_cap_mb(void)
 {
     int v = READ_ONCE(wb_highorder_pool_mb);
 
     if (v < 0)
-        return READ_ONCE(gsp_abi) >= 620U ? (u64)NV_RS_WB_HO_POOL_R620_AUTO_MB : 0ULL;
+        return nv_rs_wb_ho_r620_auto_active() ? (u64)NV_RS_WB_HO_POOL_R620_AUTO_MB : 0ULL;
     return (u64)v;
 }
 
@@ -3091,6 +3136,21 @@ static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *
         WRITE_ONCE(wb_highorder_pool_mb, new_mb);
     }
     return 0;
+}
+
+static void nv_rs_wb_ho_drop_live_gsp_gpu(void)
+{
+    if (smp_load_acquire(&nv_rs_wb_ho_pool.inited)) {
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        spin_lock(&nv_rs_wb_ho_pool.lock);
+        atomic_dec(&nv_rs_wb_ho_live_gsp_gpus);
+        spin_unlock(&nv_rs_wb_ho_pool.lock);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (READ_ONCE(wb_highorder_pool_mb) < 0 && !nv_rs_wb_ho_r620_auto_active())
+            nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, 0, true, true);
+    } else {
+        atomic_dec(&nv_rs_wb_ho_live_gsp_gpus);
+    }
 }
 
 static unsigned long nv_rs_ho_shrinker_count(struct shrinker *s, struct shrink_control *sc)
@@ -12976,6 +13036,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         /* GP100/GP104 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
+        node->gsp_rm_gpu = nv_rs_boot0_uses_gsp_rm(desc->boot0);
+        if (node->gsp_rm_gpu)
+            atomic_inc(&nv_rs_wb_ho_live_gsp_gpus);
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
@@ -12989,12 +13052,17 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     result = misc_register(&node->misc);
     if (result) {
         unsigned long flags;
+        bool dropped_gsp_gpu = false;
         nv_rs_rmapi_lock_acquire();
         node->read32 = NULL;
         node->release = NULL;
         node->cookie = NULL;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->live = false;
+        if (node->gsp_rm_gpu) {
+            node->gsp_rm_gpu = false;
+            dropped_gsp_gpu = true;
+        }
         node->userd_runtime_live = false;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
@@ -13006,6 +13074,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
         mutex_unlock(&nv_rs_rmapi_lock);
+        if (dropped_gsp_gpu)
+            nv_rs_wb_ho_drop_live_gsp_gpu();
         return result;
     }
     if (nv_rs_compat_gpu_registered && nv_rs_compat_class) {
@@ -13241,6 +13311,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #endif
     int minor;
     int stop_err = 0;
+    bool dropped_gsp_gpu = false;
     if (!nv_rs_rmapi_state)
         return;
     /* Revoke the dma-bufs over this GPU before the device and BAR1 go, and refuse new ones until
@@ -13262,6 +13333,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
+        if (nv_rs_rmapi_gpu_nodes[minor].gsp_rm_gpu) {
+            nv_rs_rmapi_gpu_nodes[minor].gsp_rm_gpu = false;
+            dropped_gsp_gpu = true;
+        }
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_runtime_live = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_configured = false;
         nv_rs_rmapi_gpu_nodes[minor].dyn_bar1_static_end = 0;
@@ -13297,6 +13372,8 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
+    if (dropped_gsp_gpu)
+        nv_rs_wb_ho_drop_live_gsp_gpu();
     if (minor >= 0) {
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
