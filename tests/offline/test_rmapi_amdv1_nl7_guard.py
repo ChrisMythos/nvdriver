@@ -180,6 +180,12 @@ static inline struct scatterlist *sg_next(struct scatterlist *sg) { return sg + 
 
 static int g_live_pad_pages;
 static int g_live_sg_tables;
+static u64 g_budget_limit = 100000;
+static u64 g_extra_charged;
+static u64 g_returned_reserved;
+static unsigned int g_alloc_page_calls;
+static bool g_fail_alloc_page;
+static bool g_fail_sg_alloc;
 #ifdef CONFIG_IOMMU_API
 static u64 g_pad_pfn_queue[8];
 static unsigned int g_pad_pfn_idx;
@@ -189,11 +195,53 @@ static bool g_fail_dma_map;
 static bool g_multi_dma_seg;
 static dma_addr_t g_dma_iova_base = 0x100000000ULL;
 
+static u64 nv_rs_rmapi_total_pool_pages(void) { return 0; }
+static u64 nv_rs_rmapi_total_max_pages(void) { return g_budget_limit; }
+static u64 nv_rs_rmapi_memory_max_pages(void) { return g_budget_limit; }
+
+static bool nv_rs_alloc_reg_charge_extra(u64 pages, bool user_pinned,
+                                         u64 pool_pages, u64 total_max, u64 mem_max)
+{
+    (void)user_pinned;
+    (void)pool_pages;
+    (void)total_max;
+    if (g_extra_charged + pages > mem_max)
+        return false;
+    g_extra_charged += pages;
+    return true;
+}
+
+static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned)
+{
+    (void)user_pinned;
+    assert(g_live_pad_pages == 0);
+    assert(pages <= g_extra_charged);
+    g_extra_charged -= pages;
+}
+
+static void nv_rs_rmapi_uncharge_extra(u64 pages, bool user_pinned)
+{
+    nv_rs_alloc_reg_uncharge_extra(pages, user_pinned);
+}
+
+static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned)
+{
+    (void)token;
+    (void)user_pinned;
+    g_returned_reserved += pages;
+}
+
+static void put_device(struct device *dev) { (void)dev; }
+static void kvfree(const void *p) { free((void *)p); }
+
 #ifdef CONFIG_IOMMU_API
 static struct page *alloc_page(unsigned int gfp)
 {
     struct page *p;
     assert((gfp & __GFP_ZERO) != 0);
+    g_alloc_page_calls++;
+    if (g_fail_alloc_page)
+        return NULL;
     p = calloc(1, sizeof(*p));
     assert(p != NULL);
     if (g_pad_pfn_idx < g_pad_pfn_count)
@@ -215,6 +263,8 @@ static void __free_page(struct page *p)
 static int sg_alloc_table(struct sg_table *sgt, unsigned int nents, unsigned int gfp)
 {
     (void)gfp;
+    if (g_fail_sg_alloc)
+        return -12;
     sgt->sgl = calloc(nents, sizeof(struct scatterlist));
     if (!sgt->sgl)
         return -12;
@@ -326,15 +376,26 @@ struct nv_rs_dma_check_ctx {
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
     enum dma_data_direction dir;
+    u64 alloc_token;
     u32 gpu_id;
+    bool contiguous;
+    bool user_pinned;
+    u64 charge;
+    u64 reserved;
     u64 count;
     struct sg_table sgt;
     struct page *sg_pad_page;
+    u64 sg_pad_charge;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
-    bool contiguous;
     bool needs_sync;
+    unsigned long *mapped_pfn_ranks;
+    unsigned long *mapped_pfn_bits;
+    u64 mapped_pfn_charge;
+    void *sorted_mapped_pfns;
+    u64 sorted_mapped_count;
+    u64 sorted_mapped_charge;
     u64 encoded[];
 };
 
@@ -581,18 +642,103 @@ int main(void)
     g_multi_dma_seg = false;
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
 
-    /* 8. dma_map_sgtable failure frees both sgt and sg_pad_page cleanly (zero leak). */
+    /* 8. dma_map_sgtable failure frees both sgt and sg_pad_page and refunds sg_pad_charge. */
     g_fail_dma_map = true;
     dm = alloc_dm(&dev_amd, N_32M);
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0 && g_live_sg_tables == 0);
+    assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+           g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0);
     free(dm);
     g_fail_dma_map = false;
+
+    /* 9. Budget refusal falls back unpadded without calling alloc_page. */
+    g_budget_limit = 0;
+    g_alloc_page_calls = 0;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+           g_alloc_page_calls == 0 && g_extra_charged == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+    g_budget_limit = 100000;
+
+    /* 10. alloc_page OOM & sg_alloc_table failure free pad storage before refunding charge. */
+    g_fail_alloc_page = true;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+           g_live_pad_pages == 0 && g_extra_charged == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+    g_fail_alloc_page = false;
+
+    {
+        u64 bytes_nl7 = 0;
+        dm = alloc_dm(&dev_amd, N_32M);
+        assert(sg_alloc_table_from_pages_segment(&dm->sgt, ptrs, N_32M, 0,
+                                                 (unsigned long)N_32M << PAGE_SHIFT,
+                                                 NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL) == 0);
+        g_fail_sg_alloc = true;
+        assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, ptrs, &bytes_nl7) == false);
+        assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+               g_live_pad_pages == 0 && g_extra_charged == 0);
+        g_fail_sg_alloc = false;
+        sg_free_table(&dm->sgt);
+        free(dm);
+    }
+
+    /* 11. Normal teardown via nv_rs_rmapi_dma_map_free_unmapped frees pad before refunding. */
+    dm = alloc_dm(&dev_amd, N_32M);
+    dm->charge = 10;
+    dm->reserved = 10;
+    dm->alloc_token = 77;
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page != NULL && dm->sg_pad_charge == 1 && g_extra_charged == 1);
+    nv_rs_rmapi_dma_map_free_unmapped(dm);
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
+           g_returned_reserved == 10);
+
+    /* 12. Overflow scatterlist page charge when orig_nents == count (multiple of pages_per_sg). */
+    {
+        const unsigned int ppsg = (unsigned int)(PAGE_SIZE / sizeof(struct scatterlist));
+        unsigned int full_count = ppsg * ((N_32M + ppsg - 1) / ppsg);
+        struct page syn_pg = { .pfn = 0x100002ULL };
+        struct page *syn_ptrs[1] = { &syn_pg };
+        u64 bytes_nl7 = 0;
+
+        dm = alloc_dm(&dev_amd, full_count);
+        assert(sg_alloc_table(&dm->sgt, full_count, GFP_KERNEL) == 0);
+        for (unsigned int i = 0; i < full_count; i++)
+            sg_set_page(&dm->sgt.sgl[i], &syn_pg, 2 * (unsigned int)PAGE_SIZE, 0);
+        assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
+        assert(dm->sg_pad_charge == 2 && g_extra_charged == 2 && g_live_pad_pages == 1);
+        sg_free_table(&dm->sgt);
+        nv_rs_rmapi_dma_release_sg_pad_locked(dm);
+        assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+               g_live_pad_pages == 0 && g_extra_charged == 0);
+        free(dm);
+    }
+#else
+    (void)g_alloc_page_calls;
+    (void)g_fail_alloc_page;
+    (void)nv_rs_rmapi_total_pool_pages;
+    (void)nv_rs_rmapi_total_max_pages;
+    (void)nv_rs_rmapi_memory_max_pages;
+    (void)nv_rs_alloc_reg_charge_extra;
+    dm = alloc_dm(&dev_amd, N_32M);
+    dm->charge = 10;
+    dm->reserved = 10;
+    dm->alloc_token = 77;
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_extra_charged == 0);
+    nv_rs_rmapi_dma_map_free_unmapped(dm);
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
+           g_returned_reserved == 10);
 #endif
 
     free(ptrs);
     free(backing);
-    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0);
     return 0;
 }
 """
@@ -603,9 +749,12 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         fns = [
             "nv_rs_rmapi_dma_free_sg_pad",
+            "nv_rs_rmapi_dma_release_sg_pad_locked",
             "nv_rs_rmapi_dma_sg_lead_bytes",
+            "nv_rs_rmapi_dma_map_free_unmapped",
         ]
         if "-DCONFIG_IOMMU_API=1" in extra_cflags:
+            fns.insert(0, "nv_rs_rmapi_dma_sg_pages")
             fns.extend([
                 "nv_rs_dev_has_amdv1_8k_iommu",
                 "nv_rs_sg_amdv1_nl7_bytes",

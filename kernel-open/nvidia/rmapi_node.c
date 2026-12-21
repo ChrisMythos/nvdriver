@@ -1067,8 +1067,11 @@ struct nv_rs_rmapi_dma_map {
      * `dm->sgt` would otherwise map a significant portion of a >= 32 MiB allocation with
      * `8 KiB .. 256 KiB` (`NextLevel=7`) IOMMU PTEs, shifting every allocation page's IOVA
      * parity by +4 KiB so `iommu_map_nosync` emits 4 KiB PTEs instead of thrashing the
-     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. */
+     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. `sg_pad_charge` records the extra pages admitted
+     * for `sg_pad_page` plus any overflow scatterlist page (1 or 2 pages), refunded when the
+     * guard page is discarded or the map is freed. */
     struct page *sg_pad_page;
+    u64 sg_pad_charge;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -3962,6 +3965,19 @@ static inline void nv_rs_rmapi_dma_free_sg_pad(struct nv_rs_rmapi_dma_map *dm)
     }
 }
 
+/* Frees the optional AMD-Vi guard page and refunds its admitted extra budget charge under
+ * `nv_rs_rmapi_alloc_lock`, storage first and charge after it, when an unpublished
+ * whole-allocation scatterlist is discarded while `dm` remains alive for per-page fallback. */
+static void nv_rs_rmapi_dma_release_sg_pad_locked(struct nv_rs_rmapi_dma_map *dm)
+{
+    u64 pad_charge = dm->sg_pad_charge;
+
+    nv_rs_rmapi_dma_free_sg_pad(dm);
+    dm->sg_pad_charge = 0;
+    if (pad_charge)
+        nv_rs_alloc_reg_uncharge_extra(pad_charge, dm->user_pinned);
+}
+
 static inline u64 nv_rs_rmapi_dma_sg_lead_bytes(const struct nv_rs_rmapi_dma_map *dm)
 {
     return dm->sg_pad_page ? PAGE_SIZE : 0;
@@ -3971,12 +3987,13 @@ static void nv_rs_rmapi_dma_map_free_locked(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 charge = dm->charge;
     u64 reserved = dm->reserved;
-    u64 index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge;
+    u64 index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge + dm->sg_pad_charge;
     u64 alloc_token = dm->alloc_token;
     bool user_pinned = dm->user_pinned;
 
     WARN_ON_ONCE(dm->sg_mapped || dm->contiguous);
     nv_rs_rmapi_dma_free_sg_pad(dm);
+    dm->sg_pad_charge = 0;
     kvfree(dm->mapped_pfn_ranks ? dm->mapped_pfn_ranks : dm->mapped_pfn_bits);
     kvfree(dm->sorted_mapped_pfns);
     dm->sorted_mapped_pfns = NULL;
@@ -4074,7 +4091,8 @@ static void nv_rs_rmapi_dma_map_free_unmapped(struct nv_rs_rmapi_dma_map *dm)
     nv_rs_rmapi_dma_free_sg_pad(dm);
     charge = dm->charge;
     reserved = dm->reserved;
-    index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge;
+    index_charge = dm->sorted_mapped_charge + dm->mapped_pfn_charge + dm->sg_pad_charge;
+    dm->sg_pad_charge = 0;
     user_pinned = dm->user_pinned;
     alloc_token = dm->alloc_token;
     put_device(dm->dev);
@@ -4245,6 +4263,7 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         struct page *pad;
         unsigned int i;
         u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7;
+        u64 base_sg_pages, padded_sg_pages, pad_charge;
 
         if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
             dm->count < 8192 || dm->count > UINT_MAX - 1 ||
@@ -4264,9 +4283,26 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         if (padded_nl7 >= bytes_nl7)
             return false;
 
-        pad = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        if (!pad)
+        /* Admit the guard page plus any extra scatterlist page required for the extra
+         * entry before allocating, keeping `dm` strictly within the driver's memory budget
+         * (nv_rs_rmapi_dma_map contract). Call `nv_rs_alloc_reg_charge_extra` directly so
+         * an opportunistic padding miss leaves `nv_rs_rmapi_extra_charge_need` untouched
+         * and falls back cleanly to the unpadded scatterlist. */
+        base_sg_pages = nv_rs_rmapi_dma_sg_pages(dm->count);
+        padded_sg_pages = nv_rs_rmapi_dma_sg_pages((u64)dm->sgt.orig_nents + 1);
+        pad_charge = 1 + (padded_sg_pages > base_sg_pages ?
+                          padded_sg_pages - base_sg_pages : 0);
+        if (!nv_rs_alloc_reg_charge_extra(pad_charge, dm->user_pinned,
+                                          nv_rs_rmapi_total_pool_pages(),
+                                          nv_rs_rmapi_total_max_pages(),
+                                          nv_rs_rmapi_memory_max_pages()))
             return false;
+
+        pad = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!pad) {
+            nv_rs_alloc_reg_uncharge_extra(pad_charge, dm->user_pinned);
+            return false;
+        }
         if (page_to_pfn(pad) + 1 == page_to_pfn(pages[0])) {
             struct page *pad2 = alloc_page(GFP_KERNEL | __GFP_ZERO);
 
@@ -4274,12 +4310,14 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
             if (!pad2 || page_to_pfn(pad2) + 1 == page_to_pfn(pages[0])) {
                 if (pad2)
                     __free_page(pad2);
+                nv_rs_alloc_reg_uncharge_extra(pad_charge, dm->user_pinned);
                 return false;
             }
             pad = pad2;
         }
         if (sg_alloc_table(&padded, dm->sgt.orig_nents + 1, GFP_KERNEL)) {
             __free_page(pad);
+            nv_rs_alloc_reg_uncharge_extra(pad_charge, dm->user_pinned);
             return false;
         }
         dst = padded.sgl;
@@ -4291,6 +4329,7 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         sg_free_table(&dm->sgt);
         dm->sgt = padded;
         dm->sg_pad_page = pad;
+        dm->sg_pad_charge = pad_charge;
         return true;
     }
 #else
@@ -4322,7 +4361,7 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
     padded = nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, pages, &bytes_nl7);
     if (dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0)) {
         sg_free_table(&dm->sgt);
-        nv_rs_rmapi_dma_free_sg_pad(dm);
+        nv_rs_rmapi_dma_release_sg_pad_locked(dm);
         return false;
     }
     lead_bytes = nv_rs_rmapi_dma_sg_lead_bytes(dm);
@@ -4348,7 +4387,7 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
         /* page-aligned segments cover every page; a table that does not is never used */
         dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
         sg_free_table(&dm->sgt);
-        nv_rs_rmapi_dma_free_sg_pad(dm);
+        nv_rs_rmapi_dma_release_sg_pad_locked(dm);
         memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
         return false;
     }
@@ -4384,7 +4423,7 @@ static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
         return;
     dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
     sg_free_table(&dm->sgt);
-    nv_rs_rmapi_dma_free_sg_pad(dm);
+    nv_rs_rmapi_dma_release_sg_pad_locked(dm);
     memset(&dm->sgt, 0, sizeof(dm->sgt));
     memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
     dm->sg_mapped = false;
