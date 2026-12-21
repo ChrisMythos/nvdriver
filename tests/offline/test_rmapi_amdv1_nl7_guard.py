@@ -139,9 +139,8 @@ static inline struct iommu_domain *iommu_get_domain_for_dev(struct device *dev)
 {
     return dev->domain;
 }
-#endif
-
 static inline u64 page_to_pfn(const struct page *p) { return p->pfn; }
+#endif
 
 struct scatterlist {
     struct page *page;
@@ -157,11 +156,14 @@ struct sg_table {
     unsigned int orig_nents;
 };
 
+#ifdef CONFIG_IOMMU_API
 static inline struct page *sg_page(const struct scatterlist *sg) { return sg->page; }
 static inline phys_addr_t sg_phys(const struct scatterlist *sg)
 {
     return (sg->page->pfn << PAGE_SHIFT) + sg->offset;
 }
+static inline struct scatterlist *sg_next(struct scatterlist *sg) { return sg + 1; }
+#endif
 static inline void sg_set_page(struct scatterlist *sg, struct page *page,
                                unsigned int len, unsigned int offset)
 {
@@ -169,7 +171,6 @@ static inline void sg_set_page(struct scatterlist *sg, struct page *page,
     sg->length = len;
     sg->offset = offset;
 }
-static inline struct scatterlist *sg_next(struct scatterlist *sg) { return sg + 1; }
 
 #define sg_dma_address(sg) ((sg)->dma_address)
 #define sg_dma_len(sg)     ((sg)->dma_length)
@@ -192,6 +193,9 @@ static unsigned int g_pad_pfn_idx;
 static unsigned int g_pad_pfn_count;
 #endif
 static bool g_fail_dma_map;
+static bool g_fail_dma_map_when_padded;
+static u64 g_peak_extra_charged;
+static unsigned int g_dma_map_calls;
 static bool g_multi_dma_seg;
 static dma_addr_t g_dma_iova_base = 0x100000000ULL;
 
@@ -208,14 +212,19 @@ static bool nv_rs_alloc_reg_charge_extra(u64 pages, bool user_pinned,
     if (g_extra_charged + pages > mem_max)
         return false;
     g_extra_charged += pages;
+    if (g_extra_charged > g_peak_extra_charged)
+        g_peak_extra_charged = g_extra_charged;
     return true;
 }
 
 static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned)
 {
     (void)user_pinned;
-    assert(g_live_pad_pages == 0);
     assert(pages <= g_extra_charged);
+    /* Storage-before-refund invariant: remaining admitted charge must always cover
+     * every still-live guard page and no overlapping second SG table may still exist. */
+    assert(g_live_sg_tables <= 1);
+    assert(g_extra_charged - pages >= (u64)g_live_pad_pages);
     g_extra_charged -= pages;
 }
 
@@ -324,10 +333,13 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
     (void)dev;
     (void)dir;
     (void)attrs;
+    g_dma_map_calls++;
     if (g_fail_dma_map)
         return -5;
     for (i = 0; i < sgt->orig_nents; i++)
         total += sgt->sgl[i].length;
+    if (g_fail_dma_map_when_padded && total > (8192ULL << PAGE_SHIFT))
+        return -12;
     if (!g_multi_dma_seg) {
         sgt->nents = 1;
         sgt->sgl[0].dma_address = g_dma_iova_base;
@@ -642,22 +654,54 @@ int main(void)
     g_multi_dma_seg = false;
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
 
-    /* 8. dma_map_sgtable failure frees both sgt and sg_pad_page and refunds sg_pad_charge. */
+    /* 8. dma_map_sgtable failure frees both sgt and sg_pad_page, retries unpadded, and
+     *    returns false cleanly with zero leak when unpadded also fails. */
     g_fail_dma_map = true;
+    g_dma_map_calls = 0;
     dm = alloc_dm(&dev_amd, N_32M);
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+    assert(g_dma_map_calls == 2); /* padded attempt + unpadded fallback attempt */
     assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
            g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0);
     free(dm);
     g_fail_dma_map = false;
 
-    /* 9. Budget refusal falls back unpadded without calling alloc_page. */
-    g_budget_limit = 0;
+    /* 8b. Arch Minor #2: when DMA mapping rejects ONLY the enlarged padded span,
+     *     nv_rs_rmapi_dma_map_whole() retries unpadded and preserves whole-buffer adjacency! */
+    g_fail_dma_map_when_padded = true;
+    g_dma_map_calls = 0;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(g_dma_map_calls == 2);
+    assert(dm->sg_mapped == true && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+           g_live_pad_pages == 0 && g_extra_charged == 0);
+    {
+        u64 base = 0;
+        assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) && base == g_dma_iova_base);
+    }
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+    g_fail_dma_map_when_padded = false;
+
+    /* 9. Peak-cost budget admission: headroom enough for persistent keep_charge (1) but NOT
+     *    for peak overlap (2 + padded_sg_pages) refuses padding with 0 alloc_page calls! */
+    g_budget_limit = 2; /* keep_charge == 1, peak_charge == 2 + 1 == 3 -> refused */
     g_alloc_page_calls = 0;
     dm = alloc_dm(&dev_amd, N_32M);
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
     assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
            g_alloc_page_calls == 0 && g_extra_charged == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+
+    /* 9b. With peak headroom available (3 pages), padding admits peak_charge=3, frees old
+     *     table, and refunds transient overlap down to keep_charge=1! */
+    g_budget_limit = 3;
+    g_peak_extra_charged = 0;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(g_peak_extra_charged == 3 && dm->sg_pad_page != NULL &&
+           dm->sg_pad_charge == 1 && g_extra_charged == 1);
     nv_rs_rmapi_dma_unmap_whole_discard(dm);
     free(dm);
     g_budget_limit = 100000;
@@ -721,15 +765,19 @@ int main(void)
 #else
     (void)g_alloc_page_calls;
     (void)g_fail_alloc_page;
+    (void)g_fail_dma_map_when_padded;
+    (void)g_peak_extra_charged;
     (void)nv_rs_rmapi_total_pool_pages;
     (void)nv_rs_rmapi_total_max_pages;
     (void)nv_rs_rmapi_memory_max_pages;
     (void)nv_rs_alloc_reg_charge_extra;
+    g_dma_map_calls = 0;
     dm = alloc_dm(&dev_amd, N_32M);
     dm->charge = 10;
     dm->reserved = 10;
     dm->alloc_token = 77;
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(g_dma_map_calls == 1);
     assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_extra_charged == 0);
     nv_rs_rmapi_dma_map_free_unmapped(dm);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
