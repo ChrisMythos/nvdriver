@@ -2740,151 +2740,6 @@ class TestNodeLockOrder(unittest.TestCase):
                     out.setdefault(mname, set()).update(mids)
                 return out
 
-            def local_guards_at(clean, cur_mod, pos, in_self_guard_impl=False):
-                """Resolve `(guard_names, mod_imports)` visible at `pos` inside function body
-                `clean`, hoisting only direct `use`/`type` items of blocks that enclose `pos`."""
-                cur_guards = set(mod_guards[cur_mod])
-                if in_self_guard_impl:
-                    cur_guards.add("Self")
-                cur_mod_imp = base_mod_imp_of(cur_mod)
-                if not re.search(r"\b(?:use|type|struct|enum|union|trait)\b", clean):
-                    return cur_guards, cur_mod_imp
-
-                blk_s, blk_e = 0, len(clean)
-                while True:
-                    blk_text = clean[blk_s:blk_e]
-                    hoisted_uses = []
-                    hoisted_types = []
-                    uncond_non_guard_defs = set()
-                    for item in direct_block_items(blk_text):
-                        um = re.match(
-                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);$",
-                            item,
-                            flags=re.S,
-                        )
-                        if um:
-                            is_cfg = has_removing_cfg_attr(um[1])
-                            for path_segs, orig, alias in parse_use_tree([], um[2]):
-                                hoisted_uses.append((is_cfg, path_segs, orig, alias))
-                            continue
-                        tm = re.match(
-                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?type\s+((?:r#)?[A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*=\s*([^;]+);$",
-                            item,
-                            flags=re.S,
-                        )
-                        if tm:
-                            hoisted_types.append(
-                                (has_removing_cfg_attr(tm[1]), strip_raw(tm[2]), tm[3])
-                            )
-                            continue
-                        dm = re.match(
-                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b",
-                            item,
-                            flags=re.S,
-                        )
-                        if dm and not has_removing_cfg_attr(dm[1]):
-                            d_name = strip_raw(dm[2])
-                            if d_name != "VersionLockGuard":
-                                uncond_non_guard_defs.add(d_name)
-
-                    if hoisted_uses or hoisted_types or uncond_non_guard_defs:
-                        for d_name in uncond_non_guard_defs:
-                            cur_guards.discard(d_name)
-                        blk_mod_imp = {}
-                        uncond_mod_aliases = set()
-
-                        # Shadow outer non-VersionLockGuard guard aliases unconditionally redefined
-                        # by non-guard `use`/`type` items in this block, then converge guard additions.
-                        local_g_changed = True
-                        while local_g_changed:
-                            local_g_changed = False
-                            for is_cfg, path_segs, orig, alias in hoisted_uses:
-                                emi = merge_effective_mod_imp(
-                                    cur_mod_imp, blk_mod_imp, uncond_mod_aliases
-                                )
-                                prog, matched_mod = apply_use_mod_entry(
-                                    path_segs, orig, alias, cur_mod, blk_mod_imp, emi
-                                )
-                                if prog:
-                                    local_g_changed = True
-                                if matched_mod and not is_cfg and alias not in uncond_mod_aliases:
-                                    uncond_mod_aliases.add(alias)
-                                    local_g_changed = True
-                                orig_n = strip_raw(orig)
-                                alias_n = strip_raw(alias)
-                                src_mods = resolve_mod_path(path_segs, cur_mod, emi)
-                                if orig_n == "*":
-                                    for sm in src_mods:
-                                        for g in mod_guards[sm]:
-                                            if g not in uncond_non_guard_defs and g not in cur_guards:
-                                                cur_guards.add(g)
-                                                local_g_changed = True
-                                else:
-                                    if path_segs:
-                                        is_g = (
-                                            any(orig_n in mod_guards[sm] for sm in src_mods)
-                                            if src_mods
-                                            else orig_n == "VersionLockGuard"
-                                        )
-                                    else:
-                                        is_g = orig_n in cur_guards
-                                    if is_g and alias_n not in kw_skip and alias_n not in cur_guards:
-                                        cur_guards.add(alias_n)
-                                        local_g_changed = True
-                            emi = merge_effective_mod_imp(
-                                cur_mod_imp, blk_mod_imp, uncond_mod_aliases
-                            )
-                            for is_cfg, t_alias, t_rhs in hoisted_types:
-                                if t_alias not in kw_skip and t_alias not in cur_guards:
-                                    if text_names_guard_type(
-                                        t_rhs,
-                                        cur_mod,
-                                        cur_guards,
-                                        emi,
-                                        in_self_guard_impl=in_self_guard_impl,
-                                    ):
-                                        cur_guards.add(t_alias)
-                                        local_g_changed = True
-                        cur_mod_imp = merge_effective_mod_imp(
-                            cur_mod_imp, blk_mod_imp, uncond_mod_aliases
-                        )
-                        for is_cfg, t_alias, t_rhs in hoisted_types:
-                            if (
-                                not is_cfg
-                                and t_alias != "VersionLockGuard"
-                                and not text_names_guard_type(
-                                    t_rhs,
-                                    cur_mod,
-                                    cur_guards,
-                                    cur_mod_imp,
-                                    in_self_guard_impl=in_self_guard_impl,
-                                )
-                            ):
-                                cur_guards.discard(t_alias)
-
-                    # Find the direct child `{ ... }` block enclosing `pos`, if any.
-                    next_blk = None
-                    bd = 0
-                    child_open = None
-                    for idx_c in range(blk_s, blk_e):
-                        ch_c = clean[idx_c]
-                        if ch_c == "{":
-                            if bd == 0:
-                                child_open = idx_c + 1
-                            bd += 1
-                        elif ch_c == "}":
-                            if bd > 0:
-                                bd -= 1
-                                if bd == 0 and child_open is not None:
-                                    if child_open <= pos <= idx_c:
-                                        next_blk = (child_open, idx_c)
-                                        break
-                                    child_open = None
-                    if next_blk is None:
-                        break
-                    blk_s, blk_e = next_blk
-                return cur_guards, cur_mod_imp
-
             changed = True
             while changed:
                 changed = sync_mod_probers()
@@ -2948,9 +2803,17 @@ class TestNodeLockOrder(unittest.TestCase):
                                 g_mod_changed = True
 
             # Propagate imported `Drop` trait aliases per module (e.g. `use core::ops::Drop as GuardDrop;`)
-            # so `impl GuardDrop for VersionLockGuard` and `impl core :: ops :: Drop for VersionLockGuard`
-            # are classified as the destructor.
-            mod_drop_traits = {m["id"]: {"Drop"} for m in modules}
+            # so `impl GuardDrop for VersionLockGuard`, `impl core :: ops :: Drop for VersionLockGuard`,
+            # and `use core::ops as guard_ops; impl guard_ops::Drop for VersionLockGuard` are classified
+            # as the destructor while file-local unrelated `trait Drop` definitions are excluded.
+            mod_drop_traits = {
+                m["id"]: (
+                    set()
+                    if "Drop" in mod_direct_items[m["id"]]["local_type_defs"]
+                    else {"Drop"}
+                )
+                for m in modules
+            }
             drop_mod_changed = True
             while drop_mod_changed:
                 drop_mod_changed = False
@@ -2972,23 +2835,199 @@ class TestNodeLockOrder(unittest.TestCase):
                                         drop_mod_changed = True
                             continue
                         if clean_segs:
-                            if src_mods:
-                                is_drop = any(orig_n in mod_drop_traits[sm] for sm in src_mods)
-                            else:
-                                is_drop = orig_n == "Drop" and clean_segs in (
-                                    ["core", "ops"],
-                                    ["std", "ops"],
-                                    ["ops"],
-                                )
+                            is_drop = (
+                                any(orig_n in mod_drop_traits[sm] for sm in src_mods)
+                                if src_mods
+                                else orig_n == "Drop"
+                            )
                         else:
                             is_drop = orig_n in dset
                         if is_drop and alias_n not in kw_skip and alias_n not in dset:
                             dset.add(alias_n)
                             drop_mod_changed = True
 
+            def local_scope_at(clean, cur_mod, pos, in_self_guard_impl=False):
+                """Resolve `(guard_names, mod_imports, drop_traits)` visible at `pos` inside
+                function body `clean`, hoisting only direct `use`/`type`/type-def items of
+                blocks that enclose `pos`."""
+                cur_guards = set(mod_guards[cur_mod])
+                if in_self_guard_impl:
+                    cur_guards.add("Self")
+                cur_drop_traits = set(mod_drop_traits[cur_mod])
+                cur_mod_imp = base_mod_imp_of(cur_mod)
+                if not re.search(r"\b(?:use|type|struct|enum|union|trait)\b", clean):
+                    return cur_guards, cur_mod_imp, cur_drop_traits
+
+                blk_s, blk_e = 0, len(clean)
+                while True:
+                    blk_text = clean[blk_s:blk_e]
+                    hoisted_uses = []
+                    hoisted_types = []
+                    uncond_local_defs = set()
+                    for item in direct_block_items(blk_text):
+                        um = re.match(
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);$",
+                            item,
+                            flags=re.S,
+                        )
+                        if um:
+                            is_cfg = has_removing_cfg_attr(um[1])
+                            for path_segs, orig, alias in parse_use_tree([], um[2]):
+                                hoisted_uses.append((is_cfg, path_segs, orig, alias))
+                            continue
+                        tm = re.match(
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?type\s+((?:r#)?[A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*=\s*([^;]+);$",
+                            item,
+                            flags=re.S,
+                        )
+                        if tm:
+                            hoisted_types.append(
+                                (has_removing_cfg_attr(tm[1]), strip_raw(tm[2]), tm[3])
+                            )
+                            continue
+                        dm = re.match(
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b",
+                            item,
+                            flags=re.S,
+                        )
+                        if dm and not has_removing_cfg_attr(dm[1]):
+                            uncond_local_defs.add(strip_raw(dm[2]))
+
+                    uncond_non_guard_defs = uncond_local_defs - {"VersionLockGuard"}
+                    if hoisted_uses or hoisted_types or uncond_local_defs:
+                        for d_name in uncond_non_guard_defs:
+                            cur_guards.discard(d_name)
+                        for d_name in uncond_local_defs:
+                            cur_drop_traits.discard(d_name)
+                        blk_mod_imp = {}
+                        uncond_mod_aliases = set()
+
+                        # Shadow outer non-VersionLockGuard guard aliases unconditionally redefined
+                        # by non-guard `use`/`type` items in this block, then converge guard & Drop
+                        # alias additions.
+                        local_g_changed = True
+                        while local_g_changed:
+                            local_g_changed = False
+                            for is_cfg, path_segs, orig, alias in hoisted_uses:
+                                emi = merge_effective_mod_imp(
+                                    cur_mod_imp, blk_mod_imp, uncond_mod_aliases
+                                )
+                                prog, matched_mod = apply_use_mod_entry(
+                                    path_segs, orig, alias, cur_mod, blk_mod_imp, emi
+                                )
+                                if prog:
+                                    local_g_changed = True
+                                if matched_mod and not is_cfg and alias not in uncond_mod_aliases:
+                                    uncond_mod_aliases.add(alias)
+                                    local_g_changed = True
+                                orig_n = strip_raw(orig)
+                                alias_n = strip_raw(alias)
+                                clean_segs = [strip_raw(s) for s in path_segs if s]
+                                src_mods = resolve_mod_path(path_segs, cur_mod, emi)
+                                if orig_n == "*":
+                                    for sm in src_mods:
+                                        for g in mod_guards[sm]:
+                                            if g not in uncond_non_guard_defs and g not in cur_guards:
+                                                cur_guards.add(g)
+                                                local_g_changed = True
+                                        for d in mod_drop_traits[sm]:
+                                            if d not in uncond_local_defs and d not in cur_drop_traits:
+                                                cur_drop_traits.add(d)
+                                                local_g_changed = True
+                                else:
+                                    if path_segs:
+                                        is_g = (
+                                            any(orig_n in mod_guards[sm] for sm in src_mods)
+                                            if src_mods
+                                            else orig_n == "VersionLockGuard"
+                                        )
+                                    else:
+                                        is_g = orig_n in cur_guards
+                                    if is_g and alias_n not in kw_skip and alias_n not in cur_guards:
+                                        cur_guards.add(alias_n)
+                                        local_g_changed = True
+                                    if clean_segs:
+                                        is_drop = (
+                                            any(orig_n in mod_drop_traits[sm] for sm in src_mods)
+                                            if src_mods
+                                            else orig_n == "Drop"
+                                        )
+                                    else:
+                                        is_drop = orig_n in cur_drop_traits
+                                    if (
+                                        is_drop
+                                        and alias_n not in kw_skip
+                                        and alias_n not in cur_drop_traits
+                                    ):
+                                        cur_drop_traits.add(alias_n)
+                                        local_g_changed = True
+                            emi = merge_effective_mod_imp(
+                                cur_mod_imp, blk_mod_imp, uncond_mod_aliases
+                            )
+                            for is_cfg, t_alias, t_rhs in hoisted_types:
+                                if t_alias not in kw_skip and t_alias not in cur_guards:
+                                    if text_names_guard_type(
+                                        t_rhs,
+                                        cur_mod,
+                                        cur_guards,
+                                        emi,
+                                        in_self_guard_impl=in_self_guard_impl,
+                                    ):
+                                        cur_guards.add(t_alias)
+                                        local_g_changed = True
+                        cur_mod_imp = merge_effective_mod_imp(
+                            cur_mod_imp, blk_mod_imp, uncond_mod_aliases
+                        )
+                        for is_cfg, t_alias, t_rhs in hoisted_types:
+                            if (
+                                not is_cfg
+                                and t_alias != "VersionLockGuard"
+                                and not text_names_guard_type(
+                                    t_rhs,
+                                    cur_mod,
+                                    cur_guards,
+                                    cur_mod_imp,
+                                    in_self_guard_impl=in_self_guard_impl,
+                                )
+                            ):
+                                cur_guards.discard(t_alias)
+
+                    # Find the direct child `{ ... }` block enclosing `pos`, if any.
+                    next_blk = None
+                    bd = 0
+                    child_open = None
+                    for idx_c in range(blk_s, blk_e):
+                        ch_c = clean[idx_c]
+                        if ch_c == "{":
+                            if bd == 0:
+                                child_open = idx_c + 1
+                            bd += 1
+                        elif ch_c == "}":
+                            if bd > 0:
+                                bd -= 1
+                                if bd == 0 and child_open is not None:
+                                    if child_open <= pos <= idx_c:
+                                        next_blk = (child_open, idx_c)
+                                        break
+                                    child_open = None
+                    if next_blk is None:
+                        break
+                    blk_s, blk_e = next_blk
+                return cur_guards, cur_mod_imp, cur_drop_traits
+
+            def enclosing_fn_of(pos, im_mod):
+                best = None
+                for idx_f, (_, fn_mod, fn_body, _, _, _) in enumerate(fn_records):
+                    fs, fe = fn_spans[idx_f]
+                    if fn_mod == im_mod and fs <= pos <= fe:
+                        span = fe - fs
+                        if best is None or span < best[0]:
+                            best = (span, fs, fn_body)
+                return (best[1], best[2]) if best is not None else None
+
             # Record every `impl` item span (excluding argument/return-position `impl Trait`
             # types) together with whether its target is `VersionLockGuard` and whether it is
-            # `impl Drop for VersionLockGuard` (using each `impl`'s own module scope) so
+            # `impl Drop for VersionLockGuard` (using each `impl`'s own module/block scope) so
             # `in_guard_impl(pos)` inspects the innermost enclosing `impl` and resolves `Self`
             # accurately even with nested `impl`s.
             def is_impl_item_start(src, pos):
@@ -3022,12 +3061,17 @@ class TestNodeLockOrder(unittest.TestCase):
 
             def scan_impl_header(src, start):
                 """Scan an `impl` header from right after `impl` to its body `{`,
-                respecting `<>`, `[]`, and `()` nesting so array semicolons like `[u8; 4]`
-                or `[[u8; 4]; 2]` do not prematurely terminate the header."""
+                respecting `<>`, `[]`, `()`, and const-argument `{ ... }` blocks so
+                array semicolons like `[u8; 4]` or comparisons like `{ 1 < 2 }` do not
+                misbalance delimiter depth or prematurely terminate the header."""
                 n = len(src)
                 j = start
                 angle_d = bracket_d = paren_d = 0
                 while j < n:
+                    if src[j] == "{" and (angle_d or bracket_d or paren_d):
+                        # Skip a const-argument block such as `{ 1 < 2 }`.
+                        j += len(block_body(src, j + 1)) + 2
+                        continue
                     if angle_d == 0 and bracket_d == 0 and paren_d == 0:
                         if src[j] == "{":
                             return src[start:j], j + 1
@@ -3044,21 +3088,31 @@ class TestNodeLockOrder(unittest.TestCase):
                 if not s.startswith("<"):
                     return s
                 d = 0
-                for idx_g, ch in enumerate(s):
+                j = 0
+                n = len(s)
+                while j < n:
+                    ch = s[j]
+                    if ch == "{" and d > 0:
+                        # Skip a const-argument block such as `{ 1 < 2 }`.
+                        j += len(block_body(s, j + 1)) + 2
+                        continue
                     if ch == "<":
                         d += 1
                     elif ch == ">":
-                        if idx_g > 0 and s[idx_g - 1] in "-=":
+                        if j > 0 and s[j - 1] in "-=":
+                            j += 1
                             continue
                         d -= 1
                         if d == 0:
-                            return s[idx_g + 1 :].lstrip()
+                            return s[j + 1 :].lstrip()
+                    j += 1
                 return s
 
             def split_impl_header(hdr):
                 """Return `(trait_part_or_none, target_part)` for an `impl` header,
                 splitting only at a top-level trait `for` (never at higher-ranked `for<'a>`
-                or inside generics/brackets/parens) and trimming any top-level `where` clause."""
+                or inside generics/brackets/parens/const-arg blocks) and trimming any
+                top-level `where` clause."""
                 s = strip_leading_generics(hdr)
                 n = len(s)
                 angle_d = bracket_d = paren_d = 0
@@ -3066,6 +3120,10 @@ class TestNodeLockOrder(unittest.TestCase):
                 where_pos = None
                 j = 0
                 while j < n:
+                    if s[j] == "{" and (angle_d or bracket_d or paren_d):
+                        # Skip a const-argument block such as `{ 1 < 2 }`.
+                        j += len(block_body(s, j + 1)) + 2
+                        continue
                     if angle_d == 0 and bracket_d == 0 and paren_d == 0:
                         if (
                             s.startswith("where", j)
@@ -3094,7 +3152,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     return head[:for_pos].strip(), head[for_pos + 3 :].strip()
                 return None, head.strip()
 
-            def is_drop_trait_hdr(trait_hdr, im_mod):
+            def is_drop_trait_hdr(trait_hdr, im_mod, cur_drop_traits, cur_mod_imp):
                 t = re.sub(r"^(?:const\s+|!\s*)", "", trait_hdr).strip()
                 t = re.sub(r"\s*::\s*", "::", t).strip()
                 tm_t = type_path_pat.match(t)
@@ -3103,15 +3161,14 @@ class TestNodeLockOrder(unittest.TestCase):
                 t_segs = [strip_raw(s) for s in path_prefix_segs(tm_t[1]) if s]
                 t_name = strip_raw(tm_t[2])
                 if not t_segs:
-                    return t_name in mod_drop_traits[im_mod]
-                src_mods = resolve_mod_path(t_segs, im_mod, None)
+                    return t_name in cur_drop_traits
+                src_mods = resolve_mod_path(t_segs, im_mod, cur_mod_imp)
                 if src_mods:
                     return any(t_name in mod_drop_traits[sm] for sm in src_mods)
-                return t_name == "Drop" and t_segs in (
-                    ["core", "ops"],
-                    ["std", "ops"],
-                    ["ops"],
-                )
+                # Unresolved external module prefix (e.g. `core::ops::Drop`, `std::ops::Drop`,
+                # or an aliased external module `use core::ops as guard_ops; impl guard_ops::Drop`):
+                # conservatively treat qualified `...::Drop` on `VersionLockGuard` as the destructor.
+                return t_name == "Drop"
 
             all_impl_spans = []
             for im in re.finditer(r"\bimpl\b", clean_src):
@@ -3121,6 +3178,17 @@ class TestNodeLockOrder(unittest.TestCase):
                 if hdr is None:
                     continue
                 im_mod = mod_of(im.start())
+                enc_fn = enclosing_fn_of(im.start(), im_mod)
+                if enc_fn is not None:
+                    im_guards, im_mod_imp, im_drop_traits = local_scope_at(
+                        enc_fn[1], im_mod, im.start() - enc_fn[0]
+                    )
+                else:
+                    im_guards, im_mod_imp, im_drop_traits = (
+                        mod_guards[im_mod],
+                        None,
+                        mod_drop_traits[im_mod],
+                    )
                 trait_hdr, target_hdr = split_impl_header(hdr)
                 target_norm = re.sub(r"\s*::\s*", "::", target_hdr).strip()
                 tm_impl = type_path_pat.match(target_norm)
@@ -3130,14 +3198,14 @@ class TestNodeLockOrder(unittest.TestCase):
                         path_prefix_segs(tm_impl[1]),
                         strip_raw(tm_impl[2]),
                         im_mod,
-                        mod_guards[im_mod],
-                        None,
+                        im_guards,
+                        im_mod_imp,
                     )
                 )
                 is_guard_drop_impl = bool(
                     is_guard_target
                     and trait_hdr is not None
-                    and is_drop_trait_hdr(trait_hdr, im_mod)
+                    and is_drop_trait_hdr(trait_hdr, im_mod, im_drop_traits, im_mod_imp)
                 )
                 ib = block_body(clean_src, body_open)
                 all_impl_spans.append(
@@ -3179,7 +3247,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     for m_acq in any_acq_call_pat.finditer(clean):
                         p_segs, t_name = split_acq_match(m_acq)
                         self_is_guard = in_guard_impl(fn_body_start + m_acq.start())
-                        loc_g, loc_mi = local_guards_at(
+                        loc_g, loc_mi, _ = local_scope_at(
                             clean, fn_mod, m_acq.start(), in_self_guard_impl=self_is_guard
                         )
                         if is_guard_type_ref(
@@ -3195,7 +3263,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         for m_bare in any_acq_bare_pat.finditer(clean):
                             p_segs, t_name = split_acq_match(m_bare)
                             self_is_guard = in_guard_impl(fn_body_start + m_bare.start())
-                            loc_g, loc_mi = local_guards_at(
+                            loc_g, loc_mi, _ = local_scope_at(
                                 clean, fn_mod, m_bare.start(), in_self_guard_impl=self_is_guard
                             )
                             if is_guard_type_ref(
@@ -4692,6 +4760,18 @@ class TestNodeLockOrder(unittest.TestCase):
             + "        let _ = auto_default_version_for_abi(abi);\n"
             + "    }\n"
             + "}\n"
+            + "impl Probe<{ 1 < 2 }> for VersionLockGuard {\n"
+            + "    fn bad_const_arg_block_impl_self_acquire(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
+            + "impl<T: Probe<{ 1 < 2 }>> Probe<[u8; { 1 < 2 }]> for VersionLockGuard {\n"
+            + "    fn bad_const_generic_and_array_impl_self_acquire(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
         )
         complex_errs = probe_under_lock_errors(complex_impl_src)
         for bad_name in (
@@ -4699,6 +4779,8 @@ class TestNodeLockOrder(unittest.TestCase):
             "bad_nested_array_impl_self_acquire",
             "bad_hrtb_generic_impl_self_acquire",
             "bad_hrtb_trait_arg_impl_self_acquire",
+            "bad_const_arg_block_impl_self_acquire",
+            "bad_const_generic_and_array_impl_self_acquire",
         ):
             self.assertTrue(
                 any(bad_name in e and "while holding VersionLockGuard" in e for e in complex_errs),
@@ -4729,6 +4811,51 @@ class TestNodeLockOrder(unittest.TestCase):
             any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(aliased_drop_src)),
             "aliased `GuardDrop` destructor probe must be rejected",
         )
+        # Rewriting the production destructor via an imported external module alias
+        # (`use core::ops as guard_ops; impl guard_ops::Drop for VersionLockGuard`)
+        # must still inspect `drop` when a probe is added before unlocking, and pass cleanly
+        # without the probe.
+        prod_drop_hdr = "impl Drop for VersionLockGuard {"
+        self.assertEqual(rmapi.count(prod_drop_hdr), 1)
+        mod_alias_drop_clean = rmapi.replace(
+            prod_drop_hdr,
+            "use core::ops as guard_ops;\nimpl guard_ops::Drop for VersionLockGuard {",
+            1,
+        )
+        self.assertEqual(
+            probe_under_lock_errors(mod_alias_drop_clean),
+            [],
+            "clean `guard_ops::Drop` destructor must pass without probes",
+        )
+        mod_alias_drop_probe = mod_alias_drop_clean.replace(
+            drop_unlock_stmt,
+            "            let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + drop_unlock_stmt,
+            1,
+        )
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(mod_alias_drop_probe)),
+            "aliased module `guard_ops::Drop` destructor probe before unlock must be rejected",
+        )
+        # Block-scoped `Drop` aliases inside enclosing function blocks (including nested blocks
+        # and module-aliased `Drop` imports) must also be resolved.
+        fn_block_drop_alias_src = (
+            rmapi
+            + "\nfn fn_scoped_drop_alias() {\n"
+            + "    use core::ops::Drop as LocalDrop;\n"
+            + "    {\n"
+            + "        impl LocalDrop for VersionLockGuard {\n"
+            + "            fn drop(&mut self) {\n"
+            + "                let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "            }\n"
+            + "        }\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(fn_block_drop_alias_src)),
+            "function-block-scoped `Drop` alias destructor probe must be rejected",
+        )
         unrelated_drop_alias_ctrl = (
             rmapi
             + "\nuse core::ops::Drop as GuardDrop;\n"
@@ -4738,11 +4865,28 @@ class TestNodeLockOrder(unittest.TestCase):
             + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
             + "    }\n"
             + "}\n"
+            + "fn fn_scoped_unrelated_drop_ctrl() {\n"
+            + "    use core::ops::Drop as LocalDrop;\n"
+            + "    struct LocalOther;\n"
+            + "    impl LocalDrop for LocalOther {\n"
+            + "        fn drop(&mut self) {\n"
+            + "            let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "        }\n"
+            + "    }\n"
+            + "}\n"
+            + "mod local_fake_drop {\n"
+            + "    pub trait Drop { fn drop(&mut self); }\n"
+            + "}\n"
+            + "impl local_fake_drop::Drop for VersionLockGuard {\n"
+            + "    fn drop(&mut self) {\n"
+            + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "    }\n"
+            + "}\n"
         )
         self.assertEqual(
             probe_under_lock_errors(unrelated_drop_alias_ctrl),
             [],
-            "aliased `GuardDrop` on an unrelated type must not false-positive",
+            "aliased `GuardDrop` on unrelated types or file-local unrelated `trait Drop` must not false-positive",
         )
 
 
