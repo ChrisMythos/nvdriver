@@ -654,14 +654,49 @@ class TestNodeLockOrder(unittest.TestCase):
             )
 
     def test_version_lock_is_leaf_outside_firmware_probe(self):
+        ver_guard_pat = r"\blet\s+([A-Za-z_]\w*)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
+
+        def strip_string_literals(code):
+            return re.sub(
+                r'"(?:\\.|[^"\\])*"',
+                lambda m: '"' + " " * (len(m.group(0)) - 2) + '"',
+                code,
+            )
+
+        def version_guard_may_cover(code, call):
+            """Fail-closed probe check: borrowing the guard (`&_g`) does not release it;
+            only an explicit unconditional top-level `drop(g);` before `call` ends coverage."""
+            for guard in re.finditer(ver_guard_pat, code):
+                if guard[1] == "_" or guard.end() > call.start():
+                    continue
+                scope = block_body(code + "}", guard.end())
+                if call.end() > guard.end() + len(scope):
+                    continue
+                before_call = code[guard.end():call.start()]
+                top_before = []
+                depth = 0
+                for ch in before_call:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth = max(0, depth - 1)
+                    elif depth == 0:
+                        top_before.append(ch)
+                if not re.search(
+                    rf"\b(?:core::mem::)?drop\s*\(\s*{re.escape(guard[1])}\s*\)\s*;",
+                    "".join(top_before),
+                ):
+                    return True
+            return False
+
         def setter_errors(fn_name, body):
             errors = []
-            probes = list(re.finditer(r"\bauto_default_version_for_abi\s*\(", body))
+            code = strip_string_literals(body)
+            probes = list(re.finditer(r"\bauto_default_version_for_abi\s*\(", code))
             if not probes:
                 return [f"{fn_name} missing auto_default_version_for_abi"]
-            ver_guard_pat = r"\blet\s+([A-Za-z_]\w*)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
             for probe_match in probes:
-                if guard_covers(body, ver_guard_pat, probe_match):
+                if version_guard_may_cover(code, probe_match):
                     errors.append(
                         f"{fn_name} calls auto_default_version_for_abi while holding VersionLockGuard"
                     )
@@ -1103,19 +1138,81 @@ class TestNodeLockOrder(unittest.TestCase):
             ),
             "transitive firmware-probe walk must inspect all duplicate bodies extracted by fn_bodies_map",
         )
-        # Also verify no function holds VersionLockGuard across nv_rs_firmware_installed
-        # or auto_default_version_for_abi.
-        ver_guard_pat = r"\blet\s+([A-Za-z_]\w*)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;"
-        for fn_name, body in all_funcs:
-            if fn_name == "version_lock_tests":
-                continue
-            if "nv_rs_firmware_installed" in body:
-                self.assertNotIn("VersionLockGuard", body, f"{fn_name} mixes VersionLockGuard and firmware probe")
-            for probe_match in re.finditer(r"\bauto_default_version_for_abi\s*\(", body):
-                self.assertFalse(
-                    guard_covers(body, ver_guard_pat, probe_match),
-                    f"{fn_name} calls auto_default_version_for_abi while holding VersionLockGuard",
-                )
+        # Also verify no function holds VersionLockGuard across direct or transitive
+        # firmware-probing callees (retaining duplicate cfg bodies and treating borrowed
+        # guards as still held).
+        def probe_under_lock_errors(src):
+            bodies_by_name = fn_bodies_map(src)
+            probers = {"nv_rs_firmware_installed", "auto_default_version_for_abi"}
+            changed = True
+            while changed:
+                changed = False
+                for name, bodies in bodies_by_name.items():
+                    if name in probers:
+                        continue
+                    for b in bodies:
+                        clean = strip_string_literals(b)
+                        if any(c in probers for c in re.findall(r"\b([A-Za-z_]\w*)\s*\(", clean)):
+                            probers.add(name)
+                            changed = True
+                            break
+            errs = []
+            for name, body in rust_functions(src):
+                if name == "version_lock_tests":
+                    continue
+                clean = strip_string_literals(body)
+                if "nv_rs_firmware_installed" in clean and "VersionLockGuard" in clean:
+                    errs.append(f"{name} mixes VersionLockGuard and firmware probe")
+                for call_m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", clean):
+                    callee = call_m[1]
+                    if callee in probers and version_guard_may_cover(clean, call_m):
+                        errs.append(
+                            f"{name} calls {callee} (reaches firmware probe) while holding VersionLockGuard"
+                        )
+            return errs
+
+        self.assertEqual(probe_under_lock_errors(rmapi), [])
+
+        # Mutation 15: string literal mentioning `auto_default_version_for_abi(` must not
+        # falsely trip the setter probe count.
+        lit_setter = funcs["nv_rs_rmapi_set_driver_version"] + '\nlet _msg = "auto_default_version_for_abi(x)";'
+        self.assertEqual(
+            setter_errors("nv_rs_rmapi_set_driver_version", lit_setter),
+            [],
+            "string literal must not count as a second auto_default_version_for_abi call",
+        )
+        # Mutation 16: borrowing the VersionLockGuard before calling auto_default_version_for_abi
+        # must still be rejected (borrowing does not release the mutex).
+        borrowed_guard_src = (
+            rmapi
+            + "\nfn bad_borrowed_guard_probe() {\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    let _borrow = &_guard;\n"
+            + "    let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("bad_borrowed_guard_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(borrowed_guard_src)),
+            "borrowed VersionLockGuard must still be treated as held across probe call",
+        )
+        # Mutation 17: guarded function calling an unguarded wrapper that transitively probes
+        # (including via an earlier duplicate cfg body) must be rejected.
+        transitive_probe_src = (
+            rmapi
+            + "\nfn unguarded_probe_wrapper() { let _ = auto_default_version_for_abi(GspAbiVersion::R580); }\n"
+            + "fn unguarded_probe_wrapper() {}\n"
+            + "fn bad_guarded_transitive_caller() {\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    let _borrow = &_guard;\n"
+            + "    unguarded_probe_wrapper();\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("bad_guarded_transitive_caller" in e and "unguarded_probe_wrapper" in e
+                for e in probe_under_lock_errors(transitive_probe_src)),
+            "global probe-under-lock gate must reject guarded calls to transitive probe wrappers",
+        )
 
 
 if __name__ == "__main__":
