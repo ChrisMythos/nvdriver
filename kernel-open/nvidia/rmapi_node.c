@@ -3926,6 +3926,25 @@ static u64 nv_rs_rmapi_dma_sg_pages(u64 count)
     return count / pages_per_sg_page + (count % pages_per_sg_page ? 1 : 0);
 }
 
+#ifdef CONFIG_IOMMU_API
+/* The pages a Linux chained scatterlist table occupies: `sg_alloc_table()` allocates
+ * chunks of `pages_per_sg_page` entries (`SG_MAX_SINGLE_ALLOC`, 128 on x86_64) and
+ * reserves one slot per non-final chunk for the chain pointer, so tables with
+ * `count > pages_per_sg_page` require `ceil((count - 1) / (pages_per_sg_page - 1))`
+ * pages (e.g. 1..128 -> 1, 129..255 -> 2, 256..382 -> 3). */
+static u64 nv_rs_rmapi_dma_sg_chained_pages(u64 count)
+{
+    const u64 pages_per_sg_page = PAGE_SIZE / sizeof(struct scatterlist);
+
+    if (!count)
+        return 0;
+    if (count <= pages_per_sg_page || pages_per_sg_page <= 1)
+        return 1;
+    return (count - 1) / (pages_per_sg_page - 1) +
+           ((count - 1) % (pages_per_sg_page - 1) ? 1 : 0);
+}
+#endif
+
 /* What a record's first map costs: the encoded addresses every mapping needs, plus the scatterlist the
  * whole-allocation path allocates for a range of more than one page. Both are admitted with the record
  * (nv_rs_alloc_reg_reserve_map) and taken over by its first map (nv_rs_alloc_reg_charge_map), so an admitted record can
@@ -4292,7 +4311,7 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
          * Call `nv_rs_alloc_reg_charge_extra` directly so an opportunistic padding miss
          * leaves `nv_rs_rmapi_extra_charge_need` untouched and keeps the unpadded table. */
         base_sg_pages = nv_rs_rmapi_dma_sg_pages(dm->count);
-        padded_sg_pages = nv_rs_rmapi_dma_sg_pages((u64)dm->sgt.orig_nents + 1);
+        padded_sg_pages = nv_rs_rmapi_dma_sg_chained_pages((u64)dm->sgt.orig_nents + 1);
         keep_charge = 1 + (padded_sg_pages > base_sg_pages ?
                            padded_sg_pages - base_sg_pages : 0);
         peak_charge = 2 + padded_sg_pages;

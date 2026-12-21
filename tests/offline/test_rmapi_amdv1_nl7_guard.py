@@ -742,25 +742,77 @@ int main(void)
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
            g_returned_reserved == 10);
 
-    /* 12. Overflow scatterlist page charge when orig_nents == count (multiple of pages_per_sg). */
+    /* 12. Chained scatterlist page accounting: each non-final chunk reserves 1 slot for
+     *     the chain link, so n > ppsg needs ceil((n - 1) / (ppsg - 1)) pages (e.g. for
+     *     ppsg == 128: n == 255 -> 2 pages, n == 256 -> 3 pages). Verify both peak_charge
+     *     at orig_nents == 2*ppsg - 1 (padded n == 2*ppsg) and keep_charge overflow when
+     *     padded chained pages exceed unpadded nv_rs_rmapi_dma_sg_pages(dm->count). */
     {
         const unsigned int ppsg = (unsigned int)(PAGE_SIZE / sizeof(struct scatterlist));
-        unsigned int full_count = ppsg * ((N_32M + ppsg - 1) / ppsg);
         struct page syn_pg = { .pfn = 0x100002ULL };
         struct page *syn_ptrs[1] = { &syn_pg };
         u64 bytes_nl7 = 0;
 
-        dm = alloc_dm(&dev_amd, full_count);
-        assert(sg_alloc_table(&dm->sgt, full_count, GFP_KERNEL) == 0);
-        for (unsigned int i = 0; i < full_count; i++)
-            sg_set_page(&dm->sgt.sgl[i], &syn_pg, 2 * (unsigned int)PAGE_SIZE, 0);
-        assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
-        assert(dm->sg_pad_charge == 2 && g_extra_charged == 2 && g_live_pad_pages == 1);
-        sg_free_table(&dm->sgt);
-        nv_rs_rmapi_dma_release_sg_pad_locked(dm);
-        assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
-               g_live_pad_pages == 0 && g_extra_charged == 0);
-        free(dm);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(0) == 0);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(1) == 1);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(ppsg) == 1);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(ppsg + 1) == 2);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(2 * ppsg - 1) == 2);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(2 * ppsg) == 3);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(3 * ppsg - 2) == 3);
+        assert(nv_rs_rmapi_dma_sg_chained_pages(3 * ppsg - 1) == 4);
+
+        /* 12a. orig_nents = 2*ppsg - 1 -> padded n = 2*ppsg needs 3 chained SG pages,
+         *      so peak_charge = 2 + 3 = 5 (refused at budget=4, admitted at budget=5). */
+        {
+            unsigned int n255 = 2 * ppsg - 1;
+            unsigned int seg_len = (unsigned int)((N_32M / n255) * PAGE_SIZE);
+            /* Round seg_len down to an 8 KiB (2-page) NL7-eligible size (e.g. 128 KiB). */
+            seg_len = (seg_len >= 131072U) ? 131072U : (2U * (unsigned int)PAGE_SIZE);
+
+            dm = alloc_dm(&dev_amd, N_32M);
+            assert(sg_alloc_table(&dm->sgt, n255, GFP_KERNEL) == 0);
+            for (unsigned int i = 0; i < n255; i++)
+                sg_set_page(&dm->sgt.sgl[i], &syn_pg, seg_len, 0);
+
+            g_budget_limit = 4;
+            g_peak_extra_charged = 0;
+            assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
+            assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_extra_charged == 0);
+
+            g_budget_limit = 5;
+            g_peak_extra_charged = 0;
+            assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
+            assert(g_peak_extra_charged == 5 && dm->sg_pad_charge == 1 && g_extra_charged == 1);
+            sg_free_table(&dm->sgt);
+            nv_rs_rmapi_dma_release_sg_pad_locked(dm);
+            free(dm);
+            g_budget_limit = 100000;
+        }
+
+        /* 12b. Chained overflow above base_sg_pages: for count = N_32M (8192 -> base = 64),
+         *      orig_nents = 64*(ppsg-1) + 1 (8129 -> padded n = 8130) needs 65 chained pages
+         *      even though unchained ceil(8130/128) == 64; keep_charge must be 2, peak = 67. */
+        {
+            u64 base_pages = nv_rs_rmapi_dma_sg_pages(N_32M);
+            unsigned int chain_overflow_nents = (unsigned int)(base_pages * (ppsg - 1) + 1);
+            u64 expected_padded = nv_rs_rmapi_dma_sg_chained_pages((u64)chain_overflow_nents + 1);
+
+            assert(expected_padded == base_pages + 1);
+            dm = alloc_dm(&dev_amd, N_32M);
+            assert(sg_alloc_table(&dm->sgt, chain_overflow_nents, GFP_KERNEL) == 0);
+            for (unsigned int i = 0; i < chain_overflow_nents; i++)
+                sg_set_page(&dm->sgt.sgl[i], &syn_pg, 2 * (unsigned int)PAGE_SIZE, 0);
+            g_peak_extra_charged = 0;
+            assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
+            assert(g_peak_extra_charged == 2 + expected_padded &&
+                   dm->sg_pad_charge == 2 && g_extra_charged == 2 && g_live_pad_pages == 1);
+            sg_free_table(&dm->sgt);
+            nv_rs_rmapi_dma_release_sg_pad_locked(dm);
+            assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+                   g_live_pad_pages == 0 && g_extra_charged == 0);
+            free(dm);
+        }
     }
 #else
     (void)g_alloc_page_calls;
@@ -802,6 +854,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_map_free_unmapped",
         ]
         if "-DCONFIG_IOMMU_API=1" in extra_cflags:
+            fns.insert(0, "nv_rs_rmapi_dma_sg_chained_pages")
             fns.insert(0, "nv_rs_rmapi_dma_sg_pages")
             fns.extend([
                 "nv_rs_dev_has_amdv1_8k_iommu",
