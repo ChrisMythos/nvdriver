@@ -1098,8 +1098,8 @@ class TestNodeLockOrder(unittest.TestCase):
                     enclosing_brace_idx = delims[-1][1]
                     inside_block = s[enclosing_brace_idx + 1:open_b]
                     block_stmt_start_pat = re.compile(
-                        r"^(?:#\[[^\]]*\]\s*)*(?:$|(?:'[A-Za-z_]\w*\s*:\s*)?"
-                        r"(?:if|while|for|loop|match|unsafe)\b)"
+                        r"^(?:#\[[^\]]*\]\s*)*(?:'[A-Za-z_]\w*\s*:\s*)?"
+                        r"(?:$|\{|(?:if|while|for|loop|match|unsafe)\b)"
                     )
                     stmt_seg_start = 0
                     bd_i = pd_i = kd_i = 0
@@ -1954,8 +1954,9 @@ class TestNodeLockOrder(unittest.TestCase):
             "transitive firmware-probe walk must inspect all duplicate bodies extracted by fn_bodies_map",
         )
         # Also verify no function holds VersionLockGuard across direct, transitive,
-        # `use ... as` aliased, or function-pointer firmware-probing callees (retaining
-        # duplicate cfg bodies and treating borrowed guards as still held).
+        # module-scoped `use ... as` aliased, or function-pointer firmware-probing callees
+        # (retaining duplicate cfg bodies, respecting module scope and local shadowing, and
+        # treating borrowed guards as still held).
         def probe_under_lock_errors(src):
             kw_skip = {
                 "_", "mut", "ref", "let", "const", "static", "pub", "fn",
@@ -1964,16 +1965,22 @@ class TestNodeLockOrder(unittest.TestCase):
             }
             use_stmt_pat = re.compile(r"\buse\s+[^;]+;", flags=re.S)
             use_alias_pat = re.compile(r"\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b")
+            use_plain_pat = re.compile(r"::\s*([A-Za-z_]\w*)\b(?!\s*(?:::|as\b))")
             const_bind_pat = re.compile(
                 r"\b(?:const|static)\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:[^;=]*=([^;]+);",
                 flags=re.S,
             )
-            let_bind_pat = re.compile(
-                r"\blet\s+([^;=]+?)\s*(?<![=!<>])=(?!=)([^;]+);",
+            let_stmt_pat = re.compile(
+                r"^(?:#\[[^\]]*\]\s*)*let\s+(.+?)\s*(?<![=!<>])=(?!=)(.+);$",
                 flags=re.S,
             )
-            assign_pat = re.compile(
-                r"(?:^|[;{}])\s*([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)([^;]+);",
+            const_stmt_pat = re.compile(
+                r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:const|static)\s+"
+                r"(?:mut\s+)?([A-Za-z_]\w*)\s*:[^;=]*=(.+);$",
+                flags=re.S,
+            )
+            assign_stmt_pat = re.compile(
+                r"^([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)(.+);$",
                 flags=re.S,
             )
 
@@ -2016,125 +2023,354 @@ class TestNodeLockOrder(unittest.TestCase):
                     tok in syms for tok in re.findall(r"\b([A-Za-z_]\w*)\b", rhs)
                 )
 
-            def collect_local_probers(clean_body, base_probers):
-                local = set(base_probers)
-                use_aliases = [
-                    (am[1], am[2])
-                    for um in use_stmt_pat.finditer(clean_body)
-                    for am in use_alias_pat.finditer(um[0])
-                ]
-                const_binds = [
-                    (cm[1], cm[2])
-                    for cm in const_bind_pat.finditer(clean_body)
-                ]
-                let_binds = [
-                    (lhs_binding_idents(lm[1]), lm[2])
-                    for lm in let_bind_pat.finditer(clean_body)
-                ]
-                assign_binds = [
-                    (am[1], am[2])
-                    for am in assign_pat.finditer(clean_body)
-                    if am[1] not in kw_skip
-                ]
-                l_changed = True
-                while l_changed:
-                    l_changed = False
-                    for orig, alias in use_aliases:
-                        if orig in local and alias not in local and alias not in kw_skip:
-                            local.add(alias)
-                            l_changed = True
-                    for lhs_name, rhs_src in const_binds:
-                        if lhs_name not in local and rhs_has_prober_callable(rhs_src, local):
-                            local.add(lhs_name)
-                            l_changed = True
-                    for lhs_names, rhs_src in let_binds:
-                        if rhs_has_prober_callable(rhs_src, local):
-                            for ln in lhs_names:
-                                if ln not in local:
-                                    local.add(ln)
-                                    l_changed = True
-                    for lhs_name, rhs_src in assign_binds:
-                        if lhs_name not in local and rhs_has_prober_callable(rhs_src, local):
-                            local.add(lhs_name)
-                            l_changed = True
-                return local
+            def enclosing_stmts_before(clean_body, target_pos):
+                """Yield top-level statements in lexical order from each enclosing `{ ... }`
+                block on the path from function entry to `target_pos`, skipping closed
+                sibling blocks so inner shadows do not leak."""
+                open_stack = [0]
+                for i_c in range(target_pos):
+                    ch_c = clean_body[i_c]
+                    if ch_c == "{":
+                        open_stack.append(i_c + 1)
+                    elif ch_c == "}":
+                        if len(open_stack) > 1:
+                            open_stack.pop()
+                stmts = []
+                for blk_i, seg_start in enumerate(open_stack):
+                    seg_end = (
+                        open_stack[blk_i + 1] - 1
+                        if blk_i + 1 < len(open_stack)
+                        else target_pos
+                    )
+                    seg = clean_body[seg_start:seg_end]
+                    cur = []
+                    bd = pd = kd = 0
+                    for ch_s in seg:
+                        if ch_s == "{":
+                            bd += 1
+                            cur.append(ch_s)
+                        elif ch_s == "}":
+                            if bd > 0:
+                                bd -= 1
+                                cur.append(ch_s)
+                                if bd == 0 and pd == 0 and kd == 0:
+                                    head_s = "".join(cur).lstrip()
+                                    if not re.match(
+                                        r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+                                        r"(?:let|const|static|use)\b",
+                                        head_s,
+                                    ):
+                                        cur = []
+                        elif ch_s == "(":
+                            pd += 1
+                            cur.append(ch_s)
+                        elif ch_s == ")":
+                            pd = max(0, pd - 1)
+                            cur.append(ch_s)
+                        elif ch_s == "[":
+                            kd += 1
+                            cur.append(ch_s)
+                        elif ch_s == "]":
+                            kd = max(0, kd - 1)
+                            cur.append(ch_s)
+                        elif ch_s == ";" and bd == 0 and pd == 0 and kd == 0:
+                            cur.append(ch_s)
+                            s_txt = "".join(cur).strip()
+                            if s_txt:
+                                stmts.append(s_txt)
+                            cur = []
+                        else:
+                            cur.append(ch_s)
+                return stmts
 
-            def strip_use_stmts(clean_text):
-                return use_stmt_pat.sub(lambda m: " " * len(m[0]), clean_text)
+            def active_probers_at(clean_body, target_pos, mod_probers, all_fn_probers):
+                active = set(mod_probers)
+                for stmt in enclosing_stmts_before(clean_body, target_pos):
+                    if use_stmt_pat.match(stmt):
+                        for am in use_alias_pat.finditer(stmt):
+                            orig, alias = am[1], am[2]
+                            if orig in active or orig in all_fn_probers:
+                                if alias not in kw_skip:
+                                    active.add(alias)
+                            else:
+                                active.discard(alias)
+                        for pm in use_plain_pat.finditer(stmt):
+                            imp = pm[1]
+                            if imp in all_fn_probers:
+                                active.add(imp)
+                        continue
+                    cm = const_stmt_pat.match(stmt)
+                    if cm:
+                        cname, crhs = cm[1], cm[2]
+                        if rhs_has_prober_callable(crhs, active):
+                            active.add(cname)
+                        else:
+                            active.discard(cname)
+                        continue
+                    lm = let_stmt_pat.match(stmt)
+                    if lm:
+                        lhs_idents = lhs_binding_idents(lm[1])
+                        is_prober = rhs_has_prober_callable(lm[2], active)
+                        for ln in lhs_idents:
+                            if is_prober:
+                                active.add(ln)
+                            else:
+                                active.discard(ln)
+                        continue
+                    am = assign_stmt_pat.match(stmt)
+                    if am and am[1] not in kw_skip:
+                        if rhs_has_prober_callable(am[2], active):
+                            active.add(am[1])
+                        else:
+                            active.discard(am[1])
+                return active
+
+            def mask_non_value_spans(clean_text):
+                """Replace `use ...;` items and `let <lhs> [: <ty>] =` declaration headers
+                with spaces (preserving character offsets) so bare-reference scans check
+                only value expressions and never flag declaration LHS names."""
+                chars = list(clean_text)
+                for um in use_stmt_pat.finditer(clean_text):
+                    for k_u in range(um.start(), um.end()):
+                        chars[k_u] = " "
+                for lm in re.finditer(
+                    r"\blet\s+([^;{}]+?)\s*(?<![=!<>])=(?!=)",
+                    clean_text,
+                    flags=re.S,
+                ):
+                    for k_l in range(lm.start(), lm.end()):
+                        chars[k_l] = " "
+                return "".join(chars)
 
             clean_src = strip_string_literals(src)
-            # Extract module-level `use ... as ...` and `const`/`static` bindings outside
-            # function bodies so a function-local alias cannot pollute unrelated functions.
-            outer_chars = list(clean_src)
-            for fn_m in re.finditer(RUST_FN_SIGNATURE, clean_src):
-                b = block_body(clean_src, fn_m.end())
-                for k_o in range(fn_m.end(), fn_m.end() + len(b)):
-                    outer_chars[k_o] = " "
-            outer_src = "".join(outer_chars)
-            outer_use_aliases = [
-                (am[1], am[2])
-                for um in use_stmt_pat.finditer(outer_src)
-                for am in use_alias_pat.finditer(um[0])
-            ]
-            outer_const_binds = [
-                (cm[1], cm[2])
-                for cm in const_bind_pat.finditer(outer_src)
-            ]
+            # Build module tree `(id, name, start, end, parent)` so `use ... as`
+            # aliases, `const`/`static` bindings, and `fn` definitions stay module-scoped.
+            modules = [{"id": 0, "name": None, "start": 0, "end": len(clean_src), "parent": None}]
+            for mm in re.finditer(r"\bmod\s+([A-Za-z_]\w*)\s*\{", clean_src):
+                mb = block_body(clean_src, mm.end())
+                m_start = mm.end()
+                m_end = mm.end() + len(mb)
+                modules.append({
+                    "id": len(modules),
+                    "name": mm[1],
+                    "start": m_start,
+                    "end": m_end,
+                    "parent": 0,
+                })
+            # Assign exact innermost parent module for every nested module.
+            for m in modules[1:]:
+                best_p = 0
+                best_span = len(clean_src) + 1
+                for cand in modules:
+                    if cand["id"] == m["id"]:
+                        continue
+                    if cand["start"] <= m["start"] and m["end"] <= cand["end"]:
+                        span = cand["end"] - cand["start"]
+                        if span < best_span:
+                            best_span = span
+                            best_p = cand["id"]
+                m["parent"] = best_p
 
-            bodies_by_name = fn_bodies_map(src)
-            probers = {"nv_rs_firmware_installed", "auto_default_version_for_abi"}
+            def mod_of(pos):
+                best_id = 0
+                best_span = len(clean_src) + 1
+                for m in modules:
+                    if m["start"] <= pos <= m["end"]:
+                        span = m["end"] - m["start"]
+                        if span < best_span:
+                            best_span = span
+                            best_id = m["id"]
+                return best_id
+
+            def parse_fn_params(sig_text):
+                p_open = sig_text.find("(")
+                p_close = sig_text.rfind(")")
+                if p_open == -1 or p_close <= p_open:
+                    return set()
+                params = set()
+                for part in split_top_level_commas(sig_text[p_open + 1:p_close]):
+                    for ident in lhs_binding_idents(part):
+                        params.add(ident)
+                return params
+
+            # Collect all functions with their exact module IDs, parameter names, and spans.
+            fn_records = []
+            fn_spans = []
+            for fn_m in re.finditer(RUST_FN_SIGNATURE, clean_src):
+                fn_name = fn_m[1]
+                fn_body = block_body(clean_src, fn_m.end())
+                fn_mod = mod_of(fn_m.start())
+                fn_params = parse_fn_params(fn_m[0])
+                fn_records.append((fn_name, fn_mod, fn_body, fn_params))
+                fn_spans.append((fn_m.end(), fn_m.end() + len(fn_body)))
+
+            # For each module, extract its own direct item text (excluding child modules
+            # and function bodies) to read module-scoped `use` imports and `const`/`static`.
+            mod_direct_items = {}
+            for m in modules:
+                m_chars = list(clean_src[m["start"]:m["end"]])
+                m_off = m["start"]
+                for child in modules:
+                    if child["parent"] == m["id"]:
+                        for k_c in range(max(0, child["start"] - m_off), min(len(m_chars), child["end"] - m_off)):
+                            m_chars[k_c] = " "
+                for fs, fe in fn_spans:
+                    if m["start"] <= fs and fe <= m["end"]:
+                        for k_f in range(fs - m_off, fe - m_off):
+                            m_chars[k_f] = " "
+                direct_txt = "".join(m_chars)
+                mod_direct_items[m["id"]] = {
+                    "has_super_glob": bool(re.search(r"\buse\s+super::\*;", direct_txt)),
+                    "use_aliases": [
+                        (am[1], am[2])
+                        for um in use_stmt_pat.finditer(direct_txt)
+                        for am in use_alias_pat.finditer(um[0])
+                    ],
+                    "use_plains": [
+                        pm[1]
+                        for um in use_stmt_pat.finditer(direct_txt)
+                        for pm in use_plain_pat.finditer(um[0])
+                    ],
+                    "const_binds": [
+                        (cm[1], cm[2])
+                        for cm in const_bind_pat.finditer(direct_txt)
+                    ],
+                }
+
+            seed_probers = {"nv_rs_firmware_installed", "auto_default_version_for_abi"}
+            # `(mod_id, fn_name)` pairs known to probe firmware.
+            fn_probers = {(0, s) for s in seed_probers}
+            # Per-module visible prober identifiers (module-local `fn`s, `use` aliases, `const`s).
+            mod_probers = {m["id"]: set(seed_probers) for m in modules}
+
+            def sync_mod_probers():
+                all_fn_names = {fn_n for _, fn_n in fn_probers}
+                progressed = False
+                for m in modules:
+                    mid = m["id"]
+                    vis = mod_probers[mid]
+                    for fm, fn_n in fn_probers:
+                        if fm == mid and fn_n not in vis:
+                            vis.add(fn_n)
+                            progressed = True
+                    info = mod_direct_items[mid]
+                    if info["has_super_glob"] and m["parent"] is not None:
+                        for sym in mod_probers[m["parent"]]:
+                            if sym not in vis:
+                                vis.add(sym)
+                                progressed = True
+                    for orig, alias in info["use_aliases"]:
+                        if (orig in vis or orig in all_fn_names) and alias not in vis and alias not in kw_skip:
+                            vis.add(alias)
+                            progressed = True
+                    for imp in info["use_plains"]:
+                        if imp in all_fn_names and imp not in vis:
+                            vis.add(imp)
+                            progressed = True
+                    for cname, crhs in info["const_binds"]:
+                        if cname not in vis and rhs_has_prober_callable(crhs, vis):
+                            vis.add(cname)
+                            progressed = True
+                return progressed
+
+            mod_by_name = {}
+            for m in modules:
+                if m["name"]:
+                    mod_by_name.setdefault(m["name"], []).append(m["id"])
+
+            def is_qualified_prober_ref(text, match_start, sym, cur_mod, all_fn_names):
+                pm = re.search(r"([A-Za-z_]\w*)\s*::\s*$", text[:match_start])
+                if pm is None:
+                    return False
+                qual = pm[1]
+                if qual in mod_by_name:
+                    return any(sym in mod_probers[mid] for mid in mod_by_name[qual])
+                if qual == "self":
+                    return sym in mod_probers[cur_mod]
+                if qual == "super":
+                    parent_id = modules[cur_mod]["parent"]
+                    return parent_id is not None and sym in mod_probers[parent_id]
+                if qual in ("crate", "rmapi_node"):
+                    return sym in mod_probers[0] or sym in seed_probers
+                return sym in seed_probers
+
+            def is_prober_sym_at(val_src, pos, sym, cur_mod, base_vis, clean, all_fn_names):
+                prefix = val_src[:pos]
+                if re.search(r"::\s*$", prefix):
+                    return is_qualified_prober_ref(val_src, pos, sym, cur_mod, all_fn_names)
+                if re.search(r"(?<!\.)\.\s*$", prefix):
+                    return False
+                return sym in active_probers_at(clean, pos, base_vis, all_fn_names)
+
+            # Pre-tokenize each function body once so functions that mention no known
+            # prober (or no VersionLockGuard) are skipped in O(1) without rescanning.
+            fn_tokens = [set(re.findall(r"\b([A-Za-z_]\w*)\b", b)) for _, _, b, _ in fn_records]
+            fn_val_srcs = [None] * len(fn_records)
+
+            def get_val_src(idx_f):
+                v = fn_val_srcs[idx_f]
+                if v is None:
+                    v = mask_non_value_spans(fn_records[idx_f][2])
+                    fn_val_srcs[idx_f] = v
+                return v
+
             changed = True
             while changed:
-                changed = False
-                for orig, alias in outer_use_aliases:
-                    if orig in probers and alias not in probers and alias not in kw_skip:
-                        probers.add(alias)
-                        changed = True
-                for lhs_name, rhs_src in outer_const_binds:
-                    if lhs_name not in probers and rhs_has_prober_callable(rhs_src, probers):
-                        probers.add(lhs_name)
-                        changed = True
-                for name, bodies in bodies_by_name.items():
-                    if name in probers:
+                changed = sync_mod_probers()
+                all_fn_names = {fn_n for _, fn_n in fn_probers}
+                for idx_f, (fn_name, fn_mod, clean, fn_params) in enumerate(fn_records):
+                    if (fn_mod, fn_name) in fn_probers:
                         continue
-                    for b in bodies:
-                        clean = strip_string_literals(b)
-                        local = collect_local_probers(clean, probers)
-                        no_uses = strip_use_stmts(clean)
-                        if any(
-                            tok in local
-                            for tok in re.findall(r"\b([A-Za-z_]\w*)\b", no_uses)
+                    known = mod_probers[fn_mod] | all_fn_names
+                    if not (fn_tokens[idx_f] & known):
+                        continue
+                    base_vis = mod_probers[fn_mod] - fn_params
+                    val_src = get_val_src(idx_f)
+                    for tok_m in re.finditer(r"\b([A-Za-z_]\w*)\b", val_src):
+                        tok = tok_m[1]
+                        if tok in kw_skip:
+                            continue
+                        if is_prober_sym_at(
+                            val_src, tok_m.start(), tok, fn_mod, base_vis, clean, all_fn_names
                         ):
-                            probers.add(name)
+                            fn_probers.add((fn_mod, fn_name))
                             changed = True
                             break
+
+            all_fn_names = {fn_n for _, fn_n in fn_probers}
             errs = []
-            for name, body in rust_functions(src):
-                if name == "version_lock_tests":
+            for idx_f, (name, fn_mod, clean, fn_params) in enumerate(fn_records):
+                if name == "version_lock_tests" or "VersionLockGuard" not in clean:
                     continue
-                clean = strip_string_literals(body)
-                if "nv_rs_firmware_installed" in clean and "VersionLockGuard" in clean:
+                if "nv_rs_firmware_installed" in clean:
                     errs.append(f"{name} mixes VersionLockGuard and firmware probe")
-                local_probers = collect_local_probers(clean, probers)
-                no_uses = strip_use_stmts(clean)
+                known = mod_probers[fn_mod] | all_fn_names
+                if not (fn_tokens[idx_f] & known):
+                    continue
+                base_vis = mod_probers[fn_mod] - fn_params
+                val_src = get_val_src(idx_f)
                 reported_starts = set()
                 for call_m in re.finditer(
-                    r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", no_uses
+                    r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", val_src
                 ):
                     callee = call_m[1]
-                    if callee in local_probers and version_guard_may_cover(clean, call_m):
+                    if not version_guard_may_cover(clean, call_m):
+                        continue
+                    if is_prober_sym_at(
+                        val_src, call_m.start(), callee, fn_mod, base_vis, clean, all_fn_names
+                    ):
                         reported_starts.add(call_m.start())
                         errs.append(
                             f"{name} calls {callee} (reaches firmware probe) while holding VersionLockGuard"
                         )
-                # Also reject direct value/fn-pointer references to any prober (e.g.
+                # Also reject direct value/fn-pointer references to any active prober (e.g.
                 # `invoke(auto_default_version_for_abi, abi)` or `let f = prober;` under lock).
-                for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", no_uses):
+                for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", val_src):
                     sym = ref_m[1]
-                    if (
-                        sym in local_probers
-                        and ref_m.start() not in reported_starts
-                        and version_guard_may_cover(clean, ref_m)
+                    if ref_m.start() in reported_starts or not version_guard_may_cover(clean, ref_m):
+                        continue
+                    if is_prober_sym_at(
+                        val_src, ref_m.start(), sym, fn_mod, base_vis, clean, all_fn_names
                     ):
                         errs.append(
                             f"{name} references {sym} (reaches firmware probe) while holding VersionLockGuard"
@@ -2520,6 +2756,16 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
             (
+                "bad_borrowed_after_labeled_block_wildcard_guard_probe",
+                "    let _ = { 'label: {} &VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_borrowed_after_bare_block_then_if_wildcard_guard_probe",
+                "    let _ = { {} if true {} &VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
                 "bad_local_use_alias_guard_probe",
                 "    use crate::rmapi_node::auto_default_version_for_abi as probe;\n"
                 "    let _g = VersionLockGuard::acquire();\n"
@@ -2608,11 +2854,62 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    fn_ptr_probe_wrapper(abi);\n"
                 "}\n",
             ),
+            (
+                "bad_rebound_alias_to_real_prober",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn bad_rebound_alias_to_real_prober(abi: GspAbiVersion) {\n"
+                "    let probe = auto_default_version_for_abi;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_inner_block_shadow_does_not_escape_alias",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn bad_inner_block_shadow_does_not_escape_alias(abi: GspAbiVersion) {\n"
+                "    { let probe = |x: GspAbiVersion| x; let _ = probe(abi); }\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
         ):
             self.assertTrue(
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
                     for e in probe_under_lock_errors(rmapi + extra_src)),
                 f"alias/fn-ptr mutation {bad_fn_name} must be rejected",
+            )
+        # Controls for module-scoped aliases and local shadowing: a harmless local closure
+        # shadowing a module-level probing alias, and a sibling module's unrelated callable
+        # sharing an alias name imported in another module, must both be accepted.
+        for ok_scope_name, extra_src in (
+            (
+                "ok_local_closure_shadows_mod_alias",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn ok_local_closure_shadows_mod_alias(abi: GspAbiVersion) {\n"
+                "    let probe = |x: GspAbiVersion| x;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "ok_sibling_module_alias_isolated",
+                "\nmod alias_owner {\n"
+                "    use crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "    fn _use_owner(abi: GspAbiVersion) { let _ = probe(abi); }\n"
+                "}\n"
+                "mod sibling_safe {\n"
+                "    fn probe(x: GspAbiVersion) -> GspAbiVersion { x }\n"
+                "    fn ok_sibling_module_alias_isolated(abi: GspAbiVersion) {\n"
+                "        let _g = VersionLockGuard::acquire();\n"
+                "        let _ = probe(abi);\n"
+                "    }\n"
+                "}\n",
+            ),
+        ):
+            self.assertEqual(
+                probe_under_lock_errors(rmapi + extra_src),
+                [],
+                f"module/shadowing control {ok_scope_name} must be accepted",
             )
         # Controls 20m/20n/20o/20p: temporaries that drop before the probe — bare `acquire();`,
         # `let _ = acquire();`, semicolon-less `if condition { drop(acquire()) }`, and earlier
