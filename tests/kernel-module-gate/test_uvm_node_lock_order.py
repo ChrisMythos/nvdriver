@@ -52,16 +52,30 @@ def without_comments(source):
     return re.sub(r"/\*.*?\*/|//[^\n]*", " ", source, flags=re.S)
 
 
+_LITERAL_TOKEN = re.compile(
+    r"""(?<![A-Za-z0-9_])[bc]?r(#*)".*?"\1"""
+    r"""|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"""
+    r"""|"(?:\\.|[^"\\])*\"""" ,
+    flags=re.S,
+)
+_BLOCK_TOKEN = re.compile(_LITERAL_TOKEN.pattern + r"|[{}]", flags=re.S)
+
+
+def strip_string_literals(code):
+    """Offset-preserving Rust/C literal scrubber sharing `_LITERAL_TOKEN` with `block_body`."""
+    return _LITERAL_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), code)
+
+
 def block_body(source, start):
     """Read a brace-delimited block starting just after its opening brace."""
     depth = 1
-    for token in re.finditer(r'"(?:\\.|[^"\\])*"|[{}]', source[start:]):
+    for token in _BLOCK_TOKEN.finditer(source, start):
         if token[0] == "{":
             depth += 1
         elif token[0] == "}":
             depth -= 1
             if depth == 0:
-                return source[start:start + token.start()]
+                return source[start:token.start()]
     raise AssertionError("Unclosed block")
 
 
@@ -654,63 +668,6 @@ class TestNodeLockOrder(unittest.TestCase):
             )
 
     def test_version_lock_is_leaf_outside_firmware_probe(self):
-        def strip_string_literals(code):
-            """Offset-preserving Rust literal scrubber: blanks ordinary, byte, C, and raw
-            string contents (plus char/byte-char literals like `'\"'`) so embedded quotes or
-            identifier text inside literals never fool regex scans or mask subsequent code."""
-            out = list(code)
-            n = len(code)
-            i = 0
-            while i < n:
-                ch = code[i]
-                # Raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
-                if ch in ("r", "b", "c") and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_")):
-                    j = i + 1 if ch in ("b", "c") else i
-                    if j < n and code[j] == "r":
-                        k = j + 1
-                        while k < n and code[k] == "#":
-                            k += 1
-                        if k < n and code[k] == '"':
-                            hashes = k - (j + 1)
-                            end_delim = '"' + "#" * hashes
-                            close = code.find(end_delim, k + 1)
-                            if close == -1:
-                                for p in range(k + 1, n):
-                                    out[p] = " "
-                                break
-                            for p in range(k + 1, close):
-                                out[p] = " "
-                            i = close + len(end_delim)
-                            continue
-                # Char / byte-char literals (e.g. `'"'` or `b'"'`), skipping lifetimes like `'a`.
-                if ch == "'" or (ch == "b" and i + 1 < n and code[i + 1] == "'" and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_"))):
-                    q = i + 1 if ch == "b" else i
-                    cm = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'", code[q:])
-                    if cm:
-                        for p in range(q + 1, q + cm.end() - 1):
-                            out[p] = " "
-                        i = q + cm.end()
-                        continue
-                # Ordinary / byte / C string literals (`"..."`, `b"..."`, `c"..."`).
-                if ch == '"':
-                    p = i + 1
-                    while p < n:
-                        if code[p] == "\\":
-                            out[p] = " "
-                            if p + 1 < n:
-                                out[p + 1] = " "
-                            p += 2
-                            continue
-                        if code[p] == '"':
-                            p += 1
-                            break
-                        out[p] = " "
-                        p += 1
-                    i = p
-                    continue
-                i += 1
-            return "".join(out)
-
         def find_version_guard_bindings(code):
             """Return `(var_name, stmt_end, scope_end)` for every `let` binding whose value
             holds a `VersionLockGuard::acquire()` directly or wrapped (e.g. `Some(...)` or
@@ -720,12 +677,13 @@ class TestNodeLockOrder(unittest.TestCase):
             seen = set()
             for acq in re.finditer(r"\bVersionLockGuard::acquire\s*\(\s*\)", code):
                 # Walk backward from `acq` to locate the statement that owns `acq`'s value.
-                # If `acq` is a tail expression of an inner block `{ ... }` (no `;` before its
-                # closing `}`), step out of that block into the enclosing expression/statement.
+                # Stop at `;` OR at a completed top-level block statement `}` (unless followed by
+                # an expression continuation such as `else`, `.`, `,`, `&&`, `||`, `?`). If `acq`
+                # is a tail expression of an inner `{ ... }` block, step out of that block into
+                # the enclosing expression/statement.
                 pos = acq.start()
                 owning_let = None
                 while pos > 0:
-                    # Find start of the statement containing `pos` inside its current `{}` block.
                     cur = pos - 1
                     brace_d = paren_d = brack_d = 0
                     stmt_start = 0
@@ -733,6 +691,16 @@ class TestNodeLockOrder(unittest.TestCase):
                     while cur >= 0:
                         c = code[cur]
                         if c == "}":
+                            if (
+                                brace_d == 0
+                                and paren_d == 0
+                                and brack_d == 0
+                                and not re.match(
+                                    r"\s*(?:else\b|\.|,|&&|\|\||\?)", code[cur + 1:pos]
+                                )
+                            ):
+                                stmt_start = cur + 1
+                                break
                             brace_d += 1
                         elif c == "{":
                             if brace_d == 0:
@@ -754,7 +722,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         cur -= 1
                     prefix_stmt = code[stmt_start:pos]
                     m = re.match(
-                        r"\s*let\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=;{]+)?\s*=",
+                        r"\s*(?:#\[[^\]]*\]\s*)*let\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=;{]+)?\s*=",
                         prefix_stmt,
                     )
                     if m:
@@ -942,7 +910,10 @@ class TestNodeLockOrder(unittest.TestCase):
             if snap_idx >= len(ret_elems):
                 return False
             elem = ret_elems[snap_idx].strip()
-            gen_expr_pat = re.compile(r"^VERSION_CONFIG_GEN\s*\.\s*(?:load|fetch_add)\b")
+            gen_expr_pat = re.compile(
+                r"^(?:VERSION_CONFIG_GEN\s*\.\s*load\s*\([^()]*\)"
+                r"|VERSION_CONFIG_GEN\s*\.\s*fetch_add\s*\([^()]*\)\s*\.\s*wrapping_add\s*\(\s*1\s*\))\Z"
+            )
             if gen_expr_pat.match(elem):
                 return True
             # Otherwise `elem` must be a local variable bound to `VERSION_CONFIG_GEN.(load|fetch_add)`
@@ -1251,6 +1222,26 @@ class TestNodeLockOrder(unittest.TestCase):
                 any("captured inside the pre-probe locked" in e for e in setter_errors(fn_name, const_ret)),
                 f"{fn_name} gate must reject locked block that loads VERSION_CONFIG_GEN but returns 0",
             )
+            # Mutation 7e: returning an altered generation expression (`load(...) + 1` or
+            # `wrapping_add(1) + 1`) instead of the exact generation read must be rejected.
+            if fn_name == "nv_rs_rmapi_set_driver_version":
+                altered_ret = re.sub(
+                    r"(VERSION_CONFIG_GEN\.load\s*\([^)]*\))",
+                    r"\1 + 1",
+                    body,
+                    count=1,
+                )
+            else:
+                altered_ret = body.replace(
+                    ".wrapping_add(1);",
+                    ".wrapping_add(1) + 1;",
+                    1,
+                )
+            self.assertNotEqual(altered_ret, body, f"{fn_name} altered-generation mutation anchor missing")
+            self.assertTrue(
+                any("captured inside the pre-probe locked" in e for e in setter_errors(fn_name, altered_ret)),
+                f"{fn_name} gate must reject locked block returning altered VERSION_CONFIG_GEN expression",
+            )
         # Verify shared publication helper enforces exact locked store order (each store once,
         # never out-of-order/duplicated) and never reaches firmware probes directly or transitively.
         expected_order = [
@@ -1508,21 +1499,40 @@ class TestNodeLockOrder(unittest.TestCase):
                 for e in probe_under_lock_errors(transitive_probe_src)),
             "global probe-under-lock gate must reject guarded calls to transitive probe wrappers",
         )
-        # Mutation 18: Rust raw string containing an embedded `"` must not mask a following
-        # VersionLockGuard acquisition and probe call.
-        raw_string_probe_src = (
+        # Mutation 18a/18b: Rust raw string containing an embedded `"` (and embedded `}`)
+        # must not truncate `block_body` or mask a following VersionLockGuard + probe call.
+        for bad_fn_name, raw_lit in (
+            ("bad_raw_string_guard_probe", 'r#"a " b"#'),
+            ("bad_raw_string_brace_probe", 'r#"a " }"#'),
+        ):
+            raw_string_probe_src = (
+                rmapi
+                + f"\nfn {bad_fn_name}() {{\n"
+                + f"    let _msg = {raw_lit};\n"
+                + "    let _guard = VersionLockGuard::acquire();\n"
+                + "    let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+                + '    let _end = "done";\n'
+                + "}\n"
+            )
+            self.assertTrue(
+                any(bad_fn_name in e and "while holding VersionLockGuard" in e
+                    for e in probe_under_lock_errors(raw_string_probe_src)),
+                f"raw string literal {raw_lit} must not truncate block_body or mask locked probe call",
+            )
+        # Mutation 18c: direct guard binding immediately following a semicolon-less block
+        # statement (`if condition { return; }`) must still be detected.
+        after_block_probe_src = (
             rmapi
-            + '\nfn bad_raw_string_guard_probe() {\n'
-            + '    let _msg = r#"a " b"#;\n'
-            + '    let _guard = VersionLockGuard::acquire();\n'
-            + '    let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n'
-            + '    let _end = "done";\n'
-            + '}\n'
+            + "\nfn bad_after_block_guard_probe(condition: bool, abi: GspAbiVersion) {\n"
+            + "    if condition { return; }\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
         )
         self.assertTrue(
-            any("bad_raw_string_guard_probe" in e and "while holding VersionLockGuard" in e
-                for e in probe_under_lock_errors(raw_string_probe_src)),
-            "raw string literal with embedded quote must not mask locked probe call",
+            any("bad_after_block_guard_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(after_block_probe_src)),
+            "direct VersionLockGuard binding after a block statement must still be detected",
         )
         # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
         # as used in production ioctl dispatch must still be tracked as held across a following probe.
