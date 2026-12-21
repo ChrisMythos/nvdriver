@@ -839,25 +839,66 @@ class TestNodeLockOrder(unittest.TestCase):
                 def find_stmt_end(start_pos, min_pos):
                     idx = start_pos
                     bd_l = pd_l = kd_l = 0
+                    pending_headers = 0
+                    last_was_else = False
+                    open_brace_is_scrutinee = False
                     while idx < len(code):
                         ch = code[idx]
+                        if (
+                            bd_l == 0
+                            and pd_l == 0
+                            and kd_l == 0
+                            and (ch.isalpha() or ch == "_")
+                        ):
+                            w_end = idx + 1
+                            while w_end < len(code) and (
+                                code[w_end].isalnum() or code[w_end] == "_"
+                            ):
+                                w_end += 1
+                            word = code[idx:w_end]
+                            if word in ("if", "match", "while", "for"):
+                                if not (last_was_else and word == "if"):
+                                    pending_headers += 1
+                                last_was_else = False
+                            elif word == "else":
+                                pending_headers += 1
+                                last_was_else = True
+                            else:
+                                last_was_else = False
+                            idx = w_end
+                            continue
                         if ch == "{":
+                            if bd_l == 0 and pd_l == 0 and kd_l == 0:
+                                open_brace_is_scrutinee = (
+                                    pending_headers > 0
+                                    and not last_was_else
+                                    and re.search(
+                                        r"(?:\b(?:match|if|while|in|mut)\b|[=!&|+\-*/%^<>])\s*$",
+                                        code[start_pos:idx],
+                                    )
+                                    is not None
+                                )
+                                last_was_else = False
                             bd_l += 1
                         elif ch == "}":
                             if bd_l == 0:
                                 return idx
                             bd_l -= 1
-                            if (
-                                bd_l == 0
-                                and pd_l == 0
-                                and kd_l == 0
-                                and idx >= min_pos
-                                and not re.match(
-                                    r"\s*(?:else\b|\.|,|&&|\|\||\?|=|:)",
-                                    code[idx + 1:],
-                                )
-                            ):
-                                return idx + 1
+                            if bd_l == 0 and pd_l == 0 and kd_l == 0:
+                                if open_brace_is_scrutinee:
+                                    open_brace_is_scrutinee = False
+                                else:
+                                    if pending_headers > 0:
+                                        pending_headers -= 1
+                                    if (
+                                        pending_headers == 0
+                                        and idx >= min_pos
+                                        and not re.match(
+                                            r"\s*(?:else\b|as\b|\.|,|&&|\|\||\?|=|:)",
+                                            code[idx + 1:],
+                                        )
+                                    ):
+                                        return idx + 1
                         elif ch == "(":
                             pd_l += 1
                         elif ch == ")":
@@ -1025,9 +1066,10 @@ class TestNodeLockOrder(unittest.TestCase):
                             ci = max(k, close_bar + 1)
 
                 def is_borrowed_in_init(init_prefix):
-                    """Return True iff a unary `&` (direct or wrapping an enclosing container
-                    such as `&Some(acq)` / `&(1, acq)` / `&[acq]`) applies to `acq` inside a
-                    `let _ = ...;` initializer, extending its temporary lifetime to block exit."""
+                    """Return True iff a unary `&` (including stacked borrows like `&&`,
+                    `&&mut`, `&mut &`, or wrapping an enclosing container such as `&Some(acq)` /
+                    `&(1, acq)` / `&[acq]`) applies to `acq` inside a `let _ = ...;`
+                    initializer, extending its temporary lifetime to block exit."""
                     k = len(init_prefix) - 1
                     b_d = p_d = k_d = 0
                     blocked = False
@@ -1037,7 +1079,19 @@ class TestNodeLockOrder(unittest.TestCase):
                             b_d += 1
                         elif ch == "{":
                             if b_d == 0:
-                                blocked = False
+                                before_b = init_prefix[:k]
+                                # If `{` opens the body of `if`/`match`/`while`/`for`, any `&`
+                                # inside its condition/scrutinee does not borrow the block; only
+                                # a `&` preceding the control-flow keyword itself can.
+                                if re.search(
+                                    r"\b(?:if|match|while|for)\b", before_b
+                                ) and not re.search(
+                                    r"(?:^|[(\[{,;=:&]|\bmut)\s*$",
+                                    before_b,
+                                ):
+                                    blocked = True
+                                else:
+                                    blocked = False
                             else:
                                 b_d -= 1
                         elif ch == ")":
@@ -1055,13 +1109,38 @@ class TestNodeLockOrder(unittest.TestCase):
                             else:
                                 k_d -= 1
                         elif b_d == 0 and p_d == 0 and k_d == 0:
+                            if ch.isalpha() or ch == "_":
+                                w_start = k
+                                while w_start > 0 and (
+                                    init_prefix[w_start - 1].isalnum()
+                                    or init_prefix[w_start - 1] == "_"
+                                ):
+                                    w_start -= 1
+                                if init_prefix[w_start:k + 1] in (
+                                    "if",
+                                    "match",
+                                    "while",
+                                    "for",
+                                ):
+                                    blocked = False
+                                k = w_start - 1
+                                continue
                             if ch in ",;":
                                 blocked = True
-                            elif ch == "&" and not blocked:
-                                prev_amp = k > 0 and init_prefix[k - 1] == "&"
-                                next_amp = k + 1 < len(init_prefix) and init_prefix[k + 1] == "&"
-                                if not prev_amp and not next_amp:
-                                    return True
+                            elif ch == "&":
+                                run_start = k
+                                while run_start > 0 and init_prefix[run_start - 1] == "&":
+                                    run_start -= 1
+                                if not blocked:
+                                    before_amp = init_prefix[:run_start]
+                                    if re.search(
+                                        r"(?:^|[(\[{,;=!?:|+\-*/%^<>]|"
+                                        r"\b(?:mut|ref|return|break|match|if|else|while|in|move))\s*$",
+                                        before_amp,
+                                    ):
+                                        return True
+                                k = run_start - 1
+                                continue
                         k -= 1
                     return False
 
@@ -2146,6 +2225,33 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _ = Some(&VersionLockGuard::acquire());\n"
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
+            (
+                "bad_double_borrowed_wildcard_guard_probe",
+                "    let _ = &&VersionLockGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_mut_ref_borrowed_wildcard_guard_probe",
+                "    let _ = &mut &VersionLockGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_borrowed_if_else_wildcard_guard_probe",
+                "    let _ = &if let Some(_) = &Some(abi) { VersionLockGuard::acquire() } else { VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_match_scrutinee_block_guard_probe",
+                "    match { VersionLockGuard::acquire() } {\n"
+                "        _guard => { let _ = auto_default_version_for_abi(abi); }\n"
+                "    }\n",
+            ),
+            (
+                "bad_if_let_scrutinee_block_guard_probe",
+                "    if let Some(_guard) = { Some(VersionLockGuard::acquire()) } {\n"
+                "        let _ = auto_default_version_for_abi(abi);\n"
+                "    }\n",
+            ),
         ):
             destr_src = (
                 rmapi
@@ -2211,6 +2317,23 @@ class TestNodeLockOrder(unittest.TestCase):
                 "ok_sibling_borrow_does_not_extend_wildcard_guard",
                 "    let _ = (&condition, VersionLockGuard::acquire());\n"
                 "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_binary_and_in_if_does_not_extend_wildcard_guard",
+                "    let _ = if condition && true { VersionLockGuard::acquire() } else { VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_if_let_borrow_cond_does_not_extend_wildcard_guard",
+                "    let _ = if let Some(_) = &Some(condition) { VersionLockGuard::acquire() } else { VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_semicolonless_if_drop_followed_by_block_probe",
+                "    if condition {\n"
+                "        drop(VersionLockGuard::acquire())\n"
+                "    }\n"
+                "    { let _ = auto_default_version_for_abi(abi); }\n",
             ),
         ):
             ok_temp_src = (
