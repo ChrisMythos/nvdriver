@@ -966,7 +966,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     f"{fn_name} must call auto_default_version_for_abi exactly once (found {len(probes)})"
                 )
             probe = probes[0].start()
-            prefix = body[:probe]
+            prefix = code[:probe]
             if prefix.count("VersionLockGuard::acquire") != 1:
                 errors.append(
                     f"{fn_name} should take VersionLockGuard exactly once before auto_default_version_for_abi"
@@ -985,7 +985,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 )
             # Restrict post-probe checks to the enclosing auto-resolution block (`loop { ... }`
             # or `if need_auto { ... }`) so non-auto `else` branches are not conflated with it.
-            post_tail = body[probe:]
+            post_tail = code[probe:]
             auto_post = block_body(post_tail + "}", 0)
             publish_calls = (
                 ("publish_driver_version_locked",)
@@ -998,7 +998,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 "set_driver_version_override",
             )
             for store_sym in direct_store_syms:
-                if re.search(rf"\b{store_sym}\s*\(", body):
+                if re.search(rf"\b{store_sym}\s*\(", code):
                     errors.append(
                         f"{fn_name} must not call {store_sym} directly (must go through publish_driver_version_locked)"
                     )
@@ -1089,8 +1089,9 @@ class TestNodeLockOrder(unittest.TestCase):
         rmapi = without_comments((ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8"))
         funcs = dict(rust_functions(rmapi))
         for fn_name in ("auto_default_version_for_abi", "nv_rs_profile_select"):
-            self.assertNotIn("VersionLockGuard", funcs[fn_name], f"{fn_name} must never take VersionLockGuard")
-            self.assertNotIn("nv_rs_version_lock", funcs[fn_name], f"{fn_name} must never take nv_rs_version_lock")
+            scrubbed = strip_string_literals(funcs[fn_name])
+            self.assertNotIn("VersionLockGuard", scrubbed, f"{fn_name} must never take VersionLockGuard")
+            self.assertNotIn("nv_rs_version_lock", scrubbed, f"{fn_name} must never take nv_rs_version_lock")
         for fn_name in ("nv_rs_rmapi_set_driver_version", "nv_rs_rmapi_set_gsp_abi"):
             body = funcs[fn_name]
             self.assertEqual(setter_errors(fn_name, body), [])
@@ -1293,8 +1294,9 @@ class TestNodeLockOrder(unittest.TestCase):
                     continue
                 if name == "drop" and body in vtg_drop_bodies:
                     continue
+                scrubbed = strip_string_literals(body)
                 for store_sym in direct_store_syms:
-                    if re.search(rf"\b{store_sym}\s*\(", body):
+                    if re.search(rf"\b{store_sym}\s*\(", scrubbed):
                         errs.append(
                             f"{name} must not call {store_sym} directly outside publish_driver_version_locked"
                         )
@@ -1304,12 +1306,13 @@ class TestNodeLockOrder(unittest.TestCase):
             errs = []
             if not pub_src:
                 return ["missing publish_driver_version_locked helper"]
-            if "VersionLockGuard::acquire" in pub_src:
+            pub_code = strip_string_literals(pub_src)
+            if "VersionLockGuard::acquire" in pub_code:
                 errs.append("publish_driver_version_locked must not acquire VersionLockGuard")
             # Walk ALL bodies of every transitive callee in `rmapi_node.rs` so duplicate cfg
             # definitions cannot hide an earlier body reaching `nv_rs_firmware_installed`.
             visited = {"publish_driver_version_locked"}
-            queue = [pub_src]
+            queue = [pub_code]
             while queue:
                 cur = queue.pop()
                 if "nv_rs_firmware_installed" in cur:
@@ -1318,11 +1321,11 @@ class TestNodeLockOrder(unittest.TestCase):
                 for callee in re.findall(r"\b([A-Za-z_]\w*)\s*\(", cur):
                     if callee in fn_bodies and callee not in visited:
                         visited.add(callee)
-                        queue.extend(fn_bodies[callee])
+                        queue.extend(strip_string_literals(b) for b in fn_bodies[callee])
             # Require every store symbol in `expected_order` to appear exactly once and in order.
             positions = []
             for sym in expected_order:
-                matches = list(re.finditer(rf"\b{re.escape(sym)}\s*\(", pub_src))
+                matches = list(re.finditer(rf"\b{re.escape(sym)}\s*\(", pub_code))
                 if len(matches) != 1:
                     errs.append(
                         f"publish_driver_version_locked must call {sym} exactly once (found {len(matches)})"
@@ -1475,13 +1478,39 @@ class TestNodeLockOrder(unittest.TestCase):
 
         self.assertEqual(probe_under_lock_errors(rmapi), [])
 
-        # Mutation 15: string literal mentioning `auto_default_version_for_abi(` must not
-        # falsely trip the setter probe count.
-        lit_setter = funcs["nv_rs_rmapi_set_driver_version"] + '\nlet _msg = "auto_default_version_for_abi(x)";'
+        # Mutation 15: string literals mentioning lock/probe/store tokens (including comment-like
+        # delimiters preserved by `without_comments`) must not falsely trip `setter_errors`,
+        # `direct_store_errors`, or `publish_helper_errors`.
+        lit_setter = (
+            'let _m1 = "/*VersionLockGuard::acquire*/";\n'
+            'let _m2 = "/*set_driver_version_override(x)*/";\n'
+            + funcs["nv_rs_rmapi_set_driver_version"]
+            + '\nlet _msg = "auto_default_version_for_abi(x)";'
+        )
         self.assertEqual(
             setter_errors("nv_rs_rmapi_set_driver_version", lit_setter),
             [],
-            "string literal must not count as a second auto_default_version_for_abi call",
+            "string literals must not trip setter_errors guard/probe/store checks",
+        )
+        lit_direct_src = without_comments(
+            rmapi
+            + '\nfn ok_literal_direct_store_control() {\n'
+            + '    let _m = "/*set_driver_version_override(x)*/";\n'
+            + '}\n'
+        )
+        self.assertEqual(
+            direct_store_errors(lit_direct_src),
+            [],
+            "string literal containing store call must not trip direct_store_errors",
+        )
+        lit_pub_body = (
+            pub_body
+            + '\nlet _m = "/*VersionLockGuard::acquire nv_rs_firmware_installed set_auto_driver_version(x)*/";'
+        )
+        self.assertEqual(
+            publish_helper_errors(fn_bodies, lit_pub_body),
+            [],
+            "string literal containing guard/probe/store tokens must not trip publish_helper_errors",
         )
         # Mutation 16: borrowing the VersionLockGuard before calling auto_default_version_for_abi
         # must still be rejected (borrowing does not release the mutex).
