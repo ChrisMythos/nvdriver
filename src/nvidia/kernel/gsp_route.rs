@@ -441,6 +441,25 @@ impl Mirror {
     fn is_device_of(&self, gpu: u32) -> bool {
         self.used && self.gpu == gpu && self.is_device()
     }
+    /// True if this `Device` (`0x0080`) mirror currently owes one GSP-RM
+    /// `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`) decrement.
+    fn needs_cuda_limit_disable(&self) -> bool {
+        self.is_device() && (self.cuda_limit_refcnt > 0 || self.cuda_limit_desynced)
+    }
+    /// True if this mirror is a live `Device` of `(gpu, client)` (optionally matching `device`)
+    /// that currently owes a GSP-RM CUDA-limit disable.
+    fn matches_cuda_limit_disable(&self, gpu: u32, client: u32, device: Option<u32>) -> bool {
+        self.is_device_of(gpu)
+            && self.client == client
+            && device.is_none_or(|d| self.object == d)
+            && self.needs_cuda_limit_disable()
+    }
+    /// Clears this mirror's tracked CUDA-limit state once its disable obligation has been
+    /// satisfied, consumed as ambiguous, or stashed into `Ga10xGpu::cuda_limit_pending_disables`.
+    fn clear_cuda_limit(&mut self) {
+        self.cuda_limit_refcnt = 0;
+        self.cuda_limit_desynced = false;
+    }
 }
 
 const EMPTY: Mirror = Mirror {
@@ -1932,7 +1951,7 @@ fn reconcile_cuda_limit(
     let Some((slot, prev)) = rollback else {
         return;
     };
-    if matches!(r, Err((_, true)) | Ok((0x65, _))) {
+    if is_ga10x_ambiguous_staged(r.map(|(st, _)| st)) {
         table()[slot].cuda_limit_desynced = true;
     } else {
         table()[slot].cuda_limit_refcnt = prev;
@@ -1946,78 +1965,165 @@ const CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE: u32 =
 const CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL: u32 =
     nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_INTERNAL_2009;
 
-/// Transfers any still-pending CUDA-limit cleanup (`cuda_limit_refcnt > 0` or
-/// `cuda_limit_desynced`) from a Device (`0x0080`) mirror onto its client's retained
-/// `CLASS_ROOT` mirror on the same GPU before dropping an unconfirmed device subtree,
-/// so a later `free_client` retry still sends `0x0080_2004`. No-op after confirmed disable.
-fn transfer_pending_cuda_limit_to_root(gpu: u32, client: u32, device: u32) {
-    let Some(dev_slot) = find_slot(client, device) else {
-        return;
-    };
-    let m = table()[dev_slot];
-    if !m.used || m.gpu != gpu || !m.is_device() {
-        return;
-    }
-    if m.cuda_limit_refcnt == 0 && !m.cuda_limit_desynced {
-        return;
-    }
-    if let Some(root_entry) = find_root_slot(gpu, client) {
-        let idx = active_roots()[root_entry].mirror_idx as usize;
-        table()[idx].cuda_limit_refcnt = table()[idx]
-            .cuda_limit_refcnt
-            .saturating_add(m.cuda_limit_refcnt);
-        table()[idx].cuda_limit_desynced |= m.cuda_limit_desynced;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum CudaLimitDisableOutcome {
+    /// GSP-RM confirmed the decrement (`NV_OK`, `INVALID_REQUEST`, or `INVALID_STATE`).
+    Confirmed = 0,
+    /// RPC was already published (`Err((_, true))` or `Ok(ST_TIMEOUT)`): GSP-RM may have executed
+    /// the decrement, so do not replay it (replaying could decrement another active client's limit).
+    Ambiguous = 1,
+    /// RPC definitely did not execute a decrement (`Err((_, false))` or an explicit non-timeout
+    /// RM rejection such as `BUSY_RETRY`); retain the obligation for retry.
+    Retryable = 2,
+}
+
+fn classify_cuda_limit_disable(r: Result<u32, (i32, bool)>) -> CudaLimitDisableOutcome {
+    const ST_INVALID_REQUEST: u32 = nv_rs_core::rmapi::status::INVALID_REQUEST.0;
+    if matches!(r, Ok(0 | ST_INVALID_REQUEST | ST_INVALID_STATE)) {
+        CudaLimitDisableOutcome::Confirmed
+    } else if is_ga10x_ambiguous_staged(r) {
+        CudaLimitDisableOutcome::Ambiguous
+    } else {
+        CudaLimitDisableOutcome::Retryable
     }
 }
 
-/// Mirrors stock `_deviceTeardown` -> `deviceKPerfCudaLimitCliDisable`
-/// (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/device.c:510`, `kern_cuda_limit.c:48-77`):
-/// for each live `Device` (`0x0080`) mirror of `(gpu, client)` (or the single `device`
-/// handle when `Some`; plus any pending state transferred to `CLASS_ROOT` when `None`)
-/// whose CUDA limit is active (`cuda_limit_refcnt > 0`) or desynced, sends `0x0080_2004`
-/// on `(internal_client, internal_device)`.
-/// Clears `cuda_limit_refcnt` and `cuda_limit_desynced` once GSP-RM confirms disable with
-/// a real RM status header (or reports no active limit remains: `INVALID_REQUEST` /
-/// `INVALID_STATE`) so a retried `RM_FREE` never double-decrements GSP-RM's counter;
-/// never aborts teardown on error.
-fn disable_cuda_limit_mirrors_with(
+fn send_cuda_limit_disable_rpc(g: &mut Ga10xGpu, ic: u32, id: u32) -> Result<u32, (i32, bool)> {
+    // Require a real RM status header (`ControlHeader::Required`) and preserve `published` so
+    // `classify_cuda_limit_disable` distinguishes definitely-unsent failures from ambiguous replies.
+    g.rm_control_staged(ic, id, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, &mut [])
+}
+
+/// Moves any still-unsent CUDA-limit disable obligations from matching live `Device` (`0x0080`)
+/// mirrors of `(gpu, client)` into `Ga10xGpu::cuda_limit_pending_disables` immediately before
+/// those mirrors are removed (`rm_free_object`, `sync_gpu`, or confirmed `free_client`). Each
+/// active or desynced `Device` owns at most one firmware decrement regardless of nested refcount.
+fn stash_pending_cuda_limit_disables(
+    g: &mut Ga10xGpu,
     gpu: u32,
     client: u32,
     device: Option<u32>,
+) {
+    let hi = mirror_hi();
+    for i in 0..hi {
+        if table()[i].matches_cuda_limit_disable(gpu, client, device) {
+            g.cuda_limit_pending_disables = g.cuda_limit_pending_disables.saturating_add(1);
+            table()[i].clear_cuda_limit();
+        }
+    }
+}
+
+fn drain_pending_cuda_limit_disables_with(
+    gpu: u32,
+    pending_disables: &mut u32,
     internal_client: u32,
     internal_device: u32,
-    mut send_disable: impl FnMut(u32, u32) -> Result<u32, i32>,
+    mut send_disable: impl FnMut(u32, u32) -> Result<u32, (i32, bool)>,
 ) {
     const ST_INVALID_REQUEST: u32 = nv_rs_core::rmapi::status::INVALID_REQUEST.0;
     if internal_client == 0 || internal_device == 0 {
         return;
     }
-    let hi = mirror_hi();
-    for i in 0..hi {
-        let m = table()[i];
-        let target_matches = match device {
-            Some(d) => m.is_device() && m.object == d,
-            None => m.is_device() || m.class == CLASS_ROOT,
-        };
-        if !m.used || m.gpu != gpu || m.client != client || !target_matches {
-            continue;
-        }
-        if m.cuda_limit_refcnt == 0 && !m.cuda_limit_desynced {
-            continue;
-        }
+    while *pending_disables > 0 {
         let r = send_disable(internal_client, internal_device);
+        let outcome = classify_cuda_limit_disable(r);
         trace(
-            b"cuda limit disable (client, device, status)\0",
-            client,
-            m.object,
-            err(r),
-            0,
+            b"cuda limit pending disable (gpu, rem, status, outcome)\0",
+            gpu,
+            *pending_disables,
+            err(r.map_err(|(e, _)| e)),
+            outcome as u32,
         );
-        if matches!(r, Ok(0 | ST_INVALID_REQUEST | ST_INVALID_STATE)) {
-            table()[i].cuda_limit_refcnt = 0;
-            table()[i].cuda_limit_desynced = false;
+        match outcome {
+            CudaLimitDisableOutcome::Confirmed => {
+                if matches!(r, Ok(ST_INVALID_REQUEST | ST_INVALID_STATE)) {
+                    *pending_disables = 0;
+                    break;
+                }
+                *pending_disables -= 1;
+            }
+            CudaLimitDisableOutcome::Ambiguous => {
+                *pending_disables -= 1;
+                break;
+            }
+            CudaLimitDisableOutcome::Retryable => {
+                break;
+            }
         }
     }
+}
+
+#[inline(never)]
+fn drain_pending_cuda_limit_disables(g: &mut Ga10xGpu, gpu: u32) {
+    if g.cuda_limit_pending_disables == 0 {
+        return;
+    }
+    let (ic, id) = (g.mem.info.client, g.mem.info.device);
+    let mut pending = g.cuda_limit_pending_disables;
+    drain_pending_cuda_limit_disables_with(gpu, &mut pending, ic, id, |c, d| {
+        send_cuda_limit_disable_rpc(g, c, d)
+    });
+    g.cuda_limit_pending_disables = pending;
+}
+
+/// Mirrors stock 580 `_deviceTeardown` -> `deviceKPerfCudaLimitCliDisable`
+/// (`src/nvidia/src/kernel/gpu/device.c:510`, `src/nvidia/src/kernel/gpu/perf/kern_cuda_limit.c:48-77`):
+/// for each live `Device` (`0x0080`) mirror of `(gpu, client)` (or the single `device` handle when
+/// `Some`) that owes a firmware decrement (`Mirror::needs_cuda_limit_disable`), sends `0x0080_2004`
+/// on `(internal_client, internal_device)`, then drains any GPU-level `pending_disables` carried
+/// over from previously retired devices.
+/// Clears each obligation on confirmation (`NV_OK` / `INVALID_REQUEST` / `INVALID_STATE`) or on
+/// post-publication ambiguous failure (so a retry never double-decrements another active client's
+/// limit), while retaining retryable pre-publish / explicit-error obligations for a later pass;
+/// never aborts teardown on error.
+fn disable_cuda_limit_mirrors_with(
+    gpu: u32,
+    client: u32,
+    device: Option<u32>,
+    pending_disables: &mut u32,
+    internal_client: u32,
+    internal_device: u32,
+    mut send_disable: impl FnMut(u32, u32) -> Result<u32, (i32, bool)>,
+) {
+    if internal_client == 0 || internal_device == 0 {
+        return;
+    }
+    let hi = mirror_hi();
+    for i in 0..hi {
+        if !table()[i].matches_cuda_limit_disable(gpu, client, device) {
+            continue;
+        }
+        let dev_obj = table()[i].object;
+        let r = send_disable(internal_client, internal_device);
+        let outcome = classify_cuda_limit_disable(r);
+        trace(
+            b"cuda limit disable (client, device, status, outcome)\0",
+            client,
+            dev_obj,
+            err(r.map_err(|(e, _)| e)),
+            outcome as u32,
+        );
+        match outcome {
+            CudaLimitDisableOutcome::Confirmed => {
+                table()[i].clear_cuda_limit();
+            }
+            CudaLimitDisableOutcome::Ambiguous => {
+                table()[i].clear_cuda_limit();
+                return;
+            }
+            CudaLimitDisableOutcome::Retryable => {
+                return;
+            }
+        }
+    }
+    drain_pending_cuda_limit_disables_with(
+        gpu,
+        pending_disables,
+        internal_client,
+        internal_device,
+        send_disable,
+    );
 }
 
 #[inline(never)]
@@ -2028,12 +2134,11 @@ fn disable_cuda_limit_for_teardown(
     device: Option<u32>,
 ) {
     let (ic, id) = (g.mem.info.client, g.mem.info.device);
-    disable_cuda_limit_mirrors_with(gpu, client, device, ic, id, |c, d| {
-        // Require a real RM status header (`ControlHeader::Required`) so a truncated or
-        // headerless RPC is treated as an error instead of synthetic `0x40` (`INVALID_STATE`).
-        g.rm_control_staged(c, d, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, &mut [])
-            .map_err(|(e, _)| e)
+    let mut pending = g.cuda_limit_pending_disables;
+    disable_cuda_limit_mirrors_with(gpu, client, device, &mut pending, ic, id, |c, d| {
+        send_cuda_limit_disable_rpc(g, c, d)
     });
+    g.cuda_limit_pending_disables = pending;
 }
 
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
@@ -2352,6 +2457,7 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
+        drain_pending_cuda_limit_disables(g, m.gpu);
         // `kperfCudaLimitCtrlCmdSetControl` (`kern_cuda_limit.c:116-136`): refcounts
         // `nCudaLimitRefCnt` on `Device` and skips the GSP-RM RPC unless `0 <-> 1`.
         if !table()[m_slot].cuda_limit_desynced {
@@ -7050,7 +7156,7 @@ fn rm_free_object(
     // so that stays (a leak, not a reuse)
     if r == Ok(0) || drop_on_failure {
         if m.is_device() {
-            transfer_pending_cuda_limit_to_root(m.gpu, root, object);
+            stash_pending_cuda_limit_disables(g, m.gpu, root, Some(object));
         }
         drop_subtree(gpu_nice, Some(g), r == Ok(0), m.gpu, root, object);
     }
@@ -9085,6 +9191,10 @@ fn free_client(
                 0,
             );
             if rm_free_confirmed(r) {
+                // Preserve any unsent disable obligations before dropping this client's mirrors so
+                // a retryable disable error (`BUSY_RETRY` / pre-publish failure) followed by a
+                // confirmed `RM_FREE(client)` never leaks GSP-RM's GPU-global CUDA limit refcount.
+                stash_pending_cuda_limit_disables(g, gpu, client, None);
                 objs::client_free(g, client);
                 // the client's events posted before the free must not wake a later client with the same handle
                 g.purge_gsp_posted_events(client, None);
@@ -9412,12 +9522,14 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
 #[inline(never)]
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
     let Some(g) = ga10x::get(gpu) else { return };
+    let mut detached_any = false;
     loop {
         let gone = table()
             .iter()
             .find(|m| m.is_device_of(gpu) && node.classes.find(m.client, m.object).is_none())
             .copied();
         let Some(m) = gone else { break };
+        detached_any = true;
         disable_cuda_limit_for_teardown(g, gpu, m.client, Some(m.object));
         let r = g.rm_free(m.client, m.parent, m.object);
         trace(
@@ -9427,7 +9539,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             err(r),
             0,
         );
-        transfer_pending_cuda_limit_to_root(gpu, m.client, m.object);
+        stash_pending_cuda_limit_disables(g, gpu, m.client, Some(m.object));
         drop_subtree(
             &mut node.gpu_nice,
             Some(&mut *g),
@@ -9436,6 +9548,9 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             m.client,
             m.object,
         );
+    }
+    if !detached_any {
+        drain_pending_cuda_limit_disables(g, gpu);
     }
 }
 
@@ -13988,23 +14103,24 @@ mod tests {
 
         // Zero internal handles: safe no-op, state untouched.
         let mut calls = std::vec::Vec::new();
-        disable_cuda_limit_mirrors_with(gpu, client, None, 0, id, |c, d| {
+        let mut pending = 0u32;
+        disable_cuda_limit_mirrors_with(gpu, client, None, &mut pending, 0, id, |c, d| {
             calls.push((c, d));
             Ok(0)
         });
         assert!(calls.is_empty());
 
         // Idle device (refcnt == 0 && !desynced): no RPC.
-        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_idle), ic, id, |c, d| {
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_idle), &mut pending, ic, id, |c, d| {
             calls.push((c, d));
             Ok(0)
         });
         assert!(calls.is_empty());
 
-        // Single-device transport error leaves refcnt set for retry.
-        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), ic, id, |c, d| {
+        // Pre-publish transport error (`published == false`) is retryable and keeps refcnt set.
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), &mut pending, ic, id, |c, d| {
             calls.push((c, d));
-            Err(-5)
+            Err((-5, false))
         });
         assert_eq!(calls, std::vec![(ic, id)]);
         let s_active = find_slot(client, dev_active).unwrap();
@@ -14012,14 +14128,14 @@ mod tests {
 
         // Retry succeeds: clears refcnt so a second teardown pass does not double-send.
         calls.clear();
-        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), ic, id, |c, d| {
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), &mut pending, ic, id, |c, d| {
             calls.push((c, d));
             Ok(0)
         });
         assert_eq!(calls, std::vec![(ic, id)]);
         assert_eq!(table()[s_active].cuda_limit_refcnt, 0);
         calls.clear();
-        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), ic, id, |c, d| {
+        disable_cuda_limit_mirrors_with(gpu, client, Some(dev_active), &mut pending, ic, id, |c, d| {
             calls.push((c, d));
             Ok(0)
         });
@@ -14027,7 +14143,7 @@ mod tests {
 
         // Client-wide teardown (`device = None`) disables only remaining desynced device on `(gpu, client)`,
         // clears desync on `INVALID_REQUEST` (`0x3f`), and does not touch other clients or other GPUs.
-        disable_cuda_limit_mirrors_with(gpu, client, None, ic, id, |c, d| {
+        disable_cuda_limit_mirrors_with(gpu, client, None, &mut pending, ic, id, |c, d| {
             calls.push((c, d));
             Ok(nv_rs_core::rmapi::status::INVALID_REQUEST.0)
         });
@@ -14036,6 +14152,69 @@ mod tests {
         assert!(!table()[s_desynced].cuda_limit_desynced);
         let s_other_cli = find_slot(other_client, dev_other).unwrap();
         assert_eq!(table()[s_other_cli].cuda_limit_refcnt, 1);
+
+        // Pending counter drain distinguishes Confirmed, Retryable, Ambiguous, and INVALID_REQUEST.
+        assert_eq!(
+            classify_cuda_limit_disable(Ok(0)),
+            CudaLimitDisableOutcome::Confirmed
+        );
+        assert_eq!(
+            classify_cuda_limit_disable(Ok(nv_rs_core::rmapi::status::INVALID_REQUEST.0)),
+            CudaLimitDisableOutcome::Confirmed
+        );
+        assert_eq!(
+            classify_cuda_limit_disable(Ok(ST_INVALID_STATE)),
+            CudaLimitDisableOutcome::Confirmed
+        );
+        assert_eq!(
+            classify_cuda_limit_disable(Ok(ST_TIMEOUT)),
+            CudaLimitDisableOutcome::Ambiguous
+        );
+        assert_eq!(
+            classify_cuda_limit_disable(Err((-5, true))),
+            CudaLimitDisableOutcome::Ambiguous
+        );
+        assert_eq!(
+            classify_cuda_limit_disable(Err((-5, false))),
+            CudaLimitDisableOutcome::Retryable
+        );
+        assert_eq!(
+            classify_cuda_limit_disable(Ok(ST_BUSY_RETRY)),
+            CudaLimitDisableOutcome::Retryable
+        );
+
+        // Draining `pending = 2`: first succeeds, second returns BUSY_RETRY -> leaves 1 pending.
+        pending = 2;
+        calls.clear();
+        let mut step = 0usize;
+        drain_pending_cuda_limit_disables_with(gpu, &mut pending, ic, id, |c, d| {
+            calls.push((c, d));
+            step += 1;
+            if step == 1 { Ok(0) } else { Ok(ST_BUSY_RETRY) }
+        });
+        assert_eq!(calls.len(), 2);
+        assert_eq!(pending, 1);
+
+        // Post-publish ambiguous failure consumes the published obligation (no replay) while
+        // stopping the loop so any further unsent obligations remain queued.
+        pending = 2;
+        calls.clear();
+        drain_pending_cuda_limit_disables_with(gpu, &mut pending, ic, id, |c, d| {
+            calls.push((c, d));
+            Err((ETIMEDOUT, true))
+        });
+        assert_eq!(calls.len(), 1);
+        assert_eq!(pending, 1);
+
+        // `INVALID_REQUEST` clears all remaining GPU-global pending disables immediately.
+        pending = 2;
+        calls.clear();
+        drain_pending_cuda_limit_disables_with(gpu, &mut pending, ic, id, |c, d| {
+            calls.push((c, d));
+            Ok(nv_rs_core::rmapi::status::INVALID_REQUEST.0)
+        });
+        assert_eq!(calls.len(), 1);
+        assert_eq!(pending, 0);
 
         drop_client(gpu, client);
         drop_client(gpu, other_client);
@@ -14048,36 +14227,43 @@ mod tests {
         let owner = 0x7779;
         let client = 0xc1d0_0020;
         let dev = 0xd1d0_0020;
+        let dev2 = 0xd1d0_0021;
+        let other_client = 0xc1d0_0029;
+        let other_dev = 0xd1d0_0029;
         let (ic, id) = (0xc1e0_0001, 0xcaf0_0001);
         const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
         let ctrl_reply = [0u8; CTRL_HDR];
+        let mut ctrl_busy = [0u8; CTRL_HDR];
+        wr(&mut ctrl_busy, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
         let free_reply = [0u8; 16];
         let mut free_fail = [0u8; 16];
         wr(&mut free_fail, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
 
-        let setup_device = |g: &mut Ga10xGpu, refcnt: u32, desynced: bool| {
+        let setup_client_devices = |g: &mut Ga10xGpu, cli: u32, devs: &[(u32, u32, bool)]| {
             g.mem.info.client = ic;
             g.mem.info.device = id;
-            drop_client(gpu, client);
+            drop_client(gpu, cli);
             assert!(add(Mirror {
                 gpu,
                 owner,
-                client,
-                object: client,
+                client: cli,
+                object: cli,
                 class: CLASS_ROOT,
                 ..EMPTY
             }));
-            assert!(add(Mirror {
-                gpu,
-                owner,
-                client,
-                parent: client,
-                object: dev,
-                class: 0x80,
-                cuda_limit_refcnt: refcnt,
-                cuda_limit_desynced: desynced,
-                ..EMPTY
-            }));
+            for &(d, refcnt, desynced) in devs {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client: cli,
+                    parent: cli,
+                    object: d,
+                    class: 0x80,
+                    cuda_limit_refcnt: refcnt,
+                    cuda_limit_desynced: desynced,
+                    ..EMPTY
+                }));
+            }
         };
         let assert_disable_rpc = |buf: &[u8]| {
             assert_eq!(
@@ -14098,10 +14284,11 @@ mod tests {
             ],
             |gsp| {
                 let (r1, r2) = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    setup_device(ga10x::get(gpu).unwrap(), 1, false);
+                    setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 1, false)]);
                     let r1 = free_client(&mut node.gpu_nice, client, owner);
                     let slot = find_slot(client, dev).unwrap();
                     assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     let r2 = free_client(&mut node.gpu_nice, client, owner);
                     drop_client(gpu, client);
                     (r1, r2)
@@ -14136,11 +14323,9 @@ mod tests {
             ],
             |gsp| {
                 let r = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    setup_device(ga10x::get(gpu).unwrap(), 0, true);
+                    setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, true)]);
                     let r = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
-                    let root = find_root(gpu, client).unwrap();
-                    assert_eq!(root.cuda_limit_refcnt, 0);
-                    assert!(!root.cuda_limit_desynced);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                     r
                 });
@@ -14167,8 +14352,9 @@ mod tests {
             ],
             |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
-                    setup_device(ga10x::get(gpu).unwrap(), 1, false);
+                    setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 1, false)]);
                     sync_gpu(&mut node, gpu);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                 });
                 (
@@ -14188,7 +14374,7 @@ mod tests {
             &[(fw::function::FREE, &free_reply)],
             |gsp| {
                 let r = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    setup_device(ga10x::get(gpu).unwrap(), 0, false);
+                    setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, false)]);
                     let r = free_client(&mut node.gpu_nice, client, owner);
                     drop_client(gpu, client);
                     r
@@ -14202,112 +14388,149 @@ mod tests {
             [client, 0, client]
         );
 
-        // 5) A headerless/truncated `GSP_RM_CONTROL` reply (`&[]`) must NOT become synthetic
-        //    `0x40` (`INVALID_STATE`); `cuda_limit_refcnt` stays set so a `free_client` retry
-        //    re-issues `0x0080_2004` and clears it once a complete header-only reply arrives.
-        let (res1, res2, ctrl1, free1, ctrl2, free2) = crate::ga10x_gsp::with_test_rm_replies(
-            &[
-                (fw::function::GSP_RM_CONTROL, &[]),
-                (fw::function::FREE, &free_fail),
-                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
-                (fw::function::FREE, &free_reply),
-            ],
-            |gsp| {
-                let (r1, r2) = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    setup_device(ga10x::get(gpu).unwrap(), 1, false);
-                    let r1 = free_client(&mut node.gpu_nice, client, owner);
-                    let slot = find_slot(client, dev).unwrap();
-                    assert_eq!(table()[slot].cuda_limit_refcnt, 1);
-                    let r2 = free_client(&mut node.gpu_nice, client, owner);
-                    drop_client(gpu, client);
-                    (r1, r2)
-                });
-                (
-                    r1,
-                    r2,
-                    gsp.test_cmdq_payload(0, CTRL_HDR),
-                    gsp.test_cmdq_payload(1, 12),
-                    gsp.test_cmdq_payload(2, CTRL_HDR),
-                    gsp.test_cmdq_payload(3, 12),
-                )
-            },
-        );
+        // 5) Ambiguous post-publication failure (headerless/truncated reply `&[]` -> `Err((EIO, true))`)
+        //    must NOT replay `0x0080_2004` on a retained-root `free_client` retry: GSP-RM may already
+        //    have executed the decrement, so replaying would prematurely release `other_client`'s active
+        //    CUDA P2 limit. Verify `other_client` keeps its limit and disables once on its own teardown.
+        let (res1, res2, other_res, ctrl1, free1, free2, other_ctrl, other_free) =
+            crate::ga10x_gsp::with_test_rm_replies(
+                &[
+                    (fw::function::GSP_RM_CONTROL, &[]),
+                    (fw::function::FREE, &free_fail),
+                    (fw::function::FREE, &free_reply),
+                    (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                    (fw::function::FREE, &free_reply),
+                ],
+                |gsp| {
+                    let (r1, r2, r_other) = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        let g = ga10x::get(gpu).unwrap();
+                        setup_client_devices(g, client, &[(dev, 1, false)]);
+                        setup_client_devices(g, other_client, &[(other_dev, 1, false)]);
+                        let r1 = free_client(&mut node.gpu_nice, client, owner);
+                        let slot = find_slot(client, dev).unwrap();
+                        assert!(!table()[slot].needs_cuda_limit_disable());
+                        assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
+                        // Unrelated client's active device is untouched.
+                        let other_slot = find_slot(other_client, other_dev).unwrap();
+                        assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
+                        let r2 = free_client(&mut node.gpu_nice, client, owner);
+                        assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
+                        let r_other = free_client(&mut node.gpu_nice, other_client, owner);
+                        drop_client(gpu, client);
+                        drop_client(gpu, other_client);
+                        (r1, r2, r_other)
+                    });
+                    (
+                        r1,
+                        r2,
+                        r_other,
+                        gsp.test_cmdq_payload(0, CTRL_HDR),
+                        gsp.test_cmdq_payload(1, 12),
+                        gsp.test_cmdq_payload(2, 12),
+                        gsp.test_cmdq_payload(3, CTRL_HDR),
+                        gsp.test_cmdq_payload(4, 12),
+                    )
+                },
+            );
         assert_eq!(res1, nv_rs_core::rmapi::status::BUSY_RETRY.0);
         assert_eq!(res2, 0);
+        assert_eq!(other_res, 0);
         assert_disable_rpc(&ctrl1);
         assert_eq!(
             [rd(&free1, 0), rd(&free1, 4), rd(&free1, 8)],
             [client, 0, client]
         );
-        assert_disable_rpc(&ctrl2);
         assert_eq!(
             [rd(&free2, 0), rd(&free2, 4), rd(&free2, 8)],
             [client, 0, client]
         );
+        assert_disable_rpc(&other_ctrl);
+        assert_eq!(
+            [rd(&other_free, 0), rd(&other_free, 4), rd(&other_free, 8)],
+            [other_client, 0, other_client]
+        );
 
-        // 6) Failed `0x0080_2004` + failed `rm_free_object(..., drop_on_failure=true)` drops the
-        //    device mirror while transferring pending CUDA-limit state to `CLASS_ROOT` so the
-        //    subsequent `free_client` retries `0x0080_2004`; once confirmed, a further retry
-        //    skips `0x0080_2004`.
-        let (dev_res, cli_res1, cli_res2, ctrl1, free_dev, ctrl2, free_cli1, free_cli2) =
-            crate::ga10x_gsp::with_test_rm_replies(
-                &[
-                    (fw::function::GSP_RM_CONTROL, &[]),
-                    (fw::function::FREE, &free_fail),
-                    (fw::function::GSP_RM_CONTROL, &ctrl_reply),
-                    (fw::function::FREE, &free_fail),
-                    (fw::function::FREE, &free_reply),
-                ],
-                |gsp| {
-                    let (dr, cr1, cr2) = ga10x::with_test_control_gpu(gpu, gsp, || {
-                        setup_device(ga10x::get(gpu).unwrap(), 1, false);
-                        let dr = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
-                        assert!(find_slot(client, dev).is_none());
-                        let root = find_root(gpu, client).unwrap();
-                        assert_eq!(root.cuda_limit_refcnt, 1);
-                        let cr1 = free_client(&mut node.gpu_nice, client, owner);
-                        let root = find_root(gpu, client).unwrap();
-                        assert_eq!(root.cuda_limit_refcnt, 0);
-                        assert!(!root.cuda_limit_desynced);
-                        let cr2 = free_client(&mut node.gpu_nice, client, owner);
-                        drop_client(gpu, client);
-                        (dr, cr1, cr2)
-                    });
-                    (
-                        dr,
-                        cr1,
-                        cr2,
+        // 6) Two active devices of the same client (nested refcounts 3 and 2) both hit retryable
+        //    `BUSY_RETRY` on `0x0080_2004` and are dropped via `rm_free_object(..., true)`:
+        //    `cuda_limit_pending_disables` records exactly 2 distinct firmware decrements (not 1
+        //    and not 5), so `free_client` sends TWO `0x0080_2004` RPCs before `FREE(client)` and
+        //    a subsequent `free_client` retry sends zero further disables.
+        let (dr1, dr2, cr1, cr2, payloads) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &ctrl_busy),
+                (fw::function::FREE, &free_fail),
+                (fw::function::GSP_RM_CONTROL, &ctrl_busy),
+                (fw::function::FREE, &free_fail),
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::FREE, &free_fail),
+                (fw::function::FREE, &free_reply),
+            ],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    setup_client_devices(
+                        ga10x::get(gpu).unwrap(),
+                        client,
+                        &[(dev, 3, false), (dev2, 2, false)],
+                    );
+                    let dr1 = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
+                    assert!(find_slot(client, dev).is_none());
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
+                    let dr2 = rm_free_object(&mut node.gpu_nice, client, client, dev2, true);
+                    assert!(find_slot(client, dev2).is_none());
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 2);
+                    let cr1 = free_client(&mut node.gpu_nice, client, owner);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
+                    let cr2 = free_client(&mut node.gpu_nice, client, owner);
+                    drop_client(gpu, client);
+                    (dr1, dr2, cr1, cr2)
+                });
+                (
+                    res.0,
+                    res.1,
+                    res.2,
+                    res.3,
+                    [
                         gsp.test_cmdq_payload(0, CTRL_HDR),
                         gsp.test_cmdq_payload(1, 12),
                         gsp.test_cmdq_payload(2, CTRL_HDR),
                         gsp.test_cmdq_payload(3, 12),
-                        gsp.test_cmdq_payload(4, 12),
-                    )
-                },
-            );
-        assert_eq!(dev_res, Some(Ok(nv_rs_core::rmapi::status::BUSY_RETRY.0)));
-        assert_eq!(cli_res1, nv_rs_core::rmapi::status::BUSY_RETRY.0);
-        assert_eq!(cli_res2, 0);
-        assert_disable_rpc(&ctrl1);
+                        gsp.test_cmdq_payload(4, CTRL_HDR),
+                        gsp.test_cmdq_payload(5, CTRL_HDR),
+                        gsp.test_cmdq_payload(6, 12),
+                        gsp.test_cmdq_payload(7, 12),
+                    ],
+                )
+            },
+        );
+        assert_eq!(dr1, Some(Ok(nv_rs_core::rmapi::status::BUSY_RETRY.0)));
+        assert_eq!(dr2, Some(Ok(nv_rs_core::rmapi::status::BUSY_RETRY.0)));
+        assert_eq!(cr1, nv_rs_core::rmapi::status::BUSY_RETRY.0);
+        assert_eq!(cr2, 0);
+        assert_disable_rpc(&payloads[0]);
         assert_eq!(
-            [rd(&free_dev, 0), rd(&free_dev, 4), rd(&free_dev, 8)],
+            [rd(&payloads[1], 0), rd(&payloads[1], 4), rd(&payloads[1], 8)],
             [client, client, dev]
         );
-        assert_disable_rpc(&ctrl2);
+        assert_disable_rpc(&payloads[2]);
         assert_eq!(
-            [rd(&free_cli1, 0), rd(&free_cli1, 4), rd(&free_cli1, 8)],
+            [rd(&payloads[3], 0), rd(&payloads[3], 4), rd(&payloads[3], 8)],
+            [client, client, dev2]
+        );
+        assert_disable_rpc(&payloads[4]);
+        assert_disable_rpc(&payloads[5]);
+        assert_eq!(
+            [rd(&payloads[6], 0), rd(&payloads[6], 4), rd(&payloads[6], 8)],
             [client, 0, client]
         );
         assert_eq!(
-            [rd(&free_cli2, 0), rd(&free_cli2, 4), rd(&free_cli2, 8)],
+            [rd(&payloads[7], 0), rd(&payloads[7], 4), rd(&payloads[7], 8)],
             [client, 0, client]
         );
 
-        // 7) Failed `0x0080_2004` + failed `sync_gpu` drops the detached device mirror while
-        //    transferring pending `cuda_limit_desynced` to `CLASS_ROOT` so `free_client` retries
-        //    `0x0080_2004` before `FREE(client, 0, client)`.
-        let mut ctrl_busy = [0u8; CTRL_HDR];
-        wr(&mut ctrl_busy, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
+        // 7) Failed `0x0080_2004` (`BUSY_RETRY`) + failed `sync_gpu` drops the detached device
+        //    mirror while stashing its pending disable obligation on `Ga10xGpu` so `free_client`
+        //    retries `0x0080_2004` before `FREE(client, 0, client)`.
         let (cli_res, ctrl1, free_dev, ctrl2, free_cli) = crate::ga10x_gsp::with_test_rm_replies(
             &[
                 (fw::function::GSP_RM_CONTROL, &ctrl_busy),
@@ -14317,12 +14540,12 @@ mod tests {
             ],
             |gsp| {
                 let cr = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    setup_device(ga10x::get(gpu).unwrap(), 0, true);
+                    setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, true)]);
                     sync_gpu(&mut node, gpu);
                     assert!(find_slot(client, dev).is_none());
-                    let root = find_root(gpu, client).unwrap();
-                    assert!(root.cuda_limit_desynced);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
                     let cr = free_client(&mut node.gpu_nice, client, owner);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                     cr
                 });
@@ -14345,6 +14568,94 @@ mod tests {
         assert_eq!(
             [rd(&free_cli, 0), rd(&free_cli, 4), rd(&free_cli, 8)],
             [client, 0, client]
+        );
+
+        // 8) Failed `0x0080_2004` (`BUSY_RETRY`) followed by a SUCCEEDING `free_client` (`FREE`
+        //    returns `Ok(0)`): client mirrors are dropped, yet `Ga10xGpu::cuda_limit_pending_disables`
+        //    retains the unsent obligation beyond client destruction and drains it via `sync_gpu`
+        //    (when no detached devices remain) as well as via a later client's teardown (where both
+        //    the surviving pending disable and the second client's own limit are disabled).
+        let (cli_res, ctrl1, free_cli, sync_ctrl) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &ctrl_busy),
+                (fw::function::FREE, &free_reply),
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+            ],
+            |gsp| {
+                let cr = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 2, false)]);
+                    let cr = free_client(&mut node.gpu_nice, client, owner);
+                    assert!(find_root(gpu, client).is_none());
+                    assert!(find_slot(client, dev).is_none());
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
+                    sync_gpu(&mut node, gpu);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
+                    cr
+                });
+                (
+                    cr,
+                    gsp.test_cmdq_payload(0, CTRL_HDR),
+                    gsp.test_cmdq_payload(1, 12),
+                    gsp.test_cmdq_payload(2, CTRL_HDR),
+                )
+            },
+        );
+        assert_eq!(cli_res, 0);
+        assert_disable_rpc(&ctrl1);
+        assert_eq!(
+            [rd(&free_cli, 0), rd(&free_cli, 4), rd(&free_cli, 8)],
+            [client, 0, client]
+        );
+        assert_disable_rpc(&sync_ctrl);
+
+        let (cli_res_a, cli_res_b, payloads_b) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &ctrl_busy),
+                (fw::function::FREE, &free_reply),
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::GSP_RM_CONTROL, &ctrl_reply),
+                (fw::function::FREE, &free_reply),
+            ],
+            |gsp| {
+                let (ra, rb) = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    setup_client_devices(g, client, &[(dev, 1, false)]);
+                    setup_client_devices(g, other_client, &[(other_dev, 1, false)]);
+                    let ra = free_client(&mut node.gpu_nice, client, owner);
+                    assert!(find_root(gpu, client).is_none());
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
+                    let other_slot = find_slot(other_client, other_dev).unwrap();
+                    assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
+                    let rb = free_client(&mut node.gpu_nice, other_client, owner);
+                    assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
+                    drop_client(gpu, other_client);
+                    (ra, rb)
+                });
+                (
+                    ra,
+                    rb,
+                    [
+                        gsp.test_cmdq_payload(0, CTRL_HDR),
+                        gsp.test_cmdq_payload(1, 12),
+                        gsp.test_cmdq_payload(2, CTRL_HDR),
+                        gsp.test_cmdq_payload(3, CTRL_HDR),
+                        gsp.test_cmdq_payload(4, 12),
+                    ],
+                )
+            },
+        );
+        assert_eq!(cli_res_a, 0);
+        assert_eq!(cli_res_b, 0);
+        assert_disable_rpc(&payloads_b[0]);
+        assert_eq!(
+            [rd(&payloads_b[1], 0), rd(&payloads_b[1], 4), rd(&payloads_b[1], 8)],
+            [client, 0, client]
+        );
+        assert_disable_rpc(&payloads_b[2]);
+        assert_disable_rpc(&payloads_b[3]);
+        assert_eq!(
+            [rd(&payloads_b[4], 0), rd(&payloads_b[4], 4), rd(&payloads_b[4], 8)],
+            [other_client, 0, other_client]
         );
     }
 
