@@ -143,11 +143,15 @@ def c_body(source, name):
     return block_body(source, definition.end())
 
 
+RUST_FN_SIGNATURE = (
+    r"\bfn\s+(\w+)\s*(?:<[^;{}]*?>\s*)?\((?:\[[^{}\]]*\]|[^;{}\[])*?\)"
+    r"\s*(?:->\s*[^;{}]+)?\s*\{"
+)
+
+
 def rust_functions(source):
     # Array types in the parameter list can contain a semicolon.
-    signature = (r"\bfn\s+(\w+)\s*(?:<[^;{}]*?>\s*)?\((?:\[[^{}\]]*\]|[^;{}\[])*?\)"
-                 r"\s*(?:->\s*[^;{}]+)?\s*\{")
-    for match in re.finditer(signature, source):
+    for match in re.finditer(RUST_FN_SIGNATURE, source):
         yield match[1], block_body(source, match.end())
 
 
@@ -1068,10 +1072,11 @@ class TestNodeLockOrder(unittest.TestCase):
                 def is_stmt_block_end(prefix_text):
                     """Return True iff `prefix_text` ends with a `}` block in statement
                     position inside an enclosing `{ ... }` block (Rust grammar: an
-                    `ExpressionWithBlock` in statement position terminates the statement, so
-                    a following `&`/`&&` begins a new unary-borrow expression; outside block
-                    statement position — at top level of `let _ = ...;`, inside `()`/`[]`, or
-                    on the RHS of `=`/`:`/`=>` — a following `&`/`&&` is a binary operator)."""
+                    `ExpressionWithBlock` starting a statement — bare `{ ... }`, `if`,
+                    `while`, `for`, `loop`, `match`, `unsafe`, or `'label:` — terminates the
+                    statement at `}`, so a following `&`/`&&` begins a unary borrow; outside
+                    block statement position, or when preceded by an expression/operator such
+                    as `false || if ...`, a following `&`/`&&` is a binary operator)."""
                     s = prefix_text.rstrip()
                     if not s.endswith("}"):
                         return False
@@ -1092,16 +1097,42 @@ class TestNodeLockOrder(unittest.TestCase):
                         return False
                     enclosing_brace_idx = delims[-1][1]
                     inside_block = s[enclosing_brace_idx + 1:open_b]
-                    in_expr_rhs = False
+                    block_stmt_start_pat = re.compile(
+                        r"^(?:#\[[^\]]*\]\s*)*(?:$|(?:'[A-Za-z_]\w*\s*:\s*)?"
+                        r"(?:if|while|for|loop|match|unsafe)\b)"
+                    )
                     stmt_seg_start = 0
                     bd_i = pd_i = kd_i = 0
-                    j = 0
-                    while j < len(inside_block):
-                        ch_i = inside_block[j]
+                    open_is_scrutinee = False
+                    for j, ch_i in enumerate(inside_block):
                         if ch_i == "{":
+                            if bd_i == 0 and pd_i == 0 and kd_i == 0:
+                                open_is_scrutinee = (
+                                    re.search(
+                                        r"(?:\b(?:match|if|while|in|mut|unsafe)\b|"
+                                        r"[=!&|+\-*/%^<>])\s*$",
+                                        inside_block[stmt_seg_start:j],
+                                    )
+                                    is not None
+                                )
                             bd_i += 1
                         elif ch_i == "}":
-                            bd_i = max(0, bd_i - 1)
+                            if bd_i > 0:
+                                bd_i -= 1
+                                if bd_i == 0 and pd_i == 0 and kd_i == 0:
+                                    if open_is_scrutinee:
+                                        open_is_scrutinee = False
+                                    elif (
+                                        block_stmt_start_pat.match(
+                                            inside_block[stmt_seg_start:].lstrip()
+                                        )
+                                        is not None
+                                        and not re.match(
+                                            r"\s*(?:else\b|as\b|\.|,|&&|\|\||\?|=|:)",
+                                            inside_block[j + 1:],
+                                        )
+                                    ):
+                                        stmt_seg_start = j + 1
                         elif ch_i == "(":
                             pd_i += 1
                         elif ch_i == ")":
@@ -1110,46 +1141,10 @@ class TestNodeLockOrder(unittest.TestCase):
                             kd_i += 1
                         elif ch_i == "]":
                             kd_i = max(0, kd_i - 1)
-                        elif bd_i == 0 and pd_i == 0 and kd_i == 0:
-                            if ch_i == ";":
-                                in_expr_rhs = False
-                                stmt_seg_start = j + 1
-                            elif inside_block[j:j + 2] == "=>":
-                                in_expr_rhs = True
-                                j += 2
-                                continue
-                            elif ch_i == ":":
-                                is_path_sep = (
-                                    (j > 0 and inside_block[j - 1] == ":")
-                                    or (
-                                        j + 1 < len(inside_block)
-                                        and inside_block[j + 1] == ":"
-                                    )
-                                )
-                                is_label = (
-                                    re.search(
-                                        r"'[A-Za-z_]\w*\s*$", inside_block[:j]
-                                    )
-                                    is not None
-                                )
-                                if not is_path_sep and not is_label:
-                                    in_expr_rhs = True
-                            elif ch_i == "=":
-                                prev_c = inside_block[j - 1] if j > 0 else ""
-                                next_c = (
-                                    inside_block[j + 1]
-                                    if j + 1 < len(inside_block)
-                                    else ""
-                                )
-                                if prev_c not in "=!<>":
-                                    if next_c not in "=>":
-                                        if not re.search(
-                                            r"(?:^|\b(?:if|while)|&&)\s*let\b",
-                                            inside_block[stmt_seg_start:j],
-                                        ):
-                                            in_expr_rhs = True
-                        j += 1
-                    return not in_expr_rhs
+                        elif ch_i == ";" and bd_i == 0 and pd_i == 0 and kd_i == 0:
+                            stmt_seg_start = j + 1
+                    tail_head = inside_block[stmt_seg_start:].lstrip()
+                    return block_stmt_start_pat.match(tail_head) is not None
 
                 def is_borrowed_in_init(init_prefix):
                     """Return True iff a unary `&` (including stacked borrows like `&&`,
@@ -1958,21 +1953,158 @@ class TestNodeLockOrder(unittest.TestCase):
             ),
             "transitive firmware-probe walk must inspect all duplicate bodies extracted by fn_bodies_map",
         )
-        # Also verify no function holds VersionLockGuard across direct or transitive
-        # firmware-probing callees (retaining duplicate cfg bodies and treating borrowed
-        # guards as still held).
+        # Also verify no function holds VersionLockGuard across direct, transitive,
+        # `use ... as` aliased, or function-pointer firmware-probing callees (retaining
+        # duplicate cfg bodies and treating borrowed guards as still held).
         def probe_under_lock_errors(src):
+            kw_skip = {
+                "_", "mut", "ref", "let", "const", "static", "pub", "fn",
+                "if", "else", "match", "while", "for", "loop", "in", "as",
+                "true", "false", "Some", "None", "Ok", "Err",
+            }
+            use_stmt_pat = re.compile(r"\buse\s+[^;]+;", flags=re.S)
+            use_alias_pat = re.compile(r"\b([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)\b")
+            const_bind_pat = re.compile(
+                r"\b(?:const|static)\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:[^;=]*=([^;]+);",
+                flags=re.S,
+            )
+            let_bind_pat = re.compile(
+                r"\blet\s+([^;=]+?)\s*(?<![=!<>])=(?!=)([^;]+);",
+                flags=re.S,
+            )
+            assign_pat = re.compile(
+                r"(?:^|[;{}])\s*([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)([^;]+);",
+                flags=re.S,
+            )
+
+            def lhs_binding_idents(lhs_raw):
+                # Strip top-level `: Type` annotation from `let <pat>: <ty> = ...`.
+                depth_p = depth_b = depth_k = 0
+                colon_idx = None
+                for idx_c, ch_c in enumerate(lhs_raw):
+                    if ch_c == "(":
+                        depth_p += 1
+                    elif ch_c == ")":
+                        depth_p = max(0, depth_p - 1)
+                    elif ch_c == "{":
+                        depth_b += 1
+                    elif ch_c == "}":
+                        depth_b = max(0, depth_b - 1)
+                    elif ch_c == "[":
+                        depth_k += 1
+                    elif ch_c == "]":
+                        depth_k = max(0, depth_k - 1)
+                    elif ch_c == ":" and depth_p == 0 and depth_b == 0 and depth_k == 0:
+                        prev_c = lhs_raw[idx_c - 1] if idx_c > 0 else ""
+                        next_c = lhs_raw[idx_c + 1] if idx_c + 1 < len(lhs_raw) else ""
+                        if prev_c != ":" and next_c != ":":
+                            colon_idx = idx_c
+                            break
+                pat_part = lhs_raw[:colon_idx] if colon_idx is not None else lhs_raw
+                return [
+                    tok for tok in re.findall(r"\b([A-Za-z_]\w*)\b", pat_part)
+                    if tok not in kw_skip and not tok[0].isupper()
+                ]
+
+            def rhs_has_prober_callable(rhs, syms):
+                for m in re.finditer(r"\b([A-Za-z_]\w*)\b", rhs):
+                    if m[1] not in syms:
+                        continue
+                    if not rhs[m.end():].lstrip().startswith("("):
+                        return True
+                return "|" in rhs and any(
+                    tok in syms for tok in re.findall(r"\b([A-Za-z_]\w*)\b", rhs)
+                )
+
+            def collect_local_probers(clean_body, base_probers):
+                local = set(base_probers)
+                use_aliases = [
+                    (am[1], am[2])
+                    for um in use_stmt_pat.finditer(clean_body)
+                    for am in use_alias_pat.finditer(um[0])
+                ]
+                const_binds = [
+                    (cm[1], cm[2])
+                    for cm in const_bind_pat.finditer(clean_body)
+                ]
+                let_binds = [
+                    (lhs_binding_idents(lm[1]), lm[2])
+                    for lm in let_bind_pat.finditer(clean_body)
+                ]
+                assign_binds = [
+                    (am[1], am[2])
+                    for am in assign_pat.finditer(clean_body)
+                    if am[1] not in kw_skip
+                ]
+                l_changed = True
+                while l_changed:
+                    l_changed = False
+                    for orig, alias in use_aliases:
+                        if orig in local and alias not in local and alias not in kw_skip:
+                            local.add(alias)
+                            l_changed = True
+                    for lhs_name, rhs_src in const_binds:
+                        if lhs_name not in local and rhs_has_prober_callable(rhs_src, local):
+                            local.add(lhs_name)
+                            l_changed = True
+                    for lhs_names, rhs_src in let_binds:
+                        if rhs_has_prober_callable(rhs_src, local):
+                            for ln in lhs_names:
+                                if ln not in local:
+                                    local.add(ln)
+                                    l_changed = True
+                    for lhs_name, rhs_src in assign_binds:
+                        if lhs_name not in local and rhs_has_prober_callable(rhs_src, local):
+                            local.add(lhs_name)
+                            l_changed = True
+                return local
+
+            def strip_use_stmts(clean_text):
+                return use_stmt_pat.sub(lambda m: " " * len(m[0]), clean_text)
+
+            clean_src = strip_string_literals(src)
+            # Extract module-level `use ... as ...` and `const`/`static` bindings outside
+            # function bodies so a function-local alias cannot pollute unrelated functions.
+            outer_chars = list(clean_src)
+            for fn_m in re.finditer(RUST_FN_SIGNATURE, clean_src):
+                b = block_body(clean_src, fn_m.end())
+                for k_o in range(fn_m.end(), fn_m.end() + len(b)):
+                    outer_chars[k_o] = " "
+            outer_src = "".join(outer_chars)
+            outer_use_aliases = [
+                (am[1], am[2])
+                for um in use_stmt_pat.finditer(outer_src)
+                for am in use_alias_pat.finditer(um[0])
+            ]
+            outer_const_binds = [
+                (cm[1], cm[2])
+                for cm in const_bind_pat.finditer(outer_src)
+            ]
+
             bodies_by_name = fn_bodies_map(src)
             probers = {"nv_rs_firmware_installed", "auto_default_version_for_abi"}
             changed = True
             while changed:
                 changed = False
+                for orig, alias in outer_use_aliases:
+                    if orig in probers and alias not in probers and alias not in kw_skip:
+                        probers.add(alias)
+                        changed = True
+                for lhs_name, rhs_src in outer_const_binds:
+                    if lhs_name not in probers and rhs_has_prober_callable(rhs_src, probers):
+                        probers.add(lhs_name)
+                        changed = True
                 for name, bodies in bodies_by_name.items():
                     if name in probers:
                         continue
                     for b in bodies:
                         clean = strip_string_literals(b)
-                        if any(c in probers for c in re.findall(r"\b([A-Za-z_]\w*)\s*\(", clean)):
+                        local = collect_local_probers(clean, probers)
+                        no_uses = strip_use_stmts(clean)
+                        if any(
+                            tok in local
+                            for tok in re.findall(r"\b([A-Za-z_]\w*)\b", no_uses)
+                        ):
                             probers.add(name)
                             changed = True
                             break
@@ -1983,11 +2115,29 @@ class TestNodeLockOrder(unittest.TestCase):
                 clean = strip_string_literals(body)
                 if "nv_rs_firmware_installed" in clean and "VersionLockGuard" in clean:
                     errs.append(f"{name} mixes VersionLockGuard and firmware probe")
-                for call_m in re.finditer(r"\b([A-Za-z_]\w*)\s*\(", clean):
+                local_probers = collect_local_probers(clean, probers)
+                no_uses = strip_use_stmts(clean)
+                reported_starts = set()
+                for call_m in re.finditer(
+                    r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", no_uses
+                ):
                     callee = call_m[1]
-                    if callee in probers and version_guard_may_cover(clean, call_m):
+                    if callee in local_probers and version_guard_may_cover(clean, call_m):
+                        reported_starts.add(call_m.start())
                         errs.append(
                             f"{name} calls {callee} (reaches firmware probe) while holding VersionLockGuard"
+                        )
+                # Also reject direct value/fn-pointer references to any prober (e.g.
+                # `invoke(auto_default_version_for_abi, abi)` or `let f = prober;` under lock).
+                for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", no_uses):
+                    sym = ref_m[1]
+                    if (
+                        sym in local_probers
+                        and ref_m.start() not in reported_starts
+                        and version_guard_may_cover(clean, ref_m)
+                    ):
+                        errs.append(
+                            f"{name} references {sym} (reaches firmware probe) while holding VersionLockGuard"
                         )
             return errs
 
@@ -2360,6 +2510,39 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
             (
+                "bad_borrowed_after_exclusive_range_for_loop_wildcard_guard_probe",
+                "    let _ = { for _ in 0..1 {} &VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_borrowed_after_inclusive_range_for_loop_wildcard_guard_probe",
+                "    let _ = { for _ in 0..=0 {} &VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_local_use_alias_guard_probe",
+                "    use crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n",
+            ),
+            (
+                "bad_fn_ptr_binding_guard_probe",
+                "    let f: fn(GspAbiVersion) -> &'static [u8] = auto_default_version_for_abi;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = f(abi);\n",
+            ),
+            (
+                "bad_higher_order_fn_ptr_guard_probe",
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    invoke(auto_default_version_for_abi, abi);\n",
+            ),
+            (
+                "bad_closure_binding_guard_probe",
+                "    let f = |a| auto_default_version_for_abi(a);\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = f(abi);\n",
+            ),
+            (
                 "bad_if_let_scrutinee_block_guard_probe",
                 "    if let Some(_guard) = { Some(VersionLockGuard::acquire()) } {\n"
                 "        let _ = auto_default_version_for_abi(abi);\n"
@@ -2378,7 +2561,8 @@ class TestNodeLockOrder(unittest.TestCase):
                 f"destructured/argument guard binding in {bad_fn_name} must remain tracked across probe",
             )
         # Mutation 20l2: an enclosing probing callee receiving VersionLockGuard::acquire() as an
-        # argument executes AFTER acquiring the guard and must be rejected.
+        # argument executes AFTER acquiring the guard and must be rejected; likewise for module
+        # `use ... as` aliases, `const` fn-ptr aliases, and wrapper functions using aliases or fn-ptrs.
         enclosing_callee_probe_src = (
             rmapi
             + "\nfn probe_taking_guard(_g: VersionLockGuard, abi: GspAbiVersion) {\n"
@@ -2393,6 +2577,43 @@ class TestNodeLockOrder(unittest.TestCase):
                 for e in probe_under_lock_errors(enclosing_callee_probe_src)),
             "enclosing probing callee receiving VersionLockGuard::acquire() must be rejected",
         )
+        for bad_fn_name, extra_src in (
+            (
+                "bad_mod_use_alias_probe",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as mod_probe;\n"
+                "fn bad_mod_use_alias_probe(abi: GspAbiVersion) {\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = mod_probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_use_alias_wrapper_caller",
+                "\nfn alias_probe_wrapper(abi: GspAbiVersion) {\n"
+                "    use crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "    let _ = probe(abi);\n"
+                "}\n"
+                "fn bad_use_alias_wrapper_caller(abi: GspAbiVersion) {\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    alias_probe_wrapper(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_fn_ptr_wrapper_caller",
+                "\nfn fn_ptr_probe_wrapper(abi: GspAbiVersion) {\n"
+                "    let f: fn(GspAbiVersion) -> &'static [u8] = auto_default_version_for_abi;\n"
+                "    let _ = f(abi);\n"
+                "}\n"
+                "fn bad_fn_ptr_wrapper_caller(abi: GspAbiVersion) {\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    fn_ptr_probe_wrapper(abi);\n"
+                "}\n",
+            ),
+        ):
+            self.assertTrue(
+                any(bad_fn_name in e and "while holding VersionLockGuard" in e
+                    for e in probe_under_lock_errors(rmapi + extra_src)),
+                f"alias/fn-ptr mutation {bad_fn_name} must be rejected",
+            )
         # Controls 20m/20n/20o/20p: temporaries that drop before the probe — bare `acquire();`,
         # `let _ = acquire();`, semicolon-less `if condition { drop(acquire()) }`, and earlier
         # directly-evaluated sibling expressions before `acquire()` in tuples/calls — must pass.
@@ -2455,6 +2676,21 @@ class TestNodeLockOrder(unittest.TestCase):
                 "ok_if_else_value_binary_and_does_not_extend_wildcard_guard",
                 "    let _ = if condition { true } else { false } && is_valid(VersionLockGuard::acquire());\n"
                 "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_nested_or_if_else_binary_and_does_not_extend_wildcard_guard",
+                "    let _ = {\n"
+                "        false || if true { true } else { false }\n"
+                "            && is_valid(VersionLockGuard::acquire())\n"
+                "    };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_unlocked_fn_ptr_after_drop",
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    drop(_g);\n"
+                "    let f: fn(GspAbiVersion) -> &'static [u8] = auto_default_version_for_abi;\n"
+                "    let _ = f(abi);\n",
             ),
             (
                 "ok_if_let_borrow_cond_does_not_extend_wildcard_guard",
