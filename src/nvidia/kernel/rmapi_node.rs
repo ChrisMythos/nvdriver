@@ -9234,6 +9234,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
 /// Returns `false` when `gsp_abi_ver` is neither `580` nor `620`; the active ABI is
 /// then left unchanged, so an out-of-range `gsp_abi` module parameter keeps the
 /// default framing instead of silently selecting the 620 wire protocol.
+///
+/// Production invokes this once at module init (`gsp_abi` is a `0444` read-only module
+/// parameter) before device nodes or `/proc/driver/nvidia/version` are registered. In
+/// `auto` mode, firmware probing runs outside `VersionLockGuard` so concurrent readers
+/// (`nv_rs_rmapi_get_driver_version`) never block on firmware I/O; during that unlocked
+/// probe window a reader may observe the new `gsp_abi` alongside the prior committed
+/// version until `sync_auto_booted_driver_version` commits under `VERSION_CONFIG_GEN`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
@@ -10830,6 +10837,38 @@ mod version_lock_tests {
 
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
         assert!(!nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert_eq!(get_version_vec(), b"580.178.04");
+    }
+
+    #[test]
+    fn set_gsp_abi_paused_probe_keeps_readers_unblocked_and_converges_after_commit() {
+        let _guard = VersionTestGuard::enter();
+        TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
+        assert!(nv_rs_rmapi_set_gsp_abi(620));
+        set_version_bytes(b"auto");
+        assert_eq!(get_version_vec(), b"620.85.02");
+
+        let (gate, _calls) =
+            install_probe_pause_on_abi(GspAbiVersion::R580, "paused_probe_reader");
+
+        let worker = ProbeWorkerGuard::spawn(&gate, || {
+            assert!(nv_rs_rmapi_set_gsp_abi(580));
+        });
+
+        // While the writer is paused inside its unlocked firmware probe, `VersionLockGuard`
+        // is not held: readers must complete immediately without blocking, observing the
+        // updated ABI alongside the prior committed automatic version until commit.
+        gate.wait_entered("paused_probe_reader");
+        assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R580);
+        assert_eq!(
+            get_version_vec(),
+            b"620.85.02",
+            "reader during paused ABI-switch probe must stay unblocked and see the prior committed version"
+        );
+        worker.release_and_join();
+
+        assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R580);
+        assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
         assert_eq!(get_version_vec(), b"580.178.04");
     }
 }

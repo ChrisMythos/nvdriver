@@ -749,14 +749,144 @@ class TestNodeLockOrder(unittest.TestCase):
             )
 
     def test_version_lock_is_leaf_outside_firmware_probe(self):
-        def find_version_guard_bindings(code):
+        kw_skip = {
+            "_", "mut", "ref", "let", "const", "static", "pub", "fn",
+            "if", "else", "match", "while", "for", "loop", "in", "as",
+            "true", "false", "Some", "None", "Ok", "Err",
+        }
+        use_stmt_pat = re.compile(r"\buse\s+([^;]+);", flags=re.S)
+        type_alias_pat = re.compile(
+            r"\btype\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*=\s*([^;]+);",
+            flags=re.S,
+        )
+
+        def step_delim_depth(ch, bd, pd, kd):
+            """Advance `(brace, paren, bracket)` nesting depths for one character."""
+            if ch == "{":
+                return bd + 1, pd, kd
+            if ch == "}":
+                return max(0, bd - 1), pd, kd
+            if ch == "(":
+                return bd, pd + 1, kd
+            if ch == ")":
+                return bd, max(0, pd - 1), kd
+            if ch == "[":
+                return bd, pd, kd + 1
+            if ch == "]":
+                return bd, pd, max(0, kd - 1)
+            return bd, pd, kd
+
+        def step_type_delim_depth(ch, pd, kd, ad):
+            """Advance `(paren, bracket, angle)` nesting depths for closure param/type scans."""
+            if ch == "<":
+                return pd, kd, ad + 1
+            if ch == ">":
+                return pd, kd, max(0, ad - 1)
+            _, pd, kd = step_delim_depth(ch, 0, pd, kd)
+            return pd, kd, ad
+
+        def split_top_level(text, sep, *, keep_tail=True):
+            """Split `text` on single-char `sep` outside `{}`/`()`/`[]`.
+            Returns `(parts, tail)` when `keep_tail=False`, or stripped segments
+            (including non-empty tail) when `keep_tail=True`."""
+            parts = []
+            cur = []
+            bd = pd = kd = 0
+            for ch in text:
+                if ch == sep and bd == 0 and pd == 0 and kd == 0:
+                    parts.append("".join(cur).strip())
+                    cur = []
+                else:
+                    bd, pd, kd = step_delim_depth(ch, bd, pd, kd)
+                    cur.append(ch)
+            tail = "".join(cur).strip()
+            if not keep_tail:
+                return parts, tail
+            if tail:
+                parts.append(tail)
+            return parts
+
+        def split_top_level_commas(expr):
+            return split_top_level(expr, ",")
+
+        def parse_use_tree(prefix, tree_src):
+            """Expand a Rust `use` tree into `(path_segments, orig_name, alias_name)` tuples."""
+            out = []
+            for entry in split_top_level_commas(tree_src):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                brace_pos = entry.find("{")
+                if brace_pos != -1:
+                    head = entry[:brace_pos].strip()
+                    close_b = entry.rfind("}")
+                    inner = entry[brace_pos + 1:close_b] if close_b > brace_pos else ""
+                    head_segs = [s.strip() for s in head.split("::") if s.strip()]
+                    out.extend(parse_use_tree(prefix + head_segs, inner))
+                    continue
+                m_as = re.match(r"^(.*?)\s+as\s+((?:r#)?[A-Za-z_]\w*)$", entry, flags=re.S)
+                if m_as:
+                    segs = prefix + [s.strip() for s in m_as[1].split("::") if s.strip()]
+                    alias = m_as[2]
+                else:
+                    segs = prefix + [s.strip() for s in entry.split("::") if s.strip()]
+                    alias = segs[-1] if segs else ""
+                if not segs:
+                    continue
+                if segs[-1] == "self":
+                    if len(segs) >= 2:
+                        out.append((segs[:-2], segs[-2], alias if m_as else segs[-2]))
+                elif segs[-1] == "*":
+                    out.append((segs[:-1], "*", "*"))
+                else:
+                    out.append((segs[:-1], segs[-1], alias))
+            return out
+
+        def parse_use_stmts(text):
+            entries = []
+            for um in use_stmt_pat.finditer(text):
+                entries.extend(parse_use_tree([], um[1]))
+            return entries
+
+        def collect_guard_type_names(clean_text):
+            """Collect `VersionLockGuard` and every transitive `use ... as` / `type` alias."""
+            guard_names = {"VersionLockGuard"}
+            use_entries = parse_use_stmts(clean_text)
+            type_entries = [
+                (tm[1], re.findall(r"\b([A-Za-z_]\w*)\b", tm[2]))
+                for tm in type_alias_pat.finditer(clean_text)
+            ]
+            g_changed = True
+            while g_changed:
+                g_changed = False
+                for _, orig, alias in use_entries:
+                    orig_n = orig[2:] if orig.startswith("r#") else orig
+                    alias_n = alias[2:] if alias.startswith("r#") else alias
+                    if orig_n in guard_names and alias_n not in kw_skip and alias_n not in guard_names:
+                        guard_names.add(alias_n)
+                        g_changed = True
+                for t_alias, rhs_toks in type_entries:
+                    if t_alias not in kw_skip and t_alias not in guard_names:
+                        if any(tok in guard_names for tok in rhs_toks):
+                            guard_names.add(t_alias)
+                            g_changed = True
+            return guard_names
+
+        def build_guard_acquire_pat(guard_names):
+            alt = "|".join(re.escape(g) for g in sorted(guard_names, key=len, reverse=True))
+            return re.compile(rf"\b(?:r#)?(?:{alt})\s*::\s*(?:r#)?acquire\s*\(\s*\)")
+
+        def find_version_guard_bindings(code, guard_names=None):
             """Return `(var_name, stmt_end, scope_end)` for every `let` binding whose value
-            holds a `VersionLockGuard::acquire()` directly or wrapped (e.g. `Some(...)` or
-            `if cond { Some(VersionLockGuard::acquire()) } else { None }`), without conflating
-            inner-scoped guards dropped inside a block expression."""
+            holds a `VersionLockGuard::acquire()` (or aliased guard `acquire()`) directly or
+            wrapped (e.g. `Some(...)` or `if cond { Some(Guard::acquire()) } else { None }`),
+            without conflating inner-scoped guards dropped inside a block expression."""
+            if guard_names is None:
+                guard_names = collect_guard_type_names(code)
+            guard_acq_pat = build_guard_acquire_pat(guard_names)
             bindings = []
             seen = set()
-            for acq in re.finditer(r"\bVersionLockGuard::acquire\s*\(\s*\)", code):
+            for acq in guard_acq_pat.finditer(code):
                 # Walk backward from `acq` to locate the statement that owns `acq`'s value.
                 # Stop at `;` OR at a completed top-level block statement `}` (unless followed by
                 # an expression continuation such as `else`, `.`, `,`, `&&`, `||`, `?`). If `acq`
@@ -840,25 +970,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     rel = pos - (enclosing_open_brace + 1)
                     after_pos = tail_block[rel:]
                     # Check whether a top-level `;` terminates `acq`'s statement inside this block.
-                    has_semi = False
-                    bd = pd = kd = 0
-                    for c in after_pos:
-                        if c == "{":
-                            bd += 1
-                        elif c == "}":
-                            bd = max(0, bd - 1)
-                        elif c == "(":
-                            pd += 1
-                        elif c == ")":
-                            pd = max(0, pd - 1)
-                        elif c == "[":
-                            kd += 1
-                        elif c == "]":
-                            kd = max(0, kd - 1)
-                        elif c == ";" and bd == 0 and pd == 0 and kd == 0:
-                            has_semi = True
-                            break
-                    if has_semi:
+                    if split_top_level(after_pos, ";", keep_tail=False)[0]:
                         break
                     pos = enclosing_open_brace
 
@@ -925,14 +1037,8 @@ class TestNodeLockOrder(unittest.TestCase):
                                         )
                                     ):
                                         return idx + 1
-                        elif ch == "(":
-                            pd_l += 1
-                        elif ch == ")":
-                            pd_l = max(0, pd_l - 1)
-                        elif ch == "[":
-                            kd_l += 1
-                        elif ch == "]":
-                            kd_l = max(0, kd_l - 1)
+                        elif ch in "()[]":
+                            _, pd_l, kd_l = step_delim_depth(ch, 0, pd_l, kd_l)
                         elif ch == ";" and bd_l == 0 and pd_l == 0 and kd_l == 0:
                             return idx + 1
                         idx += 1
@@ -988,18 +1094,8 @@ class TestNodeLockOrder(unittest.TestCase):
                             close_bar = None
                             while k < acq.start():
                                 ch = code[k]
-                                if ch == "(":
-                                    p_d += 1
-                                elif ch == ")":
-                                    p_d = max(0, p_d - 1)
-                                elif ch == "[":
-                                    k_d += 1
-                                elif ch == "]":
-                                    k_d = max(0, k_d - 1)
-                                elif ch == "<":
-                                    a_d += 1
-                                elif ch == ">":
-                                    a_d = max(0, a_d - 1)
+                                if ch in "()[]<>":
+                                    p_d, k_d, a_d = step_type_delim_depth(ch, p_d, k_d, a_d)
                                 elif p_d == 0 and k_d == 0 and a_d == 0:
                                     if ch == "|":
                                         close_bar = k
@@ -1018,21 +1114,9 @@ class TestNodeLockOrder(unittest.TestCase):
                             p_d = k_d = a_d = 0
                             while j < acq.start():
                                 ch = code[j]
-                                if ch == "(":
-                                    p_d += 1
-                                elif ch == ")":
-                                    p_d = max(0, p_d - 1)
-                                elif ch == "[":
-                                    k_d += 1
-                                elif ch == "]":
-                                    k_d = max(0, k_d - 1)
-                                elif ch == "<":
-                                    a_d += 1
-                                elif ch == ">":
-                                    a_d = max(0, a_d - 1)
-                                elif ch == "{" and p_d == 0 and k_d == 0 and a_d == 0:
-                                    break
-                                elif ch == ";" and p_d == 0 and k_d == 0 and a_d == 0:
+                                if ch in "()[]<>":
+                                    p_d, k_d, a_d = step_type_delim_depth(ch, p_d, k_d, a_d)
+                                elif ch in "{;" and p_d == 0 and k_d == 0 and a_d == 0:
                                     break
                                 j += 1
                         body_start = j
@@ -1155,14 +1239,8 @@ class TestNodeLockOrder(unittest.TestCase):
                                         )
                                     ):
                                         stmt_seg_start = j + 1
-                        elif ch_i == "(":
-                            pd_i += 1
-                        elif ch_i == ")":
-                            pd_i = max(0, pd_i - 1)
-                        elif ch_i == "[":
-                            kd_i += 1
-                        elif ch_i == "]":
-                            kd_i = max(0, kd_i - 1)
+                        elif ch_i in "()[]":
+                            _, pd_i, kd_i = step_delim_depth(ch_i, 0, pd_i, kd_i)
                         elif ch_i == ";" and bd_i == 0 and pd_i == 0 and kd_i == 0:
                             stmt_seg_start = j + 1
                     tail_head = inside_block[stmt_seg_start:].lstrip()
@@ -1262,23 +1340,12 @@ class TestNodeLockOrder(unittest.TestCase):
                 stmt_end = None
                 while i < len(code):
                     c = code[i]
-                    if c == "{":
-                        bd += 1
-                    elif c == "}":
-                        if bd == 0:
-                            break
-                        bd -= 1
-                    elif c == "(":
-                        pd += 1
-                    elif c == ")":
-                        pd = max(0, pd - 1)
-                    elif c == "[":
-                        kd += 1
-                    elif c == "]":
-                        kd = max(0, kd - 1)
-                    elif c == ";" and bd == 0 and pd == 0 and kd == 0:
+                    if c == "}" and bd == 0:
+                        break
+                    if c == ";" and bd == 0 and pd == 0 and kd == 0:
                         stmt_end = i + 1
                         break
+                    bd, pd, kd = step_delim_depth(c, bd, pd, kd)
                     i += 1
                 if stmt_end is None:
                     continue
@@ -1333,36 +1400,26 @@ class TestNodeLockOrder(unittest.TestCase):
                             cur = []
                 elif bd == 0 or in_let_pat_brace:
                     if bd == 0:
-                        if ch == "(":
-                            pd += 1
-                            cur.append(ch)
-                        elif ch == ")":
-                            pd = max(0, pd - 1)
-                            cur.append(ch)
-                        elif ch == "[":
-                            kd += 1
-                            cur.append(ch)
-                        elif ch == "]":
-                            kd = max(0, kd - 1)
-                            cur.append(ch)
-                        elif ch == ";" and pd == 0 and kd == 0:
+                        if ch == ";" and pd == 0 and kd == 0:
                             s = "".join(cur).strip()
                             if s:
                                 stmts.append(s)
                             cur = []
                         else:
+                            _, pd, kd = step_delim_depth(ch, 0, pd, kd)
                             cur.append(ch)
                     else:
                         cur.append(ch)
             return stmts
 
-        def version_guard_may_cover(code, call):
+        def version_guard_may_cover(code, call, guard_names=None):
             """Fail-closed probe check: tracks direct, optional/wrapped, and destructured
-            `VersionLockGuard` bindings; borrowing (`&_g`), shadowing (`let _g = ...; drop(_g);`),
-            or capturing inside a closure (`|| drop(g)`) does not release the lock — only an
-            executed standalone top-level `drop(g);` statement on a single-identifier binding
-            before any enclosing-scope shadowing binding of `g` ends coverage before `call`."""
-            for var_name, guard_end, scope_end in find_version_guard_bindings(code):
+            `VersionLockGuard` (and aliased guard) bindings; borrowing (`&_g`), shadowing
+            (`let _g = ...; drop(_g);`), or capturing inside a closure (`|| drop(g)`) does
+            not release the lock — only an executed standalone top-level `drop(g);` statement
+            on a single-identifier binding before any enclosing-scope shadowing binding of `g`
+            ends coverage before `call`."""
+            for var_name, guard_end, scope_end in find_version_guard_bindings(code, guard_names):
                 if guard_end > call.start() or call.end() > scope_end:
                     continue
                 if var_name is None:
@@ -1387,33 +1444,6 @@ class TestNodeLockOrder(unittest.TestCase):
                     return True
             return False
 
-        def split_top_level_commas(expr):
-            elems = []
-            cur = []
-            bd = pd = kd = 0
-            for ch in expr:
-                if ch == "{":
-                    bd += 1
-                elif ch == "}":
-                    bd = max(0, bd - 1)
-                elif ch == "(":
-                    pd += 1
-                elif ch == ")":
-                    pd = max(0, pd - 1)
-                elif ch == "[":
-                    kd += 1
-                elif ch == "]":
-                    kd = max(0, kd - 1)
-                if ch == "," and bd == 0 and pd == 0 and kd == 0:
-                    elems.append("".join(cur).strip())
-                    cur = []
-                else:
-                    cur.append(ch)
-            tail = "".join(cur).strip()
-            if tail:
-                elems.append(tail)
-            return elems
-
         def locked_block_returns_gen_snapshot(lhs_pat, block_src, snap):
             """Verify that the tuple element bound to `snap` in `let (...) = { ... };` is
             actually produced from `VERSION_CONFIG_GEN.(load|fetch_add)` (directly or via a
@@ -1429,28 +1459,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 return False
             snap_idx = pat_elems.index(snap)
             # Split `block_src` into top-level `;`-terminated statements plus trailing expression.
-            stmts = []
-            cur = []
-            bd = pd = kd = 0
-            for ch in block_src:
-                if ch == "{":
-                    bd += 1
-                elif ch == "}":
-                    bd = max(0, bd - 1)
-                elif ch == "(":
-                    pd += 1
-                elif ch == ")":
-                    pd = max(0, pd - 1)
-                elif ch == "[":
-                    kd += 1
-                elif ch == "]":
-                    kd = max(0, kd - 1)
-                if ch == ";" and bd == 0 and pd == 0 and kd == 0:
-                    stmts.append("".join(cur).strip())
-                    cur = []
-                else:
-                    cur.append(ch)
-            tail_expr = "".join(cur).strip()
+            stmts, tail_expr = split_top_level(block_src, ";", keep_tail=False)
             ret_m = re.match(r"^\((.*)\)$", tail_expr, flags=re.S)
             if ret_m is None:
                 return False
@@ -1485,11 +1494,14 @@ class TestNodeLockOrder(unittest.TestCase):
         def setter_errors(fn_name, body):
             errors = []
             code = strip_string_literals(body)
+            guard_names = collect_guard_type_names(code)
+            guard_acq_pat = build_guard_acquire_pat(guard_names)
+            guard_alt = "|".join(re.escape(g) for g in sorted(guard_names, key=len, reverse=True))
             probes = list(re.finditer(r"\bauto_default_version_for_abi\s*\(", code))
             if not probes:
                 return [f"{fn_name} missing auto_default_version_for_abi"]
             for probe_match in probes:
-                if version_guard_may_cover(code, probe_match):
+                if version_guard_may_cover(code, probe_match, guard_names):
                     errors.append(
                         f"{fn_name} calls auto_default_version_for_abi while holding VersionLockGuard"
                     )
@@ -1499,12 +1511,12 @@ class TestNodeLockOrder(unittest.TestCase):
                 )
             probe = probes[0].start()
             prefix = code[:probe]
-            if prefix.count("VersionLockGuard::acquire") != 1:
+            if len(guard_acq_pat.findall(prefix)) != 1:
                 errors.append(
                     f"{fn_name} should take VersionLockGuard exactly once before auto_default_version_for_abi"
                 )
             scoped = re.search(
-                r"(?s)\{\s*let\s+(_\w+)\s*=\s*VersionLockGuard::acquire\s*\(\s*\)\s*;([^}]*)\}\s*;",
+                rf"(?s)\{{\s*let\s+(_\w+)\s*=\s*(?:{guard_alt})\s*::\s*acquire\s*\(\s*\)\s*;([^}}]*)\}}\s*;",
                 prefix,
             )
             if scoped is None:
@@ -1980,12 +1992,6 @@ class TestNodeLockOrder(unittest.TestCase):
         # (retaining duplicate cfg bodies, respecting module scope and local shadowing, and
         # treating borrowed guards as still held).
         def probe_under_lock_errors(src):
-            kw_skip = {
-                "_", "mut", "ref", "let", "const", "static", "pub", "fn",
-                "if", "else", "match", "while", "for", "loop", "in", "as",
-                "true", "false", "Some", "None", "Ok", "Err",
-            }
-            use_stmt_pat = re.compile(r"\buse\s+([^;]+);", flags=re.S)
             const_bind_pat = re.compile(
                 r"\b(?:const|static)\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:[^;=]*=([^;]+);",
                 flags=re.S,
@@ -2024,68 +2030,18 @@ class TestNodeLockOrder(unittest.TestCase):
                     for am in re.finditer(r"#\[([^\]]*)\]", attrs_text)
                 )
 
-            def parse_use_tree(prefix, tree_src):
-                """Expand a Rust `use` tree into `(path_segments, orig_name, alias_name)` tuples."""
-                out = []
-                for entry in split_top_level_commas(tree_src):
-                    entry = entry.strip()
-                    if not entry:
-                        continue
-                    brace_pos = entry.find("{")
-                    if brace_pos != -1:
-                        head = entry[:brace_pos].strip()
-                        close_b = entry.rfind("}")
-                        inner = entry[brace_pos + 1:close_b] if close_b > brace_pos else ""
-                        head_segs = [s.strip() for s in head.split("::") if s.strip()]
-                        out.extend(parse_use_tree(prefix + head_segs, inner))
-                        continue
-                    m_as = re.match(r"^(.*?)\s+as\s+([A-Za-z_]\w*)$", entry, flags=re.S)
-                    if m_as:
-                        segs = prefix + [s.strip() for s in m_as[1].split("::") if s.strip()]
-                        alias = m_as[2]
-                    else:
-                        segs = prefix + [s.strip() for s in entry.split("::") if s.strip()]
-                        alias = segs[-1] if segs else ""
-                    if not segs:
-                        continue
-                    if segs[-1] == "self":
-                        if len(segs) >= 2:
-                            out.append((segs[:-2], segs[-2], alias if m_as else segs[-2]))
-                    elif segs[-1] == "*":
-                        out.append((segs[:-1], "*", "*"))
-                    else:
-                        out.append((segs[:-1], segs[-1], alias))
-                return out
-
-            def parse_use_stmts(text):
-                entries = []
-                for um in use_stmt_pat.finditer(text):
-                    entries.extend(parse_use_tree([], um[1]))
-                return entries
-
             def lhs_binding_idents(lhs_raw):
                 # Strip top-level `: Type` annotation from `let <pat>: <ty> = ...`.
-                depth_p = depth_b = depth_k = 0
+                bd = pd = kd = 0
                 colon_idx = None
                 for idx_c, ch_c in enumerate(lhs_raw):
-                    if ch_c == "(":
-                        depth_p += 1
-                    elif ch_c == ")":
-                        depth_p = max(0, depth_p - 1)
-                    elif ch_c == "{":
-                        depth_b += 1
-                    elif ch_c == "}":
-                        depth_b = max(0, depth_b - 1)
-                    elif ch_c == "[":
-                        depth_k += 1
-                    elif ch_c == "]":
-                        depth_k = max(0, depth_k - 1)
-                    elif ch_c == ":" and depth_p == 0 and depth_b == 0 and depth_k == 0:
+                    if ch_c == ":" and bd == 0 and pd == 0 and kd == 0:
                         prev_c = lhs_raw[idx_c - 1] if idx_c > 0 else ""
                         next_c = lhs_raw[idx_c + 1] if idx_c + 1 < len(lhs_raw) else ""
                         if prev_c != ":" and next_c != ":":
                             colon_idx = idx_c
                             break
+                    bd, pd, kd = step_delim_depth(ch_c, bd, pd, kd)
                 pat_part = lhs_raw[:colon_idx] if colon_idx is not None else lhs_raw
                 return [
                     tok for tok in re.findall(r"\b([A-Za-z_]\w*)\b", pat_part)
@@ -2166,7 +2122,20 @@ class TestNodeLockOrder(unittest.TestCase):
                         params.add(ident)
                 return params
 
-            # Collect all functions with their exact module IDs, parameter names, and spans.
+            # Collect all functions with their exact module IDs, parameter names, spans, and return types.
+            guard_names = collect_guard_type_names(clean_src)
+            guard_alt = "|".join(re.escape(g) for g in sorted(guard_names, key=len, reverse=True))
+            guard_bare_acq_pat = re.compile(
+                rf"\b(?:r#)?(?:{guard_alt})\s*::\s*(?:r#)?acquire\b(?!\s*\(\s*\))"
+            )
+            guard_impl_spans = []
+            for im in re.finditer(
+                rf"\bimpl\s+(?:[A-Za-z_]\w*\s*::\s*)*(?:r#)?(?:{guard_alt})\s*\{{",
+                clean_src,
+            ):
+                ib = block_body(clean_src, im.end())
+                guard_impl_spans.append((im.end(), im.end() + len(ib)))
+
             fn_records = []
             fn_spans = []
             for fn_m in re.finditer(RUST_FN_SIGNATURE, clean_src):
@@ -2174,7 +2143,8 @@ class TestNodeLockOrder(unittest.TestCase):
                 fn_body = block_body(clean_src, fn_m.end())
                 fn_mod = mod_of(fn_m.start())
                 fn_params = parse_fn_params(fn_m[0])
-                fn_records.append((fn_name, fn_mod, fn_body, fn_params))
+                fn_ret = fn_m[0].split("->", 1)[1] if "->" in fn_m[0] else ""
+                fn_records.append((fn_name, fn_mod, fn_body, fn_params, fn_m.start(), fn_ret))
                 fn_spans.append((fn_m.end(), fn_m.end() + len(fn_body)))
 
             # For each module, extract its own direct item text (excluding child modules
@@ -2401,25 +2371,14 @@ class TestNodeLockOrder(unittest.TestCase):
                             elif keep_brace:
                                 cur.append(ch_b)
                     elif bd == 0:
-                        if ch_b == "(":
-                            pd += 1
-                            cur.append(ch_b)
-                        elif ch_b == ")":
-                            pd = max(0, pd - 1)
-                            cur.append(ch_b)
-                        elif ch_b == "[":
-                            kd += 1
-                            cur.append(ch_b)
-                        elif ch_b == "]":
-                            kd = max(0, kd - 1)
-                            cur.append(ch_b)
-                        elif ch_b == ";" and pd == 0 and kd == 0:
+                        if ch_b == ";" and pd == 0 and kd == 0:
                             cur.append(ch_b)
                             s_item = "".join(cur).strip()
                             if s_item:
                                 items.append(s_item)
                             cur = []
                         else:
+                            _, pd, kd = step_delim_depth(ch_b, 0, pd, kd)
                             cur.append(ch_b)
                     elif keep_brace:
                         cur.append(ch_b)
@@ -2541,19 +2500,7 @@ class TestNodeLockOrder(unittest.TestCase):
                             cur = []
                         i_b = close_b + 1
                         continue
-                    if ch_b == "(":
-                        pd += 1
-                        cur.append(ch_b)
-                    elif ch_b == ")":
-                        pd = max(0, pd - 1)
-                        cur.append(ch_b)
-                    elif ch_b == "[":
-                        kd += 1
-                        cur.append(ch_b)
-                    elif ch_b == "]":
-                        kd = max(0, kd - 1)
-                        cur.append(ch_b)
-                    elif ch_b == ";" and pd == 0 and kd == 0:
+                    if ch_b == ";" and pd == 0 and kd == 0:
                         cur.append(ch_b)
                         stmt = "".join(cur).strip()
                         cur = []
@@ -2584,6 +2531,7 @@ class TestNodeLockOrder(unittest.TestCase):
                                 elif is_enclosing and not is_cfg:
                                     active.discard(am[2])
                     else:
+                        _, pd, kd = step_delim_depth(ch_b, 0, pd, kd)
                         cur.append(ch_b)
                     i_b += 1
                 return active, local_mod_imp, outer_mutated
@@ -2610,8 +2558,8 @@ class TestNodeLockOrder(unittest.TestCase):
                 return sym in active
 
             # Pre-tokenize each function body once so functions that mention no known
-            # prober (or no VersionLockGuard) are skipped in O(1) without rescanning.
-            fn_tokens = [set(re.findall(r"\b([A-Za-z_]\w*)\b", b)) for _, _, b, _ in fn_records]
+            # prober (or no VersionLockGuard/alias) are skipped in O(1) without rescanning.
+            fn_tokens = [set(re.findall(r"\b([A-Za-z_]\w*)\b", b)) for _, _, b, _, _, _ in fn_records]
             fn_val_srcs = [None] * len(fn_records)
 
             def get_val_src(idx_f):
@@ -2621,6 +2569,17 @@ class TestNodeLockOrder(unittest.TestCase):
                     fn_val_srcs[idx_f] = v
                 return v
 
+            def in_version_lock_tests_mod(mid):
+                cur_m = mid
+                while cur_m is not None:
+                    if modules[cur_m]["name"] == "version_lock_tests":
+                        return True
+                    cur_m = modules[cur_m]["parent"]
+                return False
+
+            def in_guard_impl(pos):
+                return any(lo <= pos <= hi for lo, hi in guard_impl_spans)
+
             changed = True
             while changed:
                 changed = sync_mod_probers()
@@ -2628,7 +2587,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 all_known = set(all_fn_names)
                 for vis_s in mod_probers.values():
                     all_known.update(vis_s)
-                for idx_f, (fn_name, fn_mod, clean, fn_params) in enumerate(fn_records):
+                for idx_f, (fn_name, fn_mod, clean, fn_params, _, _) in enumerate(fn_records):
                     if (fn_mod, fn_name) in fn_probers:
                         continue
                     if not (fn_tokens[idx_f] & all_known):
@@ -2651,8 +2610,27 @@ class TestNodeLockOrder(unittest.TestCase):
             for vis_s in mod_probers.values():
                 all_known.update(vis_s)
             errs = []
-            for idx_f, (name, fn_mod, clean, fn_params) in enumerate(fn_records):
-                if name == "version_lock_tests" or "VersionLockGuard" not in clean:
+            for idx_f, (name, fn_mod, clean, fn_params, fn_start, fn_ret) in enumerate(fn_records):
+                if name == "version_lock_tests" or in_version_lock_tests_mod(fn_mod):
+                    continue
+                is_guard_ctor = name == "acquire" and in_guard_impl(fn_start)
+                if not is_guard_ctor:
+                    if re.search(r"\bnv_rs_version_lock\s*\(", clean):
+                        errs.append(
+                            f"{name} uses unsupported VersionLockGuard acquisition form (direct nv_rs_version_lock)"
+                        )
+                    if guard_bare_acq_pat.search(clean):
+                        errs.append(
+                            f"{name} uses unsupported VersionLockGuard acquisition form (non-call acquire reference)"
+                        )
+                    if fn_ret and (
+                        (set(re.findall(r"\b([A-Za-z_]\w*)\b", fn_ret)) & guard_names)
+                        or (in_guard_impl(fn_start) and re.search(r"\bSelf\b", fn_ret))
+                    ):
+                        errs.append(
+                            f"{name} uses unsupported VersionLockGuard acquisition form (returns guard wrapper)"
+                        )
+                if not (fn_tokens[idx_f] & guard_names):
                     continue
                 if "nv_rs_firmware_installed" in clean:
                     errs.append(f"{name} mixes VersionLockGuard and firmware probe")
@@ -2665,7 +2643,7 @@ class TestNodeLockOrder(unittest.TestCase):
                     r"\b([A-Za-z_]\w*)(?:\s*\[[^\]]*\]|\s*\))*\s*\(", val_src
                 ):
                     callee = call_m[1]
-                    if not version_guard_may_cover(clean, call_m):
+                    if not version_guard_may_cover(clean, call_m, guard_names):
                         continue
                     if is_prober_sym_at(
                         val_src, call_m.start(), callee, fn_mod, base_vis, clean, all_fn_names
@@ -2678,7 +2656,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 # `invoke(auto_default_version_for_abi, abi)` or `let f = prober;` under lock).
                 for ref_m in re.finditer(r"\b([A-Za-z_]\w*)\b", val_src):
                     sym = ref_m[1]
-                    if ref_m.start() in reported_starts or not version_guard_may_cover(clean, ref_m):
+                    if ref_m.start() in reported_starts or not version_guard_may_cover(clean, ref_m, guard_names):
                         continue
                     if is_prober_sym_at(
                         val_src, ref_m.start(), sym, fn_mod, base_vis, clean, all_fn_names
@@ -3432,11 +3410,83 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    method_probe_wrapper(r, abi);\n"
                 "}\n",
             ),
+            (
+                "bad_local_use_guard_alias_probe",
+                "\nfn bad_local_use_guard_alias_probe(abi: GspAbiVersion) {\n"
+                "    use crate::rmapi_node::VersionLockGuard as Guard;\n"
+                "    let _g = Guard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_hoisted_local_use_guard_alias_probe",
+                "\nfn bad_hoisted_local_use_guard_alias_probe(abi: GspAbiVersion) {\n"
+                "    let _g = Guard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "    use crate::rmapi_node::VersionLockGuard as Guard;\n"
+                "}\n",
+            ),
+            (
+                "bad_mod_use_guard_alias_probe",
+                "\nuse crate::rmapi_node::VersionLockGuard as ModGuard;\n"
+                "fn bad_mod_use_guard_alias_probe(abi: GspAbiVersion) {\n"
+                "    let _g = ModGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_type_guard_alias_probe",
+                "\ntype GuardTy = crate::rmapi_node::VersionLockGuard;\n"
+                "fn bad_type_guard_alias_probe(abi: GspAbiVersion) {\n"
+                "    let _g = GuardTy::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
         ):
             self.assertTrue(
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
                     for e in probe_under_lock_errors(rmapi + extra_src)),
                 f"alias/fn-ptr mutation {bad_fn_name} must be rejected",
+            )
+        # Unsupported VersionLockGuard acquisition forms (fn-pointer aliasing of acquire,
+        # wrapper functions returning a guard, or raw `nv_rs_version_lock()` outside
+        # `VersionLockGuard::acquire`) must be rejected fail-closed.
+        for bad_acq_name, extra_src in (
+            (
+                "bad_guard_acquire_fn_ptr_probe",
+                "\nfn bad_guard_acquire_fn_ptr_probe(abi: GspAbiVersion) {\n"
+                "    let acq = VersionLockGuard::acquire;\n"
+                "    let _g = acq();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_guard_wrapper_return_probe",
+                "\nfn bad_guard_wrapper_return_probe() -> VersionLockGuard {\n"
+                "    VersionLockGuard::acquire()\n"
+                "}\n",
+            ),
+            (
+                "bad_impl_guard_self_wrapper_probe",
+                "\nimpl VersionLockGuard {\n"
+                "    fn bad_impl_guard_self_wrapper_probe() -> Self {\n"
+                "        Self::acquire()\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "bad_raw_version_lock_probe",
+                "\nfn bad_raw_version_lock_probe(abi: GspAbiVersion) {\n"
+                "    unsafe { nv_rs_version_lock(); }\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
+                "    unsafe { nv_rs_version_unlock(); }\n"
+                "}\n",
+            ),
+        ):
+            self.assertTrue(
+                any(bad_acq_name in e and "unsupported VersionLockGuard acquisition form" in e
+                    for e in probe_under_lock_errors(rmapi + extra_src)),
+                f"unsupported guard acquisition mutation {bad_acq_name} must be rejected",
             )
         # Controls for module-scoped aliases and local shadowing: a harmless local closure
         # shadowing a module-level probing alias, and a sibling module's unrelated callable
@@ -3594,6 +3644,15 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _g = VersionLockGuard::acquire();\n"
                 "    let _ = r.harmless_method(abi);\n"
                 "    let _ = f(abi);\n"
+                "}\n",
+            ),
+            (
+                "ok_guard_alias_dropped_before_probe",
+                "\nuse crate::rmapi_node::VersionLockGuard as Guard;\n"
+                "fn ok_guard_alias_dropped_before_probe(abi: GspAbiVersion) {\n"
+                "    let _g = Guard::acquire();\n"
+                "    drop(_g);\n"
+                "    let _ = auto_default_version_for_abi(abi);\n"
                 "}\n",
             ),
         ):
