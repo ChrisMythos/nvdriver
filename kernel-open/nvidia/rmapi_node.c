@@ -1216,34 +1216,31 @@ MODULE_PARM_DESC(pat_page_pool_mb,
  * Shrinker-backed high-order write-back (WB) page pool for `cache == 0`
  * (`NV_MEMORY_CACHED`) sysmem allocations.
  *
- * Parity & policy reconciliation vs 580.178.04 OGKM:
+ * Parity & policy reconciliation vs 580.178.04 OGKM and 620.85.02:
  * - In 580.178.04 (`kernel-open/nvidia/nv-vm.c:482-537,606-632`,
  *   `kernel-open/nvidia/nv-reg.h:333-344,976`), `nv_free_system_pages()` returns
  *   WB pages directly to the Linux buddy allocator with no shrinker-backed WB
  *   pool and no cross-client retention (`MemoryPoolSize` is ESXi-only, default 0).
- * - In 620.73.04, NVIDIA added shrinker-backed high-order WB pools
- *   (`NVreg_EnableSystemMemoryPools`, orders 4..9, shrinker `seeks = 1`,
+ * - In 620.73.04/620.85.02, NVIDIA added shrinker-backed high-order WB pools
+ *   (`NVreg_EnableSystemMemoryPools=0x211`, orders 4..9, shrinker `seeks = 1`,
  *   background `clear_page()` scrubbing, retained across client closes and
  *   reclaimed under memory pressure).
- * - Like `pat_page_pool_mb` (default 160 MiB) and `gsp_abi` (default 620), this
- *   kernel-internal allocator cache is enabled by default (`wb_highorder_pool_mb = 512`)
- *   to match 620-series pinned/pageable sysmem throughput on the default `gsp_abi=620`
- *   path while preserving identical 580.178.04 RM/UVM/CUDA observable semantics
- *   (every reused page is WB, exclusive `page_count == 1`, zeroed before reuse
- *   matching `580.178.04` `nv-vm.c:265,539`, and bounded by `memory_max`/`total_max`
- *   and kernel shrinker reclaim). Setting `wb_highorder_pool_mb=0` disables WB
- *   retention and restores 580.178.04's direct buddy-free path immediately.
+ * - Default `-1` (auto) preserves exact 580.178.04 zero-retention buddy-free
+ *   behavior on `gsp_abi < 620` (R580 / GV100) and enables a 256 MiB shrinker-backed
+ *   WB pool on `gsp_abi >= 620` (matching Stock 620.85.02). Setting `0` disables
+ *   WB retention everywhere; setting `> 0` sets an explicit MiB cap everywhere.
  * Distinct from `system_memory_pool_retain_mb` (unshrinkable order-0 pool, default 0).
  */
-static unsigned int wb_highorder_pool_mb = 512;
+#define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U
+static int wb_highorder_pool_mb = -1;
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp);
 static const struct kernel_param_ops nv_rs_wb_ho_pool_cap_ops = {
     .set = nv_rs_wb_ho_pool_cap_set,
-    .get = param_get_uint,
+    .get = param_get_int,
 };
 module_param_cb(wb_highorder_pool_mb, &nv_rs_wb_ho_pool_cap_ops, &wb_highorder_pool_mb, 0644);
 MODULE_PARM_DESC(wb_highorder_pool_mb,
-                 "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (0=disabled, default 512)");
+                 "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (-1=auto: 0 on gsp_abi<620, 256 on gsp_abi>=620; 0=disabled; >0=explicit MiB)");
 
 /*
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
@@ -2436,7 +2433,7 @@ struct nv_rs_ho_pool_cfg {
     unsigned int max_order;
     unsigned int num_orders;
     int seeks;
-    unsigned int *cap_mb;
+    u64 (*cap_mb_fn)(void);
     bool is_wc;
 };
 
@@ -2469,6 +2466,25 @@ struct nv_rs_ho_pool {
 #endif
 };
 
+static u64 nv_rs_pat_pool_cap_mb(void)
+{
+    return (u64)READ_ONCE(pat_page_pool_mb);
+}
+
+static u64 nv_rs_wb_ho_pool_cap_mb(void)
+{
+    int v = READ_ONCE(wb_highorder_pool_mb);
+
+    if (v < 0)
+        return READ_ONCE(gsp_abi) >= 620U ? (u64)NV_RS_WB_HO_POOL_R620_AUTO_MB : 0ULL;
+    return (u64)v;
+}
+
+static inline u64 nv_rs_ho_pool_cap_pages(const struct nv_rs_ho_pool *pool)
+{
+    return (pool->cfg->cap_mb_fn() << 20) >> PAGE_SHIFT;
+}
+
 static const struct nv_rs_ho_pool_cfg nv_rs_pat_pool_cfg = {
     .name = "nv-rs-pat-pool",
     .label = "PAT",
@@ -2477,7 +2493,7 @@ static const struct nv_rs_ho_pool_cfg nv_rs_pat_pool_cfg = {
     .max_order = NV_RS_HO_MAX_ORDER,
     .num_orders = NV_RS_HO_MAX_ORDER - NV_RS_PAT_MIN_ORDER + 1U,
     .seeks = DEFAULT_SEEKS,
-    .cap_mb = &pat_page_pool_mb,
+    .cap_mb_fn = nv_rs_pat_pool_cap_mb,
     .is_wc = true,
 };
 
@@ -2489,7 +2505,7 @@ static const struct nv_rs_ho_pool_cfg nv_rs_wb_ho_pool_cfg = {
     .max_order = NV_RS_HO_MAX_ORDER,
     .num_orders = NV_RS_HO_MAX_ORDER - NV_RS_WB_HO_MIN_ORDER + 1U,
     .seeks = 1,
-    .cap_mb = &wb_highorder_pool_mb,
+    .cap_mb_fn = nv_rs_wb_ho_pool_cap_mb,
     .is_wc = false,
 };
 
@@ -2532,7 +2548,7 @@ static bool nv_rs_ho_pool_enabled(const struct nv_rs_ho_pool *pool)
     if (pool->cfg->is_wc && !nv_rs_pat_wc_supported())
         return false;
     return smp_load_acquire(&pool->inited) &&
-           READ_ONCE(*pool->cfg->cap_mb) > 0 &&
+           pool->cfg->cap_mb_fn() > 0 &&
            atomic_read(&pool->stopping) == 0;
 }
 
@@ -2820,7 +2836,7 @@ static bool nv_rs_ho_run_contiguous(struct page **pages, u64 start, u32 span)
 static bool nv_rs_ho_pool_try_push_chunk(struct nv_rs_ho_pool *pool, u8 order_idx,
                                          struct page *head, u32 span)
 {
-    u64 cap_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
+    u64 cap_pages = nv_rs_ho_pool_cap_pages(pool);
     struct nv_rs_ho_chunk *chunk;
     bool pushed = false;
 
@@ -2836,7 +2852,7 @@ static bool nv_rs_ho_pool_try_push_chunk(struct nv_rs_ho_pool *pool, u8 order_id
     chunk->order_idx = order_idx;
 
     spin_lock(&pool->lock);
-    cap_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
+    cap_pages = nv_rs_ho_pool_cap_pages(pool);
     if (!atomic_read(&pool->stopping) &&
         cap_pages &&
         nv_rs_ho_pool_total_pages(pool) + span <= cap_pages) {
@@ -3015,7 +3031,7 @@ static void nv_rs_ho_pool_trim_to(struct nv_rs_ho_pool *pool, u64 target_pages,
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         if (own_total)
-            target_pages = ((u64)READ_ONCE(*pool->cfg->cap_mb) << 20) >> PAGE_SHIFT;
+            target_pages = nv_rs_ho_pool_cap_pages(pool);
         total = own_total ? nv_rs_ho_pool_total_pages(pool)
                           : nv_rs_rmapi_total_pool_pages();
         if (total > target_pages) {
@@ -3054,14 +3070,16 @@ static void nv_rs_ho_pool_maybe_trim_cap(struct nv_rs_ho_pool *pool)
 
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp)
 {
-    unsigned int new_mb = 0;
+    int new_mb = 0;
     struct kernel_param tmp = *kp;
     int rc;
 
     tmp.arg = &new_mb;
-    rc = param_set_uint(val, &tmp);
+    rc = param_set_int(val, &tmp);
     if (rc)
         return rc;
+    if (new_mb < -1)
+        return -EINVAL;
     if (smp_load_acquire(&nv_rs_wb_ho_pool.inited)) {
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         spin_lock(&nv_rs_wb_ho_pool.lock);
@@ -3146,7 +3164,7 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
     smp_store_release(&pool->inited, false);
 
     if (pool->cfg->is_wc && !nv_rs_pat_wc_supported()) {
-        if (READ_ONCE(*pool->cfg->cap_mb) > 0)
+        if (pool->cfg->cap_mb_fn() > 0)
             pr_info("nvidia_rs: x86 PAT WC unsupported or disabled; leaving %s pool disabled\n",
                     pool->cfg->label);
         return;

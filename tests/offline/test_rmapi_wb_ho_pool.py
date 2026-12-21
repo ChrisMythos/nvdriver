@@ -214,18 +214,19 @@ static void mutex_unlock(mutex_t *m)
         g_lock_order_violation = true;
     m->locked = false;
 }
-static int param_set_uint(const char *val, const struct kernel_param *kp)
+static int param_set_int(const char *val, const struct kernel_param *kp)
 {
     char *end = NULL;
-    unsigned long parsed;
+    long parsed;
 
-    if (!val || !*val || val[0] == '-')
+    if (!val || !*val)
         return -EINVAL;
     errno = 0;
-    parsed = strtoul(val, &end, 10);
-    if (errno || !end || (*end != '\0' && *end != '\n') || parsed > UINT_MAX)
+    parsed = strtol(val, &end, 10);
+    if (errno || !end || end == val || (*end != '\0' && *end != '\n') ||
+        parsed < INT_MIN || parsed > INT_MAX)
         return -EINVAL;
-    *(unsigned int *)kp->arg = (unsigned int)parsed;
+    *(int *)kp->arg = (int)parsed;
     return 0;
 }
 static void spin_lock(spinlock_t *s)
@@ -321,8 +322,10 @@ static void __attribute__((unused)) flush_work(struct work_struct *w)
     g_flush_work_calls++;
 }
 
+#define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U
 static unsigned int pat_page_pool_mb = 160;
-static unsigned int wb_highorder_pool_mb = 512;
+static int wb_highorder_pool_mb = -1;
+static unsigned int gsp_abi = 620;
 static int system_memory_pool_retain_mb;
 static u64 nv_rs_rmapi_total_atomic_pins;
 static void *nv_rs_ext_release_wq;
@@ -763,7 +766,8 @@ static void reset_all(void)
     g_flush_work_calls = 0;
     g_set_pages_wb_rc = 0;
     pat_page_pool_mb = 160;
-    wb_highorder_pool_mb = 512;
+    gsp_abi = 620;
+    wb_highorder_pool_mb = -1;
     init_pool(&nv_rs_wb_ho_pool);
     init_pool(&nv_rs_pat_pool);
     for (size_t i = 0; i < 1024; i++) {
@@ -1175,11 +1179,15 @@ int main(void)
               nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc7: UC- destroy left both HO pools unchanged");
 
-        /* 7d. Real module-param setter lowering cap to "0" trims idle WB_HO immediately
-         * and disables retention on subsequent WB destroy. */
+        /* 7d. Real module-param setter rejects invalid values, and lowering cap to "0"
+         * trims idle WB_HO immediately and disables retention on subsequent WB destroy. */
         CHECK(nv_rs_wb_ho_pool_cap_set("bad", &kp) == -EINVAL,
               "sc7: cap_set rejects non-numeric input");
-        CHECK(READ_ONCE(wb_highorder_pool_mb) == 512, "sc7: failed cap_set kept 512");
+        CHECK(nv_rs_wb_ho_pool_cap_set("-2", &kp) == -EINVAL,
+              "sc7: cap_set rejects values below -1");
+        CHECK(READ_ONCE(wb_highorder_pool_mb) == -1, "sc7: failed cap_set kept -1 (auto)");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == NV_RS_WB_HO_POOL_R620_AUTO_MB,
+              "sc7: auto cap resolves to 256 MiB on gsp_abi=620");
         unsigned int frees_before_cap0 = g_free_page_calls;
         CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0, "sc7: cap_set(\"0\") succeeds");
         CHECK(READ_ONCE(wb_highorder_pool_mb) == 0, "sc7: cap lowered to 0");
@@ -1314,6 +1322,78 @@ int main(void)
         CHECK(check_invariants("sc9 done") == 0, "sc9 done invariants");
     }
 
+    /* =========================================================================
+     * Scenario 10: gsp_abi-gated -1 (auto) default & runtime cap transitions.
+     * - gsp_abi=580 + -1 (auto): effective cap 0, zero retention (580.178.04 parity).
+     * - gsp_abi=580 + explicit "256": enables retention; setting "-1" returns to
+     *   auto (0 on R580) and immediately drains idle WB_HO pages.
+     * - gsp_abi=620 + -1 (auto): effective cap 256 MiB, retains & reuses WB chunks.
+     * ========================================================================= */
+    reset_all();
+    {
+        struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
+        u64 tok1 = 0, tok2 = 0, tok3 = 0, tok4 = 0;
+        unsigned int frees_before;
+
+        /* 10a. R580 auto default (-1) -> disabled (0 MiB), direct buddy free. */
+        gsp_abi = 580;
+        CHECK(READ_ONCE(wb_highorder_pool_mb) == -1, "sc10a: default param is -1 (auto)");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0, "sc10a: auto resolves to 0 on gsp_abi=580");
+        CHECK(!nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10a: WB_HO disabled under auto on gsp_abi=580");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok1) == 0,
+              "sc10a: WB 32p alloc on R580 auto succeeds");
+        frees_before = g_free_page_calls;
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok1], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc10a: R580 auto retains 0 pages in WB_HO");
+        CHECK(g_free_page_calls == frees_before + 32,
+              "sc10a: R580 auto returns all 32 WB pages directly to buddy");
+
+        /* 10b. Explicit > 0 override enables WB_HO on R580; returning to "-1" drains it. */
+        CHECK(nv_rs_wb_ho_pool_cap_set("256", &kp) == 0,
+              "sc10b: explicit cap_set(\"256\") on R580 succeeds");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10b: explicit cap enables WB_HO on R580");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok2) == 0,
+              "sc10b: WB 32p alloc succeeds");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok2], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc10b: explicit override retains 32p on R580");
+        frees_before = g_free_page_calls;
+        CHECK(nv_rs_wb_ho_pool_cap_set("-1", &kp) == 0,
+              "sc10b: cap_set(\"-1\") returns to auto on R580");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10b: returning to auto disables WB_HO on R580");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc10b: returning to auto immediately drained idle WB_HO chunks on R580");
+        CHECK(g_free_page_calls == frees_before + 32,
+              "sc10b: returning to auto freed all 32 idle pages on R580");
+
+        /* 10c. R620 auto default (-1) -> 256 MiB enabled, retains & reuses cleanly. */
+        gsp_abi = 620;
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10c: auto resolves to 256 MiB on gsp_abi=620");
+        CHECK(nv_rs_wb_ho_pool_cap_set("-999", &kp) == -EINVAL,
+              "sc10c: negative values < -1 rejected");
+        CHECK(READ_ONCE(wb_highorder_pool_mb) == -1,
+              "sc10c: rejected cap leaves -1 intact");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok3) == 0,
+              "sc10c: fresh WB 32p alloc on R620 auto succeeds");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok3], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc10c: R620 auto retains 32p in WB_HO");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok4) == 0,
+              "sc10c: second WB 32p alloc on R620 auto succeeds");
+        CHECK(g_last_telem.ho_pooled == 32 && g_last_telem.o4_8 == 0,
+              "sc10c: second WB alloc reused all 32p from WB_HO");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok4], 32);
+        CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc10c: explicit 0 disables and drains on R620");
+        CHECK(check_invariants("sc10 done") == 0, "sc10 done invariants");
+    }
+
     return 0;
 }
 """
@@ -1330,6 +1410,9 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         if cc is None:
             self.skipTest("no C compiler")
         text = SOURCE.read_text(encoding="utf-8")
+        self.assertIn("#define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U", text)
+        self.assertIn("static int wb_highorder_pool_mb = -1;", text)
+        self.assertIn(".get = param_get_int,", text)
         slice_pool = self._extract(
             text,
             r"^enum nv_rs_pool_kind \{.*?^static unsigned long nv_rs_ho_shrinker_scan\(struct shrinker \*s, struct shrink_control \*sc\)\n\{.*?^\}",
