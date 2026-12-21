@@ -151,8 +151,10 @@ static size_t count_events(unsigned int order, gfp_t gfp)
 static int check_filled(struct page **pages, u64 start, u64 count)
 {
     for (u64 i = start; i < count; i++) {
-        if (!pages[i]) {
-            fprintf(stderr, "FAIL: NULL page at index %llu\n", (unsigned long long)i);
+        struct page *want = &g_fake_pages[i - start];
+        if (pages[i] != want) {
+            fprintf(stderr, "FAIL: unexpected page at index %llu (got %p want %p)\n",
+                    (unsigned long long)i, (void *)pages[i], (void *)want);
             return 1;
         }
     }
@@ -292,7 +294,7 @@ int main(void)
         CHECK(count_events(0, GFP_O0) == 300, "case 5b 300 order-0 allocations");
     }
 
-    /* Case 6: Pooled prefix (`start > 0`) and mid-allocation order-0 OOM. */
+    /* Case 6a: Pooled prefix (`start > 0`) and mid-allocation order-0 OOM. */
     {
         struct page sentinel = { .id = 0xdeadbeefU };
         memset(pages, 0, sizeof(pages));
@@ -300,11 +302,38 @@ int main(void)
             pages[i] = &sentinel;
         reset_harness(NULL, 0, false, 3);
         u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 10, 20);
-        CHECK(got == 13, "case 6 returns exact partial fill index on OOM");
+        CHECK(got == 13, "case 6a returns exact partial fill index on OOM");
         for (size_t i = 0; i < 10; i++)
-            CHECK(pages[i] == &sentinel, "case 6 preserves pooled prefix");
-        CHECK(check_filled(pages, 10, 13) == 0, "case 6 filled 3 fresh pages");
-        CHECK(pages[13] == NULL, "case 6 stops at OOM");
+            CHECK(pages[i] == &sentinel, "case 6a preserves pooled prefix");
+        CHECK(check_filled(pages, 10, 13) == 0, "case 6a exact 3 fresh page pointers");
+        CHECK(pages[13] == NULL, "case 6a stops at OOM");
+    }
+
+    /* Case 6b: Pooled prefix + successful order-9 retry + lower-order fail + order-0 OOM.
+     * start = 10, count = 540 (remain = 530 >= 512):
+     * - Chunk 1 (512 pages): (9, FAST) miss -> (9, RETRY) succeeds -> fills [10..522).
+     * - Remaining 18 pages: (4, FAST) fails -> order-0 fills 3 pages [522..525), then OOMs. */
+    {
+        struct page sentinel = { .id = 0xdeadbeefU };
+        const bool script[] = {
+            false, true,  /* o9 fast miss -> o9 retry succeeds */
+            false,        /* o4 fast miss on remaining 18 pages */
+        };
+        memset(pages, 0, sizeof(pages));
+        for (size_t i = 0; i < 10; i++)
+            pages[i] = &sentinel;
+        reset_harness(script, ARRAY_SIZE(script), false, 3);
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 10, 540);
+        CHECK(got == 525, "case 6b returns exact partial fill index (10 + 512 + 3)");
+        for (size_t i = 0; i < 10; i++)
+            CHECK(pages[i] == &sentinel, "case 6b preserves pooled prefix");
+        CHECK(check_filled(pages, 10, 525) == 0,
+              "case 6b exact sequential fake-page pointers across o9 retry and o0 fill");
+        CHECK(pages[525] == NULL, "case 6b stops cleanly at order-0 OOM");
+        CHECK(count_events(9, GFP_FAST) == 1, "case 6b one o9 fast attempt");
+        CHECK(count_events(9, GFP_RETRY) == 1, "case 6b one o9 retry attempt");
+        CHECK(count_events(4, GFP_FAST) == 1, "case 6b one o4 fallback miss");
+        CHECK(count_events(0, GFP_O0) == 4, "case 6b three o0 successes plus one OOM");
     }
 
     return 0;
