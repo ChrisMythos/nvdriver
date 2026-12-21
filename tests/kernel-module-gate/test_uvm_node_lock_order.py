@@ -1066,72 +1066,90 @@ class TestNodeLockOrder(unittest.TestCase):
                             ci = max(k, close_bar + 1)
 
                 def is_stmt_block_end(prefix_text):
-                    """Return True iff `prefix_text` ends with a completed `}` statement block
-                    (empty `{}`, `;`-terminated block, or `if`/`while`/`for` body) that cannot
-                    be the left-hand operand of binary `&&`."""
+                    """Return True iff `prefix_text` ends with a `}` block in statement
+                    position inside an enclosing `{ ... }` block (Rust grammar: an
+                    `ExpressionWithBlock` in statement position terminates the statement, so
+                    a following `&`/`&&` begins a new unary-borrow expression; outside block
+                    statement position — at top level of `let _ = ...;`, inside `()`/`[]`, or
+                    on the RHS of `=`/`:`/`=>` — a following `&`/`&&` is a binary operator)."""
                     s = prefix_text.rstrip()
                     if not s.endswith("}"):
                         return False
-                    depth = 0
+                    delims = []
                     open_b = None
-                    for idx_b in range(len(s) - 1, -1, -1):
-                        if s[idx_b] == "}":
-                            depth += 1
-                        elif s[idx_b] == "{":
-                            depth -= 1
-                            if depth == 0:
-                                open_b = idx_b
-                                break
-                    if open_b is None:
+                    for idx_b, ch_b in enumerate(s):
+                        if ch_b in "{([":
+                            delims.append((ch_b, idx_b))
+                        elif ch_b in "})]":
+                            if not delims:
+                                return False
+                            op_ch, op_idx = delims.pop()
+                            if idx_b == len(s) - 1:
+                                if op_ch != "{":
+                                    return False
+                                open_b = op_idx
+                    if open_b is None or not delims or delims[-1][0] != "{":
                         return False
-                    inner = s[open_b + 1:-1].strip()
-                    if not inner or inner.endswith(";"):
-                        return True
-                    # Check whether this block is a statement-only `if`/`while`/`for` body
-                    # (not an `else` or plain value block like `{ condition }`).
-                    head = s[:open_b].rstrip()
-                    if re.search(r"\belse\s*$", head):
-                        return False
-                    # Walk back to the start of the enclosing statement before `open_b`.
-                    seg_start = 0
-                    bd_h = pd_h = kd_h = 0
-                    for idx_h in range(len(head) - 1, -1, -1):
-                        ch_h = head[idx_h]
-                        if ch_h == "}":
-                            bd_h += 1
-                        elif ch_h == "{":
-                            if bd_h == 0:
-                                seg_start = idx_h + 1
-                                break
-                            bd_h -= 1
-                        elif ch_h == ")":
-                            pd_h += 1
-                        elif ch_h == "(":
-                            if pd_h == 0:
-                                seg_start = idx_h + 1
-                                break
-                            pd_h -= 1
-                        elif ch_h == "]":
-                            kd_h += 1
-                        elif ch_h == "[":
-                            if kd_h == 0:
-                                seg_start = idx_h + 1
-                                break
-                            kd_h -= 1
-                        elif ch_h == ";" and bd_h == 0 and pd_h == 0 and kd_h == 0:
-                            seg_start = idx_h + 1
-                            break
-                    return (
-                        re.match(r"\s*(?:if|while|for)\b", head[seg_start:])
-                        is not None
-                        or (
-                            inner.endswith("}")
-                            and re.match(
-                                r"\s*(?:loop|match)\b", head[seg_start:]
-                            )
-                            is not None
-                        )
-                    )
+                    enclosing_brace_idx = delims[-1][1]
+                    inside_block = s[enclosing_brace_idx + 1:open_b]
+                    in_expr_rhs = False
+                    stmt_seg_start = 0
+                    bd_i = pd_i = kd_i = 0
+                    j = 0
+                    while j < len(inside_block):
+                        ch_i = inside_block[j]
+                        if ch_i == "{":
+                            bd_i += 1
+                        elif ch_i == "}":
+                            bd_i = max(0, bd_i - 1)
+                        elif ch_i == "(":
+                            pd_i += 1
+                        elif ch_i == ")":
+                            pd_i = max(0, pd_i - 1)
+                        elif ch_i == "[":
+                            kd_i += 1
+                        elif ch_i == "]":
+                            kd_i = max(0, kd_i - 1)
+                        elif bd_i == 0 and pd_i == 0 and kd_i == 0:
+                            if ch_i == ";":
+                                in_expr_rhs = False
+                                stmt_seg_start = j + 1
+                            elif inside_block[j:j + 2] == "=>":
+                                in_expr_rhs = True
+                                j += 2
+                                continue
+                            elif ch_i == ":":
+                                is_path_sep = (
+                                    (j > 0 and inside_block[j - 1] == ":")
+                                    or (
+                                        j + 1 < len(inside_block)
+                                        and inside_block[j + 1] == ":"
+                                    )
+                                )
+                                is_label = (
+                                    re.search(
+                                        r"'[A-Za-z_]\w*\s*$", inside_block[:j]
+                                    )
+                                    is not None
+                                )
+                                if not is_path_sep and not is_label:
+                                    in_expr_rhs = True
+                            elif ch_i == "=":
+                                prev_c = inside_block[j - 1] if j > 0 else ""
+                                next_c = (
+                                    inside_block[j + 1]
+                                    if j + 1 < len(inside_block)
+                                    else ""
+                                )
+                                if prev_c not in "=!<>":
+                                    if next_c not in "=>":
+                                        if not re.search(
+                                            r"(?:^|\b(?:if|while)|&&)\s*let\b",
+                                            inside_block[stmt_seg_start:j],
+                                        ):
+                                            in_expr_rhs = True
+                        j += 1
+                    return not in_expr_rhs
 
                 def is_borrowed_in_init(init_prefix):
                     """Return True iff a unary `&` (including stacked borrows like `&&`,
@@ -2337,6 +2355,11 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
             (
+                "bad_borrowed_after_nonempty_else_block_stmt_wildcard_guard_probe",
+                "    let _ = { if true { g(); } else { h() } &VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
                 "bad_if_let_scrutinee_block_guard_probe",
                 "    if let Some(_guard) = { Some(VersionLockGuard::acquire()) } {\n"
                 "        let _ = auto_default_version_for_abi(abi);\n"
@@ -2416,6 +2439,21 @@ class TestNodeLockOrder(unittest.TestCase):
             (
                 "ok_value_block_binary_and_does_not_extend_wildcard_guard",
                 "    let _ = { condition } && is_valid(VersionLockGuard::acquire());\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_loop_value_binary_and_does_not_extend_wildcard_guard",
+                "    let _ = loop { break condition; } && is_valid(VersionLockGuard::acquire());\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_match_value_binary_and_does_not_extend_wildcard_guard",
+                "    let _ = match condition { true => {true}, false => {false} } && is_valid(VersionLockGuard::acquire());\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_if_else_value_binary_and_does_not_extend_wildcard_guard",
+                "    let _ = if condition { true } else { false } && is_valid(VersionLockGuard::acquire());\n"
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
             (
