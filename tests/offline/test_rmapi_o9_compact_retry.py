@@ -1,18 +1,19 @@
-"""Offline behavioral check for bounded order-9 compaction retry in rmapi_node.c.
+"""Offline behavioral check for per-chunk order-9 compaction retry in rmapi_node.c.
 
 Extracts `nv_rs_alloc_noncontig_fresh_pages` directly from
 `kernel-open/nvidia/rmapi_node.c`, compiles it against a deterministic scripted
-page-allocator harness, and verifies all retry-budget state transitions:
-1. Immediate retry failure aborts budget to 0 and falls back to lower orders.
-2. Two successful retries followed by a fast-path miss latch order-9 off with
-   no third retry and fall back cleanly.
-3. Continued fast-path (`__GFP_NORETRY`) order-9 success after budget exhaustion
-   keeps harvesting 2 MiB blocks until the first miss.
-4. Per-allocation budget resets cleanly across independent allocation calls.
+page-allocator harness, and verifies exact stock 580.178.04 retry transitions:
+1. Immediate retry failure latches order-9 off and falls back to lower orders
+   with zero second order-9 attempt.
+2. Multiple (>2) succeeding per-chunk `__GFP_RETRY_MAYFAIL` retries keep
+   order-9 armed until the first failed retry latches it off and falls back.
+3. Alternating fast-path (`__GFP_NORETRY`) and compaction-retry successes harvest
+   2 MiB blocks cleanly without arbitrary per-allocation retry caps.
+4. Order-9 latch resets cleanly between independent allocation calls.
 5. Requests below 512 pages never attempt order-9 and fall through orders 8..4
    and order-0 with exact GFP flags.
-6. Pooled prefix (`start > 0`) and mid-allocation order-0 OOM preserve filled
-   indices accurately.
+6. Pooled prefix (`start > 0`), order-9 retry, lower-order miss, and mid-allocation
+   order-0 OOM preserve exact fake-page pointer sequences and indices.
 """
 
 from pathlib import Path
@@ -167,15 +168,15 @@ int main(void)
 
     /* Case 1: Immediate retry failure.
      * count = 1024 (2x order-9).
-     * Expect: (9, FAST) fail -> (9, RETRY) fail -> budget drops to 0, order-9 latched off,
-     * falls back to 4x (8, FAST) with ZERO second retry. */
+     * Expect: (9, FAST) fail -> (9, RETRY) fail -> order-9 latched off,
+     * falls back to 4x (8, FAST) with ZERO second order-9 attempt or retry. */
     {
         const bool script[] = { false, false };
         memset(pages, 0, sizeof(pages));
         reset_harness(script, ARRAY_SIZE(script), true, -1);
         u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1024);
         CHECK(got == 1024, "case 1 filled 1024 pages");
-        CHECK(check_filled(pages, 0, 1024) == 0, "case 1 all non-null");
+        CHECK(check_filled(pages, 0, 1024) == 0, "case 1 exact page pointers");
         CHECK(g_event_count == 6, "case 1 exact event count (2 o9 + 4 o8)");
         CHECK(g_events[0].order == 9 && g_events[0].gfp == GFP_FAST && !g_events[0].succeeded,
               "case 1 event 0: o9 fast fail");
@@ -185,81 +186,84 @@ int main(void)
             CHECK(g_events[i].order == 8 && g_events[i].gfp == GFP_FAST && g_events[i].succeeded,
                   "case 1 fallback to o8 fast");
         }
-        CHECK(count_events(9, GFP_RETRY) == 1, "case 1 aborts budget after first retry miss");
+        CHECK(count_events(9, GFP_RETRY) == 1, "case 1 latches o9 off after first retry miss");
         CHECK(count_events(0, GFP_O0) == 0, "case 1 no order-0 needed");
     }
 
-    /* Case 2: Two successful retries followed by a fast-path miss.
-     * count = 1536 (3x order-9).
-     * Chunk 1: (9, FAST) fail -> (9, RETRY) ok (budget 2->1)
-     * Chunk 2: (9, FAST) fail -> (9, RETRY) ok (budget 1->0)
-     * Chunk 3: (9, FAST) fail -> budget 0 => NO 3rd retry, latches o9 off, falls back to o8 x2. */
+    /* Case 2: Four per-chunk order-9 retries — first 3 succeed (> old cap of 2),
+     * 4th retry fails and latches order-9 off for the remaining chunks.
+     * count = 2560 (5x order-9).
+     * Chunks 1..3: (9, FAST) fail -> (9, RETRY) ok
+     * Chunk 4:     (9, FAST) fail -> (9, RETRY) fail -> latches o9 off -> falls back to 4x o8. */
     {
         const bool script[] = {
-            false, true,  /* chunk 1: fast fail, retry 1 ok */
-            false, true,  /* chunk 2: fast fail, retry 2 ok */
-            false,        /* chunk 3: fast fail, budget 0 -> fallback */
+            false, true,   /* chunk 1: fast fail, retry 1 ok */
+            false, true,   /* chunk 2: fast fail, retry 2 ok */
+            false, true,   /* chunk 3: fast fail, retry 3 ok (stock per-chunk retry) */
+            false, false,  /* chunk 4: fast fail, retry 4 fail -> latch o9 off */
         };
         memset(pages, 0, sizeof(pages));
         reset_harness(script, ARRAY_SIZE(script), true, -1);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1536);
-        CHECK(got == 1536, "case 2 filled 1536 pages");
-        CHECK(check_filled(pages, 0, 1536) == 0, "case 2 all non-null");
-        CHECK(count_events(9, GFP_FAST) == 3, "case 2 three o9 fast attempts");
-        CHECK(count_events(9, GFP_RETRY) == 2, "case 2 exactly two o9 retry attempts");
-        CHECK(count_events(8, GFP_FAST) == 2, "case 2 falls back to two o8 fast chunks");
-        CHECK(g_event_count == 7, "case 2 exact total events");
-        CHECK(g_events[4].order == 9 && g_events[4].gfp == GFP_FAST && !g_events[4].succeeded,
-              "case 2 event 4: third chunk fast miss");
-        CHECK(g_events[5].order == 8 && g_events[5].gfp == GFP_FAST && g_events[5].succeeded,
-              "case 2 event 5: immediate o8 fallback without 3rd retry");
+        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 2560);
+        CHECK(got == 2560, "case 2 filled 2560 pages");
+        CHECK(check_filled(pages, 0, 2560) == 0, "case 2 exact page pointers");
+        CHECK(count_events(9, GFP_FAST) == 4, "case 2 four o9 fast attempts");
+        CHECK(count_events(9, GFP_RETRY) == 4, "case 2 four o9 retry attempts (3 ok + 1 fail)");
+        CHECK(count_events(8, GFP_FAST) == 4, "case 2 falls back to four o8 chunks for last 1024p");
+        CHECK(g_event_count == 12, "case 2 exact total events");
+        CHECK(g_events[6].order == 9 && g_events[6].gfp == GFP_FAST && !g_events[6].succeeded,
+              "case 2 event 6: fourth chunk fast miss");
+        CHECK(g_events[7].order == 9 && g_events[7].gfp == GFP_RETRY && !g_events[7].succeeded,
+              "case 2 event 7: fourth chunk retry miss latches o9 off");
+        CHECK(g_events[8].order == 8 && g_events[8].gfp == GFP_FAST && g_events[8].succeeded,
+              "case 2 event 8: fallback to o8 without further o9 attempts");
     }
 
-    /* Case 3: Continued fast-path success after budget exhaustion.
+    /* Case 3: Alternating fast-path and compaction-retry successes followed by retry miss.
      * count = 2560 (5x order-9).
-     * Chunk 1 & 2 exhaust budget via retries; chunks 3 & 4 succeed via cheap __GFP_NORETRY;
-     * chunk 5 misses fast path -> latches off with no 3rd retry -> falls back to o8 x2. */
+     * Chunks 1 & 2 succeed via retry; chunk 3 succeeds via fast path; chunk 4 succeeds via retry;
+     * chunk 5 misses fast path AND retry -> latches off -> falls back to 2x o8. */
     {
         const bool script[] = {
-            false, true,  /* chunk 1: retry 1 ok (budget 1) */
-            false, true,  /* chunk 2: retry 2 ok (budget 0) */
-            true,         /* chunk 3: fast ok! */
-            true,         /* chunk 4: fast ok! */
-            false,        /* chunk 5: fast miss -> fallback to o8 */
+            false, true,   /* chunk 1: retry 1 ok */
+            false, true,   /* chunk 2: retry 2 ok */
+            true,          /* chunk 3: fast ok! */
+            false, true,   /* chunk 4: retry 3 ok */
+            false, false,  /* chunk 5: fast miss + retry miss -> fallback to o8 */
         };
         memset(pages, 0, sizeof(pages));
         reset_harness(script, ARRAY_SIZE(script), true, -1);
         u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 2560);
         CHECK(got == 2560, "case 3 filled 2560 pages");
-        CHECK(check_filled(pages, 0, 2560) == 0, "case 3 all non-null");
+        CHECK(check_filled(pages, 0, 2560) == 0, "case 3 exact page pointers");
         CHECK(count_events(9, GFP_FAST) == 5, "case 3 five o9 fast attempts");
-        CHECK(count_events(9, GFP_RETRY) == 2, "case 3 exactly two o9 retries");
+        CHECK(count_events(9, GFP_RETRY) == 4, "case 3 four o9 retries (chunks 1,2,4 ok; 5 fail)");
         CHECK(count_events(8, GFP_FAST) == 2, "case 3 two o8 fallback chunks");
         CHECK(g_events[4].order == 9 && g_events[4].gfp == GFP_FAST && g_events[4].succeeded,
-              "case 3 chunk 3 harvested via fast path after budget 0");
-        CHECK(g_events[5].order == 9 && g_events[5].gfp == GFP_FAST && g_events[5].succeeded,
-              "case 3 chunk 4 harvested via fast path after budget 0");
-        CHECK(g_events[6].order == 9 && g_events[6].gfp == GFP_FAST && !g_events[6].succeeded,
-              "case 3 chunk 5 fast miss");
-        CHECK(g_events[7].order == 8 && g_events[7].gfp == GFP_FAST && g_events[7].succeeded,
+              "case 3 chunk 3 harvested via cheap fast path");
+        CHECK(g_events[6].order == 9 && g_events[6].gfp == GFP_RETRY && g_events[6].succeeded,
+              "case 3 chunk 4 succeeded via per-chunk retry");
+        CHECK(g_events[8].order == 9 && g_events[8].gfp == GFP_RETRY && !g_events[8].succeeded,
+              "case 3 chunk 5 retry miss latches o9 off");
+        CHECK(g_events[9].order == 8 && g_events[9].gfp == GFP_FAST && g_events[9].succeeded,
               "case 3 chunk 5 falls back to o8");
     }
 
-    /* Case 4: Budget resets cleanly between independent allocation calls.
-     * First call hits immediate retry failure; second call gets a fresh budget of 2. */
+    /* Case 4: Order-9 latch resets cleanly between independent allocation calls.
+     * First call hits immediate retry failure; second call retries all 3 chunks cleanly. */
     {
         const bool first_script[] = { false, false };
-        const bool second_script[] = { false, true, false, true };
+        const bool second_script[] = { false, true, false, true, false, true };
         memset(pages, 0, sizeof(pages));
         reset_harness(first_script, ARRAY_SIZE(first_script), true, -1);
         CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 512) == 512, "case 4a filled");
-        CHECK(count_events(9, GFP_RETRY) == 1, "case 4a aborted on immediate fail");
+        CHECK(count_events(9, GFP_RETRY) == 1, "case 4a latched off on immediate fail");
 
         memset(pages, 0, sizeof(pages));
         reset_harness(second_script, ARRAY_SIZE(second_script), true, -1);
-        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1024) == 1024, "case 4b filled");
-        CHECK(count_events(9, GFP_FAST) == 2, "case 4b two o9 fast attempts");
-        CHECK(count_events(9, GFP_RETRY) == 2, "case 4b fresh budget allowed 2 retries");
+        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1536) == 1536, "case 4b filled");
+        CHECK(count_events(9, GFP_FAST) == 3, "case 4b three o9 fast attempts");
+        CHECK(count_events(9, GFP_RETRY) == 3, "case 4b fresh call allowed all 3 chunk retries");
         CHECK(count_events(8, GFP_FAST) == 0, "case 4b no fallback needed");
     }
 

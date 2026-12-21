@@ -5028,22 +5028,18 @@ static void nv_rs_rmapi_unreserve_alloc(u64 count, enum nv_rs_pool_kind claim_ki
  * stock `nv_compute_gfp_mask()` allocates from the Normal zone (when the 64-bit DMA mask
  * covers system RAM) with `NV_GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_ZERO`
  * (`GFP_KERNEL | __GFP_NOWARN | __GFP_RETRY_MAYFAIL | __GFP_ZERO`) for each requested
- * high-order page and returns `NV_ERR_NO_MEMORY` on failure so RM can fall back to smaller
- * page sizes. Because `nvidia_rs` mixes descending buddy orders `{9..4, 0}` inside one
- * allocation call (and calls `split_page()` in `nv_rs_alloc_zeroed_order` instead of
- * `__GFP_COMP` so `vm_insert_pages` avoids compound folio refcount RMWs), attempting
- * `__GFP_RETRY_MAYFAIL` on every 2 MiB chunk would cause repeated compaction stalls on
- * fragmented RAM. We therefore try cheap `__GFP_NORETRY | __GFP_NOWARN` first, retry
- * order-9 with stock's `GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN` up to a bounded
- * per-allocation budget of 2 retries (zeroing the budget immediately on the first retry
- * miss), keep order-9 armed on retry success so subsequent chunks harvest freshly compacted
- * 2 MiB blocks via `__GFP_NORETRY`, and fall back to orders 8..4 and order-0 (`GFP_KERNEL |
- * __GFP_ZERO`) once order-9 misses with budget 0. */
+ * 2 MiB (order-9) chunk and returns `NV_ERR_NO_MEMORY` on the first failure so RM falls
+ * back to smaller page sizes for the rest of the allocation. We try cheap
+ * `__GFP_NORETRY | __GFP_NOWARN` first so already-available order-9 blocks avoid
+ * compaction overhead, retry order-9 with stock's `GFP_KERNEL | __GFP_RETRY_MAYFAIL |
+ * __GFP_NOWARN` on a fast-path miss, and latch `allow_order[0] = false` on the first
+ * failed retry (preventing repeated compaction stalls on fragmented RAM while matching
+ * stock's per-chunk retry semantics on compactable memory), falling back to orders 8..4
+ * and order-0 (`GFP_KERNEL | __GFP_ZERO`). */
 static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start, u64 count)
 {
     static const unsigned int orders[] = { 9, 8, 7, 6, 5, 4 };
     bool allow_order[ARRAY_SIZE(orders)] = { true, true, true, true, true, true };
-    unsigned int o9_compact_budget = 2;
     u64 index = start;
 
     while (index < count) {
@@ -5058,15 +5054,9 @@ static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start, u64
             if (allow_order[oi] && remain >= span) {
                 struct page *head = nv_rs_alloc_zeroed_order(
                     ord, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
-                if (!head && ord == 9 && o9_compact_budget > 0) {
-                    o9_compact_budget--;
+                if (!head && ord == 9) {
                     head = nv_rs_alloc_zeroed_order(
                         ord, GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
-                    /* On success, keep allow_order[oi] true even when budget hits 0 so
-                     * subsequent chunks can harvest freshly compacted order-9 blocks via
-                     * cheap __GFP_NORETRY; the first miss with budget == 0 latches it off. */
-                    if (!head)
-                        o9_compact_budget = 0;
                 }
                 if (head) {
                     u64 k;
