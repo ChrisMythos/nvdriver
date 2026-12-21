@@ -54,19 +54,51 @@ _LITERAL_TOKEN = re.compile(
     r"""|"(?:\\.|[^"\\])*\"""" ,
     flags=re.S,
 )
-_COMMENT_OR_LITERAL = re.compile(
-    _LITERAL_TOKEN.pattern + r"|(?P<comment>/\*.*?\*/|//[^\n]*)",
+_OUTSIDE_COMMENT_TOKEN = re.compile(
+    _LITERAL_TOKEN.pattern + r"|(?P<line>//[^\n]*)|(?P<open>/\*)",
     flags=re.S,
 )
+_INSIDE_NESTED_COMMENT = re.compile(r"/\*|\*/")
 _BLOCK_TOKEN = re.compile(_LITERAL_TOKEN.pattern + r"|[{}]", flags=re.S)
 
 
-def without_comments(source):
-    """Strip C/Rust comments while preserving string, raw-string, and char literals verbatim."""
-    return _COMMENT_OR_LITERAL.sub(
-        lambda m: " " if m.group("comment") is not None else m.group(0),
-        source,
-    )
+def without_comments(source, *, nested_block_comments=True):
+    """Strip C/Rust comments while preserving string, raw-string, and char literals verbatim.
+
+    Rust block comments nest (`/* /* ... */ */`), whereas C block comments close at the first
+    `*/`; pass `nested_block_comments=False` for C sources.
+    """
+    out = []
+    pos = 0
+    n = len(source)
+    while pos < n:
+        m = _OUTSIDE_COMMENT_TOKEN.search(source, pos)
+        if m is None:
+            out.append(source[pos:])
+            break
+        out.append(source[pos:m.start()])
+        if m.group("line") is not None:
+            out.append(" ")
+            pos = m.end()
+        elif m.group("open") is not None:
+            pos = m.end()
+            if nested_block_comments:
+                depth = 1
+                while depth > 0:
+                    cm = _INSIDE_NESTED_COMMENT.search(source, pos)
+                    if cm is None:
+                        pos = n
+                        break
+                    depth += 1 if cm.group(0) == "/*" else -1
+                    pos = cm.end()
+            else:
+                end = source.find("*/", pos)
+                pos = n if end == -1 else end + 2
+            out.append(" ")
+        else:
+            out.append(m.group(0))
+            pos = m.end()
+    return "".join(out)
 
 
 def strip_string_literals(code):
@@ -339,7 +371,9 @@ class TestNodeLockOrder(unittest.TestCase):
     def setUpClass(cls):
         cls.source = without_comments(SOURCE.read_text(encoding="utf-8"))
         cls.bodies = function_bodies(cls.source)
-        cls.rmapi = without_comments(RMAPI_C.read_text(encoding="utf-8"))
+        cls.rmapi = without_comments(
+            RMAPI_C.read_text(encoding="utf-8"), nested_block_comments=False
+        )
 
     def test_modeset_irq_dispatch_does_not_block_on_rm_api(self):
         kernel = ROOT / "src/nvidia/kernel"
@@ -842,8 +876,9 @@ class TestNodeLockOrder(unittest.TestCase):
 
         def version_guard_may_cover(code, call):
             """Fail-closed probe check: tracks direct and optional/wrapped `VersionLockGuard`
-            bindings; borrowing (`&_g`) or capturing inside a closure (`|| drop(g)`) does not
-            release the lock — only an executed standalone top-level `drop(g);` statement ends
+            bindings; borrowing (`&_g`), shadowing (`let _g = ...; drop(_g);`), or capturing
+            inside a closure (`|| drop(g)`) does not release the lock — only an executed
+            standalone top-level `drop(g);` statement before any shadowing binding of `g` ends
             coverage before `call`."""
             for var_name, guard_end, scope_end in find_version_guard_bindings(code):
                 if guard_end > call.start() or call.end() > scope_end:
@@ -851,7 +886,17 @@ class TestNodeLockOrder(unittest.TestCase):
                 drop_stmt = re.compile(
                     rf"^(?:(?:core|std)::mem::)?drop\s*\(\s*{re.escape(var_name)}\s*\)$"
                 )
-                if not any(drop_stmt.match(stmt) for stmt in top_level_statements(code[guard_end:call.start()])):
+                shadow_pat = re.compile(rf"\b{re.escape(var_name)}\b")
+                released = False
+                for stmt in top_level_statements(code[guard_end:call.start()]):
+                    if drop_stmt.match(stmt):
+                        released = True
+                        break
+                    if re.match(r"^let\b", stmt):
+                        lhs = stmt.split("=", 1)[0]
+                        if shadow_pat.search(lhs):
+                            break
+                if not released:
                     return True
             return False
 
@@ -1663,6 +1708,79 @@ class TestNodeLockOrder(unittest.TestCase):
             probe_under_lock_errors(standalone_drop_src),
             [],
             "executed standalone `drop(_guard);` before probe must be accepted",
+        )
+        # Mutation 20c: dropping a shadowing binding (`let _guard = Vec::new(); drop(_guard);`)
+        # leaves the original VersionLockGuard live until scope exit and must be rejected.
+        shadowed_drop_src = (
+            rmapi
+            + "\nfn bad_shadowed_drop_probe(abi: GspAbiVersion) {\n"
+            + "    let _guard = VersionLockGuard::acquire();\n"
+            + "    let _guard = alloc::vec::Vec::<u8>::new();\n"
+            + "    drop(_guard);\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("bad_shadowed_drop_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(shadowed_drop_src)),
+            "dropping a shadowing binding must not release the original VersionLockGuard",
+        )
+        # Mutation 21: nested Rust block comments (`/* outer /* inner */ " */`) must not
+        # close at the inner `*/` and turn following executable code into a fake string literal;
+        # C callers (`nested_block_comments=False`) retain non-nesting C block comments.
+        nested_comment_probe_src = without_comments(
+            rmapi
+            + '\nfn bad_nested_comment_guard_probe(abi: GspAbiVersion) {\n'
+            + '    /* outer /* inner */ " */\n'
+            + '    let _rogue = VersionLockGuard::acquire();\n'
+            + '    /* " */\n'
+            + '    let _ = auto_default_version_for_abi(abi);\n'
+            + '}\n'
+        )
+        self.assertTrue(
+            any("bad_nested_comment_guard_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(nested_comment_probe_src)),
+            "nested Rust block comment must not mask a following VersionLockGuard acquisition",
+        )
+        nested_setter_body = without_comments(
+            '/* outer /* inner */ " */\n'
+            + 'let _rogue = VersionLockGuard::acquire();\n'
+            + '/* " */\n'
+            + funcs["nv_rs_rmapi_set_driver_version"]
+        )
+        self.assertTrue(
+            setter_errors("nv_rs_rmapi_set_driver_version", nested_setter_body),
+            "nested Rust block comment must not mask rogue guard in setter_errors",
+        )
+        nested_direct_src = without_comments(
+            rmapi
+            + '\nfn bad_nested_comment_direct_store() {\n'
+            + '    /* outer /* inner */ " */\n'
+            + '    set_driver_version_override(x);\n'
+            + '    /* " */\n'
+            + '}\n'
+        )
+        self.assertTrue(
+            direct_store_errors(nested_direct_src),
+            "nested Rust block comment must not mask direct store call in direct_store_errors",
+        )
+        nested_pub_body = without_comments(
+            pub_body
+            + '\n/* outer /* inner */ " */\n'
+            + 'let _ = nv_rs_firmware_installed(0);\n'
+            + '/* " */\n'
+        )
+        self.assertTrue(
+            publish_helper_errors(fn_bodies, nested_pub_body),
+            "nested Rust block comment must not mask firmware probe in publish_helper_errors",
+        )
+        c_non_nested = without_comments(
+            "/* outer /* inner */ kept_c_call();", nested_block_comments=False
+        )
+        self.assertIn(
+            "kept_c_call()",
+            c_non_nested,
+            "C without_comments(nested_block_comments=False) must close at first `*/`",
         )
 
 
