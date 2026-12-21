@@ -2870,13 +2870,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_ARGUMENT
                 }
             }
-            Backing::UserPages { pages, .. } => {
+            Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
                     plan.kind_override,
                     true,
-                    false,
+                    gpu_cacheable,
                     0,
                     plan.virt_kind,
                 ) {
@@ -5899,6 +5903,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             lock: token,
             pages: token,
             writable: true,
+            gpu_cacheable: false,
         };
         self.register_external(
             client,
@@ -8569,6 +8574,7 @@ mod version_negotiation_tests {
                     lock: DESCRIPTOR_TOKEN,
                     pages: DESCRIPTOR_TOKEN,
                     writable: true,
+                    gpu_cacheable: false,
                 })
             )
         );

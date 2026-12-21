@@ -1512,8 +1512,11 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
                 ..
             } => (false, pages, 0, false, gpu_cacheable),
             Backing::UserPages {
-                pages, writable, ..
-            } => (false, pages, 0, !writable, false),
+                pages,
+                writable,
+                gpu_cacheable,
+                ..
+            } => (false, pages, 0, !writable, gpu_cacheable),
             Backing::Video {
                 offset, pte_kind, ..
             } => (true, offset, pte_kind, false, true),

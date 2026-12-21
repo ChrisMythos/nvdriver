@@ -4939,14 +4939,18 @@ fn map_dma_ga10x(
             }
             r
         }
-        nv_rs_core::rmapi::memory::Backing::UserPages { pages, .. } => {
+        nv_rs_core::rmapi::memory::Backing::UserPages {
+            pages,
+            gpu_cacheable,
+            ..
+        } => {
             let Ok((kind, read_only, volatile)) =
                 nv_rs_core::rmapi::memory::resolve_mapping_pte_attrs(
                     true,
                     flags,
                     kind_override,
                     true,
-                    false,
+                    gpu_cacheable,
                     0,
                     dma_pte_kind,
                 )
