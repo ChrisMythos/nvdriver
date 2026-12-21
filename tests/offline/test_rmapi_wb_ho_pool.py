@@ -22,6 +22,7 @@ verifies:
 """
 
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -57,15 +58,25 @@ typedef u64 dma_addr_t;
 #define __GFP_ZERO 0x04U
 #define __GFP_NORETRY 0x08U
 #define GFP_KERNEL_ACCOUNT 0x10U
+#define __GFP_RETRY_MAYFAIL 0x20U
+#define U64_MAX UINT64_MAX
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1eU
 #define NV_RS_STATUS_NOT_SUPPORTED 0x56U
 #define NV_RS_STATUS_NO_MEMORY 0x51U
 #define SHRINK_STOP (~0UL)
 #define SHRINK_EMPTY (~0UL - 1UL)
+#ifndef TEST_NON_X86
 #define CONFIG_X86 1
 #define NV_RS_HAVE_PAT_WC_POOL 1
+#endif
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
-#define LINUX_VERSION_CODE KERNEL_VERSION(6, 12, 0)
+#ifndef TEST_KERNEL_MAJOR
+#define TEST_KERNEL_MAJOR 6
+#endif
+#ifndef TEST_KERNEL_MINOR
+#define TEST_KERNEL_MINOR 12
+#endif
+#define LINUX_VERSION_CODE KERNEL_VERSION(TEST_KERNEL_MAJOR, TEST_KERNEL_MINOR, 0)
 #define NV_RS_SYSTEM_DFL_WQ ((void *)1)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define struct_size(p, member, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->member[0]))
@@ -77,8 +88,11 @@ typedef u64 dma_addr_t;
 #define smp_store_release(p, v) (*(volatile typeof(*(p)) *)(p) = (v))
 #define min_t(type, x, y) ({ type _a = (x); type _b = (y); _a < _b ? _a : _b; })
 #define IS_ALIGNED(x, a) (((x) & ((typeof(x))(a) - 1)) == 0)
-#define WARN_ON_ONCE(cond) (!!(cond))
+static unsigned int g_warn_count;
+#define WARN_ON_ONCE(cond) ({ bool _c = !!(cond); if (_c) g_warn_count++; _c; })
 #define pr_warn_ratelimited(...) ((void)0)
+#define pr_warn(...) ((void)0)
+#define pr_info(...) ((void)0)
 #define container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
 
@@ -88,10 +102,7 @@ struct alloc_telemetry {
     unsigned int contig;
     unsigned long long ho_pooled;
     unsigned long long o0_pooled;
-    unsigned long long o9_plus;
-    unsigned long long o4_8;
-    unsigned long long o1_3;
-    unsigned long long o0;
+    unsigned long long fresh;
     unsigned int calls;
 };
 static struct alloc_telemetry g_last_telem;
@@ -99,9 +110,7 @@ static struct alloc_telemetry g_last_telem;
 static void capture_alloc_pr_debug(const char *fmt,
                                    unsigned long long count, unsigned int cache,
                                    unsigned int contig, unsigned long long ho_pooled,
-                                   unsigned long long o0_pooled, unsigned long long o9_plus,
-                                   unsigned long long o4_8, unsigned long long o1_3,
-                                   unsigned long long o0)
+                                   unsigned long long o0_pooled, unsigned long long fresh)
 {
     (void)fmt;
     g_last_telem.count = count;
@@ -109,10 +118,7 @@ static void capture_alloc_pr_debug(const char *fmt,
     g_last_telem.contig = contig;
     g_last_telem.ho_pooled = ho_pooled;
     g_last_telem.o0_pooled = o0_pooled;
-    g_last_telem.o9_plus = o9_plus;
-    g_last_telem.o4_8 = o4_8;
-    g_last_telem.o1_3 = o1_3;
-    g_last_telem.o0 = o0;
+    g_last_telem.fresh = fresh;
     g_last_telem.calls++;
 }
 #define pr_debug(fmt, ...) capture_alloc_pr_debug(fmt, __VA_ARGS__)
@@ -123,8 +129,7 @@ typedef struct { s64 counter; } atomic64_t;
 #define ATOMIC64_INIT(v) { (v) }
 static inline int atomic_read(const atomic_t *v) { return v->counter; }
 static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
-static inline void atomic_inc(atomic_t *v) { v->counter++; }
-static inline void atomic_dec(atomic_t *v) { v->counter--; }
+static inline void atomic_add(int i, atomic_t *v) { v->counter += i; }
 static inline s64 atomic64_read(const atomic64_t *v) { return v->counter; }
 static inline void atomic64_set(atomic64_t *v, s64 i) { v->counter = i; }
 static inline void atomic64_add(s64 i, atomic64_t *v) { v->counter += i; }
@@ -186,11 +191,104 @@ static inline void list_move_tail(struct list_head *list, struct list_head *head
 typedef struct { bool locked; } spinlock_t;
 typedef struct { bool locked; } mutex_t;
 struct work_struct { void (*func)(struct work_struct *); };
-struct shrinker { void *private_data; };
 struct shrink_control { gfp_t gfp_mask; unsigned long nr_to_scan; };
+struct shrinker {
+    unsigned long (*count_objects)(struct shrinker *, struct shrink_control *);
+    unsigned long (*scan_objects)(struct shrinker *, struct shrink_control *);
+    int seeks;
+    long batch;
+    void *private_data;
+    char name[64];
+    bool active;
+};
 struct kernel_param { void *arg; };
 struct device { int dummy; };
 struct nv_rs_ext_release_work { struct work_struct work; };
+struct nv_rs_rmapi_gpu_node {
+    bool gsp_rm_gpu;
+    bool wb_ho_tracked;
+};
+
+static inline void spin_lock_init(spinlock_t *s) { s->locked = false; }
+static inline void INIT_WORK(struct work_struct *w, void (*fn)(struct work_struct *))
+{
+    w->func = fn;
+}
+
+enum lifecycle_event {
+    EV_SHRINKER_UNREG = 1,
+    EV_CANCEL_WORK = 2,
+    EV_FREE_PAGE = 3,
+};
+static int g_trace[64];
+static size_t g_trace_len;
+static void trace_push(int ev)
+{
+    if (g_trace_len < ARRAY_SIZE(g_trace))
+        g_trace[g_trace_len++] = ev;
+}
+
+static unsigned int g_shrinker_reg_calls;
+static unsigned int g_shrinker_unreg_calls;
+static unsigned int g_cancel_work_calls;
+static bool g_shrinker_alloc_fail __attribute__((unused));
+static int g_register_shrinker_rc __attribute__((unused));
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+static struct shrinker *shrinker_alloc(unsigned int flags, const char *fmt, const char *name)
+{
+    struct shrinker *s;
+    (void)flags;
+    (void)fmt;
+    if (g_shrinker_alloc_fail)
+        return NULL;
+    s = (struct shrinker *)calloc(1, sizeof(*s));
+    if (s && name)
+        snprintf(s->name, sizeof(s->name), "%s", name);
+    return s;
+}
+static void shrinker_register(struct shrinker *s)
+{
+    s->active = true;
+    g_shrinker_reg_calls++;
+}
+static void shrinker_free(struct shrinker *s)
+{
+    s->active = false;
+    g_shrinker_unreg_calls++;
+    trace_push(EV_SHRINKER_UNREG);
+    free(s);
+}
+#else
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+static int register_shrinker(struct shrinker *s, const char *fmt, const char *name)
+{
+    (void)fmt;
+    if (g_register_shrinker_rc != 0)
+        return g_register_shrinker_rc;
+    if (name)
+        snprintf(s->name, sizeof(s->name), "%s", name);
+    s->active = true;
+    g_shrinker_reg_calls++;
+    return 0;
+}
+#else
+static int register_shrinker(struct shrinker *s)
+{
+    if (g_register_shrinker_rc != 0)
+        return g_register_shrinker_rc;
+    s->active = true;
+    g_shrinker_reg_calls++;
+    return 0;
+}
+#endif
+static void unregister_shrinker(struct shrinker *s)
+{
+    s->active = false;
+    g_shrinker_unreg_calls++;
+    trace_push(EV_SHRINKER_UNREG);
+}
+#endif
 
 static mutex_t nv_rs_rmapi_alloc_lock;
 static mutex_t nv_rs_sysmem_pool_lock;
@@ -270,10 +368,10 @@ static int page_count(const struct page *p) { return p->refcount; }
 static unsigned long page_to_pfn(const struct page *p) { return p->pfn; }
 
 static unsigned int g_clear_page_calls;
-static unsigned int g_wc_mb_calls;
-static unsigned int g_set_pages_wb_calls;
+static unsigned int g_wc_mb_calls __attribute__((unused));
+static unsigned int g_set_pages_wb_calls __attribute__((unused));
 static unsigned int g_free_page_calls;
-static unsigned int g_queue_work_calls;
+static unsigned int g_queue_work_calls __attribute__((unused));
 static unsigned int g_flush_work_calls;
 static int g_set_pages_wb_rc;
 
@@ -288,9 +386,13 @@ static void clear_highpage(struct page *p)
         memset(p->vaddr, 0, PAGE_SIZE);
     g_clear_page_calls++;
 }
+static bool g_pat_enabled __attribute__((unused)) = true;
 static void mb(void) { g_wc_mb_calls++; }
 static void cond_resched(void) {}
-static bool pat_enabled(void) { return true; }
+#if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
+static bool pat_enabled(void) { return g_pat_enabled; }
+#endif
+#ifdef CONFIG_X86
 static int set_pages_wb(struct page *p, int nr)
 {
     (void)p;
@@ -298,10 +400,13 @@ static int set_pages_wb(struct page *p, int nr)
     g_set_pages_wb_calls++;
     return g_set_pages_wb_rc;
 }
+#endif
 static void __free_page(struct page *p)
 {
     (void)p;
     g_free_page_calls++;
+    if (g_trace_len == 0 || g_trace[g_trace_len - 1] != EV_FREE_PAGE)
+        trace_push(EV_FREE_PAGE);
 }
 static void *kmalloc(size_t sz, gfp_t gfp)
 {
@@ -322,6 +427,15 @@ static void __attribute__((unused)) flush_work(struct work_struct *w)
     if (nv_rs_rmapi_alloc_lock.locked)
         g_lock_order_violation = true;
     g_flush_work_calls++;
+}
+static bool cancel_work_sync(struct work_struct *w)
+{
+    (void)w;
+    if (nv_rs_rmapi_alloc_lock.locked)
+        g_lock_order_violation = true;
+    g_cancel_work_calls++;
+    trace_push(EV_CANCEL_WORK);
+    return false;
 }
 
 #define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U
@@ -676,7 +790,7 @@ static void race_finish_scrub_on_unlock(spinlock_t *s)
 
 static u64 ho_avail(const struct nv_rs_ho_pool *p)
 {
-    return p->pages > p->in_scrub_pages ? p->pages - p->in_scrub_pages : 0;
+    return nv_rs_ho_pool_ready_pages_locked(p);
 }
 
 /* Asserts the exact credit-conservation invariant documented at rmapi_node.c:2351-2358. */
@@ -719,33 +833,56 @@ static int check_invariants(const char *where)
     return 0;
 }
 
-static void init_pool(struct nv_rs_ho_pool *pool)
+static struct shrinker *pool_shrinker_ptr(struct nv_rs_ho_pool *pool)
 {
-    pool->lock.locked = false;
-    for (unsigned int oi = 0; oi < pool->cfg->num_orders; oi++) {
-        INIT_LIST_HEAD(&pool->clean_list[oi]);
-        INIT_LIST_HEAD(&pool->dirty_list[oi]);
-        pool->order_pages[oi] = 0;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+    return pool->shrinker;
+#else
+    return pool->shrinker_registered ? &pool->shrinker : NULL;
+#endif
+}
+
+/* Mirrors nv_rs_rmapi_gpu_add() + misc_register rollback using the real extracted helpers. */
+static int sim_gpu_add(struct nv_rs_rmapi_gpu_node *node, u32 boot0, bool fail_misc_register)
+{
+    bool added_gsp = nv_rs_wb_ho_track_gpu_node_locked(node, boot0);
+
+    nv_rs_wb_ho_note_gpu_change(added_gsp, 1);
+    if (fail_misc_register) {
+        bool was_gsp = false;
+        if (nv_rs_wb_ho_take_gpu_node_locked(node, &was_gsp))
+            nv_rs_wb_ho_note_gpu_change(was_gsp, -1);
+        return -ENOMEM;
     }
-    pool->pages = 0;
-    pool->in_scrub_pages = 0;
-    atomic64_set(&pool->total, 0);
-    atomic64_set(&pool->in_scrub_total, 0);
-    atomic64_set(&pool->pending_free_total, 0);
-    atomic64_set(&pool->leaked_total, 0);
-    atomic_set(&pool->stopping, 0);
-    atomic_set(&pool->cap_trim_pending, 0);
-    smp_store_release(&pool->inited, true);
+    return 0;
+}
+
+static void sim_gpu_remove(struct nv_rs_rmapi_gpu_node *node)
+{
+    bool was_gsp = false;
+
+    if (nv_rs_wb_ho_take_gpu_node_locked(node, &was_gsp))
+        nv_rs_wb_ho_note_gpu_change(was_gsp, -1);
 }
 
 static void reset_all(void)
 {
+    nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
+    nv_rs_ho_pool_exit(&nv_rs_pat_pool);
     memset(nv_rs_pool_claims, 0, sizeof(nv_rs_pool_claims));
     memset(nv_rs_pool_credit, 0, sizeof(nv_rs_pool_credit));
     nv_rs_rmapi_alloc_lock.locked = false;
     nv_rs_sysmem_pool_lock.locked = false;
     g_spin_depth = 0;
     g_lock_order_violation = false;
+    g_warn_count = 0;
+    g_trace_len = 0;
+    g_shrinker_reg_calls = 0;
+    g_shrinker_unreg_calls = 0;
+    g_cancel_work_calls = 0;
+    g_shrinker_alloc_fail = false;
+    g_register_shrinker_rc = 0;
+    g_pat_enabled = true;
     g_ledger_reserved = 0;
     g_ledger_map_reserved = 0;
     g_ledger_live = 0;
@@ -775,9 +912,10 @@ static void reset_all(void)
     g_ga10x_gsp = false;
     nv_rs_profile_version[0] = '\0';
     atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 1);
+    atomic_set(&nv_rs_wb_ho_live_pregsp_gpus, 0);
     wb_highorder_pool_mb = -1;
-    init_pool(&nv_rs_wb_ho_pool);
-    init_pool(&nv_rs_pat_pool);
+    nv_rs_ho_pool_init(&nv_rs_wb_ho_pool);
+    nv_rs_ho_pool_init(&nv_rs_pat_pool);
     for (size_t i = 0; i < 1024; i++) {
         g_pages[i].pfn = 512UL + i;
         g_pages[i].refcount = 1;
@@ -830,9 +968,6 @@ static void push_chunk(struct nv_rs_ho_pool *pool, size_t page_base, u32 span)
 int main(void)
 {
     static struct page *out[512];
-    struct shrinker dummy_shrinker = { .private_data = &nv_rs_wb_ho_pool };
-    CHECK(nv_rs_ho_pool_from_shrinker(&dummy_shrinker) == &nv_rs_wb_ho_pool,
-          "shrinker helper returns pool");
 
     /* =========================================================================
      * Scenario 1: Mixed clean/dirty orders — eligibility matches pop selection.
@@ -987,8 +1122,7 @@ int main(void)
                                       NV_RS_POOL_WB_HO, &local_claim) == 0,
               "sc3: pop returns 0 when cap==0");
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        need_trim = nv_rs_pool_claim_needs_wb_ho_trim(NV_RS_POOL_WB_HO, local_claim);
-        nv_rs_pool_claim_release_locked(NV_RS_POOL_WB_HO, &local_claim);
+        need_trim = nv_rs_pool_claim_finish_locked(NV_RS_POOL_WB_HO, &local_claim);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         CHECK(need_trim, "sc3: shortfall detects cap_trim_pending");
         nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
@@ -1029,6 +1163,7 @@ int main(void)
         CHECK(check_invariants("sc4 done") == 0, "sc4 invariants");
     }
 
+#ifdef CONFIG_X86
     /* =========================================================================
      * Scenario 5: Cross-pool memory_max enforcement, trim order, and isolation.
      * Order-0 WB (32p, 16p claimed) + WB_HO (32p, 16p claimed) + PAT (64p, 32p claimed)
@@ -1096,6 +1231,30 @@ int main(void)
         nv_rs_ho_scrub_work_fn(&nv_rs_pat_pool.scrub_work);
         CHECK(g_wc_mb_calls == 1, "sc5: WC PAT scrub issued trailing mb()");
     }
+#else
+    /* Non-x86 cross-pool trim: order-0 WB + WB_HO enforce memory_max without PAT. */
+    reset_all();
+    g_ledger_memory_max = 64;
+    g_wb_o0_pages = 32;
+    push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+    push_chunk(&nv_rs_wb_ho_pool, 16, 16);
+    {
+        u64 c_wb = 0, c_wbho = 0;
+
+        CHECK(nv_rs_rmapi_total_pool_pages() == 64, "sc5(non-x86): 64p across WB + WB_HO");
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        CHECK(mock_reserve_reuse(NV_RS_POOL_WB, 16, &c_wb), "sc5(non-x86): reserve WB o0");
+        CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &c_wbho), "sc5(non-x86): reserve WB_HO");
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        CHECK(!mock_can_fit_fresh(48), "sc5(non-x86): fresh 48p blocked before trim");
+        CHECK(nv_rs_rmapi_trim_pools_to(32, 64, true), "sc5(non-x86): pass-1 trim");
+        CHECK(g_wb_o0_pages == 16 && nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 16,
+              "sc5(non-x86): pass-1 preserved claims");
+        CHECK(nv_rs_rmapi_trim_pools_to(0, 32, false), "sc5(non-x86): pass-2 full drain");
+        CHECK(mock_can_fit_fresh(32), "sc5(non-x86): fresh 32p fits after drain");
+        CHECK(check_invariants("sc5(non-x86) done") == 0, "sc5(non-x86) invariants");
+    }
+#endif
 
     /* =========================================================================
      * Scenario 6: Cap lowered to 0 while the sole WB chunk is in scrub AND
@@ -1145,8 +1304,8 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok_wb1) == 0,
               "sc7: fresh WB 32p alloc succeeds");
         CHECK(g_last_telem.count == 32 && g_last_telem.ho_pooled == 0 &&
-              g_last_telem.o0_pooled == 0 && g_last_telem.o4_8 == 32,
-              "sc7: fresh WB telemetry accounts 32p as o4_8");
+              g_last_telem.o0_pooled == 0 && g_last_telem.fresh == 32,
+              "sc7: fresh WB telemetry accounts 32p as fresh");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wb1], 32);
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc7: WB destroy routed 32p into WB_HO pool");
@@ -1157,7 +1316,7 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok_wb2) == 0,
               "sc7: reused WB 32p alloc succeeds");
         CHECK(g_last_telem.count == 32 && g_last_telem.ho_pooled == 32 &&
-              g_last_telem.o0_pooled == 0 && g_last_telem.o4_8 == 0 && g_last_telem.o0 == 0,
+              g_last_telem.o0_pooled == 0 && g_last_telem.fresh == 0,
               "sc7: reused WB telemetry accounts 32p as ho_pooled");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
               "sc7: WB_HO emptied after reuse");
@@ -1165,25 +1324,37 @@ int main(void)
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc7: WB_HO refilled on second destroy");
 
-        /* 7c. WC (cache=2) routes to PAT pool (not WB_HO); UC- (cache=1) enters neither. */
+        /* 7c. WC (cache=2) routes to PAT pool on x86 (or UC- direct free on non-x86);
+         * UC- (cache=1) enters neither high-order pool. */
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 2, &tok_wc) == 0,
               "sc7: WC 32p alloc succeeds");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc7: WC alloc did not pop from WB_HO");
+#ifdef CONFIG_X86
         CHECK(g_make_wc_calls == 1, "sc7: WC alloc converted fresh pages to WC");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wc], 32);
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 32 &&
               nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc7: WC destroy routed into PAT pool separately from WB_HO");
+#else
+        CHECK(g_make_wc_calls == 0 && g_make_uc_calls == 1,
+              "sc7: non-x86 WC alloc falls back to UC-");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wc], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 0 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc7: non-x86 WC destroy bypasses disabled PAT pool");
+#endif
 
+        unsigned int uc_before = g_make_uc_calls;
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 1, &tok_uc) == 0,
               "sc7: UC- 32p alloc succeeds");
-        CHECK(g_make_uc_calls == 1, "sc7: UC- alloc converted fresh pages to UC-");
+        CHECK(g_make_uc_calls == uc_before + 1, "sc7: UC- alloc converted fresh pages to UC-");
         unsigned int frees_before_uc = g_free_page_calls;
+        u64 pat_before_uc = nv_rs_ho_pool_total_pages(&nv_rs_pat_pool);
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_uc], 32);
         CHECK(g_free_page_calls == frees_before_uc + 32,
               "sc7: UC- destroy freed directly without entering HO pools");
-        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 32 &&
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == pat_before_uc &&
               nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc7: UC- destroy left both HO pools unchanged");
 
@@ -1228,13 +1399,12 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(16, PAGE_SIZE, false, 0, &tok_o0_only) == 0,
               "sc8a: order-0 pooled 16p WB alloc succeeds");
         CHECK(g_last_telem.count == 16 && g_last_telem.o0_pooled == 16 &&
-              g_last_telem.ho_pooled == 0 && g_last_telem.o9_plus == 0 &&
-              g_last_telem.o4_8 == 0 && g_last_telem.o1_3 == 0 && g_last_telem.o0 == 0,
+              g_last_telem.ho_pooled == 0 && g_last_telem.fresh == 0,
               "sc8a: telemetry explicitly accounts all 16 order-0 pooled pages");
         CHECK(g_wb_o0_pages == 0, "sc8a: order-0 pool drained");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_o0_only], 16);
 
-        /* 8b. Mixed 50-page WB alloc: 32p from WB_HO + 16p from order-0 WB + 2p fresh o0. */
+        /* 8b. Mixed 50-page WB alloc: 32p from WB_HO + 16p from order-0 WB + 2p fresh. */
         reset_all();
         push_chunk(&nv_rs_wb_ho_pool, 0, 32);
         for (size_t i = 0; i < 16; i++)
@@ -1242,9 +1412,8 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(50, PAGE_SIZE, false, 0, &tok_mixed) == 0,
               "sc8b: mixed 50p WB alloc succeeds");
         CHECK(g_last_telem.count == 50 && g_last_telem.ho_pooled == 32 &&
-              g_last_telem.o0_pooled == 16 && g_last_telem.o0 == 2 &&
-              g_last_telem.o9_plus == 0 && g_last_telem.o4_8 == 0 && g_last_telem.o1_3 == 0,
-              "sc8b: mixed telemetry sums to exact 50p (32 ho_pooled + 16 o0_pooled + 2 o0)");
+              g_last_telem.o0_pooled == 16 && g_last_telem.fresh == 2,
+              "sc8b: mixed telemetry sums to exact 50p (32 ho_pooled + 16 o0_pooled + 2 fresh)");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 && g_wb_o0_pages == 0,
               "sc8b: both WB pools consumed cleanly");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 50);
@@ -1252,19 +1421,25 @@ int main(void)
     }
 
     /* =========================================================================
-     * Scenario 9: Real shrinker callbacks (count_objects / scan_objects) and
-     * real cap_set() with outstanding reservations.
+     * Scenario 9: Real shrinker callbacks (count_objects / scan_objects) registered
+     * by production nv_rs_ho_pool_init() and real cap_set() with active claims.
      * ========================================================================= */
     reset_all();
     {
-        struct shrinker shr = { .private_data = &nv_rs_wb_ho_pool };
+        struct shrinker *shr = pool_shrinker_ptr(&nv_rs_wb_ho_pool);
         struct shrink_control sc_atomic = { .gfp_mask = 0, .nr_to_scan = 32 };
         struct shrink_control sc_partial = { .gfp_mask = GFP_KERNEL, .nr_to_scan = 16 };
         struct shrink_control sc_full = { .gfp_mask = GFP_KERNEL, .nr_to_scan = 32 };
         struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
         u64 my_claim = 0;
 
-        nv_rs_wb_ho_pool.shrinker = &shr;
+        CHECK(shr != NULL && shr->active, "sc9: production init registered WB_HO shrinker");
+        CHECK(nv_rs_ho_pool_from_shrinker(shr) == &nv_rs_wb_ho_pool,
+              "sc9: shrinker maps back to WB_HO pool");
+        CHECK(shr->count_objects == nv_rs_ho_shrinker_count &&
+              shr->scan_objects == nv_rs_ho_shrinker_scan &&
+              shr->seeks == 1 && shr->batch == 512,
+              "sc9: production init populated shrinker callbacks and tuning");
         push_chunk(&nv_rs_wb_ho_pool, 0, 16);
         push_chunk(&nv_rs_wb_ho_pool, 16, 16);
 
@@ -1272,19 +1447,19 @@ int main(void)
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &my_claim),
               "sc9: reserve 16p claim on 32p WB_HO pool");
         /* Contended alloc_lock must cause shrinker trylock to bail out cleanly. */
-        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_partial) == SHRINK_STOP,
+        CHECK(shr->scan_objects(shr, &sc_partial) == SHRINK_STOP,
               "sc9: shrinker scan stops on contended alloc_lock");
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
-        CHECK(nv_rs_ho_shrinker_count(&shr, &sc_full) == 32,
+        CHECK(shr->count_objects(shr, &sc_full) == 32,
               "sc9: shrinker_count reports 32 cached pages");
-        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_atomic) == SHRINK_STOP,
+        CHECK(shr->scan_objects(shr, &sc_atomic) == SHRINK_STOP,
               "sc9: non-blocking shrinker scan stops without freeing");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
               "sc9: non-blocking scan left all 32p intact");
 
         /* Partial blocking scan reclaims 16p; remaining 16p still backs the 16p claim. */
-        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_partial) == 16,
+        CHECK(shr->scan_objects(shr, &sc_partial) == 16,
               "sc9: partial blocking shrinker scan reclaimed 16 pages");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 16,
               "sc9: 16p chunk remains after partial shrinker reclaim");
@@ -1304,7 +1479,7 @@ int main(void)
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
               atomic_read(&nv_rs_wb_ho_pool.cap_trim_pending) == 0,
               "sc9: unreserve completed deferred cap trim to 0");
-        CHECK(nv_rs_ho_shrinker_count(&shr, &sc_full) == SHRINK_EMPTY,
+        CHECK(shr->count_objects(shr, &sc_full) == SHRINK_EMPTY,
               "sc9: shrinker_count returns SHRINK_EMPTY on drained pool");
         CHECK(check_invariants("sc9 after cap_set drain") == 0, "sc9 cap_set invariants");
 
@@ -1319,33 +1494,36 @@ int main(void)
         CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &my_claim),
               "sc9: reserve 16p claim before full shrinker pressure");
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_full) == 32,
+        CHECK(shr->scan_objects(shr, &sc_full) == 32,
               "sc9: full blocking shrinker reclaims all 32p under pressure");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
               nv_rs_pool_credit[NV_RS_POOL_WB_HO] == 0 && g_ledger_pool_claim == 0,
               "sc9: full shrinker retired claim credit cleanly to 0");
         nv_rs_rmapi_unreserve_alloc_parts(16, 0, NV_RS_POOL_WB_HO, &my_claim);
-        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_full) == SHRINK_STOP,
+        CHECK(shr->scan_objects(shr, &sc_full) == SHRINK_STOP,
               "sc9: shrinker scan on empty pool returns SHRINK_STOP");
         CHECK(check_invariants("sc9 done") == 0, "sc9 done invariants");
     }
 
     /* =========================================================================
-     * Scenario 10: Active GPU/driver-path -1 (auto) default & runtime cap transitions.
-     * - Pre-GSP / GV100 (live_gsp_gpus == 0): auto = 0 even with gsp_abi=620.
-     * - Default GA10x R580 (ga10x_gsp=1, profile="", gsp_abi=620): auto = 0.
-     * - GA10x R615 profile (ga10x_gsp=1, profile="615.71.09"): auto = 0.
-     * - GA10x R620+ profile (ga10x_gsp=1, profile="620.73.04"): auto = 256 MiB.
-     * - gsp_bringup R580 (ga10x_gsp=0, gsp_abi=580): auto = 0.
-     * - gsp_bringup R620 (ga10x_gsp=0, gsp_abi=620): auto = 256 MiB; dropping
-     *   the last live GSP GPU immediately drains idle WB_HO chunks under auto.
-     * - Explicit 0 and > 0 overrides work identically on all paths.
+     * Scenario 10: Active GPU/driver-path -1 (auto) policy through GPU add/remove
+     * tracking helpers, including mixed pre-GSP + GSP hosts, multi-GSP unplug,
+     * and failed misc_register rollback.
      * ========================================================================= */
     reset_all();
     {
         struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
-        u64 tok1 = 0, tok2 = 0, tok3 = 0, tok4 = 0, tok5 = 0, tok6 = 0;
+        struct nv_rs_rmapi_gpu_node gpu_gv100 = { 0 };
+        struct nv_rs_rmapi_gpu_node gpu_ad102_a = { 0 };
+        struct nv_rs_rmapi_gpu_node gpu_ad102_b = { 0 };
+        struct nv_rs_rmapi_gpu_node gpu_fail = { 0 };
+        u64 tok1 = 0, tok2 = 0, tok3 = 0, tok4 = 0, tok5 = 0, tok6 = 0, tok7 = 0;
         unsigned int frees_before;
+        bool dummy_gsp = false;
+
+        /* Start from zero GPUs so every transition goes through sim_gpu_add/remove. */
+        atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 0);
+        atomic_set(&nv_rs_wb_ho_live_pregsp_gpus, 0);
 
         /* 10a. boot0 GSP-RM classification across Kepler–Rubin. */
         CHECK(!nv_rs_boot0_uses_gsp_rm(0x0e4000a1U), "sc10a: Kepler GK104 is pre-GSP");
@@ -1360,13 +1538,16 @@ int main(void)
         CHECK(nv_rs_boot0_uses_gsp_rm(0x1b2000a1U), "sc10a: Blackwell GB202 uses GSP-RM");
         CHECK(nv_rs_boot0_uses_gsp_rm(0x1c0000a1U), "sc10a: Rubin GR100 uses GSP-RM");
 
-        /* 10b. GV100 / pre-GSP (live_gsp_gpus == 0), even with gsp_abi=620 -> auto = 0. */
-        atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 0);
+        /* 10b. Pure GV100 / pre-GSP, even with gsp_abi=620 -> auto = 0. */
+        CHECK(sim_gpu_add(&gpu_gv100, 0x140000a1U, false) == 0, "sc10b: add GV100");
         g_ga10x_gsp = false;
         gsp_abi = 620;
         CHECK(READ_ONCE(wb_highorder_pool_mb) == -1, "sc10b: default param is -1 (auto)");
+        CHECK(atomic_read(&nv_rs_wb_ho_live_pregsp_gpus) == 1 &&
+              atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 0,
+              "sc10b: live counters reflect 1 pre-GSP, 0 GSP");
         CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10b: GV100/pre-GSP auto resolves to 0 even when gsp_abi=620");
+              "sc10b: GV100 auto resolves to 0 even when gsp_abi=620");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok1) == 0,
               "sc10b: WB 32p alloc on GV100 auto succeeds");
         frees_before = g_free_page_calls;
@@ -1375,31 +1556,45 @@ int main(void)
               g_free_page_calls == frees_before + 32,
               "sc10b: GV100 auto returns all 32 WB pages directly to buddy");
 
-        /* 10c. Default GA10x R580 path (ga10x_gsp=1, profile="", gsp_abi=620) -> auto = 0;
-         * R615 profile ("615.71.09") -> auto = 0. */
-        atomic_inc(&nv_rs_wb_ho_live_gsp_gpus);
+        /* 10c. Simultaneous mixed GV100 + AD102 (pre-GSP added first, then GSP on R620):
+         * auto MUST remain 0 so GV100 preserves exact 580.178.04 buddy-free behavior;
+         * explicit > 0 cap still overrides and returning to -1 drains. */
         g_ga10x_gsp = true;
-        nv_rs_profile_version[0] = '\0';
-        gsp_abi = 620;
+        strcpy(nv_rs_profile_version, "620.73.04");
+        CHECK(sim_gpu_add(&gpu_ad102_a, 0x192000a1U, false) == 0, "sc10c: add AD102 beside GV100");
+        CHECK(atomic_read(&nv_rs_wb_ho_live_pregsp_gpus) == 1 &&
+              atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 1,
+              "sc10c: mixed host tracks 1 pre-GSP + 1 GSP");
         CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10c: default GA10x R580 auto resolves to 0 despite gsp_abi=620");
+              "sc10c: mixed GV100+AD102 host keeps auto=0 even on R620 profile");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok2) == 0,
-              "sc10c: WB 32p alloc on default GA10x R580 auto succeeds");
+              "sc10c: WB 32p alloc on mixed host succeeds");
         frees_before = g_free_page_calls;
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok2], 32);
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
               g_free_page_calls == frees_before + 32,
-              "sc10c: default GA10x R580 auto returns all 32 WB pages directly to buddy");
+              "sc10c: mixed host auto frees WB pages directly to buddy");
+
+        /* Removing GV100 from mixed host leaves pure AD102 -> auto becomes 256 MiB. */
+        sim_gpu_remove(&gpu_gv100);
+        CHECK(!nv_rs_wb_ho_take_gpu_node_locked(&gpu_gv100, &dummy_gsp),
+              "sc10c: second take on already-removed node is idempotent");
+        CHECK(atomic_read(&nv_rs_wb_ho_live_pregsp_gpus) == 0 &&
+              atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 1,
+              "sc10c: removing GV100 leaves pure GSP host");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10c: pure AD102 R620 profile auto resolves to 256 MiB");
+
+        /* 10d. Default GA10x R580 & R615 on pure GSP host -> auto = 0; explicit override works. */
+        nv_rs_profile_version[0] = '\0';
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
+              "sc10d: default GA10x R580 auto resolves to 0 despite gsp_abi=620");
         strcpy(nv_rs_profile_version, "615.71.09");
         CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10c: GA10x R615 profile auto resolves to 0");
-
-        /* 10d. Explicit > 0 override works on default GA10x R580; returning to "-1" drains. */
+              "sc10d: GA10x R615 profile auto resolves to 0");
         nv_rs_profile_version[0] = '\0';
         CHECK(nv_rs_wb_ho_pool_cap_set("256", &kp) == 0,
               "sc10d: explicit cap_set(\"256\") on GA10x R580 succeeds");
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10d: explicit cap enables WB_HO on GA10x R580");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok3) == 0,
               "sc10d: WB 32p alloc succeeds");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok3], 32);
@@ -1408,62 +1603,202 @@ int main(void)
         frees_before = g_free_page_calls;
         CHECK(nv_rs_wb_ho_pool_cap_set("-1", &kp) == 0,
               "sc10d: cap_set(\"-1\") returns to auto on GA10x R580");
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10d: returning to auto disables WB_HO on GA10x R580");
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
               g_free_page_calls == frees_before + 32,
               "sc10d: returning to auto drained all 32 idle pages on GA10x R580");
 
-        /* 10e. GA10x R620+ driver profile (ga10x_gsp=1, profile="620.73.04") -> auto = 256. */
+        /* 10e. Pure AD102 R620 retains & reuses; hot-adding GV100 immediately drains. */
         strcpy(nv_rs_profile_version, "620.73.04");
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10e: GA10x R620 profile auto resolves to 256 MiB");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok4) == 0,
-              "sc10e: WB 32p alloc on GA10x R620 profile succeeds");
+              "sc10e: WB 32p alloc on pure AD102 R620 succeeds");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok4], 32);
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
-              "sc10e: GA10x R620 profile auto retains 32p in WB_HO");
+              "sc10e: pure AD102 R620 retains 32p in WB_HO");
         CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok5) == 0,
-              "sc10e: second WB 32p alloc on GA10x R620 profile succeeds");
-        CHECK(g_last_telem.ho_pooled == 32 && g_last_telem.o4_8 == 0,
+              "sc10e: second WB 32p alloc succeeds");
+        CHECK(g_last_telem.ho_pooled == 32 && g_last_telem.fresh == 0,
               "sc10e: second WB alloc reused all 32p from WB_HO");
         nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok5], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc10e: 32p re-pooled before GV100 hot-add");
+        frees_before = g_free_page_calls;
+        CHECK(sim_gpu_add(&gpu_gv100, 0x140000a1U, false) == 0,
+              "sc10e: hot-add GV100 onto live R620 host");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              g_free_page_calls == frees_before + 32,
+              "sc10e: hot-adding GV100 immediately drops auto to 0 and drains 32p");
+        sim_gpu_remove(&gpu_gv100);
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256,
+              "sc10e: removing GV100 restores auto=256 on pure AD102");
 
-        /* 10f. gsp_bringup R580 vs R620 and live GSP GPU unplug drain. */
+        /* 10f. Multiple live GSP GPUs (2x AD102): removing one preserves retention;
+         * removing the second drains idle WB_HO chunks. */
         nv_rs_profile_version[0] = '\0';
         g_ga10x_gsp = false;
         gsp_abi = 580;
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0 && !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10f: gsp_bringup R580 auto resolves to 0");
+        CHECK(nv_rs_wb_ho_pool_cap_mb() == 0, "sc10f: gsp_bringup R580 auto resolves to 0");
         gsp_abi = 620;
-        CHECK(nv_rs_wb_ho_pool_cap_mb() == 256 && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool),
-              "sc10f: gsp_bringup R620 auto resolves to 256 MiB");
+        CHECK(sim_gpu_add(&gpu_ad102_b, 0x192000a1U, false) == 0, "sc10f: add second AD102");
+        CHECK(atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 2, "sc10f: 2 live GSP GPUs");
         CHECK(nv_rs_wb_ho_pool_cap_set("-999", &kp) == -EINVAL &&
               READ_ONCE(wb_highorder_pool_mb) == -1,
               "sc10f: negative values < -1 rejected leaving -1 intact");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok6) == 0,
+              "sc10f: WB 32p alloc on 2x AD102 succeeds");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok6], 32);
         CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
-              "sc10f: 32p still pooled before last GSP GPU leaves");
+              "sc10f: 32p pooled with 2 live GSP GPUs");
         frees_before = g_free_page_calls;
-        nv_rs_wb_ho_drop_live_gsp_gpu();
+        sim_gpu_remove(&gpu_ad102_b);
+        CHECK(atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 1 &&
+              nv_rs_wb_ho_pool_cap_mb() == 256 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32 &&
+              g_free_page_calls == frees_before,
+              "sc10f: removing 1 of 2 GSP GPUs keeps auto=256 and retains 32p");
+
+        /* 10g. Failed misc_register rollback through GPU-add path (both pre-GSP and GSP). */
+        CHECK(sim_gpu_add(&gpu_fail, 0x140000a1U, true) == -ENOMEM,
+              "sc10g: failed GV100 add returns -ENOMEM");
+        CHECK(!gpu_fail.wb_ho_tracked && !gpu_fail.gsp_rm_gpu &&
+              atomic_read(&nv_rs_wb_ho_live_pregsp_gpus) == 0 &&
+              nv_rs_wb_ho_pool_cap_mb() == 256,
+              "sc10g: failed GV100 add rolled back pre-GSP counter cleanly");
+
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok7) == 0,
+              "sc10g: WB 32p alloc after failed GV100 add succeeds");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok7], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc10g: pure AD102 still retains after rolled-back GV100 add");
+
+        frees_before = g_free_page_calls;
+        sim_gpu_remove(&gpu_ad102_a);
         CHECK(atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 0 &&
               nv_rs_wb_ho_pool_cap_mb() == 0 &&
               nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
               g_free_page_calls == frees_before + 32,
-              "sc10f: removing last GSP GPU drops auto cap to 0 and drains idle WB_HO");
-        /* Explicit > 0 cap still works with 0 GSP GPUs (e.g. GV100 operator opt-in),
-         * and explicit 0 disables and drains on R620. */
-        atomic_set(&nv_rs_wb_ho_live_gsp_gpus, 1);
-        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok6) == 0,
-              "sc10f: WB 32p alloc on gsp_bringup R620 succeeds");
-        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok6], 32);
-        CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0 &&
-              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
-              "sc10f: explicit 0 disables and drains on R620");
-        CHECK(g_may_release_calls > 0, "sc10f: may_release invoked on WB direct-free paths");
+              "sc10g: removing last GSP GPU drops auto to 0 and drains 32p");
+
+        CHECK(sim_gpu_add(&gpu_fail, 0x192000a1U, true) == -ENOMEM,
+              "sc10g: failed AD102 add returns -ENOMEM");
+        CHECK(!gpu_fail.wb_ho_tracked && !gpu_fail.gsp_rm_gpu &&
+              atomic_read(&nv_rs_wb_ho_live_gsp_gpus) == 0 &&
+              nv_rs_wb_ho_pool_cap_mb() == 0,
+              "sc10g: failed AD102 add rolled back GSP counter to 0");
+
+        CHECK(g_may_release_calls > 0, "sc10g: may_release invoked on WB direct-free paths");
         (void)g_o0_pool_push_calls;
         CHECK(check_invariants("sc10 done") == 0, "sc10 done invariants");
     }
 
+    /* =========================================================================
+     * Scenario 11: Production nv_rs_ho_pool_init() / nv_rs_ho_pool_exit()
+     * lifecycle, shrinker registration failure handling, teardown ordering,
+     * and non-x86 / PAT-disabled compatibility paths.
+     * ========================================================================= */
+    reset_all();
+    {
+        /* 11a. Shrinker allocation/registration failure leaves pool disabled and
+         * makes nv_rs_ho_pool_exit() a clean no-op. */
+        nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
+        g_shrinker_reg_calls = 0;
+        g_shrinker_unreg_calls = 0;
+        g_cancel_work_calls = 0;
+        g_shrinker_alloc_fail = true;
+        g_register_shrinker_rc = -ENOMEM;
+        nv_rs_ho_pool_init(&nv_rs_wb_ho_pool);
+        CHECK(!nv_rs_wb_ho_pool.inited &&
+              atomic_read(&nv_rs_wb_ho_pool.stopping) == 1 &&
+              !nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool) &&
+              pool_shrinker_ptr(&nv_rs_wb_ho_pool) == NULL &&
+              g_shrinker_reg_calls == 0,
+              "sc11a: failed shrinker init leaves WB_HO disabled");
+        nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
+        CHECK(g_shrinker_unreg_calls == 0 && g_cancel_work_calls == 0,
+              "sc11a: exit after failed init is a clean no-op");
+        g_shrinker_alloc_fail = false;
+        g_register_shrinker_rc = 0;
+
+        /* 11b. Successful init + populated dirty/clean chunks -> exit tears down in
+         * exact order: shrinker unregister -> cancel_work_sync -> free pages -> inited=false. */
+        nv_rs_ho_pool_init(&nv_rs_wb_ho_pool);
+        CHECK(nv_rs_wb_ho_pool.inited && atomic_read(&nv_rs_wb_ho_pool.stopping) == 0 &&
+              pool_shrinker_ptr(&nv_rs_wb_ho_pool) != NULL,
+              "sc11b: production init succeeded");
+        push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+        nv_rs_ho_scrub_work_fn(&nv_rs_wb_ho_pool.scrub_work);
+        push_chunk(&nv_rs_wb_ho_pool, 32, 32);
+        g_trace_len = 0;
+        g_free_page_calls = 0;
+        g_warn_count = 0;
+        nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
+        CHECK(!nv_rs_wb_ho_pool.inited &&
+              atomic_read(&nv_rs_wb_ho_pool.stopping) == 1 &&
+              pool_shrinker_ptr(&nv_rs_wb_ho_pool) == NULL &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              g_free_page_calls == 48 &&
+              g_warn_count == 0,
+              "sc11b: production exit drained all 48p cleanly with zero warnings");
+        CHECK(g_trace_len == 3 &&
+              g_trace[0] == EV_SHRINKER_UNREG &&
+              g_trace[1] == EV_CANCEL_WORK &&
+              g_trace[2] == EV_FREE_PAGE,
+              "sc11b: exit ordering is shrinker_unreg -> cancel_work_sync -> free_pages");
+        /* Second exit must be a no-op. */
+        g_trace_len = 0;
+        nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
+        CHECK(g_trace_len == 0, "sc11b: second exit is a clean no-op");
+
+        /* 11c. PAT-disabled / non-x86 behavior and WC leaked-page exit accounting. */
+#ifdef CONFIG_X86
+        nv_rs_ho_pool_exit(&nv_rs_pat_pool);
+        g_pat_enabled = false;
+        g_shrinker_reg_calls = 0;
+        nv_rs_ho_pool_init(&nv_rs_pat_pool);
+        CHECK(!nv_rs_pat_pool.inited && !nv_rs_ho_pool_enabled(&nv_rs_pat_pool) &&
+              g_shrinker_reg_calls == 0,
+              "sc11c: pat_enabled()==false leaves PAT pool disabled without shrinker");
+        g_pat_enabled = true;
+        nv_rs_ho_pool_init(&nv_rs_pat_pool);
+        CHECK(nv_rs_pat_pool.inited && pool_shrinker_ptr(&nv_rs_pat_pool) != NULL,
+              "sc11c: PAT pool initializes when pat_enabled()==true");
+        push_chunk(&nv_rs_pat_pool, 64, 32);
+        g_set_pages_wb_rc = -EINVAL;
+        g_warn_count = 0;
+        nv_rs_ho_pool_exit(&nv_rs_pat_pool);
+        CHECK(!nv_rs_pat_pool.inited &&
+              atomic64_read(&nv_rs_pat_pool.leaked_total) == 32 &&
+              atomic64_read(&nv_rs_pat_pool.total) == 32 &&
+              atomic64_read(&nv_rs_pat_pool.pending_free_total) == 0 &&
+              g_warn_count == 0,
+              "sc11c: exit accounts WC set_pages_wb failure in leaked_total without WARN");
+        g_set_pages_wb_rc = 0;
+#else
+        CHECK(!nv_rs_pat_wc_supported() &&
+              !nv_rs_pat_pool.inited &&
+              !nv_rs_ho_pool_enabled(&nv_rs_pat_pool) &&
+              pool_shrinker_ptr(&nv_rs_pat_pool) == NULL,
+              "sc11c: non-x86 leaves PAT pool disabled on init without shrinker");
+        {
+            LIST_HEAD(bad_wc);
+            struct nv_rs_ho_chunk *c = (struct nv_rs_ho_chunk *)calloc(1, sizeof(*c));
+            CHECK(c != NULL, "sc11c: alloc synthetic WC chunk");
+            c->head = &g_pages[0];
+            c->nr_pages = 32;
+            list_add_tail(&c->node, &bad_wc);
+            atomic64_set(&nv_rs_pat_pool.total, 32);
+            atomic64_set(&nv_rs_pat_pool.pending_free_total, 32);
+            atomic64_set(&nv_rs_pat_pool.leaked_total, 0);
+            CHECK(nv_rs_ho_chunk_free_list(&nv_rs_pat_pool, &bad_wc) == 0 &&
+                  atomic64_read(&nv_rs_pat_pool.leaked_total) == 32 &&
+                  atomic64_read(&nv_rs_pat_pool.pending_free_total) == 0,
+                  "sc11c: non-x86 WC free path returns -EOPNOTSUPP and tracks leaked_total");
+        }
+#endif
+    }
+
+    nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
+    nv_rs_ho_pool_exit(&nv_rs_pat_pool);
     return 0;
 }
 """
@@ -1475,10 +1810,7 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         self.assertIsNotNone(match, f"failed to extract {label}")
         return match.group(0)
 
-    def test_wb_ho_pool_invariants_and_lifecycle(self):
-        cc = shutil.which("cc") or shutil.which("gcc")
-        if cc is None:
-            self.skipTest("no C compiler")
+    def _build_harness(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
         self.assertIn("#define NV_RS_WB_HO_POOL_R620_AUTO_MB 256U", text)
         self.assertIn("static int wb_highorder_pool_mb = -1;", text)
@@ -1489,10 +1821,26 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         )
         self.assertIn(".set = nv_rs_wb_ho_pool_cap_set,", cap_ops)
         self.assertIn(".get = param_get_int,", cap_ops)
+        gpu_add = self._extract(
+            text,
+            r"^int nv_rs_rmapi_node_gpu_add_desc\(.*?^\}",
+            "nv_rs_rmapi_node_gpu_add_desc",
+        )
+        self.assertIn("nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0)", gpu_add)
+        self.assertIn("nv_rs_wb_ho_note_gpu_change(added_gsp_gpu, 1);", gpu_add)
+        self.assertIn("nv_rs_wb_ho_take_gpu_node_locked(node, &dropped_gsp_gpu)", gpu_add)
+        self.assertIn("nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);", gpu_add)
+        gpu_remove = self._extract(
+            text,
+            r"^static void nv_rs_rmapi_node_gpu_remove_dev\(.*?^\}",
+            "nv_rs_rmapi_node_gpu_remove_dev",
+        )
+        self.assertIn("nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],", gpu_remove)
+        self.assertIn("nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);", gpu_remove)
         slice_pool = self._extract(
             text,
-            r"^enum nv_rs_pool_kind \{.*?^static unsigned long nv_rs_ho_shrinker_scan\(struct shrinker \*s, struct shrink_control \*sc\)\n\{.*?^\}",
-            "high-order pool core, cap setter, and shrinker callbacks",
+            r"^enum nv_rs_pool_kind \{.*?^static void nv_rs_ho_pool_exit\(struct nv_rs_ho_pool \*pool\)\n\{.*?^\}",
+            "high-order pool core, cap setter, GPU-tracking helpers, shrinker, init, and exit",
         )
         slice_o0_pop = self._extract(
             text,
@@ -1514,23 +1862,38 @@ class RmapiWbHoPoolTests(unittest.TestCase):
             r"^static void nv_rs_rmapi_unreserve_alloc_parts\(.*?^u32 nv_rs_rmapi_os_alloc_pages\(.*?^\}",
             "nv_rs_rmapi_os_alloc_pages and unreserve helpers",
         )
-        harness = (
+        return (
             HARNESS.replace("/* SLICE_POOL */", slice_pool)
             .replace("/* SLICE_O0_POP */", slice_o0_pop)
             .replace("/* SLICE_TRIM */", slice_trim)
             .replace("/* SLICE_DESTROY */", slice_destroy)
             .replace("/* SLICE_ALLOC */", slice_alloc)
         )
+
+    def _compile_and_run(self, extra_cflags: tuple[str, ...] = ()) -> None:
+        cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
+        if cc is None:
+            self.skipTest("no C compiler")
+        harness = self._build_harness()
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "wb_ho_pool.c"
             binary = Path(directory) / "wb_ho_pool"
             source.write_text(harness, encoding="utf-8")
             subprocess.run(
-                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", source, "-o", binary],
+                [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *extra_cflags, source, "-o", binary],
                 check=True,
             )
             result = subprocess.run([binary], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_wb_ho_pool_invariants_and_lifecycle(self):
+        self._compile_and_run()
+
+    def test_wb_ho_pool_pre67_shrinker_compat(self):
+        self._compile_and_run(("-DTEST_KERNEL_MAJOR=6", "-DTEST_KERNEL_MINOR=6"))
+
+    def test_wb_ho_pool_pre60_non_x86_compat(self):
+        self._compile_and_run(("-DTEST_KERNEL_MAJOR=5", "-DTEST_KERNEL_MINOR=15", "-DTEST_NON_X86=1"))
 
 
 if __name__ == "__main__":

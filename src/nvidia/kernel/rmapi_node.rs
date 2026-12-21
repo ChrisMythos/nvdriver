@@ -1512,8 +1512,11 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
                 ..
             } => (false, pages, 0, false, gpu_cacheable),
             Backing::UserPages {
-                pages, writable, ..
-            } => (false, pages, 0, !writable, false),
+                pages,
+                writable,
+                gpu_cacheable,
+                ..
+            } => (false, pages, 0, !writable, gpu_cacheable),
             Backing::Video {
                 offset, pte_kind, ..
             } => (true, offset, pte_kind, false, true),
@@ -1783,22 +1786,24 @@ pub(crate) unsafe fn on_gsp_tsg_alloc(
     }
 }
 
-/// Confirms an allocation-time scheduling apply on `(client, tsg_handle)`.
+/// Records an allocation-time scheduling sync outcome on `(client, tsg_handle)`.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_tsg_confirmed(
+pub(crate) unsafe fn on_gsp_initial_tsg_sync(
     client: u32,
     tsg_handle: u32,
     policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+    outcome: nv_rs_core::gpu_nice::SchedSyncOutcome,
 ) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `&mut Node` borrow.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             (&mut *ptr)
                 .gpu_nice
-                .confirm_tsg_applied(client, tsg_handle, policy);
+                .record_initial_tsg_sync(client, tsg_handle, policy, outcome);
         }
     }
 }
@@ -2243,32 +2248,6 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
                 client,
                 object,
             );
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_sync_failed(client: u32, tsg_handle: u32) {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_tsg_needs_sync(client, tsg_handle);
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_sync_partial_unknown(
-    client: u32,
-    tsg_handle: u32,
-    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
-) {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if !ptr.is_null() {
-            (&mut *ptr)
-                .gpu_nice
-                .mark_tsg_partial_unknown(client, tsg_handle, policy);
         }
     }
 }
@@ -3424,6 +3403,8 @@ pub(crate) unsafe fn activate_runtime(
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+            f.vbios_fan_cooler_built =
+                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
@@ -3545,13 +3526,17 @@ pub(crate) unsafe fn update_live_telemetry(
             });
         let bar0_ok = temp_reading.is_some();
         f.temp_celsius = temp_reading.unwrap_or(0);
+        // Gate on VBIOS Fan Cooler Table active entries (`_nv037435rm` / `_nv013029rm`):
+        // passive cards such as Tesla P4 keep `PWM0_SHARED` active bit set with 0% duty
+        // even though no active fan cooler exists in VBIOS (`bFan2xEnabled == 0`).
         let mut pwm0 = 0u32;
         let mut pwm1 = 0u32;
-        f.live_fan_pwm_fxp16 = if nv_rs_pci_read32(
-            pci,
-            u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
-            &mut pwm0,
-        ) == 0
+        f.live_fan_pwm_fxp16 = if f.vbios_fan_cooler_built != Some(false)
+            && nv_rs_pci_read32(
+                pci,
+                u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM0_SHARED),
+                &mut pwm0,
+            ) == 0
             && nv_rs_pci_read32(
                 pci,
                 u64::from(nv_rs_core::gpu::fan_cooler::NV_THERM_PWM1_SHARED),
@@ -3874,6 +3859,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // A record from an earlier activation must not survive a failed read below.
             facts.perf_test_spec = None;
+            facts.vbios_fan_cooler_built = None;
             let mut vbios_pwr_limits = None;
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
@@ -3888,6 +3874,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                facts.vbios_fan_cooler_built =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
                 vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             } else {
@@ -4034,6 +4022,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             }
                         })
                         .or_else(|| decode_vbios_thermal_device(try_rd));
+                        let acpi_fan_coolers =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(
+                                |addr| acpi_cache.read32(addr, acpi_fetch),
+                            );
+                        let acpi_fan_coolers = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_fan_coolers
+                        };
+                        facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
+                        });
                     }
                 }
                 if bios.is_none() {
@@ -4048,6 +4048,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
                     facts.vbios_volt3x_built =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
+                    facts.vbios_fan_cooler_built =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
                     vbios_pwr_limits =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
@@ -4688,6 +4690,15 @@ pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
     unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
 }
 
+/// The RM VA-space identity `client`'s channel `channel` runs in: that of its bound VA space handle `vas` (a
+/// `FERMI_VASPACE_A`, or a `Device` standing for its default VA space), else its device's default VA space
+/// (`kchannelConstruct` takes the device default when the channel names none); `0` when RM knows none.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_rm_channel_space_id(client: u32, vas: u32, channel: u32) -> u64 {
+    unsafe { RMAPI_NODE_PTR.as_ref() }
+        .map_or(0, |node| node.classes.resolve_space_id(client, vas, vas, channel))
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_root_in_use(space_id: u64, gpu_id: u32, root: u64, sysmem: bool) -> bool {
     unsafe { RMAPI_NODE_PTR.as_ref() }
@@ -4897,6 +4908,12 @@ pub extern "C" fn nv_rs_modeset_register_gpu(
 #[cfg(nv_rs_edu_guest)]
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_modeset_unregister_gpu(_gpu_id: u32) -> bool {
+    true
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_modeset_retire_gpu(_gpu_id: u32) -> bool {
     true
 }
 
@@ -7934,6 +7951,102 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+/// Reserves `(client, handle)` of `class` under `parent` in the RM namespace for an object that
+/// `modeset_ffi` implements itself (`NV9010_VBLANK_CALLBACK`), with the server's handle, parent and
+/// ownership checks, so generic allocations, duplications and frees see it and a free of its parent
+/// or client removes it. Returns the GPU the object belongs to. Caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn reserve_modeset_object(
+    client: u32,
+    parent: u32,
+    handle: u32,
+    class: u32,
+) -> Result<u32, u32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED.0);
+    }
+    let node = unsafe { &mut *node };
+    let caller = Caller {
+        owner: nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+        pid: 0,
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+    // `reserve_cpu_object` also refuses an object the gsp_bringup path allocated: it is in `classes`
+    // (`on_gsp_legacy_object_alloc`) but not in `Server`.
+    let st = node.reserve_cpu_object(&caller, client, parent, handle, class);
+    if st != nv_rs_core::rmapi::status::OK {
+        return Err(st.0);
+    }
+    Ok(node.classes.find(client, handle).map_or(0, |e| e.gpu_id))
+}
+
+/// Refuses, before a gsp_bringup GPU forwards it to GSP-RM, an allocation or duplicate whose new handle is a
+/// [`reserve_modeset_object`] reservation (`NV9010_VBLANK_CALLBACK`) of the same client
+/// (`ControlNode::refuse_forward_onto_reservation`).
+#[cfg(not(nv_rs_edu_guest))]
+fn refuse_modeset_reserved_handle(node: &Node, escape: u32, top: &mut [u8]) -> bool {
+    node.refuse_forward_onto_reservation(escape, top, 0x9010)
+}
+
+/// Frees a [`reserve_modeset_object`] reservation from the RM namespace (no GSP-RM side).
+/// Caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn release_modeset_object(client: u32, handle: u32) -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+    }
+    let node = unsafe { &mut *node };
+    // A leaf free: nothing can be allocated beneath the reservation (`server::is_childless_class`), so no event
+    // cancellation, which would wait for a running callback, happens under the RM locks the caller holds.
+    node.free_placeholder(nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER, client, handle)
+        .0
+}
+
+/// Writes the ancestors of `(client, handle)` below the client root into `out`, parent first; the rest stays 0.
+/// Caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn object_ancestors(client: u32, handle: u32, out: &mut [u32]) {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return;
+    }
+    let node = unsafe { &*node };
+    let mut current = handle;
+    for slot in out.iter_mut() {
+        let Some(parent) = node.server.object(client, current).map(|o| o.parent) else {
+            return;
+        };
+        if parent == 0 || parent == client {
+            return;
+        }
+        *slot = parent;
+        current = parent;
+    }
+}
+
+/// Whether `(client, handle)` is still an object in the RM namespace. Caller holds `nv_rs_rmapi_lock`.
+pub(crate) unsafe fn object_exists(client: u32, handle: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    let node = unsafe { RMAPI_NODE_PTR };
+    #[cfg(nv_rs_edu_guest)]
+    let node: *mut Node = ptr::null_mut();
+    if !valid(node) {
+        return false;
+    }
+    let node = unsafe { &*node };
+    node.server.object(client, handle).is_some()
+}
+
 /// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may
 /// mutate event registrations, action masks, or async waiters, and re-syncs it on every return
 /// path while the caller still holds `nv_rs_rmapi_lock`.
@@ -8155,6 +8268,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
                 if let Some(target_gpu) = (&*node).escape_target_gpu_id(escape, top, params) {
+                    if crate::gsp_bringup::has_session_for(target_gpu)
+                        && refuse_modeset_reserved_handle(&*node, escape, top)
+                    {
+                        return;
+                    }
                     if crate::gsp_bringup::has_session_for(target_gpu)
                         && crate::gsp_bringup::forward_escape(target_gpu, escape, top, params)
                             .is_some()
@@ -9092,6 +9210,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
+            Ok(()) => 0,
+            Err(error) => error,
+        }
+    }
+}
+
+/// An external kernel client took (`incr` nonzero) or released the GPU behind device node `minor`
+/// (`rm_set_external_kernel_client_count`, [OGKM 615] `osapi.c:5599`; `GpuTable::set_external_kernel_client`).
+/// Returns 0 or a negative errno.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_external_client(node: *mut Node, minor: u32, incr: u32) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        match (&mut *node).gpus.set_external_kernel_client(minor, incr != 0) {
             Ok(()) => 0,
             Err(error) => error,
         }

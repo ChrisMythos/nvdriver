@@ -276,6 +276,8 @@ ARCH=arm64 make modules
 python3 tools/mock_gv100_diff.py
 make uvm-bridge && python3 tools/check_uvm_symbol_conformance.py
 make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
+# bridge for the stock nvidia-modeset.ko of a driver profile (ga10x_gsp_rm=615.71.09; 615 interface form)
+make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09
 ```
 
 ### Install & Module Options
@@ -322,7 +324,7 @@ Key module parameters:
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached order-0 system-memory pages on client close so `MemAvailable` stays accurate.
-- `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `0` MiB on pre-GSP GPUs such as GV100 and on R580/R615 GSP-RM paths including default `ga10x_gsp=1, ga10x_gsp_rm=580`; `256` MiB on live Turing+ GPUs running an R620+ release; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
+- `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `256` MiB when only live GSP-RM GPUs (Turing+) are present and running an active R620+ release; `0` MiB whenever any pre-GSP GPU such as GV100 is present — including mixed hosts — or on R580/R615 GSP-RM paths such as default `ga10x_gsp=1, ga10x_gsp_rm=580`; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
 
 ### Bare-Metal Setup (GV100 / Pre-GSP)
 1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):
