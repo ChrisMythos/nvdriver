@@ -18810,6 +18810,17 @@ mod tests {
         assert_eq!(&sent[H..H + 12], &want_params[..]);
     }
 
+    fn tsg_sched_ok_replies(hdr: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
+        use nv_rs_core::gpu_nice::{CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE};
+        let mut il_ok = std::vec![0u8; hdr + 4];
+        wr(&mut il_ok, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
+        wr(&mut il_ok, 16, 4);
+        let mut ts_ok = std::vec![0u8; hdr + 8];
+        wr(&mut ts_ok, 8, CMD_TSG_SET_TIMESLICE);
+        wr(&mut ts_ok, 16, 8);
+        (il_ok, ts_ok)
+    }
+
     #[test]
     fn sync_initial_tsg_policy_ga10x_skips_default_rpcs_and_tracks_non_default_outcomes() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
@@ -18884,12 +18895,7 @@ mod tests {
         node_nondef
             .gpu_nice
             .set_tsg_channel_preempt_supported(hi_client, hi_tsg, false);
-        let mut il_ok = std::vec![0u8; H + 4];
-        wr(&mut il_ok, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
-        wr(&mut il_ok, 16, 4);
-        let mut ts_ok = std::vec![0u8; H + 8];
-        wr(&mut ts_ok, 8, CMD_TSG_SET_TIMESLICE);
-        wr(&mut ts_ok, 16, 8);
+        let (il_ok, ts_ok) = tsg_sched_ok_replies(H);
         let (hi_writes, sent0, sent1) = crate::ga10x_gsp::with_test_rm_replies(
             &[
                 (fw::function::GSP_RM_CONTROL, &il_ok),
@@ -19235,12 +19241,7 @@ mod tests {
 
         // 2. Non-default (`nice = -15`) allocation through `post_alloc` emits BOTH
         //    `CMD_TSG_SET_INTERLEAVE_LEVEL` and `CMD_TSG_SET_TIMESLICE` after promotion.
-        let mut il_ok = std::vec![0u8; CH + 4];
-        wr(&mut il_ok, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
-        wr(&mut il_ok, 16, 4);
-        let mut ts_ok = std::vec![0u8; CH + 8];
-        wr(&mut ts_ok, 8, CMD_TSG_SET_TIMESLICE);
-        wr(&mut ts_ok, 16, 8);
+        let (il_ok, ts_ok) = tsg_sched_ok_replies(CH);
         let (mut node_hi, st_hi, writes_hi, ctrl3_hi, ctrl4_hi) = run_tsg_post_alloc(
             0xc1d0_9102,
             0x8002,
