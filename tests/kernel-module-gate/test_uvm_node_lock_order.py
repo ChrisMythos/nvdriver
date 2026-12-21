@@ -738,6 +738,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 # the enclosing expression/statement.
                 pos = acq.start()
                 owning_let = None
+                outer_stmt_start = 0
                 while pos > 0:
                     cur = pos - 1
                     brace_d = paren_d = brack_d = 0
@@ -783,6 +784,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         cur -= 1
                     if stmt_start is None:
                         stmt_start = 0
+                    outer_stmt_start = stmt_start
                     prefix_stmt = code[stmt_start:pos]
                     m = re.match(
                         r"\s*(?:#\[[^\]]*\]\s*)*let\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=;{]+)?\s*=",
@@ -833,11 +835,40 @@ class TestNodeLockOrder(unittest.TestCase):
                     if has_semi:
                         break
                     pos = enclosing_open_brace
+
+                def find_stmt_end(start_pos):
+                    idx = start_pos
+                    bd_l = pd_l = kd_l = 0
+                    while idx < len(code):
+                        ch = code[idx]
+                        if ch == "{":
+                            bd_l += 1
+                        elif ch == "}":
+                            if bd_l == 0:
+                                return idx
+                            bd_l -= 1
+                        elif ch == "(":
+                            pd_l += 1
+                        elif ch == ")":
+                            pd_l = max(0, pd_l - 1)
+                        elif ch == "[":
+                            kd_l += 1
+                        elif ch == "]":
+                            kd_l = max(0, kd_l - 1)
+                        elif ch == ";" and bd_l == 0 and pd_l == 0 and kd_l == 0:
+                            return idx + 1
+                        idx += 1
+                    return len(code)
+
                 if owning_let is None:
+                    # Unbound acquisition inside an expression statement (e.g. passed as a
+                    # call argument alongside a callback): keep it tracked conservatively
+                    # through the end of its own statement while letting a bare
+                    # `VersionLockGuard::acquire();` drop before subsequent statements.
+                    expr_end = find_stmt_end(outer_stmt_start)
+                    bindings.append((None, outer_stmt_start, expr_end))
                     continue
                 var_name, let_start = owning_let
-                if var_name == "_" or let_start in seen:
-                    continue
                 # Find terminating `;` of this `let` statement at balanced depth 0.
                 i = let_start
                 bd = pd = kd = 0
@@ -864,6 +895,15 @@ class TestNodeLockOrder(unittest.TestCase):
                     i += 1
                 if stmt_end is None:
                     continue
+                if var_name == "_":
+                    # `let _ = expr;` drops immediately at `;`, but any callback invoked
+                    # within `expr` before `;` still runs while the temporary guard is live.
+                    bindings.append((None, let_start, stmt_end))
+                    continue
+                if let_start in seen:
+                    continue
+                if acq.end() < stmt_end:
+                    bindings.append((None, acq.end(), stmt_end))
                 scope = block_body(code + "}", stmt_end)
                 seen.add(let_start)
                 bindings.append((var_name, stmt_end, stmt_end + len(scope)))
@@ -881,8 +921,9 @@ class TestNodeLockOrder(unittest.TestCase):
                 if ch == "{":
                     if bd == 0:
                         prefix = "".join(cur).strip()
-                        if re.match(r"^let\b", prefix) and not re.search(
-                            r"(?<![=!<>])=(?!=)", prefix
+                        m_let = re.match(r"^(?:#\[[^\]]*\]\s*)*let\b", prefix)
+                        if m_let and not re.search(
+                            r"(?<![=!<>])=(?!=)", prefix[m_let.end():]
                         ):
                             in_let_pat_brace = True
                             cur.append(ch)
@@ -947,7 +988,9 @@ class TestNodeLockOrder(unittest.TestCase):
                         released = True
                         break
                     let_m = re.match(
-                        r"^let\b(.*?)(?:(?<![=!<>])=(?!=)|\Z)", stmt, flags=re.S
+                        r"^(?:#\[[^\]]*\]\s*)*let\b(.*?)(?:(?<![=!<>])=(?!=)|\Z)",
+                        stmt,
+                        flags=re.S,
                     )
                     if let_m and shadow_pat.search(let_m[1]):
                         break
@@ -1789,6 +1832,14 @@ class TestNodeLockOrder(unittest.TestCase):
                 "bad_struct_pat_shadowed_drop_probe",
                 "let Holder { g: _guard } = Holder { g: 1 };",
             ),
+            (
+                "bad_attr_shadowed_drop_probe",
+                "#[allow(unused_variables)]\n    let _guard = 1u32;",
+            ),
+            (
+                "bad_attr_eq_struct_shadowed_drop_probe",
+                '#[cfg(feature = "x")]\n    let Holder { g: _guard } = Holder { g: 1 };',
+            ),
         ):
             shadowed_drop_src = (
                 rmapi
@@ -1845,6 +1896,14 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let Holder { g: _g } = Holder { g: VersionLockGuard::acquire() };\n"
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
+            (
+                "bad_call_arg_guard_probe",
+                "    helper(VersionLockGuard::acquire(), || auto_default_version_for_abi(abi));\n",
+            ),
+            (
+                "bad_discard_let_call_arg_guard_probe",
+                "    let _ = helper(VersionLockGuard::acquire(), || auto_default_version_for_abi(abi));\n",
+            ),
         ):
             destr_src = (
                 rmapi
@@ -1855,8 +1914,22 @@ class TestNodeLockOrder(unittest.TestCase):
             self.assertTrue(
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
                     for e in probe_under_lock_errors(destr_src)),
-                f"destructured guard binding in {bad_fn_name} must remain tracked across probe",
+                f"destructured/argument guard binding in {bad_fn_name} must remain tracked across probe",
             )
+        # Control 20m: a bare `VersionLockGuard::acquire();` drops immediately at `;`,
+        # so a subsequent unlocked probe in the next statement must be accepted.
+        bare_temp_guard_src = (
+            rmapi
+            + "\nfn ok_bare_temp_guard_then_probe(abi: GspAbiVersion) {\n"
+            + "    VersionLockGuard::acquire();\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
+        )
+        self.assertEqual(
+            probe_under_lock_errors(bare_temp_guard_src),
+            [],
+            "bare `VersionLockGuard::acquire();` drops immediately before subsequent probe",
+        )
         # Mutation 21: nested Rust block comments (`/* outer /* inner */ " */`) must not
         # close at the inner `*/` and turn following executable code into a fake string literal;
         # C callers (`nested_block_comments=False`) retain non-nesting C block comments.
