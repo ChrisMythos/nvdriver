@@ -2437,11 +2437,17 @@ class TestNodeLockOrder(unittest.TestCase):
                 cur = []
                 bd = pd = kd = 0
                 keep_brace = False
+                type_brace = False
                 for ch_b in blk_text:
                     if ch_b == "{":
                         if bd == 0:
                             head_b = "".join(cur).lstrip()
-                            keep_brace = re.match(
+                            type_brace = re.match(
+                                r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
+                                r"(?:unsafe\s+)?(?:struct|enum|union|trait)\b",
+                                head_b,
+                            ) is not None
+                            keep_brace = type_brace or re.match(
                                 r"^(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?"
                                 r"(?:use|const|static)\b",
                                 head_b,
@@ -2457,6 +2463,12 @@ class TestNodeLockOrder(unittest.TestCase):
                             if bd == 0:
                                 if keep_brace:
                                     cur.append(ch_b)
+                                    if type_brace:
+                                        s_item = "".join(cur).strip()
+                                        if s_item:
+                                            items.append(s_item)
+                                        cur = []
+                                        type_brace = False
                                     keep_brace = False
                                 else:
                                     cur = []
@@ -2886,7 +2898,7 @@ class TestNodeLockOrder(unittest.TestCase):
                             )
                             continue
                         dm = re.match(
-                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b",
+                            r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:struct|enum|union|trait)\s+((?:r#)?[A-Za-z_]\w*)\b",
                             item,
                             flags=re.S,
                         )
@@ -2899,6 +2911,15 @@ class TestNodeLockOrder(unittest.TestCase):
                             cur_guards.discard(d_name)
                         for d_name in uncond_local_defs:
                             cur_drop_traits.discard(d_name)
+                        # Non-cfg `use ... as alias` items unconditionally rebind `alias` in this
+                        # block, shadowing any outer `VersionLockGuard` or `Drop` alias before
+                        # the fixed-point loop adds this block's own matches.
+                        for is_cfg, _path_segs, orig, alias in hoisted_uses:
+                            if not is_cfg and strip_raw(orig) != "*":
+                                alias_n = strip_raw(alias)
+                                if alias_n != "VersionLockGuard":
+                                    cur_guards.discard(alias_n)
+                                cur_drop_traits.discard(alias_n)
                         blk_mod_imp = {}
                         uncond_mod_aliases = set()
 
@@ -4895,9 +4916,38 @@ class TestNodeLockOrder(unittest.TestCase):
             + "}\n"
             + "mod local_fake_drop {\n"
             + "    pub trait Drop { fn drop(&mut self); }\n"
+            + "    pub trait Unrelated { fn drop(&mut self); }\n"
+            + "    pub struct OtherGuard;\n"
+            + "    impl OtherGuard { pub fn acquire() -> Self { Self } }\n"
             + "}\n"
             + "impl local_fake_drop::Drop for VersionLockGuard {\n"
             + "    fn drop(&mut self) {\n"
+            + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "    }\n"
+            + "}\n"
+            + "fn braced_local_struct_shadows_outer_guard_alias_ctrl() {\n"
+            + "    use crate::rmapi_node::VersionLockGuard as Guard;\n"
+            + "    {\n"
+            + "        struct Guard { x: u32 }\n"
+            + "        impl Guard { fn acquire() -> Self { Self { x: 0 } } }\n"
+            + "        let _g = Guard::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "    }\n"
+            + "}\n"
+            + "fn nested_unrelated_use_shadows_outer_drop_and_guard_ctrl() {\n"
+            + "    use core::ops::Drop as D;\n"
+            + "    use crate::rmapi_node::VersionLockGuard as Guard;\n"
+            + "    fn inner_rebinds_drop() {\n"
+            + "        use local_fake_drop::Unrelated as D;\n"
+            + "        impl D for VersionLockGuard {\n"
+            + "            fn drop(&mut self) {\n"
+            + "                let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "            }\n"
+            + "        }\n"
+            + "    }\n"
+            + "    fn inner_rebinds_guard() {\n"
+            + "        use local_fake_drop::OtherGuard as Guard;\n"
+            + "        let _g = Guard::acquire();\n"
             + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
             + "    }\n"
             + "}\n"
@@ -4905,7 +4955,7 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertEqual(
             probe_under_lock_errors(unrelated_drop_alias_ctrl),
             [],
-            "aliased `GuardDrop` on unrelated types or file-local unrelated `trait Drop` must not false-positive",
+            "aliased `GuardDrop` on unrelated types, braced local shadowing structs, or nested unrelated `use` rebinds must not false-positive",
         )
 
 
