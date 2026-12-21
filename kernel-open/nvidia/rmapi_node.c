@@ -1099,9 +1099,10 @@ struct nv_rs_rmapi_dma_map {
      * first asked for, or a single contiguous range of `map_bytes` bytes (e.g. RUSD). */
     struct sg_table sgt;
     /* Optional 4 KiB guard page prepended at SG[0] on AMD-Vi (`pgsize_bitmap & 8 KiB`) when
-     * `dm->sgt` would otherwise map >= 25% of a >= 1 MiB allocation with 8 KiB (`NextLevel=7`)
-     * IOMMU PTEs, shifting every allocation page's IOVA parity by +4 KiB so `iommu_map_nosync`
-     * emits 4 KiB PTEs instead of thrashing the Zen 3 / AMD-Vi 8 KiB IOTLB. */
+     * `dm->sgt` would otherwise map a significant portion of a >= 1 MiB allocation with
+     * `8 KiB .. 256 KiB` (`NextLevel=7`) IOMMU PTEs, shifting every allocation page's IOVA
+     * parity by +4 KiB so `iommu_map_nosync` emits 4 KiB PTEs instead of thrashing the
+     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. */
     struct page *sg_pad_page;
     bool sg_mapped;
     u64 map_bytes;
@@ -3855,17 +3856,21 @@ static bool nv_rs_dev_has_amdv1_8k_iommu(struct device *dev)
            (domain->pgsize_bitmap & (PAGE_SIZE << 1)) != 0;
 }
 
-/* Counts how many bytes of `sgt` will be mapped with 8 KiB (`NextLevel=7`) IOMMU PTEs when
- * `sgt` is placed at `iova_base + init_off` with `iova_base` aligned to >= 16 KiB (which
- * `alloc_iova` guarantees for allocations >= 1 MiB). */
-static u64 nv_rs_sg_amdv1_8k_bytes(const struct sg_table *sgt, u64 init_off)
+/* Counts how many bytes of `sgt` will be mapped with AMD-Vi `NextLevel=7` cliff superpages
+ * (`8 KiB .. 256 KiB`, orders 1..6) when `sgt` is placed at `iova_base + init_off` with
+ * `iova_base` aligned to >= 512 KiB (which `alloc_iova` guarantees for allocations >= 1 MiB).
+ * When `fast_large_out` is non-NULL, also records bytes covered by >= 512 KiB (`512K`/`1M`/`2M`)
+ * mappings that do not hit the Zen 3 / AMD-Vi `NextLevel=7` IOTLB cliff. */
+static u64 nv_rs_sg_amdv1_nl7_bytes(const struct sg_table *sgt, u64 init_off,
+                                    u64 *fast_large_out)
 {
     const u64 sz_8k = (u64)PAGE_SIZE << 1;
-    const u64 sz_16k = (u64)PAGE_SIZE << 2;
+    const u64 sz_512k = (u64)PAGE_SIZE << 7;
     struct scatterlist *sg;
     unsigned int i;
     u64 iova_off = init_off;
-    u64 bytes_8k = 0;
+    u64 bytes_nl7 = 0;
+    u64 fast_large = 0;
 
     for_each_sgtable_sg(sgt, sg, i) {
         u64 phys = (u64)sg_phys(sg);
@@ -3877,42 +3882,47 @@ static u64 nv_rs_sg_amdv1_8k_bytes(const struct sg_table *sgt, u64 init_off)
             u64 e8 = ALIGN_DOWN(iova_off + len, sz_8k);
 
             if (e8 > s8) {
-                if ((x & sz_8k) != 0) {
-                    bytes_8k += e8 - s8;
-                } else {
-                    u64 s16 = ALIGN(iova_off, sz_16k);
-                    u64 e16 = ALIGN_DOWN(iova_off + len, sz_16k);
+                if ((x & (sz_512k - 1)) == 0) {
+                    u64 s512 = ALIGN(iova_off, sz_512k);
+                    u64 e512 = ALIGN_DOWN(iova_off + len, sz_512k);
 
-                    if (e16 > s16)
-                        bytes_8k += (s16 - s8) + (e8 - e16);
-                    else
-                        bytes_8k += e8 - s8;
+                    if (e512 > s512) {
+                        bytes_nl7 += (s512 - s8) + (e8 - e512);
+                        fast_large += e512 - s512;
+                    } else {
+                        bytes_nl7 += e8 - s8;
+                    }
+                } else {
+                    bytes_nl7 += e8 - s8;
                 }
             }
         }
         iova_off += len;
     }
-    return bytes_8k;
+    if (fast_large_out)
+        *fast_large_out = fast_large;
+    return bytes_nl7;
 }
 #endif
 
-/* On AMD-Vi translating domains, `iommu_map_nosync` emits 8 KiB (`NextLevel=7`) PTEs whenever a
- * physically contiguous run has matching IOVA/phys bit 12 without reaching >= 16 KiB alignment;
- * buffers whose 8 KiB PTE coverage exceeds the Zen 3 / AMD-Vi IOTLB capacity (~32-64 MiB) suffer
- * a severe DMA/SM zero-copy cliff. Prepending one private 4 KiB guard page at `SG[0]` flips
- * bit 12 of `(iova ^ phys)` for every real page without altering any physical address, forcing
- * 4 KiB PTEs when doing so strictly reduces 8 KiB coverage from >= 25% of a >= 1 MiB buffer. */
+/* On AMD-Vi translating domains, `iommu_map_nosync` emits `NextLevel=7` (`8 KiB .. 256 KiB`)
+ * PTEs whenever a physically contiguous run has matching IOVA/phys bit 12 without reaching
+ * >= 512 KiB alignment; buffers whose `8 KiB .. 256 KiB` `NextLevel=7` coverage exceeds the
+ * Zen 3 / AMD-Vi IOTLB capacity (~32-64 MiB) suffer a severe DMA / SM zero-copy cliff
+ * (-18% to -29%). Prepending one private 4 KiB guard page at `SG[0]` flips bit 12 of
+ * `(iova ^ phys)` for every real page without altering any physical address, forcing native
+ * 4 KiB PTEs when doing so strictly reduces `8 KiB .. 256 KiB` `NextLevel=7` coverage. */
 static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
-                                              struct page **pages, u64 *bytes_8k_out)
+                                              struct page **pages, u64 *bytes_nl7_out)
 {
-    *bytes_8k_out = 0;
+    *bytes_nl7_out = 0;
 #ifdef CONFIG_IOMMU_API
     {
         struct sg_table padded;
         struct scatterlist *src, *dst;
         struct page *pad;
         unsigned int i;
-        u64 total_bytes, bytes_8k, padded_8k;
+        u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7;
 
         if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
             dm->count < 256 || dm->count > UINT_MAX - 1 ||
@@ -3920,13 +3930,16 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
             return false;
 
         total_bytes = dm->count << PAGE_SHIFT;
-        bytes_8k = nv_rs_sg_amdv1_8k_bytes(&dm->sgt, 0);
-        *bytes_8k_out = bytes_8k;
-        if (bytes_8k < (total_bytes >> 2))
+        bytes_nl7 = nv_rs_sg_amdv1_nl7_bytes(&dm->sgt, 0, &fast_large);
+        *bytes_nl7_out = bytes_nl7;
+        min_nl7 = min_t(u64, total_bytes >> 3, 32ULL << 20);
+        if (bytes_nl7 < min_nl7)
+            return false;
+        if (fast_large > (total_bytes >> 1) && bytes_nl7 < (total_bytes >> 2))
             return false;
 
-        padded_8k = nv_rs_sg_amdv1_8k_bytes(&dm->sgt, PAGE_SIZE);
-        if (padded_8k >= bytes_8k)
+        padded_nl7 = nv_rs_sg_amdv1_nl7_bytes(&dm->sgt, PAGE_SIZE, NULL);
+        if (padded_nl7 >= bytes_nl7)
             return false;
 
         pad = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -3974,7 +3987,7 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
 {
     struct scatterlist *sg;
     unsigned int i;
-    u64 off, page = 0, lead_bytes, skip, bytes_8k = 0;
+    u64 off, page = 0, lead_bytes, skip, bytes_nl7 = 0;
     bool padded;
 
     /* nv_dma_map_pages (nv-dma.c:486-559) maps a single page without a scatterlist */
@@ -3984,7 +3997,7 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
                                           (unsigned long)dm->count << PAGE_SHIFT,
                                           NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
         return false;
-    padded = nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, pages, &bytes_8k);
+    padded = nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, pages, &bytes_nl7);
     if (dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0)) {
         sg_free_table(&dm->sgt);
         nv_rs_rmapi_dma_free_sg_pad(dm);
@@ -3993,8 +4006,8 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
     lead_bytes = nv_rs_rmapi_dma_sg_lead_bytes(dm);
     if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT) + lead_bytes) {
         dm->sg_mapped = true;
-        pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, 1 DMA segment (amdv1_pad=%u bytes_8k=%llu)\n",
-                 dm->count, dm->sgt.orig_nents, padded ? 1u : 0u, bytes_8k);
+        pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, 1 DMA segment (amdv1_pad=%u bytes_nl7=%llu)\n",
+                 dm->count, dm->sgt.orig_nents, padded ? 1u : 0u, bytes_nl7);
         return true;
     }
     skip = lead_bytes;
@@ -4018,8 +4031,8 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
         return false;
     }
     dm->sg_mapped = true;
-    pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments (amdv1_pad=%u bytes_8k=%llu)\n",
-             dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_8k);
+    pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments (amdv1_pad=%u bytes_nl7=%llu)\n",
+             dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_nl7);
     return true;
 }
 
