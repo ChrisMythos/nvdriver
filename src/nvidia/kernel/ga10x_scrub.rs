@@ -498,9 +498,18 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     let mut rem = bytes;
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+        // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
         let encoded = unsafe {
             let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
+            ce::encode_phys_memset_zero_push_pipelined(
+                cur,
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                true,
+                true,
+                words,
+            )
         };
         let Some((dwords, covered)) = encoded else {
             return g.mem.zero(cur, rem);
@@ -677,9 +686,18 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     let mut n = 0usize;
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+        // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
         let encoded = unsafe {
             let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
+            ce::encode_phys_memset_zero_push_pipelined(
+                cur,
+                rem,
+                SCRUB_SEM_VA,
+                seq,
+                true,
+                true,
+                words,
+            )
         };
         let Some((dwords, covered)) = encoded else {
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
