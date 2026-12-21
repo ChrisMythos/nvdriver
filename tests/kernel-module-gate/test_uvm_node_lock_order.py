@@ -2947,6 +2947,45 @@ class TestNodeLockOrder(unittest.TestCase):
                                 gset.add(t_alias)
                                 g_mod_changed = True
 
+            # Propagate imported `Drop` trait aliases per module (e.g. `use core::ops::Drop as GuardDrop;`)
+            # so `impl GuardDrop for VersionLockGuard` and `impl core :: ops :: Drop for VersionLockGuard`
+            # are classified as the destructor.
+            mod_drop_traits = {m["id"]: {"Drop"} for m in modules}
+            drop_mod_changed = True
+            while drop_mod_changed:
+                drop_mod_changed = False
+                for m in modules:
+                    mid = m["id"]
+                    info = mod_direct_items[mid]
+                    local_defs = info["local_type_defs"]
+                    dset = mod_drop_traits[mid]
+                    for path_segs, orig, alias in info["use_entries"]:
+                        orig_n = strip_raw(orig)
+                        alias_n = strip_raw(alias)
+                        clean_segs = [strip_raw(s) for s in path_segs if s]
+                        src_mods = resolve_mod_path(path_segs, mid, None)
+                        if orig_n == "*":
+                            for sm in src_mods:
+                                for d in mod_drop_traits[sm]:
+                                    if d not in local_defs and d not in dset:
+                                        dset.add(d)
+                                        drop_mod_changed = True
+                            continue
+                        if clean_segs:
+                            if src_mods:
+                                is_drop = any(orig_n in mod_drop_traits[sm] for sm in src_mods)
+                            else:
+                                is_drop = orig_n == "Drop" and clean_segs in (
+                                    ["core", "ops"],
+                                    ["std", "ops"],
+                                    ["ops"],
+                                )
+                        else:
+                            is_drop = orig_n in dset
+                        if is_drop and alias_n not in kw_skip and alias_n not in dset:
+                            dset.add(alias_n)
+                            drop_mod_changed = True
+
             # Record every `impl` item span (excluding argument/return-position `impl Trait`
             # types) together with whether its target is `VersionLockGuard` and whether it is
             # `impl Drop for VersionLockGuard` (using each `impl`'s own module scope) so
@@ -2965,17 +3004,126 @@ class TestNodeLockOrder(unittest.TestCase):
                     j -= 1
                 return j == 0 or src[j - 1] in "{};]"
 
+            def step_impl_delim_depth(src, j, base, angle_d, bracket_d, paren_d):
+                ch = src[j]
+                if ch == "[":
+                    bracket_d += 1
+                elif ch == "]" and bracket_d > 0:
+                    bracket_d -= 1
+                elif ch == "(":
+                    paren_d += 1
+                elif ch == ")" and paren_d > 0:
+                    paren_d -= 1
+                elif ch == "<":
+                    angle_d += 1
+                elif ch == ">" and not (j > base and src[j - 1] in "-=") and angle_d > 0:
+                    angle_d -= 1
+                return angle_d, bracket_d, paren_d
+
+            def scan_impl_header(src, start):
+                """Scan an `impl` header from right after `impl` to its body `{`,
+                respecting `<>`, `[]`, and `()` nesting so array semicolons like `[u8; 4]`
+                or `[[u8; 4]; 2]` do not prematurely terminate the header."""
+                n = len(src)
+                j = start
+                angle_d = bracket_d = paren_d = 0
+                while j < n:
+                    if angle_d == 0 and bracket_d == 0 and paren_d == 0:
+                        if src[j] == "{":
+                            return src[start:j], j + 1
+                        if src[j] == ";":
+                            return None, -1
+                    angle_d, bracket_d, paren_d = step_impl_delim_depth(
+                        src, j, start, angle_d, bracket_d, paren_d
+                    )
+                    j += 1
+                return None, -1
+
+            def strip_leading_generics(text):
+                s = text.lstrip()
+                if not s.startswith("<"):
+                    return s
+                d = 0
+                for idx_g, ch in enumerate(s):
+                    if ch == "<":
+                        d += 1
+                    elif ch == ">":
+                        if idx_g > 0 and s[idx_g - 1] in "-=":
+                            continue
+                        d -= 1
+                        if d == 0:
+                            return s[idx_g + 1 :].lstrip()
+                return s
+
+            def split_impl_header(hdr):
+                """Return `(trait_part_or_none, target_part)` for an `impl` header,
+                splitting only at a top-level trait `for` (never at higher-ranked `for<'a>`
+                or inside generics/brackets/parens) and trimming any top-level `where` clause."""
+                s = strip_leading_generics(hdr)
+                n = len(s)
+                angle_d = bracket_d = paren_d = 0
+                for_pos = None
+                where_pos = None
+                j = 0
+                while j < n:
+                    if angle_d == 0 and bracket_d == 0 and paren_d == 0:
+                        if (
+                            s.startswith("where", j)
+                            and (j == 0 or not (s[j - 1].isalnum() or s[j - 1] == "_"))
+                            and (j + 5 == n or not (s[j + 5].isalnum() or s[j + 5] == "_"))
+                        ):
+                            where_pos = j
+                            break
+                        if (
+                            for_pos is None
+                            and s.startswith("for", j)
+                            and (j == 0 or not (s[j - 1].isalnum() or s[j - 1] == "_"))
+                            and (j + 3 == n or not (s[j + 3].isalnum() or s[j + 3] == "_"))
+                        ):
+                            rest_after = s[j + 3 :].lstrip()
+                            if not rest_after.startswith("<"):
+                                for_pos = j
+                                j += 3
+                                continue
+                    angle_d, bracket_d, paren_d = step_impl_delim_depth(
+                        s, j, 0, angle_d, bracket_d, paren_d
+                    )
+                    j += 1
+                head = s[:where_pos] if where_pos is not None else s
+                if for_pos is not None:
+                    return head[:for_pos].strip(), head[for_pos + 3 :].strip()
+                return None, head.strip()
+
+            def is_drop_trait_hdr(trait_hdr, im_mod):
+                t = re.sub(r"^(?:const\s+|!\s*)", "", trait_hdr).strip()
+                t = re.sub(r"\s*::\s*", "::", t).strip()
+                tm_t = type_path_pat.match(t)
+                if not tm_t or tm_t.end() != len(t):
+                    return False
+                t_segs = [strip_raw(s) for s in path_prefix_segs(tm_t[1]) if s]
+                t_name = strip_raw(tm_t[2])
+                if not t_segs:
+                    return t_name in mod_drop_traits[im_mod]
+                src_mods = resolve_mod_path(t_segs, im_mod, None)
+                if src_mods:
+                    return any(t_name in mod_drop_traits[sm] for sm in src_mods)
+                return t_name == "Drop" and t_segs in (
+                    ["core", "ops"],
+                    ["std", "ops"],
+                    ["ops"],
+                )
+
             all_impl_spans = []
-            for im in re.finditer(r"\bimpl\b([^{;]*)\{", clean_src):
+            for im in re.finditer(r"\bimpl\b", clean_src):
                 if not is_impl_item_start(clean_src, im.start()):
                     continue
+                hdr, body_open = scan_impl_header(clean_src, im.end())
+                if hdr is None:
+                    continue
                 im_mod = mod_of(im.start())
-                hdr = im[1]
-                for_split = re.split(r"\bfor\b", hdr, maxsplit=1)
-                target_hdr = for_split[1] if len(for_split) == 2 else hdr
-                target_hdr = re.split(r"\bwhere\b", target_hdr, maxsplit=1)[0]
-                target_hdr = re.sub(r"^\s*<[^>]*>\s*", "", target_hdr).strip()
-                tm_impl = type_path_pat.match(target_hdr)
+                trait_hdr, target_hdr = split_impl_header(hdr)
+                target_norm = re.sub(r"\s*::\s*", "::", target_hdr).strip()
+                tm_impl = type_path_pat.match(target_norm)
                 is_guard_target = bool(
                     tm_impl
                     and is_guard_type_ref(
@@ -2986,16 +3134,14 @@ class TestNodeLockOrder(unittest.TestCase):
                         None,
                     )
                 )
-                is_guard_drop_impl = False
-                if is_guard_target and len(for_split) == 2:
-                    trait_hdr = re.sub(r"^\s*<[^>]*>\s*", "", for_split[0]).strip()
-                    trait_hdr = re.sub(r"^(?:const\s+|!\s*)", "", trait_hdr).strip()
-                    is_guard_drop_impl = bool(
-                        re.search(r"(?:^|::)(?:r#)?Drop$", trait_hdr)
-                    )
-                ib = block_body(clean_src, im.end())
+                is_guard_drop_impl = bool(
+                    is_guard_target
+                    and trait_hdr is not None
+                    and is_drop_trait_hdr(trait_hdr, im_mod)
+                )
+                ib = block_body(clean_src, body_open)
                 all_impl_spans.append(
-                    (im.end(), im.end() + len(ib), is_guard_target, is_guard_drop_impl)
+                    (body_open, body_open + len(ib), is_guard_target, is_guard_drop_impl)
                 )
 
             def enclosing_impl_flags(pos):
@@ -4514,6 +4660,89 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertTrue(
             any("drop" in e and "drop_probe_wrapper" in e for e in drop_trans_errs),
             f"transitive firmware probe inside `Drop for VersionLockGuard` must be rejected: {drop_trans_errs}",
+        )
+        # Mutation 24: `impl` headers with array-type semicolons (`[u8; 4]`, `[[u8; 4]; 2]`),
+        # higher-ranked trait bounds (`for<'a>`), whitespace-separated `core :: ops :: Drop`,
+        # and imported `Drop` aliases (`use core::ops::Drop as GuardDrop;`) must all be resolved
+        # accurately without breaking unrelated-implementation controls.
+        complex_impl_src = (
+            rmapi
+            + "\ntrait Probe<T> {}\n"
+            + "impl Probe<[u8; 4]> for VersionLockGuard {\n"
+            + "    fn bad_array_impl_self_acquire(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
+            + "impl Probe<[[u8; 4]; 2]> for VersionLockGuard {\n"
+            + "    fn bad_nested_array_impl_self_acquire(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
+            + "impl<F: for<'a> Fn(&'a u8)> Probe<F> for VersionLockGuard {\n"
+            + "    fn bad_hrtb_generic_impl_self_acquire(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
+            + "impl Probe<for<'a> fn(&'a u8)> for VersionLockGuard {\n"
+            + "    fn bad_hrtb_trait_arg_impl_self_acquire(abi: GspAbiVersion) {\n"
+            + "        let _g = Self::acquire();\n"
+            + "        let _ = auto_default_version_for_abi(abi);\n"
+            + "    }\n"
+            + "}\n"
+        )
+        complex_errs = probe_under_lock_errors(complex_impl_src)
+        for bad_name in (
+            "bad_array_impl_self_acquire",
+            "bad_nested_array_impl_self_acquire",
+            "bad_hrtb_generic_impl_self_acquire",
+            "bad_hrtb_trait_arg_impl_self_acquire",
+        ):
+            self.assertTrue(
+                any(bad_name in e and "while holding VersionLockGuard" in e for e in complex_errs),
+                f"complex impl header mutation {bad_name} must be rejected: {complex_errs}",
+            )
+        spaced_drop_src = (
+            rmapi
+            + "\nimpl core :: ops :: Drop for VersionLockGuard {\n"
+            + "    fn drop(&mut self) {\n"
+            + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(spaced_drop_src)),
+            "whitespace-separated `core :: ops :: Drop` destructor probe must be rejected",
+        )
+        aliased_drop_src = (
+            rmapi
+            + "\nuse core::ops::Drop as GuardDrop;\n"
+            + "impl GuardDrop for VersionLockGuard {\n"
+            + "    fn drop(&mut self) {\n"
+            + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("drop" in e and "auto_default_version_for_abi" in e for e in probe_under_lock_errors(aliased_drop_src)),
+            "aliased `GuardDrop` destructor probe must be rejected",
+        )
+        unrelated_drop_alias_ctrl = (
+            rmapi
+            + "\nuse core::ops::Drop as GuardDrop;\n"
+            + "struct OtherDrop;\n"
+            + "impl GuardDrop for OtherDrop {\n"
+            + "    fn drop(&mut self) {\n"
+            + "        let _ = auto_default_version_for_abi(GspAbiVersion::R580);\n"
+            + "    }\n"
+            + "}\n"
+        )
+        self.assertEqual(
+            probe_under_lock_errors(unrelated_drop_alias_ctrl),
+            [],
+            "aliased `GuardDrop` on an unrelated type must not false-positive",
         )
 
 
