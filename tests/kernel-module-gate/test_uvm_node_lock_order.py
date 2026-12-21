@@ -873,7 +873,7 @@ class TestNodeLockOrder(unittest.TestCase):
                                     pending_headers > 0
                                     and not last_was_else
                                     and re.search(
-                                        r"(?:\b(?:match|if|while|in|mut)\b|[=!&|+\-*/%^<>])\s*$",
+                                        r"(?:\b(?:match|if|while|in|mut|unsafe)\b|[=!&|+\-*/%^<>])\s*$",
                                         code[start_pos:idx],
                                     )
                                     is not None
@@ -1065,6 +1065,74 @@ class TestNodeLockOrder(unittest.TestCase):
                             bindings.append((None, body_start, k))
                             ci = max(k, close_bar + 1)
 
+                def is_stmt_block_end(prefix_text):
+                    """Return True iff `prefix_text` ends with a completed `}` statement block
+                    (empty `{}`, `;`-terminated block, or `if`/`while`/`for` body) that cannot
+                    be the left-hand operand of binary `&&`."""
+                    s = prefix_text.rstrip()
+                    if not s.endswith("}"):
+                        return False
+                    depth = 0
+                    open_b = None
+                    for idx_b in range(len(s) - 1, -1, -1):
+                        if s[idx_b] == "}":
+                            depth += 1
+                        elif s[idx_b] == "{":
+                            depth -= 1
+                            if depth == 0:
+                                open_b = idx_b
+                                break
+                    if open_b is None:
+                        return False
+                    inner = s[open_b + 1:-1].strip()
+                    if not inner or inner.endswith(";"):
+                        return True
+                    # Check whether this block is a statement-only `if`/`while`/`for` body
+                    # (not an `else` or plain value block like `{ condition }`).
+                    head = s[:open_b].rstrip()
+                    if re.search(r"\belse\s*$", head):
+                        return False
+                    # Walk back to the start of the enclosing statement before `open_b`.
+                    seg_start = 0
+                    bd_h = pd_h = kd_h = 0
+                    for idx_h in range(len(head) - 1, -1, -1):
+                        ch_h = head[idx_h]
+                        if ch_h == "}":
+                            bd_h += 1
+                        elif ch_h == "{":
+                            if bd_h == 0:
+                                seg_start = idx_h + 1
+                                break
+                            bd_h -= 1
+                        elif ch_h == ")":
+                            pd_h += 1
+                        elif ch_h == "(":
+                            if pd_h == 0:
+                                seg_start = idx_h + 1
+                                break
+                            pd_h -= 1
+                        elif ch_h == "]":
+                            kd_h += 1
+                        elif ch_h == "[":
+                            if kd_h == 0:
+                                seg_start = idx_h + 1
+                                break
+                            kd_h -= 1
+                        elif ch_h == ";" and bd_h == 0 and pd_h == 0 and kd_h == 0:
+                            seg_start = idx_h + 1
+                            break
+                    return (
+                        re.match(r"\s*(?:if|while|for)\b", head[seg_start:])
+                        is not None
+                        or (
+                            inner.endswith("}")
+                            and re.match(
+                                r"\s*(?:loop|match)\b", head[seg_start:]
+                            )
+                            is not None
+                        )
+                    )
+
                 def is_borrowed_in_init(init_prefix):
                     """Return True iff a unary `&` (including stacked borrows like `&&`,
                     `&&mut`, `&mut &`, or wrapping an enclosing container such as `&Some(acq)` /
@@ -1137,7 +1205,7 @@ class TestNodeLockOrder(unittest.TestCase):
                                         r"(?:^|[(\[{,;=!?:|+\-*/%^<>]|"
                                         r"\b(?:mut|ref|return|break|match|if|else|while|in|move))\s*$",
                                         before_amp,
-                                    ):
+                                    ) or is_stmt_block_end(before_amp):
                                         return True
                                 k = run_start - 1
                                 continue
@@ -2247,6 +2315,28 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    }\n",
             ),
             (
+                "bad_match_unsafe_scrutinee_block_guard_probe",
+                "    match unsafe { VersionLockGuard::acquire() } {\n"
+                "        _guard => { let _ = auto_default_version_for_abi(abi); }\n"
+                "    }\n",
+            ),
+            (
+                "bad_borrowed_after_block_stmt_wildcard_guard_probe",
+                "    let _ = {\n"
+                "        if true {}\n"
+                "        &VersionLockGuard::acquire()\n"
+                "    };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_double_borrowed_after_block_stmt_wildcard_guard_probe",
+                "    let _ = {\n"
+                "        if true { drop(1); }\n"
+                "        &&VersionLockGuard::acquire()\n"
+                "    };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
                 "bad_if_let_scrutinee_block_guard_probe",
                 "    if let Some(_guard) = { Some(VersionLockGuard::acquire()) } {\n"
                 "        let _ = auto_default_version_for_abi(abi);\n"
@@ -2321,6 +2411,11 @@ class TestNodeLockOrder(unittest.TestCase):
             (
                 "ok_binary_and_in_if_does_not_extend_wildcard_guard",
                 "    let _ = if condition && true { VersionLockGuard::acquire() } else { VersionLockGuard::acquire() };\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_value_block_binary_and_does_not_extend_wildcard_guard",
+                "    let _ = { condition } && is_valid(VersionLockGuard::acquire());\n"
                 "    let _ = auto_default_version_for_abi(abi);\n",
             ),
             (
