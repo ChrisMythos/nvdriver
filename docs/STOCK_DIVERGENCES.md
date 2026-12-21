@@ -22,6 +22,18 @@ a new entry starts at SD-26.
 
 ---
 
+## Memory and DMA
+
+### SD-26: Prepend a 4 KiB guard page to large AMD-Vi translating scatterlists to avoid `NextLevel=7` IOTLB cliffs
+
+- **Stock**: `nv_dma_map_scatterlist()` (`580.178.04` / `620.73.04` `kernel-open/nvidia/nv-dma.c:356-399`) builds a scatterlist over `pages[0..count)` directly without a leading guard page and maps it with one `dma_map_sg()` call.
+- **nvdriver**: On any non-identity translating `iommu_domain` advertising 8 KiB page support in `pgsize_bitmap` (`nv_rs_dev_has_amdv1_8k_iommu`), `nv_rs_rmapi_dma_try_pad_amdv1_sgt()` prepends a private zeroed 4 KiB guard page (`SG[0]`, non-adjacent PFN to `pages[0]`) for allocations `>= 32 MiB` when unpadded `NextLevel=7` coverage reaches `min(total_bytes / 8, 32 MiB)`, the buffer is not predominantly `>= 512 KiB` / 2 MiB THP-covered (`fast_large <= total_bytes / 2`), and shifting by `+4 KiB` strictly reduces `8 KiB .. 256 KiB` `NextLevel=7` IOMMU PTE coverage. All DMA base, encoded address, and range-sync calculations offset past `nv_rs_rmapi_dma_sg_lead_bytes(dm)`.
+- **Why**: Linux's AMD-Vi `iommu_map_nosync()` emits `NextLevel=7` (`8 KiB .. 256 KiB`) PTEs whenever a contiguous physical run matches IOVA bit 12 without reaching 512 KiB alignment; buffers exceeding Zen 3 / AMD-Vi IOTLB capacity (~32–64 MiB) suffer a -18% to -29% DMA / SM zero-copy throughput cliff. Flipping bit 12 of `(iova ^ phys)` via a 4 KiB leading guard page forces native 4 KiB IOMMU PTEs without changing any backing physical page.
+- **Stock's likely reason** *(guess)*: Stock leaves scatterlist construction uniform across all IOMMU drivers and relies on host IOMMU policy / passthrough mode (`iommu=pt`) rather than working around AMD-Vi `NextLevel=7` IOTLB thrashing in the driver.
+- **Suspect it when**: DMA addresses, single-segment IOVA bases, scatterlist peak-memory accounting, or non-coherent DMA sync ranges on AMD-Vi translating domains appear shifted by 4 KiB (`PAGE_SIZE`) or unexpectedly reject large buffers under tight `memory_max` limits.
+- **Code**: `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_sg_lead_bytes`, `nv_rs_dma_sg_translate_req`, `nv_rs_dma_sg_seg_overlap`).
+- **Status**: Open.
+
 ## PMU and FBQ
 
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)

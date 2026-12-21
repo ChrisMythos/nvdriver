@@ -197,6 +197,7 @@ static bool g_fail_dma_map_when_padded;
 static u64 g_peak_extra_charged;
 static unsigned int g_dma_map_calls;
 static bool g_multi_dma_seg;
+static u64 g_multi_dma_seg0_len;
 static dma_addr_t g_dma_iova_base = 0x100000000ULL;
 
 static u64 nv_rs_rmapi_total_pool_pages(void) { return 0; }
@@ -345,8 +346,9 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
         sgt->sgl[0].dma_address = g_dma_iova_base;
         sgt->sgl[0].dma_length = (unsigned int)total;
     } else {
-        /* Two DMA segments: first holds SG[0] (4 KiB guard or first chunk), second holds rest. */
-        u64 first_len = sgt->sgl[0].length;
+        /* Two DMA segments: first holds `g_multi_dma_seg0_len` (or `SG[0]` when 0),
+         * second holds the remainder at a distinct non-contiguous IOVA. */
+        u64 first_len = g_multi_dma_seg0_len ? g_multi_dma_seg0_len : (u64)sgt->sgl[0].length;
         assert(total > first_len && sgt->orig_nents >= 2);
         sgt->nents = 2;
         sgt->sgl[0].dma_address = g_dma_iova_base;
@@ -411,20 +413,35 @@ struct nv_rs_rmapi_dma_map {
     u64 encoded[];
 };
 
+struct sync_rec {
+    dma_addr_t addr;
+    size_t size;
+};
+struct check_rec {
+    dma_addr_t addr;
+    u64 pfn;
+    u64 in_page_off;
+};
+
 static u64 g_sync_calls;
 static dma_addr_t g_first_sync_addr;
+static struct sync_rec g_sync_log[16];
 static u64 g_check_calls;
 static dma_addr_t g_first_check_addr;
 static u64 g_first_check_pfn;
+static struct check_rec g_check_log[16];
 
 static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
                                        size_t size, enum dma_data_direction dir)
 {
     (void)dev;
-    (void)size;
     (void)dir;
     if (g_sync_calls == 0)
         g_first_sync_addr = addr;
+    if (g_sync_calls < 16) {
+        g_sync_log[g_sync_calls].addr = addr;
+        g_sync_log[g_sync_calls].size = size;
+    }
     g_sync_calls++;
 }
 
@@ -438,10 +455,14 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
                                       struct page *page, u64 in_page_off)
 {
     (void)dev;
-    (void)in_page_off;
     if (g_check_calls == 0) {
         g_first_check_addr = addr;
         g_first_check_pfn = page->pfn;
+    }
+    if (g_check_calls < 16) {
+        g_check_log[g_check_calls].addr = addr;
+        g_check_log[g_check_calls].pfn = page->pfn;
+        g_check_log[g_check_calls].in_page_off = in_page_off;
     }
     g_check_calls++;
     return false;
@@ -631,6 +652,17 @@ int main(void)
     nv_rs_rmapi_dma_unmap_whole_discard(dm);
     free(dm);
 
+    /* 5c. Predominantly 2 MiB THP (20 MiB = 62.5% aligned THP + 12 MiB = 37.5% NL7):
+     *     even though bytes_nl7 >= 25% of total_bytes, fast_large > 50% must prevent
+     *     padding from splitting the aligned THP region into 4 KiB PTEs. */
+    build_contig_pages(backing, ptrs, 5120, 0x200000ULL);
+    build_contig_pages(backing + 5120, ptrs + 5120, 3072, 0x300002ULL);
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+
     /* 6. Mixed-parity buffer (12 MiB even NL7 + 20 MiB odd 4K): +4 KiB shift would increase NL7
      *    (padded_nl7 = 20 MiB - 8 KiB > bytes_nl7 = 12 MiB), so NOT padded. */
     build_contig_pages(backing, ptrs, 3072, 0x100002ULL);
@@ -641,9 +673,10 @@ int main(void)
     nv_rs_rmapi_dma_unmap_whole_discard(dm);
     free(dm);
 
-    /* 7. Multi-segment DMA table skips guard page when populating dm->encoded[]. */
+    /* 7a. Multi-segment DMA table with guard alone in segment 0 skips guard page. */
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
     g_multi_dma_seg = true;
+    g_multi_dma_seg0_len = 0;
     dm = alloc_dm(&dev_amd, N_32M);
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
     assert(dm->sg_pad_page != NULL && dm->sgt.nents == 2);
@@ -651,7 +684,68 @@ int main(void)
     assert(dm->encoded[N_32M - 1] == (g_dma_iova_base + 0x40000000ULL + ((N_32M - 1) << PAGE_SHIFT)) + 1);
     nv_rs_rmapi_dma_unmap_whole_discard(dm);
     free(dm);
+
+    /* 7b. Multi-segment DMA table where segment 0 holds BOTH the 4 KiB guard page and the
+     *     first 3 real pages (`4 * PAGE_SIZE` at `seg0_base`), while segment 1 holds real
+     *     pages `3..N_32M` at `seg1_base`: verify encoded addresses, cross-segment sync
+     *     ranges (for device & for CPU), and cross-segment needs-sync page/addr pairing. */
+    g_multi_dma_seg0_len = 4 * PAGE_SIZE;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    {
+        dma_addr_t seg0_base = g_dma_iova_base;
+        dma_addr_t seg1_base = g_dma_iova_base + 0x40000000ULL;
+        struct nv_rs_rmapi_alloc alloc = { .count = N_32M, .pages = ptrs };
+        /* Request `[2*PAGE + 0x200, 5*PAGE + 0x300)` spans real pages 2 (end of seg0),
+         * 3, 4, and 5 (start of seg1). */
+        struct nv_rs_dma_sync_ctx sctx = {
+            .offset = 2 * PAGE_SIZE + 0x200ULL,
+            .length = 3 * PAGE_SIZE + 0x100ULL,
+            .filter_gpu = false,
+        };
+        struct nv_rs_dma_check_ctx cctx = {
+            .alloc = &alloc,
+            .offset = sctx.offset,
+            .length = sctx.length,
+            .needs_sync = false,
+        };
+
+        assert(dm->sg_pad_page != NULL && dm->sgt.nents == 2);
+        assert(dm->encoded[0] == (seg0_base + 1 * PAGE_SIZE) + 1);
+        assert(dm->encoded[1] == (seg0_base + 2 * PAGE_SIZE) + 1);
+        assert(dm->encoded[2] == (seg0_base + 3 * PAGE_SIZE) + 1);
+        assert(dm->encoded[3] == seg1_base + 1);
+        assert(dm->encoded[4] == (seg1_base + 1 * PAGE_SIZE) + 1);
+        assert(dm->encoded[N_32M - 1] == (seg1_base + ((N_32M - 4) << PAGE_SHIFT)) + 1);
+
+        for (int pass = 0; pass < 2; pass++) {
+            g_sync_calls = 0;
+            nv_rs_dma_sync_range(dm, &sctx, pass == 0);
+            assert(g_sync_calls == 4);
+            assert(g_sync_log[0].addr == seg0_base + 3 * PAGE_SIZE + 0x200ULL &&
+                   g_sync_log[0].size == PAGE_SIZE - 0x200ULL);
+            assert(g_sync_log[1].addr == seg1_base && g_sync_log[1].size == PAGE_SIZE);
+            assert(g_sync_log[2].addr == seg1_base + PAGE_SIZE && g_sync_log[2].size == PAGE_SIZE);
+            assert(g_sync_log[3].addr == seg1_base + 2 * PAGE_SIZE &&
+                   g_sync_log[3].size == 0x300ULL);
+        }
+
+        g_check_calls = 0;
+        nv_rs_dma_check_needs_sync(dm, &cctx);
+        assert(cctx.needs_sync == false && g_check_calls == 4);
+        assert(g_check_log[0].addr == seg0_base + 3 * PAGE_SIZE + 0x200ULL &&
+               g_check_log[0].pfn == 0x100002ULL + 2 && g_check_log[0].in_page_off == 0x200ULL);
+        assert(g_check_log[1].addr == seg1_base &&
+               g_check_log[1].pfn == 0x100002ULL + 3 && g_check_log[1].in_page_off == 0);
+        assert(g_check_log[2].addr == seg1_base + PAGE_SIZE &&
+               g_check_log[2].pfn == 0x100002ULL + 4 && g_check_log[2].in_page_off == 0);
+        assert(g_check_log[3].addr == seg1_base + 2 * PAGE_SIZE &&
+               g_check_log[3].pfn == 0x100002ULL + 5 && g_check_log[3].in_page_off == 0);
+    }
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
     g_multi_dma_seg = false;
+    g_multi_dma_seg0_len = 0;
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
 
     /* 8. dma_map_sgtable failure frees both sgt and sg_pad_page, retries unpadded, and
@@ -762,18 +856,24 @@ int main(void)
         assert(nv_rs_rmapi_dma_sg_chained_pages(3 * ppsg - 2) == 3);
         assert(nv_rs_rmapi_dma_sg_chained_pages(3 * ppsg - 1) == 4);
 
-        /* 12a. orig_nents = 2*ppsg - 1 -> padded n = 2*ppsg needs 3 chained SG pages,
+        /* 12a. Realizable allocation with orig_nents = 2*ppsg - 1 (exact total = N_32M pages):
+         *      padded n = 2*ppsg needs 3 chained SG pages, orig needs 2 <= base (orig_deficit=0),
          *      so peak_charge = 2 + 3 = 5 (refused at budget=4, admitted at budget=5). */
         {
             unsigned int n255 = 2 * ppsg - 1;
-            unsigned int seg_len = (unsigned int)((N_32M / n255) * PAGE_SIZE);
-            /* Round seg_len down to an 8 KiB (2-page) NL7-eligible size (e.g. 128 KiB). */
-            seg_len = (seg_len >= 131072U) ? 131072U : (2U * (unsigned int)PAGE_SIZE);
+            u64 rem_pages = N_32M;
+            u64 sum_bytes = 0;
 
+            assert(n255 <= N_32M / 2);
             dm = alloc_dm(&dev_amd, N_32M);
             assert(sg_alloc_table(&dm->sgt, n255, GFP_KERNEL) == 0);
-            for (unsigned int i = 0; i < n255; i++)
-                sg_set_page(&dm->sgt.sgl[i], &syn_pg, seg_len, 0);
+            for (unsigned int i = 0; i < n255; i++) {
+                u64 seg_pages = (i + 1 < n255) ? (N_32M / n255) : rem_pages;
+                rem_pages -= seg_pages;
+                sg_set_page(&dm->sgt.sgl[i], &syn_pg, (unsigned int)(seg_pages << PAGE_SHIFT), 0);
+                sum_bytes += seg_pages << PAGE_SHIFT;
+            }
+            assert(sum_bytes == ((u64)N_32M << PAGE_SHIFT));
 
             g_budget_limit = 4;
             g_peak_extra_charged = 0;
@@ -790,28 +890,66 @@ int main(void)
             g_budget_limit = 100000;
         }
 
-        /* 12b. Chained overflow above base_sg_pages: for count = N_32M (8192 -> base = 64),
-         *      orig_nents = 64*(ppsg-1) + 1 (8129 -> padded n = 8130) needs 65 chained pages
-         *      even though unchained ceil(8130/128) == 64; keep_charge must be 2, peak = 67. */
+        /* 12b. Realizable fragmented 4 GiB allocation (count = 1,048,576 pages) exercising the
+         *      original table's chained-storage deficit above `base_sg_pages`:
+         *      4,096 eligible 2-page NL7 runs (= 32 MiB, meeting the NL7 threshold) plus
+         *      1,040,384 isolated 1-page entries = 1,044,480 entries summing to exact
+         *      `count << PAGE_SHIFT`. Peak admission MUST include `orig_deficit` alongside
+         *      the replacement table and guard candidates. */
         {
-            u64 base_pages = nv_rs_rmapi_dma_sg_pages(N_32M);
-            unsigned int chain_overflow_nents = (unsigned int)(base_pages * (ppsg - 1) + 1);
-            u64 expected_padded = nv_rs_rmapi_dma_sg_chained_pages((u64)chain_overflow_nents + 1);
+            const u64 n_4g = 1048576ULL;
+            const unsigned int nl7_runs = 4096U;
+            const unsigned int iso_runs = (unsigned int)(n_4g - 2ULL * nl7_runs);
+            const unsigned int orig_nents = nl7_runs + iso_runs;
+            u64 base_pages = nv_rs_rmapi_dma_sg_pages(n_4g);
+            u64 orig_pages = nv_rs_rmapi_dma_sg_chained_pages((u64)orig_nents);
+            u64 orig_deficit = orig_pages > base_pages ? orig_pages - base_pages : 0;
+            u64 padded_pages = nv_rs_rmapi_dma_sg_chained_pages((u64)orig_nents + 1ULL);
+            u64 expected_keep = 1ULL + (padded_pages > base_pages ? padded_pages - base_pages : 0);
+            u64 expected_peak = 2ULL + orig_deficit + padded_pages;
+            u64 sum_bytes = 0;
 
-            assert(expected_padded == base_pages + 1);
-            dm = alloc_dm(&dev_amd, N_32M);
-            assert(sg_alloc_table(&dm->sgt, chain_overflow_nents, GFP_KERNEL) == 0);
-            for (unsigned int i = 0; i < chain_overflow_nents; i++)
-                sg_set_page(&dm->sgt.sgl[i], &syn_pg, 2 * (unsigned int)PAGE_SIZE, 0);
+            assert(orig_deficit > 0);
+            dm = calloc(1, sizeof(*dm));
+            assert(dm != NULL);
+            dm->dev = &dev_amd;
+            dm->dir = DMA_BIDIRECTIONAL;
+            dm->count = n_4g;
+            assert(sg_alloc_table(&dm->sgt, orig_nents, GFP_KERNEL) == 0);
+            for (unsigned int i = 0; i < nl7_runs; i++) {
+                sg_set_page(&dm->sgt.sgl[i], &syn_pg, 2U * (unsigned int)PAGE_SIZE, 0);
+                sum_bytes += 2ULL * PAGE_SIZE;
+            }
+            for (unsigned int i = 0; i < iso_runs; i++) {
+                sg_set_page(&dm->sgt.sgl[nl7_runs + i], &syn_pg, (unsigned int)PAGE_SIZE, 0);
+                sum_bytes += PAGE_SIZE;
+            }
+            assert(sum_bytes == (n_4g << PAGE_SHIFT));
+
+            /* Budget 1 page short of peak (covers replacement table + guard, misses orig_deficit)
+             * must refuse padding without allocating any guard page. */
+            g_budget_limit = expected_peak - 1;
+            g_alloc_page_calls = 0;
+            g_peak_extra_charged = 0;
+            assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
+            assert(g_alloc_page_calls == 0 && dm->sg_pad_page == NULL &&
+                   dm->sg_pad_charge == 0 && g_extra_charged == 0);
+
+            /* Exact peak budget admits peak_charge = 2 + orig_deficit + padded_pages and
+             * refunds transient overlap down to keep_charge = 1 + (padded_pages - base_pages). */
+            g_budget_limit = expected_peak;
             g_peak_extra_charged = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
-            assert(g_peak_extra_charged == 2 + expected_padded &&
-                   dm->sg_pad_charge == 2 && g_extra_charged == 2 && g_live_pad_pages == 1);
+            assert(g_peak_extra_charged == expected_peak &&
+                   dm->sg_pad_charge == expected_keep &&
+                   g_extra_charged == expected_keep &&
+                   g_live_pad_pages == 1);
             sg_free_table(&dm->sgt);
             nv_rs_rmapi_dma_release_sg_pad_locked(dm);
             assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
                    g_live_pad_pages == 0 && g_extra_charged == 0);
             free(dm);
+            g_budget_limit = 100000;
         }
     }
 #else
@@ -865,6 +1003,8 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_rmapi_dma_unmap_whole_discard",
+            "nv_rs_dma_sg_translate_req",
+            "nv_rs_dma_sg_seg_overlap",
             "nv_rs_dma_sync_range",
             "nv_rs_dma_check_needs_sync",
         ])
