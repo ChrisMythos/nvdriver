@@ -791,7 +791,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         prefix_stmt,
                     )
                     if m:
-                        owning_let = (m[1], stmt_start + m.start())
+                        owning_let = (m[1], stmt_start + m.start(), stmt_start + m.end() - 1)
                         break
                     m_pat = re.match(
                         r"\s*(?:#\[[^\]]*\]\s*)*let\s+.+?(?<![=!<>])=(?!=)",
@@ -803,7 +803,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         # struct pattern, etc.): record with a non-droppable sentinel (`None`)
                         # so `version_guard_may_cover` keeps the guard held until scope exit
                         # and a later `drop(...)` on a sibling binding cannot release it.
-                        owning_let = (None, stmt_start + m_pat.start())
+                        owning_let = (None, stmt_start + m_pat.start(), stmt_start + m_pat.end() - 1)
                         break
                     # No `let` on this statement: if `acq` is part of the tail expression of the
                     # enclosing `{ ... }` block (no top-level `;` between `pos` and that block's
@@ -836,7 +836,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         break
                     pos = enclosing_open_brace
 
-                def find_stmt_end(start_pos):
+                def find_stmt_end(start_pos, min_pos):
                     idx = start_pos
                     bd_l = pd_l = kd_l = 0
                     while idx < len(code):
@@ -847,6 +847,17 @@ class TestNodeLockOrder(unittest.TestCase):
                             if bd_l == 0:
                                 return idx
                             bd_l -= 1
+                            if (
+                                bd_l == 0
+                                and pd_l == 0
+                                and kd_l == 0
+                                and idx >= min_pos
+                                and not re.match(
+                                    r"\s*(?:else\b|\.|,|&&|\|\||\?|=|:)",
+                                    code[idx + 1:],
+                                )
+                            ):
+                                return idx + 1
                         elif ch == "(":
                             pd_l += 1
                         elif ch == ")":
@@ -860,15 +871,209 @@ class TestNodeLockOrder(unittest.TestCase):
                         idx += 1
                     return len(code)
 
+                def add_stmt_temp_coverage(stmt_lo, stmt_hi):
+                    """Record every probe position in `[stmt_lo, stmt_hi]` that can execute
+                    while `acq`'s temporary guard is live:
+                    1. Expressions lexically after `acq.end()` through `stmt_hi`.
+                    2. Enclosing callees whose `(...)` argument list spans `acq`.
+                    3. Deferred closure bodies written before `acq.start()` inside the same
+                       enclosing statement/initializer (e.g. `f(|| probe(), acquire())`),
+                       without marking earlier directly-evaluated sibling expressions such as
+                       `(probe(), acquire())`."""
+                    if acq.end() < stmt_hi:
+                        bindings.append((None, acq.end(), stmt_hi))
+                    prefix_slice = code[stmt_lo:acq.start()]
+                    # Enclosing callees whose argument list contains `acq`.
+                    for cm in re.finditer(r"\b[A-Za-z_]\w*\s*\(", prefix_slice):
+                        open_p = stmt_lo + cm.end() - 1
+                        pdepth = 0
+                        k = open_p
+                        close_p = len(code)
+                        while k < len(code):
+                            if code[k] == "(":
+                                pdepth += 1
+                            elif code[k] == ")":
+                                pdepth -= 1
+                                if pdepth == 0:
+                                    close_p = k
+                                    break
+                            k += 1
+                        if close_p > acq.end():
+                            bindings.append((None, stmt_lo + cm.start(), stmt_lo + cm.end()))
+                    # Deferred closure bodies before `acq.start()` in `[stmt_lo, acq.start()]`.
+                    ci = stmt_lo
+                    while ci < acq.start():
+                        if code[ci] != "|":
+                            ci += 1
+                            continue
+                        before = code[stmt_lo:ci]
+                        if not re.search(
+                            r"(?:^|[(\[,={;:>&]|(?:\b(?:move|async|static|mut)))\s*$",
+                            before,
+                        ):
+                            ci += 1
+                            continue
+                        if ci + 1 < acq.start() and code[ci + 1] == "|":
+                            close_bar = ci + 1
+                        else:
+                            k = ci + 1
+                            p_d = k_d = a_d = 0
+                            close_bar = None
+                            while k < acq.start():
+                                ch = code[k]
+                                if ch == "(":
+                                    p_d += 1
+                                elif ch == ")":
+                                    p_d = max(0, p_d - 1)
+                                elif ch == "[":
+                                    k_d += 1
+                                elif ch == "]":
+                                    k_d = max(0, k_d - 1)
+                                elif ch == "<":
+                                    a_d += 1
+                                elif ch == ">":
+                                    a_d = max(0, a_d - 1)
+                                elif p_d == 0 and k_d == 0 and a_d == 0:
+                                    if ch == "|":
+                                        close_bar = k
+                                        break
+                                    if ch in ";{" or code[k:k + 2] == "=>":
+                                        break
+                                k += 1
+                            if close_bar is None:
+                                ci += 1
+                                continue
+                        j = close_bar + 1
+                        while j < acq.start() and code[j].isspace():
+                            j += 1
+                        if code[j:j + 2] == "->":
+                            j += 2
+                            p_d = k_d = a_d = 0
+                            while j < acq.start():
+                                ch = code[j]
+                                if ch == "(":
+                                    p_d += 1
+                                elif ch == ")":
+                                    p_d = max(0, p_d - 1)
+                                elif ch == "[":
+                                    k_d += 1
+                                elif ch == "]":
+                                    k_d = max(0, k_d - 1)
+                                elif ch == "<":
+                                    a_d += 1
+                                elif ch == ">":
+                                    a_d = max(0, a_d - 1)
+                                elif ch == "{" and p_d == 0 and k_d == 0 and a_d == 0:
+                                    break
+                                elif ch == ";" and p_d == 0 and k_d == 0 and a_d == 0:
+                                    break
+                                j += 1
+                        body_start = j
+                        if body_start >= acq.start():
+                            ci = close_bar + 1
+                            continue
+                        if code[body_start] == "{":
+                            b_d = 0
+                            k = body_start
+                            body_end = acq.start()
+                            while k < acq.start():
+                                if code[k] == "{":
+                                    b_d += 1
+                                elif code[k] == "}":
+                                    b_d -= 1
+                                    if b_d == 0:
+                                        body_end = k + 1
+                                        break
+                                k += 1
+                            bindings.append((None, body_start, body_end))
+                            ci = body_end
+                        else:
+                            b_d = p_d = k_d = 0
+                            k = body_start
+                            is_match_arm = False
+                            while k < acq.start():
+                                ch = code[k]
+                                if ch == "{":
+                                    b_d += 1
+                                elif ch == "}":
+                                    if b_d == 0:
+                                        break
+                                    b_d -= 1
+                                elif ch == "(":
+                                    p_d += 1
+                                elif ch == ")":
+                                    if p_d == 0:
+                                        break
+                                    p_d -= 1
+                                elif ch == "[":
+                                    k_d += 1
+                                elif ch == "]":
+                                    if k_d == 0:
+                                        break
+                                    k_d -= 1
+                                elif b_d == 0 and p_d == 0 and k_d == 0:
+                                    if code[k:k + 2] == "=>":
+                                        is_match_arm = True
+                                        break
+                                    if ch in ",;":
+                                        break
+                                k += 1
+                            if is_match_arm:
+                                ci = close_bar + 1
+                                continue
+                            bindings.append((None, body_start, k))
+                            ci = max(k, close_bar + 1)
+
+                def is_borrowed_in_init(init_prefix):
+                    """Return True iff a unary `&` (direct or wrapping an enclosing container
+                    such as `&Some(acq)` / `&(1, acq)` / `&[acq]`) applies to `acq` inside a
+                    `let _ = ...;` initializer, extending its temporary lifetime to block exit."""
+                    k = len(init_prefix) - 1
+                    b_d = p_d = k_d = 0
+                    blocked = False
+                    while k >= 0:
+                        ch = init_prefix[k]
+                        if ch == "}":
+                            b_d += 1
+                        elif ch == "{":
+                            if b_d == 0:
+                                blocked = False
+                            else:
+                                b_d -= 1
+                        elif ch == ")":
+                            p_d += 1
+                        elif ch == "(":
+                            if p_d == 0:
+                                blocked = False
+                            else:
+                                p_d -= 1
+                        elif ch == "]":
+                            k_d += 1
+                        elif ch == "[":
+                            if k_d == 0:
+                                blocked = False
+                            else:
+                                k_d -= 1
+                        elif b_d == 0 and p_d == 0 and k_d == 0:
+                            if ch in ",;":
+                                blocked = True
+                            elif ch == "&" and not blocked:
+                                prev_amp = k > 0 and init_prefix[k - 1] == "&"
+                                next_amp = k + 1 < len(init_prefix) and init_prefix[k + 1] == "&"
+                                if not prev_amp and not next_amp:
+                                    return True
+                        k -= 1
+                    return False
+
                 if owning_let is None:
                     # Unbound acquisition inside an expression statement (e.g. passed as a
-                    # call argument alongside a callback): keep it tracked conservatively
-                    # through the end of its own statement while letting a bare
-                    # `VersionLockGuard::acquire();` drop before subsequent statements.
-                    expr_end = find_stmt_end(outer_stmt_start)
-                    bindings.append((None, outer_stmt_start, expr_end))
+                    # call argument alongside a callback): keep post-acquisition expressions,
+                    # enclosing callees, and deferred callbacks tracked through statement end
+                    # while letting bare / block-statement temporaries drop immediately.
+                    expr_end = find_stmt_end(outer_stmt_start, acq.end())
+                    add_stmt_temp_coverage(outer_stmt_start, expr_end)
                     continue
-                var_name, let_start = owning_let
+                var_name, let_start, eq_pos = owning_let
                 # Find terminating `;` of this `let` statement at balanced depth 0.
                 i = let_start
                 bd = pd = kd = 0
@@ -895,15 +1100,17 @@ class TestNodeLockOrder(unittest.TestCase):
                     i += 1
                 if stmt_end is None:
                     continue
+                add_stmt_temp_coverage(let_start, stmt_end)
                 if var_name == "_":
-                    # `let _ = expr;` drops immediately at `;`, but any callback invoked
-                    # within `expr` before `;` still runs while the temporary guard is live.
-                    bindings.append((None, let_start, stmt_end))
+                    # `let _ = expr;` drops at `;` UNLESS temporary lifetime extension applies
+                    # via `&` applied to the acquisition (e.g. `let _ = &VersionLockGuard::acquire();`),
+                    # in which case Rust keeps the guard live until the enclosing block exits.
+                    if is_borrowed_in_init(code[eq_pos + 1:acq.start()]):
+                        scope = block_body(code + "}", stmt_end)
+                        bindings.append((None, stmt_end, stmt_end + len(scope)))
                     continue
                 if let_start in seen:
                     continue
-                if acq.end() < stmt_end:
-                    bindings.append((None, acq.end(), stmt_end))
                 scope = block_body(code + "}", stmt_end)
                 seen.add(let_start)
                 bindings.append((var_name, stmt_end, stmt_end + len(scope)))
@@ -1904,6 +2111,41 @@ class TestNodeLockOrder(unittest.TestCase):
                 "bad_discard_let_call_arg_guard_probe",
                 "    let _ = helper(VersionLockGuard::acquire(), || auto_default_version_for_abi(abi));\n",
             ),
+            (
+                "bad_callback_before_guard_named_let_probe",
+                "    let _r = helper(|| auto_default_version_for_abi(abi), VersionLockGuard::acquire());\n",
+            ),
+            (
+                "bad_callback_before_guard_expr_probe",
+                "    helper(|| auto_default_version_for_abi(abi), VersionLockGuard::acquire());\n",
+            ),
+            (
+                "bad_callback_before_guard_discard_let_probe",
+                "    let _ = helper(move |_x: u32| { auto_default_version_for_abi(abi) }, VersionLockGuard::acquire());\n",
+            ),
+            (
+                "bad_borrowed_callback_before_guard_probe",
+                "    let _r = helper(&|| auto_default_version_for_abi(abi), VersionLockGuard::acquire());\n",
+            ),
+            (
+                "bad_tuple_probe_after_guard_discard_let",
+                "    let _ = (VersionLockGuard::acquire(), auto_default_version_for_abi(abi));\n",
+            ),
+            (
+                "bad_borrowed_wildcard_guard_probe",
+                "    let _ = &VersionLockGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_borrowed_mut_wildcard_guard_probe",
+                "    let _ = &mut VersionLockGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "bad_borrowed_wrapped_wildcard_guard_probe",
+                "    let _ = Some(&VersionLockGuard::acquire());\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
         ):
             destr_src = (
                 rmapi
@@ -1916,20 +2158,72 @@ class TestNodeLockOrder(unittest.TestCase):
                     for e in probe_under_lock_errors(destr_src)),
                 f"destructured/argument guard binding in {bad_fn_name} must remain tracked across probe",
             )
-        # Control 20m: a bare `VersionLockGuard::acquire();` drops immediately at `;`,
-        # so a subsequent unlocked probe in the next statement must be accepted.
-        bare_temp_guard_src = (
+        # Mutation 20l2: an enclosing probing callee receiving VersionLockGuard::acquire() as an
+        # argument executes AFTER acquiring the guard and must be rejected.
+        enclosing_callee_probe_src = (
             rmapi
-            + "\nfn ok_bare_temp_guard_then_probe(abi: GspAbiVersion) {\n"
-            + "    VersionLockGuard::acquire();\n"
+            + "\nfn probe_taking_guard(_g: VersionLockGuard, abi: GspAbiVersion) {\n"
             + "    let _ = auto_default_version_for_abi(abi);\n"
             + "}\n"
+            + "fn bad_enclosing_callee_guard_probe(abi: GspAbiVersion) {\n"
+            + "    let _ = probe_taking_guard(VersionLockGuard::acquire(), abi);\n"
+            + "}\n"
         )
-        self.assertEqual(
-            probe_under_lock_errors(bare_temp_guard_src),
-            [],
-            "bare `VersionLockGuard::acquire();` drops immediately before subsequent probe",
+        self.assertTrue(
+            any("bad_enclosing_callee_guard_probe" in e and "probe_taking_guard" in e
+                for e in probe_under_lock_errors(enclosing_callee_probe_src)),
+            "enclosing probing callee receiving VersionLockGuard::acquire() must be rejected",
         )
+        # Controls 20m/20n/20o/20p: temporaries that drop before the probe — bare `acquire();`,
+        # `let _ = acquire();`, semicolon-less `if condition { drop(acquire()) }`, and earlier
+        # directly-evaluated sibling expressions before `acquire()` in tuples/calls — must pass.
+        for ok_fn_name, body_lines in (
+            (
+                "ok_bare_temp_guard_then_probe",
+                "    VersionLockGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_discard_let_guard_then_probe",
+                "    let _ = VersionLockGuard::acquire();\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_semicolonless_if_drop_temp_then_probe",
+                "    if condition {\n"
+                "        drop(VersionLockGuard::acquire())\n"
+                "    }\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+            (
+                "ok_discard_let_tuple_probe_before_guard",
+                "    let _ = (auto_default_version_for_abi(abi), VersionLockGuard::acquire());\n",
+            ),
+            (
+                "ok_named_let_tuple_probe_before_guard",
+                "    let _r = (auto_default_version_for_abi(abi), VersionLockGuard::acquire());\n",
+            ),
+            (
+                "ok_expr_tuple_probe_before_guard",
+                "    (auto_default_version_for_abi(abi), VersionLockGuard::acquire());\n",
+            ),
+            (
+                "ok_sibling_borrow_does_not_extend_wildcard_guard",
+                "    let _ = (&condition, VersionLockGuard::acquire());\n"
+                "    let _ = auto_default_version_for_abi(abi);\n",
+            ),
+        ):
+            ok_temp_src = (
+                rmapi
+                + f"\nfn {ok_fn_name}(condition: bool, abi: GspAbiVersion) {{\n"
+                + body_lines
+                + "}\n"
+            )
+            self.assertEqual(
+                probe_under_lock_errors(ok_temp_src),
+                [],
+                f"control {ok_fn_name} must not be falsely rejected as holding VersionLockGuard",
+            )
         # Mutation 21: nested Rust block comments (`/* outer /* inner */ " */`) must not
         # close at the inner `*/` and turn following executable code into a fake string literal;
         # C callers (`nested_block_comments=False`) retain non-nesting C block comments.
