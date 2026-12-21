@@ -19162,14 +19162,20 @@ mod tests {
             wr(&mut params, 12, 1); // engineType = GR0
             let (st, writes, ctrl3, ctrl4) = crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
                 let st = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    let g = ga10x::get(gpu).expect("test gpu active");
-                    // SAFETY: host test fixture creates a mock PCI handle closed below after `g.sys.close()`.
-                    let pci = unsafe { fixture_pci_create() };
-                    assert!(!pci.is_null());
-                    g.sys.open(pci, 0x2000).expect("open test syspool");
+                    let pci = {
+                        let g = ga10x::get(gpu).expect("test gpu active");
+                        // SAFETY: host test fixture creates a mock PCI handle closed below after `g.sys.close()`.
+                        let pci = unsafe { fixture_pci_create() };
+                        assert!(!pci.is_null());
+                        g.sys.open(pci, 0x2000).expect("open test syspool");
+                        pci
+                    };
                     let st = post_alloc(&mut node, client, device, tsg, 0xa06c, &mut params, 1);
-                    objs::obj_free(g, client, tsg);
-                    assert!(g.sys.close());
+                    {
+                        let g = ga10x::get(gpu).expect("test gpu active");
+                        objs::obj_free(g, client, tsg);
+                        assert!(g.sys.close());
+                    }
                     // SAFETY: `g.sys` has been closed and released all DMA buffers referencing `pci`.
                     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
                     st
