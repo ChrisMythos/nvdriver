@@ -2333,6 +2333,7 @@ struct nv_rs_ho_chunk {
     struct page *head;
     u32 nr_pages;
     u8 order_idx;
+    bool dirty;
 };
 
 struct nv_rs_ho_pool_cfg {
@@ -2772,63 +2773,59 @@ static u64 nv_rs_ho_pool_push_pages(struct nv_rs_ho_pool *pool,
     return leftover;
 }
 
-/* Pops up to `count` zeroed pages from `pool`. Clean chunks are returned with
- * zero scrubbing; dirty chunks are scrubbed inline before returning. */
+/* Pops up to `count` zeroed pages from `pool` restricted to chunk orders in
+ * `[min_order..max_order]` (clamped to `pool->cfg->[min_order..max_order]`).
+ * Iterates strictly in descending order (clean before dirty at each order) so
+ * higher-order chunks always precede smaller ones in `out_pages[]`. Clean
+ * chunks are returned with zero scrubbing; dirty chunks are scrubbed inline
+ * before returning. */
 static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out_pages,
-                                   u64 count, enum nv_rs_pool_kind claim_kind,
+                                   u64 count, unsigned int min_order,
+                                   unsigned int max_order,
+                                   enum nv_rs_pool_kind claim_kind,
                                    u64 *local_claim)
 {
-    LIST_HEAD(clean_chunks);
-    LIST_HEAD(dirty_chunks);
+    LIST_HEAD(picked_chunks);
     LIST_HEAD(bad_chunks);
+    unsigned int lo_ord, hi_ord;
+    int lo, hi, oi;
     u64 remain = count, popped = 0, filled = 0, avail_after = 0;
     struct nv_rs_ho_chunk *chunk, *tmp;
 
-    if (!nv_rs_ho_pool_enabled(pool) ||
-        count < (1ULL << pool->cfg->min_order) ||
-        nv_rs_ho_pool_total_pages(pool) == 0)
+    if (!nv_rs_ho_pool_enabled(pool) || nv_rs_ho_pool_total_pages(pool) == 0)
         return 0;
+    lo_ord = max(min_order, pool->cfg->min_order);
+    hi_ord = min(max_order, pool->cfg->max_order);
+    if (lo_ord > hi_ord || count < (1ULL << lo_ord))
+        return 0;
+    lo = (int)(lo_ord - pool->cfg->min_order);
+    hi = (int)(hi_ord - pool->cfg->min_order);
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     spin_lock(&pool->lock);
-    while (remain >= (1ULL << pool->cfg->min_order)) {
-        bool got = false;
-        int oi;
+    for (oi = hi; oi >= lo && remain >= (1ULL << lo_ord); oi--) {
+        u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
 
-        for (oi = (int)pool->cfg->num_orders - 1; oi >= 0; oi--) {
-            u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
-
-            if (remain >= span && !list_empty(&pool->clean_list[oi])) {
-                chunk = list_first_entry(&pool->clean_list[oi],
-                                         struct nv_rs_ho_chunk, node);
-                list_move_tail(&chunk->node, &clean_chunks);
-                pool->order_pages[oi] -= span;
-                pool->pages -= span;
-                remain -= span;
-                popped += span;
-                got = true;
-                break;
-            }
+        while (remain >= span && !list_empty(&pool->clean_list[oi])) {
+            chunk = list_first_entry(&pool->clean_list[oi],
+                                     struct nv_rs_ho_chunk, node);
+            chunk->dirty = false;
+            list_move_tail(&chunk->node, &picked_chunks);
+            pool->order_pages[oi] -= span;
+            pool->pages -= span;
+            remain -= span;
+            popped += span;
         }
-        if (!got) {
-            for (oi = (int)pool->cfg->num_orders - 1; oi >= 0; oi--) {
-                u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
-
-                if (remain >= span && !list_empty(&pool->dirty_list[oi])) {
-                    chunk = list_first_entry(&pool->dirty_list[oi],
-                                             struct nv_rs_ho_chunk, node);
-                    list_move_tail(&chunk->node, &dirty_chunks);
-                    pool->order_pages[oi] -= span;
-                    pool->pages -= span;
-                    remain -= span;
-                    popped += span;
-                    got = true;
-                    break;
-                }
-            }
+        while (remain >= span && !list_empty(&pool->dirty_list[oi])) {
+            chunk = list_first_entry(&pool->dirty_list[oi],
+                                     struct nv_rs_ho_chunk, node);
+            chunk->dirty = true;
+            list_move_tail(&chunk->node, &picked_chunks);
+            pool->order_pages[oi] -= span;
+            pool->pages -= span;
+            remain -= span;
+            popped += span;
         }
-        if (!got)
-            break;
     }
     if (popped)
         atomic64_sub((s64)popped, &pool->total);
@@ -2848,16 +2845,9 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
-    list_for_each_entry_safe(chunk, tmp, &clean_chunks, node) {
+    list_for_each_entry_safe(chunk, tmp, &picked_chunks, node) {
         u32 k;
-        list_del(&chunk->node);
-        for (k = 0; k < chunk->nr_pages; k++)
-            out_pages[filled++] = chunk->head + k;
-        kfree(chunk);
-    }
-    list_for_each_entry_safe(chunk, tmp, &dirty_chunks, node) {
-        u32 k;
-        if (!nv_rs_ho_pool_scrub_chunk(pool, chunk, false)) {
+        if (chunk->dirty && !nv_rs_ho_pool_scrub_chunk(pool, chunk, false)) {
             atomic64_add((s64)chunk->nr_pages, &pool->total);
             atomic64_add((s64)chunk->nr_pages, &pool->pending_free_total);
             list_move_tail(&chunk->node, &bad_chunks);
@@ -5212,6 +5202,108 @@ static void nv_rs_rmapi_unreserve_alloc(u64 count, enum nv_rs_pool_kind claim_ki
                                       claim_kind, local_claim);
 }
 
+/* Allocates zeroed order-9 (2 MiB) chunks into `out_pages[0..allocated]` using
+ * a bounded `__GFP_RETRY_MAYFAIL` compaction retry budget (mirroring Stock
+ * 620.73.04 `nv-vm.c:188-218` without per-chunk compaction stalls when RAM is
+ * genuinely fragmented). Always returns a multiple of 512 pages. */
+static u64 nv_rs_alloc_fresh_order9(struct page **out_pages, u64 max_pages,
+                                    unsigned int *compact_budget,
+                                    unsigned int *compact_used,
+                                    unsigned int *compact_ok,
+                                    bool *allow_o9)
+{
+    const u64 span = 1ULL << NV_RS_HO_MAX_ORDER;
+    u64 allocated = 0;
+
+    while (*allow_o9 && max_pages - allocated >= span) {
+        struct page *head = nv_rs_alloc_zeroed_order(
+            NV_RS_HO_MAX_ORDER, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+        if (!head && *compact_budget > 0) {
+            (*compact_budget)--;
+            (*compact_used)++;
+            head = nv_rs_alloc_zeroed_order(
+                NV_RS_HO_MAX_ORDER, GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+            if (head)
+                (*compact_ok)++;
+            else
+                *compact_budget = 0;
+        }
+        if (!head) {
+            *allow_o9 = false;
+            break;
+        }
+        {
+            u64 k;
+            for (k = 0; k < span; k++)
+                out_pages[allocated + k] = head + k;
+        }
+        allocated += span;
+    }
+    return allocated;
+}
+
+/* Two-pass high-order pool + fresh order-9 fill:
+ * 1. Pop order-9 (2 MiB) chunks from `pool` into `pages[0..o9_pop)`.
+ * 2. When `*local_claim == 0` and >= 2 MiB remain, allocate fresh order-9 chunks
+ *    immediately after `o9_pop` so every 2 MiB chunk lands at a 2 MiB-aligned
+ *    IOVA offset (avoiding AMD-Vi 128 KiB NextLevel=7 downgrade from sub-2 MiB
+ *    pool prefixes).
+ * 3. Pop `< order-9` pooled chunks into the tail for remaining `< 2 MiB` pages
+ *    or fallback when fresh order-9 fails or `*local_claim > 0`. */
+static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page **pages,
+                                       u64 count, enum nv_rs_pool_kind claim_kind,
+                                       u64 *local_claim, unsigned int *compact_budget,
+                                       unsigned int *compact_used, unsigned int *compact_ok,
+                                       bool *allow_o9, u64 *o9_pop_out, u64 *fresh_o9_out,
+                                       u64 *sub_pop_out)
+{
+    u64 o9_pop = 0, fresh_o9 = 0, sub_pop = 0, idx = 0;
+
+    if (nv_rs_ho_pool_enabled(pool)) {
+        o9_pop = nv_rs_ho_pool_pop_pages(pool, pages, count, NV_RS_HO_MAX_ORDER,
+                                         NV_RS_HO_MAX_ORDER, claim_kind, local_claim);
+        idx += o9_pop;
+        if (*local_claim == 0 && count - idx >= (1ULL << NV_RS_HO_MAX_ORDER)) {
+            fresh_o9 = nv_rs_alloc_fresh_order9(&pages[idx], count - idx, compact_budget,
+                                                compact_used, compact_ok, allow_o9);
+            idx += fresh_o9;
+        }
+        if (idx < count) {
+            sub_pop = nv_rs_ho_pool_pop_pages(pool, &pages[idx], count - idx,
+                                              pool->cfg->min_order,
+                                              NV_RS_HO_MAX_ORDER - 1,
+                                              claim_kind, local_claim);
+            idx += sub_pop;
+        }
+    }
+    *o9_pop_out = o9_pop;
+    *fresh_o9_out = fresh_o9;
+    *sub_pop_out = sub_pop;
+    return idx;
+}
+
+/* Releases partially populated `os_alloc_pages` slices laid out as:
+ *   [0 .. pat_o9)                      = PAT-pooled order-9 (WC)
+ *   [pat_o9 .. pat_o9 + fresh_o9)      = fresh order-9 (WB; freed iff `free_fresh_o9`)
+ *   [pat_o9 + fresh_o9 .. tail_start)  = PAT-pooled < order-9 (WC)
+ *   [tail_start .. filled)             = fresh tail (WB) */
+static void nv_rs_rmapi_free_partial_alloc(struct page **pages, u64 filled,
+                                           u64 pat_o9, u64 fresh_o9,
+                                           bool free_fresh_o9, u64 pat_sub)
+{
+    u64 pat_sub_start = pat_o9 + fresh_o9;
+    u64 tail_start = pat_sub_start + pat_sub;
+
+    if (filled > tail_start)
+        nv_rs_rmapi_free_page_array(&pages[tail_start], filled - tail_start);
+    if (pat_sub > 0 && nv_rs_sysmem_may_release(&pages[pat_sub_start], pat_sub, true))
+        nv_rs_rmapi_free_page_array(&pages[pat_sub_start], pat_sub);
+    if (free_fresh_o9 && fresh_o9 > 0)
+        nv_rs_rmapi_free_page_array(&pages[pat_o9], fresh_o9);
+    if (pat_o9 > 0 && nv_rs_sysmem_may_release(pages, pat_o9, true))
+        nv_rs_rmapi_free_page_array(pages, pat_o9);
+}
+
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
  * runs of more than one page are not provided. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
@@ -5220,6 +5312,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     enum nv_rs_pool_kind claim_kind = NV_RS_POOL_NONE;
     u64 local_claim = 0;
     u64 index, pat_pooled = 0, ho_pooled = 0;
+    u64 pat_o9 = 0, fresh_o9 = 0, pat_sub = 0;
     u64 o9_pages = 0, o4_8_pages = 0, o0_pages = 0;
     unsigned int o9_compact_used = 0, o9_compact_ok = 0;
     u64 pool, map_pages;
@@ -5348,8 +5441,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         else
             o0_pages = count;
     } else {
-        static const unsigned int orders[] = { 9, 8, 7, 6, 5, 4 };
-        bool allow_order[ARRAY_SIZE(orders)] = { true, true, true, true, true, true };
+        static const unsigned int sub_orders[] = { 8, 7, 6, 5, 4 };
+        bool allow_o9 = true;
+        bool allow_sub[ARRAY_SIZE(sub_orders)] = { true, true, true, true, true };
         /* Bounded order-9 compaction retry budget per allocation:
          * mirrors Stock 620.73.04's __GFP_RETRY_MAYFAIL intent (nv-vm.c:188-218,
          * Normal zone without GFP_DMA32) without per-chunk compaction stalls when
@@ -5363,11 +5457,16 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 index = nv_rs_sysmem_pool_pop_pages(&alloc->pages[0], limit,
                                                     claim_kind, &local_claim);
             }
-            if (index < count && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool)) {
-                ho_pooled = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool,
-                                                    &alloc->pages[index], count - index,
-                                                    claim_kind, &local_claim);
-                index += ho_pooled;
+            if (index < count) {
+                u64 wb_o9 = 0, wb_fresh_o9 = 0, wb_sub = 0;
+
+                index += nv_rs_ho_pool_fill_o9_first(&nv_rs_wb_ho_pool, &alloc->pages[index],
+                                                     count - index, claim_kind, &local_claim,
+                                                     &o9_compact_budget, &o9_compact_used,
+                                                     &o9_compact_ok, &allow_o9,
+                                                     &wb_o9, &wb_fresh_o9, &wb_sub);
+                ho_pooled += wb_o9 + wb_sub;
+                o9_pages += wb_fresh_o9;
             }
             if (index < count && nv_rs_sysmem_pool_len() > 0) {
                 u32 limit = (u32)min_t(u64, count - index, UINT_MAX);
@@ -5375,16 +5474,21 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                                                      claim_kind, &local_claim);
             }
         } else if (want_wc) {
-            pat_pooled = nv_rs_ho_pool_pop_pages(&nv_rs_pat_pool, &alloc->pages[0], count,
-                                                 claim_kind, &local_claim);
-            index = pat_pooled;
+            index = nv_rs_ho_pool_fill_o9_first(&nv_rs_pat_pool, &alloc->pages[0], count,
+                                                claim_kind, &local_claim,
+                                                &o9_compact_budget, &o9_compact_used,
+                                                &o9_compact_ok, &allow_o9,
+                                                &pat_o9, &fresh_o9, &pat_sub);
+            o9_pages += fresh_o9;
+            pat_pooled = pat_o9 + pat_sub;
         }
         if (local_claim > 0) {
             /* Admission counted pooled pages as reuse, but pop returned fewer pages (e.g.,
-             * background scrub took a dirty chunk, clean-first pop left an oversized dirty
-             * chunk, or concurrent pop/trim drained the pool). Convert the unpopped shortfall
-             * from a pool-reuse claim to a fresh reservation against the current pool total
-             * before allocating any fresh pages so `memory_max` can never be exceeded. */
+             * background scrub took a dirty chunk, or concurrent pop/trim drained the pool).
+             * Convert the unpopped shortfall from a pool-reuse claim to a fresh reservation
+             * against the current pool total before allocating any fresh pages so `memory_max`
+             * can never be exceeded. `fresh_o9` is 0 here because pass-1 fresh allocation only
+             * runs when `local_claim == 0`. */
             u64 shortfall = local_claim;
             bool short_ok;
 
@@ -5418,49 +5522,41 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 return NV_RS_STATUS_NO_MEMORY;
             }
         }
+        if (allow_o9 && count - index >= (1ULL << NV_RS_HO_MAX_ORDER)) {
+            u64 got = nv_rs_alloc_fresh_order9(&alloc->pages[index], count - index,
+                                               &o9_compact_budget, &o9_compact_used,
+                                               &o9_compact_ok, &allow_o9);
+            o9_pages += got;
+            index += got;
+        }
         while (index < count) {
             u64 remain = count - index;
             bool allocated = false;
             unsigned int oi;
-            for (oi = 0; oi < ARRAY_SIZE(orders); oi++) {
-                unsigned int ord = orders[oi];
+            for (oi = 0; oi < ARRAY_SIZE(sub_orders); oi++) {
+                unsigned int ord = sub_orders[oi];
                 u64 span = 1ULL << ord;
-                if (allow_order[oi] && remain >= span) {
+                if (allow_sub[oi] && remain >= span) {
                     struct page *head = nv_rs_alloc_zeroed_order(
                         ord, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
-                    if (!head && ord == 9 && o9_compact_budget > 0) {
-                        o9_compact_budget--;
-                        o9_compact_used++;
-                        head = nv_rs_alloc_zeroed_order(
-                            ord, GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
-                        if (head)
-                            o9_compact_ok++;
-                        else
-                            o9_compact_budget = 0;
-                    }
                     if (head) {
                         u64 k;
                         for (k = 0; k < span; k++)
                             alloc->pages[index + k] = head + k;
-                        if (ord == 9)
-                            o9_pages += span;
-                        else
-                            o4_8_pages += span;
+                        o4_8_pages += span;
                         index += span;
                         allocated = true;
                         break;
                     }
-                    allow_order[oi] = false;
+                    allow_sub[oi] = false;
                 }
             }
             if (allocated)
                 continue;
             alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
             if (!alloc->pages[index]) {
-                if (index > pat_pooled)
-                    nv_rs_rmapi_free_page_array(&alloc->pages[pat_pooled], index - pat_pooled);
-                if (pat_pooled > 0 && nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true))
-                    nv_rs_rmapi_free_page_array(alloc->pages, pat_pooled);
+                nv_rs_rmapi_free_partial_alloc(alloc->pages, index,
+                                               pat_o9, fresh_o9, true, pat_sub);
                 kvfree(alloc);
                 nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
                 return NV_RS_STATUS_NO_MEMORY;
@@ -5475,23 +5571,52 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     alloc->contiguous = contiguous && count > 1;
     /* Set direct-map PAT attribute on freshly allocated pages only:
      * - `want_wc` (`cache == 2` with x86 PAT active): `_PAGE_CACHE_MODE_WC` via
-     *   `set_pages_array_wc()`, matching `pages[0..pat_pooled]` from the WC PAT
-     *   pool, kernel `vmap`, and userspace `pgprot_writecombine` with zero aliasing.
+     *   `set_pages_array_wc()`, matching PAT-pooled slices (`pat_o9` / `pat_sub`),
+     *   kernel `vmap`, and userspace `pgprot_writecombine` with zero aliasing.
      * - `cache == 1` (or `cache == 2` without PAT): `_PAGE_CACHE_MODE_UC_MINUS` via
      *   `set_pages_array_uc()`, matching Stock `nv-vm.c:121,1058` (`pat_pooled == 0`). */
     if (cache != 0) {
-        u64 fresh = count - pat_pooled;
+        u64 fresh_a_start = pat_o9;
+        u64 fresh_a_len = 0;
+        u64 fresh_b_start = pat_o9 + fresh_o9 + pat_sub;
+        u64 fresh_b_len = count - fresh_b_start;
         int pat_rc = 0;
+        bool a_is_wc = false;
 
-        if (fresh > 0) {
-            pat_rc = want_wc ? nv_rs_sysmem_make_wc(&alloc->pages[pat_pooled], fresh)
-                             : nv_rs_sysmem_make_uncached(&alloc->pages[pat_pooled], fresh);
+        if (fresh_o9 > 0 && pat_sub == 0) {
+            /* Contiguous fresh region `[pat_o9 .. count)`: single PAT update. */
+            fresh_b_start = pat_o9;
+            fresh_b_len = count - pat_o9;
+        } else if (fresh_o9 > 0) {
+            fresh_a_len = fresh_o9;
+        }
+
+        if (fresh_a_len > 0) {
+            pat_rc = nv_rs_sysmem_make_wc(&alloc->pages[fresh_a_start], fresh_a_len);
+            if (pat_rc == 0)
+                a_is_wc = true;
+        }
+        if (pat_rc == 0 && fresh_b_len > 0) {
+            pat_rc = want_wc ? nv_rs_sysmem_make_wc(&alloc->pages[fresh_b_start], fresh_b_len)
+                             : nv_rs_sysmem_make_uncached(&alloc->pages[fresh_b_start], fresh_b_len);
         }
         if (pat_rc < 0) {
-            if (pat_pooled > 0 && nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true))
-                nv_rs_rmapi_free_page_array(alloc->pages, pat_pooled);
+            u64 leaked;
+
+            if (!a_is_wc && fresh_a_len > 0) {
+                /* `fresh_a` leaked; release `fresh_b` (still WB) and both WC pooled slices. */
+                leaked = fresh_a_len;
+                nv_rs_rmapi_free_partial_alloc(alloc->pages, count,
+                                               pat_o9, fresh_o9, false, pat_sub);
+            } else {
+                /* `fresh_b` leaked; `[0 .. fresh_b_start)` are all currently WC. */
+                leaked = fresh_b_len;
+                if (fresh_b_start > 0 &&
+                    nv_rs_sysmem_may_release(alloc->pages, fresh_b_start, true))
+                    nv_rs_rmapi_free_page_array(alloc->pages, fresh_b_start);
+            }
             pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
-                                fresh);
+                                leaked);
             kvfree(alloc);
             nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
             return NV_RS_STATUS_NO_MEMORY;
@@ -5500,14 +5625,41 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             alloc->kernel_uc = true;
             alloc->kernel_wc = want_wc;
         } else {
-            /* Fresh tail fell back to WB: restore WB on any PAT-pooled prefix so all pages match. */
-            if (pat_pooled > 0 && !nv_rs_sysmem_may_release(alloc->pages, pat_pooled, true)) {
-                nv_rs_rmapi_free_page_array(&alloc->pages[pat_pooled], fresh);
-                pr_warn_ratelimited("nvidia_rs: leaking %llu PAT-pooled pages whose WB attribute could not be restored\n",
-                                    pat_pooled);
-                kvfree(alloc);
-                nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-                return NV_RS_STATUS_NO_MEMORY;
+            /* Fresh slice fell back to WB (`pat_rc > 0`): restore WB on every already-WC
+             * slice so all pages match WB; on failure, free every known-WB slice and leak
+             * only unrestorable WC pages. */
+            if (a_is_wc) {
+                if (!nv_rs_sysmem_may_release(alloc->pages, fresh_b_start, true)) {
+                    if (fresh_b_len > 0)
+                        nv_rs_rmapi_free_page_array(&alloc->pages[fresh_b_start], fresh_b_len);
+                    pr_warn_ratelimited("nvidia_rs: leaking %llu PAT-pooled pages whose WB attribute could not be restored\n",
+                                        fresh_b_start);
+                    kvfree(alloc);
+                    nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
+                    return NV_RS_STATUS_NO_MEMORY;
+                }
+            } else {
+                bool o9_ok = !pat_o9 || nv_rs_sysmem_may_release(alloc->pages, pat_o9, true);
+                bool sub_ok = !pat_sub ||
+                              nv_rs_sysmem_may_release(&alloc->pages[pat_o9 + fresh_o9],
+                                                       pat_sub, true);
+
+                if (!o9_ok || !sub_ok) {
+                    u64 leaked = (o9_ok ? 0 : pat_o9) + (sub_ok ? 0 : pat_sub);
+                    if (pat_o9 > 0 && o9_ok)
+                        nv_rs_rmapi_free_page_array(alloc->pages, pat_o9);
+                    if (fresh_a_len > 0)
+                        nv_rs_rmapi_free_page_array(&alloc->pages[fresh_a_start], fresh_a_len);
+                    if (pat_sub > 0 && sub_ok)
+                        nv_rs_rmapi_free_page_array(&alloc->pages[pat_o9 + fresh_o9], pat_sub);
+                    if (fresh_b_len > 0)
+                        nv_rs_rmapi_free_page_array(&alloc->pages[fresh_b_start], fresh_b_len);
+                    pr_warn_ratelimited("nvidia_rs: leaking %llu PAT-pooled pages whose WB attribute could not be restored\n",
+                                        leaked);
+                    kvfree(alloc);
+                    nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
+                    return NV_RS_STATUS_NO_MEMORY;
+                }
             }
             alloc->kernel_uc = false;
             alloc->kernel_wc = false;
