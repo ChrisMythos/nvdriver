@@ -2282,12 +2282,12 @@ class TestNodeLockOrder(unittest.TestCase):
                     if sym in kw_skip:
                         continue
                     prefix = rhs[:m.start()]
-                    if re.search(r"(?<!\.)\.\s*$", prefix):
-                        continue
                     suffix = rhs[m.end():]
                     if re.match(r"\s*::\s*[A-Za-z_]", suffix):
                         continue
-                    if re.search(r"::\s*$", prefix):
+                    if re.search(r"(?<!\.)\.\s*$", prefix):
+                        is_prober = sym in all_fn_names
+                    elif re.search(r"::\s*$", prefix):
                         is_prober = is_qualified_prober_ref(
                             rhs, m.start(), sym, cur_mod, local_mod_imp, all_fn_names
                         )
@@ -2591,7 +2591,8 @@ class TestNodeLockOrder(unittest.TestCase):
             def is_prober_sym_at(val_src, pos, sym, cur_mod, base_vis, clean, all_fn_names):
                 prefix = val_src[:pos]
                 if re.search(r"(?<!\.)\.\s*$", prefix):
-                    return False
+                    # Method receiver: fail closed against known prober function names.
+                    return sym in all_fn_names
                 if re.match(r"\s*::\s*[A-Za-z_]", val_src[pos + len(sym):]):
                     return False
                 base_mod_imp = {}
@@ -3388,6 +3389,49 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    let _ = probe(abi);\n"
                 "}\n",
             ),
+            (
+                "bad_method_receiver_probe",
+                "\nstruct Resolver;\n"
+                "impl Resolver {\n"
+                "    fn default_for(&self, abi: GspAbiVersion) -> &'static [u8] {\n"
+                "        auto_default_version_for_abi(abi)\n"
+                "    }\n"
+                "}\n"
+                "fn bad_method_receiver_probe(r: &Resolver, abi: GspAbiVersion) {\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = r.default_for(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_closure_method_receiver_probe",
+                "\nstruct Resolver;\n"
+                "impl Resolver {\n"
+                "    fn default_for(&self, abi: GspAbiVersion) -> &'static [u8] {\n"
+                "        auto_default_version_for_abi(abi)\n"
+                "    }\n"
+                "}\n"
+                "fn bad_closure_method_receiver_probe(r: &Resolver, abi: GspAbiVersion) {\n"
+                "    let f = |a| r.default_for(a);\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = f(abi);\n"
+                "}\n",
+            ),
+            (
+                "bad_transitive_method_receiver_probe",
+                "\nstruct Resolver;\n"
+                "impl Resolver {\n"
+                "    fn default_for(&self, abi: GspAbiVersion) -> &'static [u8] {\n"
+                "        auto_default_version_for_abi(abi)\n"
+                "    }\n"
+                "}\n"
+                "fn method_probe_wrapper(r: &Resolver, abi: GspAbiVersion) {\n"
+                "    let _ = r.default_for(abi);\n"
+                "}\n"
+                "fn bad_transitive_method_receiver_probe(r: &Resolver, abi: GspAbiVersion) {\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    method_probe_wrapper(r, abi);\n"
+                "}\n",
+            ),
         ):
             self.assertTrue(
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
@@ -3532,6 +3576,24 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    const probe: fn(GspAbiVersion) -> GspAbiVersion = safe_attr_mod::probe;\n"
                 "    let _g = VersionLockGuard::acquire();\n"
                 "    let _ = probe(abi);\n"
+                "}\n",
+            ),
+            (
+                "ok_harmless_method_receiver_control",
+                "\nstruct Resolver;\n"
+                "impl Resolver {\n"
+                "    fn default_for(&self, abi: GspAbiVersion) -> &'static [u8] {\n"
+                "        auto_default_version_for_abi(abi)\n"
+                "    }\n"
+                "    fn harmless_method(&self, abi: GspAbiVersion) -> GspAbiVersion {\n"
+                "        abi\n"
+                "    }\n"
+                "}\n"
+                "fn ok_harmless_method_receiver_control(r: &Resolver, abi: GspAbiVersion) {\n"
+                "    let f = |a| r.harmless_method(a);\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = r.harmless_method(abi);\n"
+                "    let _ = f(abi);\n"
                 "}\n",
             ),
         ):
