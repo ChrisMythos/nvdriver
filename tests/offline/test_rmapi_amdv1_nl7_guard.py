@@ -1,0 +1,647 @@
+"""Host C verification of AMD-Vi NextLevel=7 guard-page padding in rmapi_node.c.
+
+Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi_node.c`
+(`nv_rs_rmapi_dma_free_sg_pad`, `nv_rs_rmapi_dma_sg_lead_bytes`,
+`nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_sg_amdv1_nl7_bytes`,
+`nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_map_whole`,
+`nv_rs_rmapi_dma_single_sg_base`, `nv_rs_rmapi_dma_unmap_whole_discard`,
+`nv_rs_dma_sync_range`, `nv_rs_dma_check_needs_sync`) against minimal host
+stubs, under both `CONFIG_IOMMU_API` and non-IOMMU builds.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+RMAPI_NODE_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
+
+
+def extract_c_function(source: str, name: str) -> str:
+    pattern = re.compile(
+        rf"(?m)^static[^\n;]*\b{re.escape(name)}\s*\([^;]*?\)\s*\n\{{",
+        re.DOTALL,
+    )
+    match = pattern.search(source)
+    if match is None:
+        raise AssertionError(f"function {name} not found in {RMAPI_NODE_C}")
+    idx = match.end() - 1
+    depth = 0
+    in_str = False
+    in_chr = False
+    in_line_comment = False
+    in_block_comment = False
+    escape = False
+    n = len(source)
+    while idx < n:
+        ch = source[idx]
+        nxt = source[idx + 1] if idx + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                idx += 1
+        elif in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+        elif in_chr:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == "'":
+                in_chr = False
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                idx += 1
+            elif ch == "/" and nxt == "*":
+                in_block_comment = True
+                idx += 1
+            elif ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_chr = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[match.start() : idx + 1]
+        idx += 1
+    raise AssertionError(f"unterminated function {name}")
+
+
+HARNESS_PREFIX = r"""
+#include <assert.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint64_t dma_addr_t;
+typedef uint64_t phys_addr_t;
+
+#define PAGE_SHIFT 12u
+#define PAGE_SIZE  (1ULL << PAGE_SHIFT)
+#define PAGE_MASK  (~(PAGE_SIZE - 1ULL))
+#define U64_MAX    UINT64_MAX
+
+#define GFP_KERNEL              0u
+#define __GFP_ZERO              1u
+#define DMA_ATTR_SKIP_CPU_SYNC  1UL
+#define NV_RS_DMA_MAX_SEGMENT_SIZE 0x80000000u
+
+#define IOMMU_DOMAIN_IDENTITY 2u
+#define IOMMU_DOMAIN_DMA      3u
+
+#define ALIGN(x, a)      (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
+#define ALIGN_DOWN(x, a) ((x) & ~((a) - 1ULL))
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+static inline int no_printk(const char *fmt, ...) { (void)fmt; return 0; }
+#define pr_debug(fmt, ...) no_printk(fmt, __VA_ARGS__)
+
+enum dma_data_direction {
+    DMA_BIDIRECTIONAL = 0,
+    DMA_TO_DEVICE = 1,
+};
+
+struct page {
+    u64 pfn;
+};
+
+struct iommu_domain {
+    unsigned int type;
+    unsigned long pgsize_bitmap;
+};
+
+struct device {
+    struct iommu_domain *domain;
+};
+
+#ifdef CONFIG_IOMMU_API
+static inline struct iommu_domain *iommu_get_domain_for_dev(struct device *dev)
+{
+    return dev->domain;
+}
+#endif
+
+static inline u64 page_to_pfn(const struct page *p) { return p->pfn; }
+
+struct scatterlist {
+    struct page *page;
+    unsigned int offset;
+    unsigned int length;
+    dma_addr_t dma_address;
+    unsigned int dma_length;
+};
+
+struct sg_table {
+    struct scatterlist *sgl;
+    unsigned int nents;
+    unsigned int orig_nents;
+};
+
+static inline struct page *sg_page(const struct scatterlist *sg) { return sg->page; }
+static inline phys_addr_t sg_phys(const struct scatterlist *sg)
+{
+    return (sg->page->pfn << PAGE_SHIFT) + sg->offset;
+}
+static inline void sg_set_page(struct scatterlist *sg, struct page *page,
+                               unsigned int len, unsigned int offset)
+{
+    sg->page = page;
+    sg->length = len;
+    sg->offset = offset;
+}
+static inline struct scatterlist *sg_next(struct scatterlist *sg) { return sg + 1; }
+
+#define sg_dma_address(sg) ((sg)->dma_address)
+#define sg_dma_len(sg)     ((sg)->dma_length)
+#define for_each_sgtable_sg(sgt, sg, i) \
+    for ((i) = 0, (sg) = (sgt)->sgl; (i) < (sgt)->orig_nents; (i)++, (sg)++)
+#define for_each_sgtable_dma_sg(sgt, sg, i) \
+    for ((i) = 0, (sg) = (sgt)->sgl; (i) < (sgt)->nents; (i)++, (sg)++)
+
+static int g_live_pad_pages;
+static int g_live_sg_tables;
+#ifdef CONFIG_IOMMU_API
+static u64 g_pad_pfn_queue[8];
+static unsigned int g_pad_pfn_idx;
+static unsigned int g_pad_pfn_count;
+#endif
+static bool g_fail_dma_map;
+static bool g_multi_dma_seg;
+static dma_addr_t g_dma_iova_base = 0x100000000ULL;
+
+#ifdef CONFIG_IOMMU_API
+static struct page *alloc_page(unsigned int gfp)
+{
+    struct page *p;
+    assert((gfp & __GFP_ZERO) != 0);
+    p = calloc(1, sizeof(*p));
+    assert(p != NULL);
+    if (g_pad_pfn_idx < g_pad_pfn_count)
+        p->pfn = g_pad_pfn_queue[g_pad_pfn_idx++];
+    else
+        p->pfn = 0x900000ULL + (u64)g_live_pad_pages * 17ULL;
+    g_live_pad_pages++;
+    return p;
+}
+#endif
+
+static void __free_page(struct page *p)
+{
+    assert(p != NULL && g_live_pad_pages > 0);
+    g_live_pad_pages--;
+    free(p);
+}
+
+static int sg_alloc_table(struct sg_table *sgt, unsigned int nents, unsigned int gfp)
+{
+    (void)gfp;
+    sgt->sgl = calloc(nents, sizeof(struct scatterlist));
+    if (!sgt->sgl)
+        return -12;
+    sgt->orig_nents = nents;
+    sgt->nents = nents;
+    g_live_sg_tables++;
+    return 0;
+}
+
+static void sg_free_table(struct sg_table *sgt)
+{
+    assert(sgt->sgl != NULL && g_live_sg_tables > 0);
+    free(sgt->sgl);
+    sgt->sgl = NULL;
+    sgt->nents = 0;
+    sgt->orig_nents = 0;
+    g_live_sg_tables--;
+}
+
+static int sg_alloc_table_from_pages_segment(struct sg_table *sgt, struct page **pages,
+                                             unsigned int n_pages, unsigned int offset,
+                                             unsigned long size, unsigned int max_segment,
+                                             unsigned int gfp)
+{
+    unsigned int runs = 0, i = 0;
+    (void)offset;
+    (void)size;
+    (void)max_segment;
+    (void)gfp;
+    while (i < n_pages) {
+        unsigned int j = i + 1;
+        while (j < n_pages && pages[j]->pfn == pages[j - 1]->pfn + 1)
+            j++;
+        runs++;
+        i = j;
+    }
+    if (sg_alloc_table(sgt, runs, gfp))
+        return -12;
+    i = 0;
+    runs = 0;
+    while (i < n_pages) {
+        unsigned int j = i + 1;
+        while (j < n_pages && pages[j]->pfn == pages[j - 1]->pfn + 1)
+            j++;
+        sg_set_page(&sgt->sgl[runs], pages[i], (j - i) * (unsigned int)PAGE_SIZE, 0);
+        runs++;
+        i = j;
+    }
+    return 0;
+}
+
+static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
+                           enum dma_data_direction dir, unsigned long attrs)
+{
+    u64 total = 0;
+    unsigned int i;
+    (void)dev;
+    (void)dir;
+    (void)attrs;
+    if (g_fail_dma_map)
+        return -5;
+    for (i = 0; i < sgt->orig_nents; i++)
+        total += sgt->sgl[i].length;
+    if (!g_multi_dma_seg) {
+        sgt->nents = 1;
+        sgt->sgl[0].dma_address = g_dma_iova_base;
+        sgt->sgl[0].dma_length = (unsigned int)total;
+    } else {
+        /* Two DMA segments: first holds SG[0] (4 KiB guard or first chunk), second holds rest. */
+        u64 first_len = sgt->sgl[0].length;
+        assert(total > first_len && sgt->orig_nents >= 2);
+        sgt->nents = 2;
+        sgt->sgl[0].dma_address = g_dma_iova_base;
+        sgt->sgl[0].dma_length = (unsigned int)first_len;
+        sgt->sgl[1].dma_address = g_dma_iova_base + 0x40000000ULL;
+        sgt->sgl[1].dma_length = (unsigned int)(total - first_len);
+    }
+    return 0;
+}
+
+static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
+                              enum dma_data_direction dir, unsigned long attrs)
+{
+    (void)dev;
+    (void)sgt;
+    (void)dir;
+    (void)attrs;
+}
+
+struct nv_rs_rmapi_alloc {
+    u64 count;
+    struct page **pages;
+};
+
+struct nv_rs_dma_sync_ctx {
+    u64 offset;
+    u64 length;
+    u32 gpu_id;
+    bool filter_gpu;
+};
+
+struct nv_rs_dma_check_ctx {
+    const struct nv_rs_rmapi_alloc *alloc;
+    u64 offset;
+    u64 length;
+    bool needs_sync;
+};
+
+struct nv_rs_rmapi_dma_map {
+    struct device *dev;
+    enum dma_data_direction dir;
+    u32 gpu_id;
+    u64 count;
+    struct sg_table sgt;
+    struct page *sg_pad_page;
+    bool sg_mapped;
+    u64 map_bytes;
+    bool coherent;
+    bool contiguous;
+    bool needs_sync;
+    u64 encoded[];
+};
+
+static u64 g_sync_calls;
+static dma_addr_t g_first_sync_addr;
+static u64 g_check_calls;
+static dma_addr_t g_first_check_addr;
+static u64 g_first_check_pfn;
+
+static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
+                                       size_t size, enum dma_data_direction dir)
+{
+    (void)dev;
+    (void)size;
+    (void)dir;
+    if (g_sync_calls == 0)
+        g_first_sync_addr = addr;
+    g_sync_calls++;
+}
+
+static void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
+                                    size_t size, enum dma_data_direction dir)
+{
+    dma_sync_single_for_device(dev, addr, size, dir);
+}
+
+static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
+                                      struct page *page, u64 in_page_off)
+{
+    (void)dev;
+    (void)in_page_off;
+    if (g_check_calls == 0) {
+        g_first_check_addr = addr;
+        g_first_check_pfn = page->pfn;
+    }
+    g_check_calls++;
+    return false;
+}
+"""
+
+HARNESS_MAIN = r"""
+static struct nv_rs_rmapi_dma_map *alloc_dm(struct device *dev, u64 count)
+{
+    struct nv_rs_rmapi_dma_map *dm =
+        calloc(1, sizeof(*dm) + (size_t)count * sizeof(dm->encoded[0]));
+    assert(dm != NULL);
+    dm->dev = dev;
+    dm->dir = DMA_BIDIRECTIONAL;
+    dm->count = count;
+    return dm;
+}
+
+static void build_contig_pages(struct page *backing, struct page **ptrs,
+                               u64 count, u64 start_pfn)
+{
+    for (u64 i = 0; i < count; i++) {
+        backing[i].pfn = start_pfn + i;
+        ptrs[i] = &backing[i];
+    }
+}
+
+int main(void)
+{
+    struct iommu_domain dom_amdv1 = {
+        .type = IOMMU_DOMAIN_DMA,
+        .pgsize_bitmap = PAGE_SIZE | (PAGE_SIZE << 1) | (PAGE_SIZE << 9),
+    };
+    struct iommu_domain dom_vtd = {
+        .type = IOMMU_DOMAIN_DMA,
+        .pgsize_bitmap = PAGE_SIZE | (PAGE_SIZE << 9),
+    };
+    struct iommu_domain dom_ident = {
+        .type = IOMMU_DOMAIN_IDENTITY,
+        .pgsize_bitmap = PAGE_SIZE | (PAGE_SIZE << 1),
+    };
+    struct device dev_amd = { .domain = &dom_amdv1 };
+    struct device dev_vtd = { .domain = &dom_vtd };
+    struct device dev_ident = { .domain = &dom_ident };
+    struct device dev_none = { .domain = NULL };
+
+#ifdef CONFIG_IOMMU_API
+    /* 1. IOMMU capability gate. */
+    assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_amd) == true);
+    assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_vtd) == false);
+    assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_ident) == false);
+    assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_none) == false);
+    assert(nv_rs_dev_has_amdv1_8k_iommu(NULL) == false);
+#endif
+
+    /* Allocate reusable 32 MiB (8192 pages) backing array. */
+    enum { N_32M = 8192 };
+    struct page *backing = calloc(N_32M, sizeof(*backing));
+    struct page **ptrs = calloc(N_32M, sizeof(*ptrs));
+    assert(backing && ptrs);
+
+    /* 2. Small (< 32 MiB, e.g. 2 MiB = 512 pages) buffer shifted by 8 KiB is NEVER padded. */
+    build_contig_pages(backing, ptrs, 512, 0x100002ULL);
+    struct nv_rs_rmapi_dma_map *dm_small = alloc_dm(&dev_amd, 512);
+    assert(nv_rs_rmapi_dma_map_whole(dm_small, ptrs) == true);
+    assert(dm_small->sg_pad_page == NULL);
+    assert(nv_rs_rmapi_dma_sg_lead_bytes(dm_small) == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm_small);
+    free(dm_small);
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
+
+    /* 3. 32 MiB buffer shifted by 8 KiB (start_pfn = 0x100002 -> bit 12 matches 0, bit 13 differs):
+     *    100% NextLevel=7 (`8 KiB .. 256 KiB`), +4 KiB shift reduces NL7 to 0. */
+    build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
+
+    /* 3a. Intel VT-d & identity domains never pad. */
+    struct nv_rs_rmapi_dma_map *dm_vtd = alloc_dm(&dev_vtd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm_vtd, ptrs) == true);
+    assert(dm_vtd->sg_pad_page == NULL);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm_vtd);
+    free(dm_vtd);
+
+    struct nv_rs_rmapi_dma_map *dm_id = alloc_dm(&dev_ident, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm_id, ptrs) == true);
+    assert(dm_id->sg_pad_page == NULL);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm_id);
+    free(dm_id);
+
+    /* 3b. AMD-Vi translating domain pads, offsets base/sync/check by PAGE_SIZE, frees cleanly. */
+    struct nv_rs_rmapi_dma_map *dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    {
+        u64 base = 0;
+        u64 expected_lead =
+#ifdef CONFIG_IOMMU_API
+            PAGE_SIZE;
+        assert(dm->sg_pad_page != NULL);
+        assert(g_live_pad_pages == 1);
+#else
+            0;
+        (void)dev_none;
+        assert(dm->sg_pad_page == NULL);
+#endif
+        assert(nv_rs_rmapi_dma_sg_lead_bytes(dm) == expected_lead);
+        assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) == true);
+        assert(base == g_dma_iova_base + expected_lead);
+
+        /* Sync range starts at real page 0 -> DMA addr = g_dma_iova_base + expected_lead. */
+        struct nv_rs_dma_sync_ctx sctx = { .offset = 0, .length = 2 * PAGE_SIZE, .filter_gpu = false };
+        g_sync_calls = 0;
+        g_first_sync_addr = 0;
+        nv_rs_dma_sync_range(dm, &sctx, true);
+        assert(g_sync_calls == 2 && g_first_sync_addr == g_dma_iova_base + expected_lead);
+
+        /* Check needs_sync maps real page 0 to g_dma_iova_base + expected_lead & pages[0]. */
+        struct nv_rs_rmapi_alloc alloc = { .count = N_32M, .pages = ptrs };
+        struct nv_rs_dma_check_ctx cctx = { .alloc = &alloc, .offset = 0, .length = 2 * PAGE_SIZE, .needs_sync = false };
+        g_check_calls = 0;
+        g_first_check_addr = 0;
+        g_first_check_pfn = 0;
+        nv_rs_dma_check_needs_sync(dm, &cctx);
+        assert(cctx.needs_sync == false && g_check_calls == 2);
+        assert(g_first_check_addr == g_dma_iova_base + expected_lead && g_first_check_pfn == 0x100002ULL);
+
+#ifdef CONFIG_IOMMU_API
+        /* Overflow guard on sync_range returns without syncing. */
+        sctx.offset = U64_MAX - 0x100ULL;
+        sctx.length = 0x100ULL;
+        g_sync_calls = 0;
+        nv_rs_dma_sync_range(dm, &sctx, true);
+        assert(g_sync_calls == 0);
+
+        /* Overflow guard on check_needs_sync fails closed (`needs_sync = true`). */
+        cctx.offset = U64_MAX - 0x100ULL;
+        cctx.length = 0x100ULL;
+        cctx.needs_sync = false;
+        nv_rs_dma_check_needs_sync(dm, &cctx);
+        assert(cctx.needs_sync == true);
+#endif
+    }
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0 && g_live_sg_tables == 0);
+    free(dm);
+
+#ifdef CONFIG_IOMMU_API
+    /* 4. Adjacent-PFN retry: first pad PFN == pages[0] - 1 retried once -> succeeds. */
+    g_pad_pfn_queue[0] = 0x100001ULL; /* adjacent to 0x100002 */
+    g_pad_pfn_queue[1] = 0x555555ULL;
+    g_pad_pfn_idx = 0;
+    g_pad_pfn_count = 2;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page != NULL && dm->sg_pad_page->pfn == 0x555555ULL && g_live_pad_pages == 1);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
+
+    /* 4b. Both pad PFNs adjacent -> both freed, falls back unpadded cleanly. */
+    g_pad_pfn_queue[0] = 0x100001ULL;
+    g_pad_pfn_queue[1] = 0x100001ULL;
+    g_pad_pfn_idx = 0;
+    g_pad_pfn_count = 2;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+    g_pad_pfn_count = 0;
+
+    /* 5. Clean >= 512 KiB / 2 MiB THP buffer (start_pfn aligned to 2 MiB = 512 pages):
+     *    bytes_nl7 == 0, fast_large == 32 MiB -> NEVER padded. */
+    build_contig_pages(backing, ptrs, N_32M, 0x200000ULL);
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+
+    /* 5b. Predominantly 2 MiB THP (75% clean 2M + 25% - 1M = 21.875% NL7): THP guard protects it. */
+    /* First 6144 pages (24 MiB) clean 2M aligned; last 2048 pages split: 1536 (6 MiB) shifted +8K NL7, 512 clean 2M. */
+    build_contig_pages(backing, ptrs, 6144, 0x200000ULL);
+    build_contig_pages(backing + 6144, ptrs + 6144, 1536, 0x300002ULL);
+    build_contig_pages(backing + 7680, ptrs + 7680, 512, 0x400000ULL);
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+
+    /* 6. Mixed-parity buffer (12 MiB even NL7 + 20 MiB odd 4K): +4 KiB shift would increase NL7
+     *    (padded_nl7 = 20 MiB - 8 KiB > bytes_nl7 = 12 MiB), so NOT padded. */
+    build_contig_pages(backing, ptrs, 3072, 0x100002ULL);
+    build_contig_pages(backing + 3072, ptrs + 3072, 5120, 0x300003ULL);
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+
+    /* 7. Multi-segment DMA table skips guard page when populating dm->encoded[]. */
+    build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
+    g_multi_dma_seg = true;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+    assert(dm->sg_pad_page != NULL && dm->sgt.nents == 2);
+    assert(dm->encoded[0] == (g_dma_iova_base + 0x40000000ULL) + 1);
+    assert(dm->encoded[N_32M - 1] == (g_dma_iova_base + 0x40000000ULL + ((N_32M - 1) << PAGE_SHIFT)) + 1);
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    free(dm);
+    g_multi_dma_seg = false;
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
+
+    /* 8. dma_map_sgtable failure frees both sgt and sg_pad_page cleanly (zero leak). */
+    g_fail_dma_map = true;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+    assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0 && g_live_sg_tables == 0);
+    free(dm);
+    g_fail_dma_map = false;
+#endif
+
+    free(ptrs);
+    free(backing);
+    assert(g_live_pad_pages == 0 && g_live_sg_tables == 0);
+    return 0;
+}
+"""
+
+
+class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
+    def _run_c_harness(self, extra_cflags: list[str]) -> None:
+        source = RMAPI_NODE_C.read_text(encoding="utf-8")
+        fns = [
+            "nv_rs_rmapi_dma_free_sg_pad",
+            "nv_rs_rmapi_dma_sg_lead_bytes",
+        ]
+        if "-DCONFIG_IOMMU_API=1" in extra_cflags:
+            fns.extend([
+                "nv_rs_dev_has_amdv1_8k_iommu",
+                "nv_rs_sg_amdv1_nl7_bytes",
+            ])
+        fns.extend([
+            "nv_rs_rmapi_dma_try_pad_amdv1_sgt",
+            "nv_rs_rmapi_dma_map_whole",
+            "nv_rs_rmapi_dma_single_sg_base",
+            "nv_rs_rmapi_dma_unmap_whole_discard",
+            "nv_rs_dma_sync_range",
+            "nv_rs_dma_check_needs_sync",
+        ])
+        extracted = "\n\n".join(extract_c_function(source, fn) for fn in fns)
+        full_src = "\n".join((HARNESS_PREFIX, extracted, HARNESS_MAIN))
+        out_dir = ROOT / "target/pci-bridge"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out_dir) as work:
+            src_path = Path(tmp) / "rmapi_amdv1_nl7_test.c"
+            bin_path = Path(work) / "rmapi_amdv1_nl7_test"
+            src_path.write_text(full_src, encoding="utf-8")
+            cc = os.environ.get("CC", "cc")
+            compile_proc = subprocess.run(
+                [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", *extra_cflags, str(src_path), "-o", str(bin_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_proc.returncode, 0, compile_proc.stderr)
+            run_proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
+
+    def test_with_iommu_api(self) -> None:
+        self._run_c_harness(["-DCONFIG_IOMMU_API=1"])
+
+    def test_without_iommu_api(self) -> None:
+        self._run_c_harness([])
+
+
+if __name__ == "__main__":
+    unittest.main()
