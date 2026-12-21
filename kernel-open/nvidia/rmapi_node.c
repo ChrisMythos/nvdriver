@@ -1214,11 +1214,26 @@ MODULE_PARM_DESC(pat_page_pool_mb,
 
 /*
  * Shrinker-backed high-order write-back (WB) page pool for `cache == 0`
- * (`NV_MEMORY_CACHED`) sysmem allocations. Mirrors OGKM 620.73.04
- * `NVreg_EnableSystemMemoryPools` (orders 4..9, shrinker `seeks = 1`,
- * background `clear_page()` scrubbing, retained across client closes and
- * reclaimed under memory pressure, when lowered via sysfs, or on module exit).
- * Distinct from `system_memory_pool_retain_mb` (unshrinkable order-0 pool).
+ * (`NV_MEMORY_CACHED`) sysmem allocations.
+ *
+ * Parity & policy reconciliation vs 580.178.04 OGKM:
+ * - In 580.178.04 (`kernel-open/nvidia/nv-vm.c:482-537,606-632`,
+ *   `kernel-open/nvidia/nv-reg.h:333-344,976`), `nv_free_system_pages()` returns
+ *   WB pages directly to the Linux buddy allocator with no shrinker-backed WB
+ *   pool and no cross-client retention (`MemoryPoolSize` is ESXi-only, default 0).
+ * - In 620.73.04, NVIDIA added shrinker-backed high-order WB pools
+ *   (`NVreg_EnableSystemMemoryPools`, orders 4..9, shrinker `seeks = 1`,
+ *   background `clear_page()` scrubbing, retained across client closes and
+ *   reclaimed under memory pressure).
+ * - Like `pat_page_pool_mb` (default 160 MiB) and `gsp_abi` (default 620), this
+ *   kernel-internal allocator cache is enabled by default (`wb_highorder_pool_mb = 512`)
+ *   to match 620-series pinned/pageable sysmem throughput on the default `gsp_abi=620`
+ *   path while preserving identical 580.178.04 RM/UVM/CUDA observable semantics
+ *   (every reused page is WB, exclusive `page_count == 1`, zeroed before reuse
+ *   matching `580.178.04` `nv-vm.c:265,539`, and bounded by `memory_max`/`total_max`
+ *   and kernel shrinker reclaim). Setting `wb_highorder_pool_mb=0` disables WB
+ *   retention and restores 580.178.04's direct buddy-free path immediately.
+ * Distinct from `system_memory_pool_retain_mb` (unshrinkable order-0 pool, default 0).
  */
 static unsigned int wb_highorder_pool_mb = 512;
 static int nv_rs_wb_ho_pool_cap_set(const char *val, const struct kernel_param *kp);
@@ -2695,18 +2710,19 @@ static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
     return detached;
 }
 
-static void nv_rs_ho_scrub_work_fn(struct work_struct *work)
+/* Takes the highest-order dirty chunk out of poppable inventory for background
+ * scrubbing. Serializes under `nv_rs_rmapi_alloc_lock` -> `pool->lock` and
+ * retires any excess reservation credit consistently with detach and pop so
+ * `nv_rs_pool_credit[k] <= min(nv_rs_pool_claims[k], avail[k])` always holds. */
+static struct nv_rs_ho_chunk *nv_rs_ho_pool_scrub_take(struct nv_rs_ho_pool *pool)
 {
-    struct nv_rs_ho_pool *pool = container_of(work, struct nv_rs_ho_pool, scrub_work);
+    struct nv_rs_ho_chunk *chunk = NULL;
+    u64 avail_after;
+    int oi;
 
-    for (;;) {
-        struct nv_rs_ho_chunk *chunk = NULL;
-        int oi;
-
-        if (atomic_read(&pool->stopping))
-            break;
-
-        spin_lock(&pool->lock);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    spin_lock(&pool->lock);
+    if (!atomic_read(&pool->stopping)) {
         for (oi = (int)pool->cfg->num_orders - 1; oi >= 0; oi--) {
             if (!list_empty(&pool->dirty_list[oi])) {
                 chunk = list_first_entry(&pool->dirty_list[oi],
@@ -2718,32 +2734,53 @@ static void nv_rs_ho_scrub_work_fn(struct work_struct *work)
                 break;
             }
         }
-        spin_unlock(&pool->lock);
+    }
+    avail_after = pool->pages > pool->in_scrub_pages
+                      ? pool->pages - pool->in_scrub_pages
+                      : 0;
+    spin_unlock(&pool->lock);
+    if (chunk)
+        nv_rs_pool_sync_credit_locked(pool->cfg->kind, avail_after);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return chunk;
+}
 
+static bool nv_rs_ho_pool_scrub_finish(struct nv_rs_ho_pool *pool,
+                                       struct nv_rs_ho_chunk *chunk,
+                                       bool completed)
+{
+    bool keep_going = completed;
+
+    spin_lock(&pool->lock);
+    pool->in_scrub_pages -= chunk->nr_pages;
+    atomic64_sub((s64)chunk->nr_pages, &pool->in_scrub_total);
+    pool->order_pages[chunk->order_idx] += chunk->nr_pages;
+    if (completed && !atomic_read(&pool->stopping)) {
+        list_add(&chunk->node, &pool->clean_list[chunk->order_idx]);
+    } else {
+        list_add(&chunk->node, &pool->dirty_list[chunk->order_idx]);
+        keep_going = false;
+    }
+    spin_unlock(&pool->lock);
+    return keep_going;
+}
+
+static void nv_rs_ho_scrub_work_fn(struct work_struct *work)
+{
+    struct nv_rs_ho_pool *pool = container_of(work, struct nv_rs_ho_pool, scrub_work);
+
+    for (;;) {
+        struct nv_rs_ho_chunk *chunk;
+        bool completed;
+
+        if (atomic_read(&pool->stopping))
+            break;
+        chunk = nv_rs_ho_pool_scrub_take(pool);
         if (!chunk)
             break;
-
-        if (nv_rs_ho_pool_scrub_chunk(pool, chunk, true)) {
-            spin_lock(&pool->lock);
-            pool->in_scrub_pages -= chunk->nr_pages;
-            atomic64_sub((s64)chunk->nr_pages, &pool->in_scrub_total);
-            pool->order_pages[chunk->order_idx] += chunk->nr_pages;
-            if (atomic_read(&pool->stopping)) {
-                list_add(&chunk->node, &pool->dirty_list[chunk->order_idx]);
-                spin_unlock(&pool->lock);
-                break;
-            }
-            list_add(&chunk->node, &pool->clean_list[chunk->order_idx]);
-            spin_unlock(&pool->lock);
-        } else {
-            spin_lock(&pool->lock);
-            pool->in_scrub_pages -= chunk->nr_pages;
-            atomic64_sub((s64)chunk->nr_pages, &pool->in_scrub_total);
-            pool->order_pages[chunk->order_idx] += chunk->nr_pages;
-            list_add(&chunk->node, &pool->dirty_list[chunk->order_idx]);
-            spin_unlock(&pool->lock);
+        completed = nv_rs_ho_pool_scrub_chunk(pool, chunk, true);
+        if (!nv_rs_ho_pool_scrub_finish(pool, chunk, completed))
             break;
-        }
         cond_resched();
     }
 }
@@ -2885,37 +2922,31 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
         bool got = false;
         int oi;
 
+        /* Match `nv_rs_ho_pool_can_reuse()` exactly: greedily pick the largest
+         * fitting order first, preferring clean over dirty at that order so a
+         * smaller clean chunk can never block a larger dirty exact-fit chunk. */
         for (oi = (int)pool->cfg->num_orders - 1; oi >= 0; oi--) {
             u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
 
-            if (remain >= span && !list_empty(&pool->clean_list[oi])) {
+            if (remain < span)
+                continue;
+            if (!list_empty(&pool->clean_list[oi])) {
                 chunk = list_first_entry(&pool->clean_list[oi],
                                          struct nv_rs_ho_chunk, node);
                 list_move_tail(&chunk->node, &clean_chunks);
-                pool->order_pages[oi] -= span;
-                pool->pages -= span;
-                remain -= span;
-                popped += span;
-                got = true;
-                break;
+            } else if (!list_empty(&pool->dirty_list[oi])) {
+                chunk = list_first_entry(&pool->dirty_list[oi],
+                                         struct nv_rs_ho_chunk, node);
+                list_move_tail(&chunk->node, &dirty_chunks);
+            } else {
+                continue;
             }
-        }
-        if (!got) {
-            for (oi = (int)pool->cfg->num_orders - 1; oi >= 0; oi--) {
-                u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
-
-                if (remain >= span && !list_empty(&pool->dirty_list[oi])) {
-                    chunk = list_first_entry(&pool->dirty_list[oi],
-                                             struct nv_rs_ho_chunk, node);
-                    list_move_tail(&chunk->node, &dirty_chunks);
-                    pool->order_pages[oi] -= span;
-                    pool->pages -= span;
-                    remain -= span;
-                    popped += span;
-                    got = true;
-                    break;
-                }
-            }
+            pool->order_pages[oi] -= span;
+            pool->pages -= span;
+            remain -= span;
+            popped += span;
+            got = true;
+            break;
         }
         if (!got)
             break;
@@ -3296,6 +3327,19 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
     nv_rs_rmapi_trim_page_pools((unsigned long)retain_pages);
 }
 
+static void nv_rs_rmapi_trim_wb_order0_for_target(u64 target, bool preserve_claims)
+{
+    u64 ho_pages, wb_target;
+
+    if (nv_rs_sysmem_pool_len() == 0)
+        return;
+    ho_pages = nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) +
+               nv_rs_ho_pool_total_pages(&nv_rs_pat_pool);
+    wb_target = target > ho_pages ? target - ho_pages : 0;
+    if (nv_rs_sysmem_pool_len() > wb_target)
+        nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, preserve_claims);
+}
+
 /* Trims idle/unclaimed order-0 WB pages first, then idle/unclaimed WB high-order
  * pages, then idle/unclaimed PAT pages, down to at most `target` combined pages
  * without disturbing in-flight reservations. If `total_pool > target` still holds
@@ -3305,13 +3349,7 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
  * the combined pool count actually decreased below `before_total`. */
 static bool nv_rs_rmapi_trim_pools_to(u64 target, u64 before_total, bool preserve_claims)
 {
-    if (nv_rs_sysmem_pool_len() > 0) {
-        u64 ho_pages = nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) +
-                       nv_rs_ho_pool_total_pages(&nv_rs_pat_pool);
-        u64 wb_target = target > ho_pages ? target - ho_pages : 0;
-        if (nv_rs_sysmem_pool_len() > wb_target)
-            nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, true);
-    }
+    nv_rs_rmapi_trim_wb_order0_for_target(target, true);
     if (nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, target, true, false);
     if (nv_rs_rmapi_total_pool_pages() > target)
@@ -3320,13 +3358,8 @@ static bool nv_rs_rmapi_trim_pools_to(u64 target, u64 before_total, bool preserv
         nv_rs_ho_pool_trim_to(&nv_rs_wb_ho_pool, target, false, false);
     if (nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_ho_pool_trim_to(&nv_rs_pat_pool, target, false, false);
-    if (!preserve_claims && nv_rs_rmapi_total_pool_pages() > target && nv_rs_sysmem_pool_len() > 0) {
-        u64 ho_pages = nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) +
-                       nv_rs_ho_pool_total_pages(&nv_rs_pat_pool);
-        u64 wb_target = target > ho_pages ? target - ho_pages : 0;
-        if (nv_rs_sysmem_pool_len() > wb_target)
-            nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, false);
-    }
+    if (!preserve_claims && nv_rs_rmapi_total_pool_pages() > target)
+        nv_rs_rmapi_trim_wb_order0_for_target(target, false);
     return nv_rs_rmapi_total_pool_pages() < before_total;
 }
 
@@ -5178,7 +5211,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     enum nv_rs_pool_kind claim_kind = NV_RS_POOL_NONE;
     u64 local_claim = 0;
     u64 index, pat_pooled = 0, ho_pooled = 0;
-    u64 o9_pages = 0, o4_8_pages = 0, o0_pages = 0;
+    u64 o9_plus_pages = 0, o4_8_pages = 0, o1_3_pages = 0, o0_pages = 0;
     u64 pool, map_pages;
     u64 tok = 0;
     bool ok;
@@ -5299,9 +5332,11 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         for (; index < total_order_pages; index++)
             __free_page(head + index);
         if (order >= 9)
-            o9_pages = count;
+            o9_plus_pages = count;
         else if (order >= 4)
             o4_8_pages = count;
+        else if (order >= 1)
+            o1_3_pages = count;
         else
             o0_pages = count;
     } else {
@@ -5332,10 +5367,10 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         }
         if (local_claim > 0) {
             /* Admission counted pooled pages as reuse, but pop returned fewer pages (e.g.,
-             * background scrub took a dirty chunk, clean-first pop left an oversized dirty
-             * chunk, or concurrent pop/trim drained the pool). Convert the unpopped shortfall
-             * from a pool-reuse claim to a fresh reservation against the current pool total
-             * before allocating any fresh pages so `memory_max` can never be exceeded. */
+             * background scrub took a dirty chunk, cap was lowered to 0, or concurrent
+             * pop/trim drained the pool). Convert the unpopped shortfall from a pool-reuse
+             * claim to a fresh reservation against the current pool total before allocating
+             * any fresh pages so `memory_max` can never be exceeded. */
             u64 shortfall = local_claim;
             bool short_ok;
             bool need_wb_ho_trim = false;
@@ -5388,7 +5423,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                         for (k = 0; k < span; k++)
                             alloc->pages[index + k] = head + k;
                         if (ord == 9)
-                            o9_pages += span;
+                            o9_plus_pages += span;
                         else
                             o4_8_pages += span;
                         index += span;
@@ -5481,9 +5516,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     }
     alloc->token = tok;
     *token = tok;
-    pr_debug("nvidia_rs: os_alloc_pages count=%llu cache=%u contig=%u ho_pooled=%llu o9=%llu o4_8=%llu o0=%llu\n",
+    pr_debug("nvidia_rs: os_alloc_pages count=%llu cache=%u contig=%u ho_pooled=%llu o9_plus=%llu o4_8=%llu o1_3=%llu o0=%llu\n",
              count, cache, (unsigned int)alloc->contiguous,
-             ho_pooled + pat_pooled, o9_pages, o4_8_pages, o0_pages);
+             ho_pooled + pat_pooled, o9_plus_pages, o4_8_pages, o1_3_pages, o0_pages);
     return 0;
 }
 
