@@ -1981,7 +1981,26 @@ class TestNodeLockOrder(unittest.TestCase):
                 r"^((?:#\[[^\]]*\]\s*)*)([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)(.+);$",
                 flags=re.S,
             )
-            cfg_attr_pat = re.compile(r"#\[\s*cfg(?:_attr)?\s*\(")
+            def attr_may_remove_item(attr_body):
+                body = attr_body.strip()
+                if re.match(r"^(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*cfg\s*\(", body):
+                    return True
+                m_ca = re.match(
+                    r"^(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*cfg_attr\s*\(", body
+                )
+                if not m_ca:
+                    return False
+                close_p = body.rfind(")")
+                if close_p < m_ca.end():
+                    return True
+                inner_args = split_top_level_commas(body[m_ca.end():close_p])
+                return any(attr_may_remove_item(arg) for arg in inner_args[1:])
+
+            def has_removing_cfg_attr(attrs_text):
+                return any(
+                    attr_may_remove_item(am[1])
+                    for am in re.finditer(r"#\[([^\]]*)\]", attrs_text)
+                )
 
             def parse_use_tree(prefix, tree_src):
                 """Expand a Rust `use` tree into `(path_segments, orig_name, alias_name)` tuples."""
@@ -2401,13 +2420,13 @@ class TestNodeLockOrder(unittest.TestCase):
                         flags=re.S,
                     )
                     if um:
-                        is_cfg = cfg_attr_pat.search(um[1]) is not None
+                        is_cfg = has_removing_cfg_attr(um[1])
                         for path_segs, orig, alias in parse_use_tree([], um[2]):
                             hoisted_uses.append((is_cfg, path_segs, orig, alias))
                         continue
                     cm = const_stmt_pat.match(item)
                     if cm:
-                        is_cfg = cfg_attr_pat.search(cm[1]) is not None
+                        is_cfg = has_removing_cfg_attr(cm[1])
                         hoisted_consts.append((is_cfg, cm[2], cm[3]))
                 # 1a. Resolve block-local module imports monotonically (accumulating
                 # cfg-alternative targets so mutually exclusive cfg imports converge).
@@ -2518,7 +2537,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         cur = []
                         lm = let_stmt_pat.match(stmt)
                         if lm:
-                            is_cfg = cfg_attr_pat.search(lm[1]) is not None
+                            is_cfg = has_removing_cfg_attr(lm[1])
                             lhs_idents = lhs_binding_idents(lm[2])
                             is_p = rhs_has_prober_callable(
                                 lm[3], active, cur_mod, local_mod_imp, all_fn_names
@@ -2533,7 +2552,7 @@ class TestNodeLockOrder(unittest.TestCase):
                         else:
                             am = assign_stmt_pat.match(stmt)
                             if am and am[2] not in kw_skip:
-                                is_cfg = cfg_attr_pat.search(am[1]) is not None
+                                is_cfg = has_removing_cfg_attr(am[1])
                                 if rhs_has_prober_callable(
                                     am[3], active, cur_mod, local_mod_imp, all_fn_names
                                 ):
@@ -3307,6 +3326,16 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    MOD_F(abi);\n"
                 "}\n",
             ),
+            (
+                "bad_cfg_attr_nested_cfg_shadow_retains_prober",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "fn bad_cfg_attr_nested_cfg_shadow_retains_prober(abi: GspAbiVersion) {\n"
+                "    #[cfg_attr(test, cfg(unix))]\n"
+                "    let probe = |x: GspAbiVersion| x;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n",
+            ),
         ):
             self.assertTrue(
                 any(bad_fn_name in e and "while holding VersionLockGuard" in e
@@ -3411,6 +3440,46 @@ class TestNodeLockOrder(unittest.TestCase):
                 "    g(abi);\n"
                 "    SAFE_LOCAL_F(abi);\n"
                 "    SAFE_MOD_F(abi);\n"
+                "}\n",
+            ),
+            (
+                "ok_cfg_attr_allow_shadows_mod_alias",
+                "\nuse crate::rmapi_node::auto_default_version_for_abi as probe;\n"
+                "mod probe_attr_mod {\n"
+                "    pub fn run(abi: GspAbiVersion) { let _ = auto_default_version_for_abi(abi); }\n"
+                "}\n"
+                "mod safe_attr_mod {\n"
+                "    pub fn probe(x: GspAbiVersion) -> GspAbiVersion { x }\n"
+                "    pub fn run(_abi: GspAbiVersion) {}\n"
+                "}\n"
+                "fn ok_cfg_attr_allow_let_and_assign(abi: GspAbiVersion) {\n"
+                "    #[cfg_attr(test, allow(unused_variables))]\n"
+                "    let probe = |x: GspAbiVersion| x;\n"
+                "    let mut f: fn(GspAbiVersion) -> GspAbiVersion = |x| x;\n"
+                "    f = auto_default_version_for_abi;\n"
+                "    #[cfg_attr(all(test, unix), allow(unused_assignments))]\n"
+                "    f = safe_attr_mod::probe;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "    let _ = f(abi);\n"
+                "}\n"
+                "fn ok_cfg_attr_allow_use(abi: GspAbiVersion) {\n"
+                "    #[cfg_attr(test, allow(unused_imports))]\n"
+                "    use crate::safe_attr_mod::probe;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
+                "}\n"
+                "fn ok_cfg_attr_allow_mod_use(abi: GspAbiVersion) {\n"
+                "    #[cfg_attr(test, allow(unused_imports))]\n"
+                "    use crate::safe_attr_mod as probe_attr_mod;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    probe_attr_mod::run(abi);\n"
+                "}\n"
+                "fn ok_cfg_attr_allow_const(abi: GspAbiVersion) {\n"
+                "    #[cfg_attr(test, allow(dead_code))]\n"
+                "    const probe: fn(GspAbiVersion) -> GspAbiVersion = safe_attr_mod::probe;\n"
+                "    let _g = VersionLockGuard::acquire();\n"
+                "    let _ = probe(abi);\n"
                 "}\n",
             ),
         ):
