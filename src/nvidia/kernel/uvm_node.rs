@@ -1328,6 +1328,24 @@ impl SysmemPageTree {
         })
     }
 
+    /// Validates a 4 KiB VIDMEM table range and live allocator generation once, executes `op`
+    /// against `(window, phys_addr)`, and logs via [`pt_write_failed`] on failure.
+    fn with_vid_write(
+        &self,
+        page: &PtPage,
+        offset: u32,
+        count: u32,
+        op: impl FnOnce(&PtWindow, u64) -> bool,
+    ) -> bool {
+        let written = self
+            .vid_write_area(page, offset, count)
+            .is_some_and(|area| op(&area.window, page.phys + u64::from(offset)));
+        if !written {
+            pt_write_failed(self.gpu_id, page.phys, offset);
+        }
+        written
+    }
+
     /// One entry of table `page_idx`. False: not written (no such table, an offset past it, or a video memory table
     /// from another allocator than the tree's live [`VidArea`], or one its BAR1 window does not reach); logged,
     /// rate-limited ([`pt_write_failed`]). Under the RM API lock the allocator's generation now is checked too.
@@ -1337,13 +1355,7 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = self
-                .vid_write_area(page, offset, 1)
-                .is_some_and(|area| vid_pt_wr64(&area.window, page.phys + u64::from(offset), val));
-            if !written {
-                pt_write_failed(self.gpu_id, page.phys, offset);
-            }
-            return written;
+            return self.with_vid_write(page, offset, 1, |w, phys| vid_pt_wr64(w, phys, val));
         }
         // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page
         // allocated for this tree; `nv_rs_uvm_write64_for_dev` validates bounds within 4 KiB.
@@ -1374,13 +1386,9 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = self.vid_write_area(page, first_offset, count).is_some_and(|area| {
-                vid_pt_wr64_batch(&area.window, page.phys + u64::from(first_offset), vals)
+            return self.with_vid_write(page, first_offset, count, |w, phys| {
+                vid_pt_wr64_batch(w, phys, vals)
             });
-            if !written {
-                pt_write_failed(self.gpu_id, page.phys, first_offset);
-            }
-            return written;
         }
         if !Self::table_batch_range_valid(first_offset, count) {
             return false;
@@ -1413,13 +1421,9 @@ impl SysmemPageTree {
             return false;
         };
         if page.vid() {
-            let written = self.vid_write_area(page, first_offset, count).is_some_and(|area| {
-                vid_pt_zero64_batch(&area.window, page.phys + u64::from(first_offset), count)
+            return self.with_vid_write(page, first_offset, count, |w, phys| {
+                vid_pt_zero64_batch(w, phys, count)
             });
-            if !written {
-                pt_write_failed(self.gpu_id, page.phys, first_offset);
-            }
-            return written;
         }
         if !Self::table_batch_range_valid(first_offset, count) {
             return false;
@@ -7086,6 +7090,61 @@ mod tests {
         });
 
         locked(|| tree.destroy(&mut pools));
+    }
+
+    #[test]
+    fn sysmem_write64_and_zero64_batch_enforce_bounds_without_partial_writes() {
+        const GPU: u32 = 18;
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        assert!(!tree.root_vid(), "expected sysmem page-table page");
+
+        let vals = [0xaaaa_0001u64, 0xbbbb_0002, 0xcccc_0003, 0xdddd_0004];
+        let alt = [0x9999_0001u64, 0x8888_0002, 0x7777_0003, 0x6666_0004];
+
+        // Empty operations succeed and leave entries untouched.
+        assert!(tree.write64_batch(0, 0, &[]));
+        assert!(tree.zero64_batch(0, 0, 0));
+        assert_eq!(tree.read64(0, 0), Some(0));
+
+        // Exact end-of-page write and zero succeed.
+        assert!(tree.write64_batch(0, 0x1000 - 16, &vals[..2]));
+        assert_eq!(tree.read64(0, 0x1000 - 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(vals[1]));
+        assert!(tree.zero64_batch(0, 0x1000 - 8, 1));
+        assert_eq!(tree.read64(0, 0x1000 - 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(0));
+
+        // Populate interior + tail sentinels so any partial write is immediately visible.
+        assert!(tree.write64_batch(0, 16, &vals));
+        assert!(tree.write64_batch(0, 0x1000 - 16, &vals[..2]));
+
+        // Unaligned offsets are rejected without touching surrounding entries.
+        assert!(!tree.write64_batch(0, 12, &alt));
+        assert!(!tree.zero64_batch(0, 20, 2));
+        for (i, &want) in vals.iter().enumerate() {
+            assert_eq!(tree.read64(0, 16 + i as u32 * 8), Some(want));
+        }
+
+        // Partially out-of-bounds batches are rejected without mutating in-bounds tail entries.
+        assert!(!tree.write64_batch(0, 0x1000 - 16, &alt));
+        assert!(!tree.zero64_batch(0, 0x1000 - 8, 2));
+        assert_eq!(tree.read64(0, 0x1000 - 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(vals[1]));
+
+        // Overflowing zero counts (count * 8 or offset + count * 8 overflow) are rejected cleanly.
+        assert!(!tree.zero64_batch(0, 16, u32::MAX));
+        assert!(!tree.zero64_batch(0, 16, (u32::MAX / 8) + 1));
+        assert!(!tree.zero64_batch(0, 0x1000 - 8, 0x2000_0000));
+        assert_eq!(tree.read64(0, 16), Some(vals[0]));
+        assert_eq!(tree.read64(0, 0x1000 - 8), Some(vals[1]));
+
+        // Invalid page index is rejected cleanly.
+        assert!(!tree.write64_batch(99, 0, &vals));
+        assert!(!tree.zero64_batch(99, 0, 1));
+
+        // SAFETY: Single-threaded unit test owning `tree` and `pools` exclusively.
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
     const SENTINEL: u64 = 0x5e47_1e1a_5e47_1e1a;

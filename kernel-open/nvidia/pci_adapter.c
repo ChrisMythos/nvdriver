@@ -2067,7 +2067,12 @@ static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
     writel_relaxed((u32)(pte >> 32), (char __iomem *)dst + 4);
 #endif
 }
-/* Non-tearing 64-bit BAR1 WC PTE write/zero with a single sfence at the end. */
+/*
+ * 64-bit BAR1 WC PTE write/zero with a single trailing WC flush.
+ * Non-tearing per PTE on native 64-bit kernel builds (`CONFIG_64BIT`, via
+ * `writeq_relaxed`); the 32-bit/host-fixture `writel_relaxed` fallback emits
+ * two 32-bit stores and is not atomic across DWORDs.
+ */
 static int nv_rs_pci_bar1_wc_write64_common(struct nv_rs_pci *p, u64 rel_off,
                                             const u64 *vals, u32 count, bool zero)
 {
