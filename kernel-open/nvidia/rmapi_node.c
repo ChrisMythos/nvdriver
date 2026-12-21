@@ -3166,31 +3166,27 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
         pr_warn("nvidia_rs: failed to allocate %s pool shrinker; leaving pool disabled\n",
                 pool->cfg->label);
     }
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
-    memset(&pool->shrinker, 0, sizeof(pool->shrinker));
-    pool->shrinker.count_objects = nv_rs_ho_shrinker_count;
-    pool->shrinker.scan_objects = nv_rs_ho_shrinker_scan;
-    pool->shrinker.seeks = pool->cfg->seeks;
-    pool->shrinker.batch = 512;
-    if (register_shrinker(&pool->shrinker, "%s", pool->cfg->name) == 0) {
-        pool->shrinker_registered = true;
-        registered = true;
-    } else {
-        pr_warn("nvidia_rs: failed to register %s pool shrinker; leaving pool disabled\n",
-                pool->cfg->label);
-    }
 #else
-    memset(&pool->shrinker, 0, sizeof(pool->shrinker));
-    pool->shrinker.count_objects = nv_rs_ho_shrinker_count;
-    pool->shrinker.scan_objects = nv_rs_ho_shrinker_scan;
-    pool->shrinker.seeks = pool->cfg->seeks;
-    pool->shrinker.batch = 512;
-    if (register_shrinker(&pool->shrinker) == 0) {
-        pool->shrinker_registered = true;
-        registered = true;
-    } else {
-        pr_warn("nvidia_rs: failed to register %s pool shrinker; leaving pool disabled\n",
-                pool->cfg->label);
+    {
+        int shrinker_rc;
+
+        memset(&pool->shrinker, 0, sizeof(pool->shrinker));
+        pool->shrinker.count_objects = nv_rs_ho_shrinker_count;
+        pool->shrinker.scan_objects = nv_rs_ho_shrinker_scan;
+        pool->shrinker.seeks = pool->cfg->seeks;
+        pool->shrinker.batch = 512;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+        shrinker_rc = register_shrinker(&pool->shrinker, "%s", pool->cfg->name);
+#else
+        shrinker_rc = register_shrinker(&pool->shrinker);
+#endif
+        if (shrinker_rc == 0) {
+            pool->shrinker_registered = true;
+            registered = true;
+        } else {
+            pr_warn("nvidia_rs: failed to register %s pool shrinker; leaving pool disabled\n",
+                    pool->cfg->label);
+        }
     }
 #endif
     if (registered) {
@@ -5218,7 +5214,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     struct nv_rs_rmapi_alloc *alloc;
     enum nv_rs_pool_kind claim_kind = NV_RS_POOL_NONE;
     u64 local_claim = 0;
-    u64 index, pat_pooled = 0, ho_pooled = 0;
+    u64 index, pat_pooled = 0, ho_pooled = 0, o0_pooled = 0;
     u64 o9_plus_pages = 0, o4_8_pages = 0, o1_3_pages = 0, o0_pages = 0;
     u64 pool, map_pages;
     u64 tok = 0;
@@ -5354,8 +5350,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         if (cache == 0) {
             if (claim_kind == NV_RS_POOL_WB && nv_rs_sysmem_pool_len() > 0) {
                 u32 limit = (u32)min_t(u64, count, UINT_MAX);
-                index = nv_rs_sysmem_pool_pop_pages(&alloc->pages[0], limit,
-                                                    claim_kind, &local_claim);
+                o0_pooled = nv_rs_sysmem_pool_pop_pages(&alloc->pages[0], limit,
+                                                        claim_kind, &local_claim);
+                index = o0_pooled;
             }
             if (index < count && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool)) {
                 ho_pooled = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool,
@@ -5365,8 +5362,10 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             }
             if (index < count && nv_rs_sysmem_pool_len() > 0) {
                 u32 limit = (u32)min_t(u64, count - index, UINT_MAX);
-                index += nv_rs_sysmem_pool_pop_pages(&alloc->pages[index], limit,
-                                                     claim_kind, &local_claim);
+                u32 popped_o0 = nv_rs_sysmem_pool_pop_pages(&alloc->pages[index], limit,
+                                                            claim_kind, &local_claim);
+                o0_pooled += popped_o0;
+                index += popped_o0;
             }
         } else if (want_wc) {
             pat_pooled = nv_rs_ho_pool_pop_pages(&nv_rs_pat_pool, &alloc->pages[0], count,
@@ -5524,9 +5523,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     }
     alloc->token = tok;
     *token = tok;
-    pr_debug("nvidia_rs: os_alloc_pages count=%llu cache=%u contig=%u ho_pooled=%llu o9_plus=%llu o4_8=%llu o1_3=%llu o0=%llu\n",
+    pr_debug("nvidia_rs: os_alloc_pages count=%llu cache=%u contig=%u ho_pooled=%llu o0_pooled=%llu o9_plus=%llu o4_8=%llu o1_3=%llu o0=%llu\n",
              count, cache, (unsigned int)alloc->contiguous,
-             ho_pooled + pat_pooled, o9_plus_pages, o4_8_pages, o1_3_pages, o0_pages);
+             ho_pooled + pat_pooled, o0_pooled, o9_plus_pages, o4_8_pages, o1_3_pages, o0_pages);
     return 0;
 }
 

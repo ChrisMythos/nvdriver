@@ -33,6 +33,7 @@ SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 HARNESS = r"""
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -45,17 +46,30 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t s64;
 typedef unsigned int gfp_t;
+typedef u64 dma_addr_t;
 
 #define PAGE_SHIFT 12U
 #define PAGE_SIZE (1ULL << PAGE_SHIFT)
 #define DEFAULT_SEEKS 2
+#define MAX_PAGE_ORDER 10U
 #define GFP_KERNEL 0x01U
 #define __GFP_NOWARN 0x02U
+#define __GFP_ZERO 0x04U
+#define __GFP_NORETRY 0x08U
+#define GFP_KERNEL_ACCOUNT 0x10U
+#define NV_RS_STATUS_INVALID_ARGUMENT 0x1eU
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56U
+#define NV_RS_STATUS_NO_MEMORY 0x51U
+#define SHRINK_STOP (~0UL)
+#define SHRINK_EMPTY (~0UL - 1UL)
 #define CONFIG_X86 1
 #define NV_RS_HAVE_PAT_WC_POOL 1
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define LINUX_VERSION_CODE KERNEL_VERSION(6, 12, 0)
 #define NV_RS_SYSTEM_DFL_WQ ((void *)1)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define struct_size(p, member, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->member[0]))
+#define gfpflags_allow_blocking(m) (((m) & GFP_KERNEL) != 0)
 
 #define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
 #define WRITE_ONCE(x, val) (*(volatile typeof(x) *)&(x) = (val))
@@ -67,6 +81,41 @@ typedef unsigned int gfp_t;
 #define pr_warn_ratelimited(...) ((void)0)
 #define container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
+
+struct alloc_telemetry {
+    unsigned long long count;
+    unsigned int cache;
+    unsigned int contig;
+    unsigned long long ho_pooled;
+    unsigned long long o0_pooled;
+    unsigned long long o9_plus;
+    unsigned long long o4_8;
+    unsigned long long o1_3;
+    unsigned long long o0;
+    unsigned int calls;
+};
+static struct alloc_telemetry g_last_telem;
+
+static void capture_alloc_pr_debug(const char *fmt,
+                                   unsigned long long count, unsigned int cache,
+                                   unsigned int contig, unsigned long long ho_pooled,
+                                   unsigned long long o0_pooled, unsigned long long o9_plus,
+                                   unsigned long long o4_8, unsigned long long o1_3,
+                                   unsigned long long o0)
+{
+    (void)fmt;
+    g_last_telem.count = count;
+    g_last_telem.cache = cache;
+    g_last_telem.contig = contig;
+    g_last_telem.ho_pooled = ho_pooled;
+    g_last_telem.o0_pooled = o0_pooled;
+    g_last_telem.o9_plus = o9_plus;
+    g_last_telem.o4_8 = o4_8;
+    g_last_telem.o1_3 = o1_3;
+    g_last_telem.o0 = o0;
+    g_last_telem.calls++;
+}
+#define pr_debug(fmt, ...) capture_alloc_pr_debug(fmt, __VA_ARGS__)
 
 typedef struct { int counter; } atomic_t;
 typedef struct { s64 counter; } atomic64_t;
@@ -136,8 +185,13 @@ typedef struct { bool locked; } spinlock_t;
 typedef struct { bool locked; } mutex_t;
 struct work_struct { void (*func)(struct work_struct *); };
 struct shrinker { void *private_data; };
+struct shrink_control { gfp_t gfp_mask; unsigned long nr_to_scan; };
+struct kernel_param { void *arg; };
+struct device { int dummy; };
+struct nv_rs_ext_release_work { struct work_struct work; };
 
 static mutex_t nv_rs_rmapi_alloc_lock;
+static mutex_t nv_rs_sysmem_pool_lock;
 static int g_spin_depth;
 static bool g_lock_order_violation;
 
@@ -147,11 +201,32 @@ static void mutex_lock(mutex_t *m)
         g_lock_order_violation = true;
     m->locked = true;
 }
+static int mutex_trylock(mutex_t *m)
+{
+    if (g_spin_depth > 0 || m->locked)
+        return 0;
+    m->locked = true;
+    return 1;
+}
 static void mutex_unlock(mutex_t *m)
 {
     if (!m->locked)
         g_lock_order_violation = true;
     m->locked = false;
+}
+static int param_set_uint(const char *val, const struct kernel_param *kp)
+{
+    char *end = NULL;
+    unsigned long parsed;
+
+    if (!val || !*val || val[0] == '-')
+        return -EINVAL;
+    errno = 0;
+    parsed = strtoul(val, &end, 10);
+    if (errno || !end || (*end != '\0' && *end != '\n') || parsed > UINT_MAX)
+        return -EINVAL;
+    *(unsigned int *)kp->arg = (unsigned int)parsed;
+    return 0;
 }
 static void spin_lock(spinlock_t *s)
 {
@@ -204,6 +279,12 @@ static void clear_page(void *addr)
     memset(addr, 0, PAGE_SIZE);
     g_clear_page_calls++;
 }
+static void clear_highpage(struct page *p)
+{
+    if (p && p->vaddr)
+        memset(p->vaddr, 0, PAGE_SIZE);
+    g_clear_page_calls++;
+}
 static void mb(void) { g_wc_mb_calls++; }
 static void cond_resched(void) {}
 static bool pat_enabled(void) { return true; }
@@ -242,13 +323,206 @@ static void __attribute__((unused)) flush_work(struct work_struct *w)
 
 static unsigned int pat_page_pool_mb = 160;
 static unsigned int wb_highorder_pool_mb = 512;
+static int system_memory_pool_retain_mb;
+static u64 nv_rs_rmapi_total_atomic_pins;
+static void *nv_rs_ext_release_wq;
 
-/* Mock AllocLedger mirroring pool_claim, reserved, and memory_max enforcement. */
+static unsigned int get_order(unsigned long size)
+{
+    unsigned int order = 0;
+    unsigned long pages = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    while ((1UL << order) < pages)
+        order++;
+    return order;
+}
+static void *kvmalloc(size_t sz, gfp_t gfp)
+{
+    (void)gfp;
+    return malloc(sz);
+}
+static void kvfree(const void *p) { free((void *)p); }
+
+/* Fresh page arena for real os_alloc_pages integration tests (aligned PFNs). */
+#define FRESH_ARENA_PAGES 2048
+static u8 g_fresh_mem[FRESH_ARENA_PAGES * PAGE_SIZE];
+static struct page g_fresh_pages[FRESH_ARENA_PAGES];
+static size_t g_fresh_next;
+static unsigned int g_make_wc_calls;
+static unsigned int g_make_uc_calls;
+static unsigned int g_may_release_calls;
+static unsigned int g_o0_pool_push_calls;
+
+static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
+{
+    size_t span = (size_t)1U << order;
+    size_t aligned;
+    (void)base_gfp;
+    aligned = (g_fresh_next + span - 1) & ~(span - 1);
+    if (aligned + span > FRESH_ARENA_PAGES)
+        return NULL;
+    g_fresh_next = aligned + span;
+    for (size_t i = 0; i < span; i++) {
+        g_fresh_pages[aligned + i].pfn = 0x20000UL + (unsigned long)(aligned + i);
+        g_fresh_pages[aligned + i].refcount = 1;
+        g_fresh_pages[aligned + i].highmem = false;
+        g_fresh_pages[aligned + i].compound = false;
+        g_fresh_pages[aligned + i].vaddr = &g_fresh_mem[(aligned + i) * PAGE_SIZE];
+        memset(g_fresh_pages[aligned + i].vaddr, 0, PAGE_SIZE);
+    }
+    return &g_fresh_pages[aligned];
+}
+static struct page *alloc_page(gfp_t gfp)
+{
+    return nv_rs_alloc_zeroed_order(0, gfp);
+}
+
+/* Mock AllocLedger mirroring pool_claim, reserved, live, and memory_max enforcement. */
 static u64 g_ledger_reserved;
 static u64 g_ledger_map_reserved;
+static u64 g_ledger_live;
 static u64 g_ledger_pool_claim;
 static u64 g_ledger_memory_max;
 static bool g_ledger_underflow;
+
+struct nv_rs_rmapi_alloc {
+    u64 token;
+    u64 count;
+    u32 cache;
+    bool writable;
+    bool contiguous;
+    bool kernel_uc;
+    bool kernel_wc;
+    bool user_pinned;
+    bool kms_pages;
+    bool external_dma;
+    u64 atomic_pin_count;
+    struct nv_rs_ext_release_work *external_rel_work;
+    void *external_dma_addrs;
+    void *sorted_pfns;
+    u64 sorted_pfn_count;
+    u64 sorted_pfns_charge;
+    void *coherent_cpu;
+    struct device *coherent_dev;
+    dma_addr_t coherent_dma;
+    size_t coherent_bytes;
+    void *kernel;
+    void *sources;
+    u64 source_count;
+    void *extent;
+    struct page *pages[];
+};
+
+#define REG_SLOTS 64
+static struct nv_rs_rmapi_alloc *g_reg_allocs[REG_SLOTS];
+static u64 g_reg_next_tok = 1;
+
+static u64 nv_rs_alloc_reg_pool_claim(void) { return g_ledger_pool_claim; }
+static u64 nv_rs_rmapi_dma_map_pages(u64 count) { (void)count; return 0; }
+static u64 nv_rs_rmapi_total_max_pages(void) { return g_ledger_memory_max; }
+static u64 nv_rs_rmapi_memory_max_pages(void) { return g_ledger_memory_max; }
+
+static bool nv_rs_alloc_reg_reserve(u64 pages, bool user_pinned, bool can_reuse,
+                                    u64 pool_pages, u64 total_max, u64 memory_max)
+{
+    u64 unclaimed_pool;
+    u64 add_claim = 0;
+    (void)user_pinned;
+    (void)total_max;
+    unclaimed_pool = pool_pages > g_ledger_pool_claim ? pool_pages - g_ledger_pool_claim : 0;
+    if (can_reuse)
+        add_claim = min_t(u64, pages, unclaimed_pool);
+    if (g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + pages +
+        (unclaimed_pool - add_claim) > memory_max)
+        return false;
+    g_ledger_reserved += pages;
+    g_ledger_pool_claim += add_claim;
+    return true;
+}
+static bool nv_rs_alloc_reg_reserve_map(u64 map_pages, bool user_pinned, u64 pool_pages,
+                                        u64 total_max, u64 memory_max)
+{
+    (void)user_pinned;
+    (void)pool_pages;
+    (void)total_max;
+    (void)memory_max;
+    g_ledger_map_reserved += map_pages;
+    return true;
+}
+static bool nv_rs_alloc_reg_insert(struct nv_rs_rmapi_alloc *alloc, u64 pages, u64 res_pages,
+                                   u64 map_pages, bool user_pinned, u64 *tok_out)
+{
+    u64 tok;
+    (void)user_pinned;
+    if (g_reg_next_tok >= REG_SLOTS)
+        return false;
+    if (res_pages > g_ledger_reserved || map_pages > g_ledger_map_reserved) {
+        g_ledger_underflow = true;
+        return false;
+    }
+    g_ledger_reserved -= res_pages;
+    g_ledger_map_reserved -= map_pages;
+    g_ledger_live += pages;
+    tok = g_reg_next_tok++;
+    g_reg_allocs[tok] = alloc;
+    *tok_out = tok;
+    return true;
+}
+static void nv_rs_rmapi_release_charge(u64 charge, bool user_pinned)
+{
+    (void)user_pinned;
+    if (charge > g_ledger_live) {
+        g_ledger_underflow = true;
+        g_ledger_live = 0;
+        return;
+    }
+    g_ledger_live -= charge;
+}
+static void nv_rs_rmapi_uncharge_extra(u64 charge, bool user_pinned)
+{
+    nv_rs_rmapi_release_charge(charge, user_pinned);
+}
+static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *a) { (void)a; }
+static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *a) { (void)a; }
+static void dma_free_coherent(struct device *d, size_t b, void *c, dma_addr_t dm)
+{
+    (void)d; (void)b; (void)c; (void)dm;
+}
+static void put_device(struct device *d) { (void)d; }
+static void put_page(struct page *p) { (void)p; }
+static void unpin_user_pages_dirty_lock(struct page **p, u64 n, bool w)
+{
+    (void)p; (void)n; (void)w;
+}
+static void nv_rs_rmapi_put_sources(void *s, u64 n) { (void)s; (void)n; }
+static void nv_rs_rmapi_shared_release(void *e) { (void)e; }
+static void nv_rs_ext_release_work_fn(struct work_struct *w) { (void)w; }
+static int nv_rs_sysmem_make_wc(struct page **p, u64 n)
+{
+    (void)p; (void)n;
+    g_make_wc_calls++;
+    return 0;
+}
+static int nv_rs_sysmem_make_uncached(struct page **p, u64 n)
+{
+    (void)p; (void)n;
+    g_make_uc_calls++;
+    return 0;
+}
+static bool nv_rs_sysmem_may_release(struct page **p, u64 n, bool uc)
+{
+    (void)p; (void)n;
+    g_may_release_calls++;
+    if (uc)
+        g_set_pages_wb_calls++;
+    return g_set_pages_wb_rc == 0;
+}
+static void nv_rs_rmapi_free_page_array(struct page **pages, u64 count)
+{
+    for (u64 i = 0; i < count; i++) {
+        if (pages[i])
+            __free_page(pages[i]);
+    }
+}
 
 static void nv_rs_alloc_reg_pool_popped(u64 retire)
 {
@@ -285,11 +559,39 @@ static void nv_rs_alloc_reg_unreserve_map(u64 pages, bool user_pinned)
 }
 
 /* Mock order-0 WB pool interacting with nv_rs_pool_claims[NV_RS_POOL_WB]. */
+#define O0_POOL_CAP 1024
+static struct page *g_wb_o0_stack[O0_POOL_CAP];
 static u64 g_wb_o0_pages;
 static u64 nv_rs_sysmem_pool_len(void) { return g_wb_o0_pages; }
+static u32 nv_rs_sysmem_pool_pop_batch(struct page **out, u32 limit)
+{
+    u32 n = (u32)min_t(u64, limit, g_wb_o0_pages);
+    for (u32 i = 0; i < n; i++) {
+        g_wb_o0_pages--;
+        out[i] = g_wb_o0_stack[g_wb_o0_pages];
+        if (!out[i])
+            out[i] = &g_pages[g_wb_o0_pages % 1024];
+    }
+    return n;
+}
+static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int retain_mb)
+{
+    u64 cap = retain_mb < 0 ? O0_POOL_CAP : ((u64)retain_mb << (20 - PAGE_SHIFT));
+    if (cap > O0_POOL_CAP)
+        cap = O0_POOL_CAP;
+    g_o0_pool_push_calls++;
+    for (u64 i = 0; i < count; i++) {
+        if (g_wb_o0_pages < cap)
+            g_wb_o0_stack[g_wb_o0_pages++] = pages[i];
+        else
+            __free_page(pages[i]);
+    }
+}
 static void nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims);
 
 /* SLICE_POOL */
+
+/* SLICE_O0_POP */
 
 static void nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims)
 {
@@ -308,7 +610,36 @@ static void nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve
 
 /* SLICE_TRIM */
 
-/* SLICE_UNRESERVE */
+static bool nv_rs_rmapi_pool_fit_fresh(u64 need, bool user_pinned)
+{
+    u64 total_pool, used, room, target;
+    (void)user_pinned;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    total_pool = nv_rs_rmapi_total_pool_pages();
+    used = g_ledger_live + g_ledger_reserved + g_ledger_map_reserved + need;
+    if (used > g_ledger_memory_max) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return false;
+    }
+    room = g_ledger_memory_max - used;
+    target = room + g_ledger_pool_claim;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (total_pool <= target)
+        return true;
+    return nv_rs_rmapi_trim_pools_to(target, total_pool, true) ||
+           nv_rs_rmapi_trim_pools_to(target, nv_rs_rmapi_total_pool_pages(), false);
+}
+
+static bool nv_rs_rmapi_pool_fit_memory_max(u64 count, u64 map_pages, bool can_reuse)
+{
+    if (!can_reuse)
+        return nv_rs_rmapi_pool_fit_fresh(count + map_pages, false);
+    return nv_rs_rmapi_pool_fit_fresh(map_pages, false);
+}
+
+/* SLICE_DESTROY */
+
+/* SLICE_ALLOC */
 
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
@@ -404,14 +735,26 @@ static void reset_all(void)
     memset(nv_rs_pool_claims, 0, sizeof(nv_rs_pool_claims));
     memset(nv_rs_pool_credit, 0, sizeof(nv_rs_pool_credit));
     nv_rs_rmapi_alloc_lock.locked = false;
+    nv_rs_sysmem_pool_lock.locked = false;
     g_spin_depth = 0;
     g_lock_order_violation = false;
     g_ledger_reserved = 0;
     g_ledger_map_reserved = 0;
+    g_ledger_live = 0;
     g_ledger_pool_claim = 0;
     g_ledger_memory_max = 1024;
     g_ledger_underflow = false;
     g_wb_o0_pages = 0;
+    memset(g_wb_o0_stack, 0, sizeof(g_wb_o0_stack));
+    g_fresh_next = 0;
+    memset(g_reg_allocs, 0, sizeof(g_reg_allocs));
+    g_reg_next_tok = 1;
+    memset(&g_last_telem, 0, sizeof(g_last_telem));
+    g_make_wc_calls = 0;
+    g_make_uc_calls = 0;
+    g_may_release_calls = 0;
+    g_o0_pool_push_calls = 0;
+    system_memory_pool_retain_mb = 0;
     g_clear_page_calls = 0;
     g_wc_mb_calls = 0;
     g_set_pages_wb_calls = 0;
@@ -773,6 +1116,204 @@ int main(void)
         CHECK(check_invariants("sc6 done") == 0, "sc6 done invariants");
     }
 
+    /* =========================================================================
+     * Scenario 7: Real nv_rs_rmapi_os_alloc_pages() + nv_rs_rmapi_alloc_destroy()
+     * + nv_rs_wb_ho_pool_cap_set():
+     * - Enabled retention (512 MiB): WB routes into WB_HO (not PAT), WC routes
+     *   into PAT (not WB_HO), UC- enters neither high-order pool.
+     * - Lowering cap to "0" via real module-param setter drains idle WB_HO chunks
+     *   immediately and disables subsequent WB retention on destroy.
+     * ========================================================================= */
+    reset_all();
+    {
+        u64 tok_wb1 = 0, tok_wb2 = 0, tok_wc = 0, tok_uc = 0, tok_wb3 = 0;
+        struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
+
+        /* 7a. Enabled WB retention: fresh 32p WB alloc -> destroy pushes into WB_HO. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok_wb1) == 0,
+              "sc7: fresh WB 32p alloc succeeds");
+        CHECK(g_last_telem.count == 32 && g_last_telem.ho_pooled == 0 &&
+              g_last_telem.o0_pooled == 0 && g_last_telem.o4_8 == 32,
+              "sc7: fresh WB telemetry accounts 32p as o4_8");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wb1], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc7: WB destroy routed 32p into WB_HO pool");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 0 && g_wb_o0_pages == 0,
+              "sc7: WB destroy did not pollute PAT or order-0 pool");
+
+        /* 7b. Next WB 32p alloc reuses WB_HO cleanly with exact telemetry. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok_wb2) == 0,
+              "sc7: reused WB 32p alloc succeeds");
+        CHECK(g_last_telem.count == 32 && g_last_telem.ho_pooled == 32 &&
+              g_last_telem.o0_pooled == 0 && g_last_telem.o4_8 == 0 && g_last_telem.o0 == 0,
+              "sc7: reused WB telemetry accounts 32p as ho_pooled");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc7: WB_HO emptied after reuse");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wb2], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc7: WB_HO refilled on second destroy");
+
+        /* 7c. WC (cache=2) routes to PAT pool (not WB_HO); UC- (cache=1) enters neither. */
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 2, &tok_wc) == 0,
+              "sc7: WC 32p alloc succeeds");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc7: WC alloc did not pop from WB_HO");
+        CHECK(g_make_wc_calls == 1, "sc7: WC alloc converted fresh pages to WC");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wc], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 32 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc7: WC destroy routed into PAT pool separately from WB_HO");
+
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 1, &tok_uc) == 0,
+              "sc7: UC- 32p alloc succeeds");
+        CHECK(g_make_uc_calls == 1, "sc7: UC- alloc converted fresh pages to UC-");
+        unsigned int frees_before_uc = g_free_page_calls;
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_uc], 32);
+        CHECK(g_free_page_calls == frees_before_uc + 32,
+              "sc7: UC- destroy freed directly without entering HO pools");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 32 &&
+              nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc7: UC- destroy left both HO pools unchanged");
+
+        /* 7d. Real module-param setter lowering cap to "0" trims idle WB_HO immediately
+         * and disables retention on subsequent WB destroy. */
+        CHECK(nv_rs_wb_ho_pool_cap_set("bad", &kp) == -EINVAL,
+              "sc7: cap_set rejects non-numeric input");
+        CHECK(READ_ONCE(wb_highorder_pool_mb) == 512, "sc7: failed cap_set kept 512");
+        unsigned int frees_before_cap0 = g_free_page_calls;
+        CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0, "sc7: cap_set(\"0\") succeeds");
+        CHECK(READ_ONCE(wb_highorder_pool_mb) == 0, "sc7: cap lowered to 0");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc7: cap_set(\"0\") immediately drained idle WB_HO chunks");
+        CHECK(g_free_page_calls == frees_before_cap0 + 32,
+              "sc7: cap_set(\"0\") freed all 32 idle WB_HO pages");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok_wb3) == 0,
+              "sc7: WB alloc with cap=0 succeeds");
+        frees_before_cap0 = g_free_page_calls;
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_wb3], 32);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
+              "sc7: WB destroy with cap=0 retains zero pages in WB_HO");
+        CHECK(g_free_page_calls == frees_before_cap0 + 32,
+              "sc7: WB destroy with cap=0 frees directly to buddy");
+        CHECK(check_invariants("sc7 done") == 0, "sc7 done invariants");
+    }
+
+    /* =========================================================================
+     * Scenario 8: Mixed order-0 WB + high-order WB allocation and complete
+     * allocation-source telemetry (o0_pooled + ho_pooled + fresh == count).
+     * ========================================================================= */
+    reset_all();
+    {
+        u64 tok_o0_only = 0, tok_mixed = 0;
+
+        /* 8a. 16-page WB alloc served 100% from order-0 WB pool reports o0_pooled=16. */
+        for (size_t i = 0; i < 16; i++)
+            g_wb_o0_stack[g_wb_o0_pages++] = &g_pages[i];
+        CHECK(nv_rs_rmapi_os_alloc_pages(16, PAGE_SIZE, false, 0, &tok_o0_only) == 0,
+              "sc8a: order-0 pooled 16p WB alloc succeeds");
+        CHECK(g_last_telem.count == 16 && g_last_telem.o0_pooled == 16 &&
+              g_last_telem.ho_pooled == 0 && g_last_telem.o9_plus == 0 &&
+              g_last_telem.o4_8 == 0 && g_last_telem.o1_3 == 0 && g_last_telem.o0 == 0,
+              "sc8a: telemetry explicitly accounts all 16 order-0 pooled pages");
+        CHECK(g_wb_o0_pages == 0, "sc8a: order-0 pool drained");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_o0_only], 16);
+
+        /* 8b. Mixed 50-page WB alloc: 32p from WB_HO + 16p from order-0 WB + 2p fresh o0. */
+        reset_all();
+        push_chunk(&nv_rs_wb_ho_pool, 0, 32);
+        for (size_t i = 0; i < 16; i++)
+            g_wb_o0_stack[g_wb_o0_pages++] = &g_pages[64 + i];
+        CHECK(nv_rs_rmapi_os_alloc_pages(50, PAGE_SIZE, false, 0, &tok_mixed) == 0,
+              "sc8b: mixed 50p WB alloc succeeds");
+        CHECK(g_last_telem.count == 50 && g_last_telem.ho_pooled == 32 &&
+              g_last_telem.o0_pooled == 16 && g_last_telem.o0 == 2 &&
+              g_last_telem.o9_plus == 0 && g_last_telem.o4_8 == 0 && g_last_telem.o1_3 == 0,
+              "sc8b: mixed telemetry sums to exact 50p (32 ho_pooled + 16 o0_pooled + 2 o0)");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 && g_wb_o0_pages == 0,
+              "sc8b: both WB pools consumed cleanly");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok_mixed], 50);
+        CHECK(check_invariants("sc8 done") == 0, "sc8 done invariants");
+    }
+
+    /* =========================================================================
+     * Scenario 9: Real shrinker callbacks (count_objects / scan_objects) and
+     * real cap_set() with outstanding reservations.
+     * ========================================================================= */
+    reset_all();
+    {
+        struct shrinker shr = { .private_data = &nv_rs_wb_ho_pool };
+        struct shrink_control sc_atomic = { .gfp_mask = 0, .nr_to_scan = 32 };
+        struct shrink_control sc_partial = { .gfp_mask = GFP_KERNEL, .nr_to_scan = 16 };
+        struct shrink_control sc_full = { .gfp_mask = GFP_KERNEL, .nr_to_scan = 32 };
+        struct kernel_param kp = { .arg = &wb_highorder_pool_mb };
+        u64 my_claim = 0;
+
+        nv_rs_wb_ho_pool.shrinker = &shr;
+        push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+        push_chunk(&nv_rs_wb_ho_pool, 16, 16);
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &my_claim),
+              "sc9: reserve 16p claim on 32p WB_HO pool");
+        /* Contended alloc_lock must cause shrinker trylock to bail out cleanly. */
+        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_partial) == SHRINK_STOP,
+              "sc9: shrinker scan stops on contended alloc_lock");
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+
+        CHECK(nv_rs_ho_shrinker_count(&shr, &sc_full) == 32,
+              "sc9: shrinker_count reports 32 cached pages");
+        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_atomic) == SHRINK_STOP,
+              "sc9: non-blocking shrinker scan stops without freeing");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 32,
+              "sc9: non-blocking scan left all 32p intact");
+
+        /* Partial blocking scan reclaims 16p; remaining 16p still backs the 16p claim. */
+        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_partial) == 16,
+              "sc9: partial blocking shrinker scan reclaimed 16 pages");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 16,
+              "sc9: 16p chunk remains after partial shrinker reclaim");
+        CHECK(nv_rs_pool_credit[NV_RS_POOL_WB_HO] == 16,
+              "sc9: reservation credit intact when remaining pages still cover claim");
+        CHECK(check_invariants("sc9 after partial shrinker") == 0,
+              "sc9 partial shrinker invariants");
+
+        /* Real cap_set("0") while 16p claim is outstanding preserves the claimed chunk and
+         * latches cap_trim_pending; unreserving drains the pool to 0 via maybe_trim_cap. */
+        CHECK(nv_rs_wb_ho_pool_cap_set("0", &kp) == 0,
+              "sc9: cap_set(\"0\") with active claim succeeds");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 16 &&
+              atomic_read(&nv_rs_wb_ho_pool.cap_trim_pending) == 1,
+              "sc9: cap_set(\"0\") deferred trim for claimed chunk");
+        nv_rs_rmapi_unreserve_alloc_parts(16, 0, NV_RS_POOL_WB_HO, &my_claim);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              atomic_read(&nv_rs_wb_ho_pool.cap_trim_pending) == 0,
+              "sc9: unreserve completed deferred cap trim to 0");
+        CHECK(nv_rs_ho_shrinker_count(&shr, &sc_full) == SHRINK_EMPTY,
+              "sc9: shrinker_count returns SHRINK_EMPTY on drained pool");
+        CHECK(check_invariants("sc9 after cap_set drain") == 0, "sc9 cap_set invariants");
+
+        /* Under OS memory pressure, full shrinker scan reclaims even claimed chunks and
+         * retires credit once without underflowing when the waiter later unreserves. */
+        CHECK(nv_rs_wb_ho_pool_cap_set("512", &kp) == 0,
+              "sc9: re-enable cap to 512 MB");
+        push_chunk(&nv_rs_wb_ho_pool, 0, 16);
+        push_chunk(&nv_rs_wb_ho_pool, 16, 16);
+        my_claim = 0;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        CHECK(mock_reserve_reuse(NV_RS_POOL_WB_HO, 16, &my_claim),
+              "sc9: reserve 16p claim before full shrinker pressure");
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_full) == 32,
+              "sc9: full blocking shrinker reclaims all 32p under pressure");
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0 &&
+              nv_rs_pool_credit[NV_RS_POOL_WB_HO] == 0 && g_ledger_pool_claim == 0,
+              "sc9: full shrinker retired claim credit cleanly to 0");
+        nv_rs_rmapi_unreserve_alloc_parts(16, 0, NV_RS_POOL_WB_HO, &my_claim);
+        CHECK(nv_rs_ho_shrinker_scan(&shr, &sc_full) == SHRINK_STOP,
+              "sc9: shrinker scan on empty pool returns SHRINK_STOP");
+        CHECK(check_invariants("sc9 done") == 0, "sc9 done invariants");
+    }
+
     return 0;
 }
 """
@@ -791,23 +1332,35 @@ class RmapiWbHoPoolTests(unittest.TestCase):
         text = SOURCE.read_text(encoding="utf-8")
         slice_pool = self._extract(
             text,
-            r"^enum nv_rs_pool_kind \{.*?^static void nv_rs_ho_pool_maybe_trim_cap\(struct nv_rs_ho_pool \*pool\)\n\{.*?^\}",
-            "high-order pool core",
+            r"^enum nv_rs_pool_kind \{.*?^static unsigned long nv_rs_ho_shrinker_scan\(struct shrinker \*s, struct shrink_control \*sc\)\n\{.*?^\}",
+            "high-order pool core, cap setter, and shrinker callbacks",
+        )
+        slice_o0_pop = self._extract(
+            text,
+            r"^static u32 nv_rs_sysmem_pool_pop_pages\(.*?^\}",
+            "nv_rs_sysmem_pool_pop_pages",
         )
         slice_trim = self._extract(
             text,
             r"^static void nv_rs_rmapi_trim_wb_order0_for_target\(.*?^static bool nv_rs_rmapi_trim_pools_to\(.*?^\}",
             "cross-pool trim helpers",
         )
-        slice_unreserve = self._extract(
+        slice_destroy = self._extract(
             text,
-            r"^static void nv_rs_rmapi_unreserve_alloc_parts\(.*?^\}",
-            "nv_rs_rmapi_unreserve_alloc_parts",
+            r"^static void nv_rs_rmapi_alloc_destroy\(struct nv_rs_rmapi_alloc \*alloc, u64 charge\)\n\{.*?^\}",
+            "nv_rs_rmapi_alloc_destroy",
+        )
+        slice_alloc = self._extract(
+            text,
+            r"^static void nv_rs_rmapi_unreserve_alloc_parts\(.*?^u32 nv_rs_rmapi_os_alloc_pages\(.*?^\}",
+            "nv_rs_rmapi_os_alloc_pages and unreserve helpers",
         )
         harness = (
             HARNESS.replace("/* SLICE_POOL */", slice_pool)
+            .replace("/* SLICE_O0_POP */", slice_o0_pop)
             .replace("/* SLICE_TRIM */", slice_trim)
-            .replace("/* SLICE_UNRESERVE */", slice_unreserve)
+            .replace("/* SLICE_DESTROY */", slice_destroy)
+            .replace("/* SLICE_ALLOC */", slice_alloc)
         )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "wb_ho_pool.c"
