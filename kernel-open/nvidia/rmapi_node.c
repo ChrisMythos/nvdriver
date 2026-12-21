@@ -11286,10 +11286,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 st = *(u32 *)(top + 28);
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size.
              * cmd=0x215 (NV0000_CTRL_CMD_GPU_ATTACH_IDS, 132 B) with size=128 -> 0x1f is a known
-             * benign libnvcuvid.so.620 teardown bug passing ATTACH_IDS instead of DETACH_IDS (0x216). */
+             * benign libnvcuvid.so.620 teardown bug passing ATTACH_IDS instead of DETACH_IDS (0x216).
+             * 0x2080012f (NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS) and 0x20808546
+             * (NV2080_CTRL_CMD_THERMAL_EVENT_TEMP) returning 0x56 (NV_ERR_NOT_SUPPORTED) are
+             * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165 &&
                 !(cmd == 0x00000215u && st == 0x1fu && size == 128u) &&
+                !((cmd == 0x2080012fu || cmd == 0x20808546u) && st == 0x56u) &&
                 !((cmd == 0x90960101u || cmd == 0x90960102u ||
                    cmd == 0x90960104u || cmd == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
