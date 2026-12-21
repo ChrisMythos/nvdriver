@@ -48,17 +48,25 @@ RM_STEP = {
 }
 
 
-def without_comments(source):
-    return re.sub(r"/\*.*?\*/|//[^\n]*", " ", source, flags=re.S)
-
-
 _LITERAL_TOKEN = re.compile(
     r"""(?<![A-Za-z0-9_])[bc]?r(#*)".*?"\1"""
     r"""|(?<![A-Za-z0-9_])b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'"""
     r"""|"(?:\\.|[^"\\])*\"""" ,
     flags=re.S,
 )
+_COMMENT_OR_LITERAL = re.compile(
+    _LITERAL_TOKEN.pattern + r"|(?P<comment>/\*.*?\*/|//[^\n]*)",
+    flags=re.S,
+)
 _BLOCK_TOKEN = re.compile(_LITERAL_TOKEN.pattern + r"|[{}]", flags=re.S)
+
+
+def without_comments(source):
+    """Strip C/Rust comments while preserving string, raw-string, and char literals verbatim."""
+    return _COMMENT_OR_LITERAL.sub(
+        lambda m: " " if m.group("comment") is not None else m.group(0),
+        source,
+    )
 
 
 def strip_string_literals(code):
@@ -686,13 +694,14 @@ class TestNodeLockOrder(unittest.TestCase):
                 while pos > 0:
                     cur = pos - 1
                     brace_d = paren_d = brack_d = 0
-                    stmt_start = 0
+                    stmt_start = None
                     enclosing_open_brace = None
                     while cur >= 0:
                         c = code[cur]
                         if c == "}":
                             if (
-                                brace_d == 0
+                                stmt_start is None
+                                and brace_d == 0
                                 and paren_d == 0
                                 and brack_d == 0
                                 and not re.match(
@@ -700,12 +709,12 @@ class TestNodeLockOrder(unittest.TestCase):
                                 )
                             ):
                                 stmt_start = cur + 1
-                                break
                             brace_d += 1
                         elif c == "{":
                             if brace_d == 0:
                                 enclosing_open_brace = cur
-                                stmt_start = cur + 1
+                                if stmt_start is None:
+                                    stmt_start = cur + 1
                                 break
                             brace_d -= 1
                         elif c == ")":
@@ -716,10 +725,17 @@ class TestNodeLockOrder(unittest.TestCase):
                             brack_d += 1
                         elif c == "[":
                             brack_d = max(0, brack_d - 1)
-                        elif c == ";" and brace_d == 0 and paren_d == 0 and brack_d == 0:
+                        elif (
+                            c == ";"
+                            and stmt_start is None
+                            and brace_d == 0
+                            and paren_d == 0
+                            and brack_d == 0
+                        ):
                             stmt_start = cur + 1
-                            break
                         cur -= 1
+                    if stmt_start is None:
+                        stmt_start = 0
                     prefix_stmt = code[stmt_start:pos]
                     m = re.match(
                         r"\s*(?:#\[[^\]]*\]\s*)*let\s+(?:mut\s+)?([A-Za-z_]\w*)(?:\s*:\s*[^=;{]+)?\s*=",
@@ -1534,6 +1550,44 @@ class TestNodeLockOrder(unittest.TestCase):
                 for e in probe_under_lock_errors(after_block_probe_src)),
             "direct VersionLockGuard binding after a block statement must still be detected",
         )
+        # Mutation 18d: guard returned as tail value of a block containing a preceding inner
+        # block statement (`let _guard = { if condition {} VersionLockGuard::acquire() };`)
+        # must still bind `_guard` and reject a following probe.
+        nested_tail_probe_src = (
+            rmapi
+            + "\nfn bad_nested_tail_guard_probe(condition: bool, abi: GspAbiVersion) {\n"
+            + "    let _guard = {\n"
+            + "        if condition {}\n"
+            + "        VersionLockGuard::acquire()\n"
+            + "    };\n"
+            + "    let _ = auto_default_version_for_abi(abi);\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            any("bad_nested_tail_guard_probe" in e and "while holding VersionLockGuard" in e
+                for e in probe_under_lock_errors(nested_tail_probe_src)),
+            "guard returned after inner block statement must still be tracked across probe",
+        )
+        # Mutation 18e: comment-like delimiters inside string literals (`"http://x"` and `"/*"`)
+        # must not cause `without_comments` to strip a following VersionLockGuard and probe.
+        for bad_fn_name, lit_code in (
+            (
+                "bad_line_comment_in_str_probe",
+                'let _u = "http://x"; let _g = VersionLockGuard::acquire(); let _ = auto_default_version_for_abi(GspAbiVersion::R580);',
+            ),
+            (
+                "bad_block_comment_in_str_probe",
+                'let _u = "/*"; let _g = VersionLockGuard::acquire(); let _ = auto_default_version_for_abi(GspAbiVersion::R580); let _v = "*/";',
+            ),
+        ):
+            lit_comment_src = without_comments(
+                rmapi + f"\nfn {bad_fn_name}() {{\n    {lit_code}\n}}\n"
+            )
+            self.assertTrue(
+                any(bad_fn_name in e and "while holding VersionLockGuard" in e
+                    for e in probe_under_lock_errors(lit_comment_src)),
+                f"comment delimiter inside literal must not hide locked probe in {bad_fn_name}",
+            )
         # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
         # as used in production ioctl dispatch must still be tracked as held across a following probe.
         prod_opt_anchor = (
