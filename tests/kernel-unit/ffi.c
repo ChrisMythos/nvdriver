@@ -99,6 +99,7 @@ void nv_rs_uvm_vid_area_ending(u32) {}
 void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */
@@ -389,6 +390,7 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
+void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 void nv_rs_uvm_schedule_deferred_drain(void) {}
 
 #define UNEXPECTED_KERNEL_CALL(result, name, ...) \
@@ -429,6 +431,7 @@ void nv_rs_test_set_current_task(
 
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
 CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
 CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
 CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
 CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
