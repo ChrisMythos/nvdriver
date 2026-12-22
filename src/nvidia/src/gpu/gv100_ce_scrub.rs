@@ -72,13 +72,11 @@ pub const LAUNCH_DMA_PHYS_MEMSET: u32 = LAUNCH_DMA_TRANSFER_NON_PIPELINED
 pub const LAUNCH_DMA_PHYS_MEMSET_FLUSH: u32 =
     LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_FLUSH_ENABLE | LAUNCH_DMA_FLUSH_TYPE_SYS;
 
-/// Pipelined physical `LOCAL_FB` memset flags matching Stock 580 OpenRM
-/// `src/nvidia/src/kernel/gpu/mem_mgr/mem_scrub.c:1084` (`NV0050_CTRL_MEMSET_FLAGS_PIPELINED`),
-/// `ce_utils.c:573,646-662` (`ceutilsMemset_IMPL`), `channel_utils.c:830-847,1108-1174`
-/// (`channelFillCePb` / `channelPushMethod`), and `clc3b5.h:68-82`:
-/// intermediate chunks emit `DATA_TRANSFER_TYPE_PIPELINED` with `FLUSH_ENABLE_FALSE` and
-/// `SEMAPHORE_TYPE_NONE`, and the final chunk fuses `SET_SEMAPHORE_A/B/PAYLOAD` with
-/// `DATA_TRANSFER_TYPE_PIPELINED | FLUSH_ENABLE_TRUE | FLUSH_TYPE_SYS | RELEASE_ONE_WORD_SEMAPHORE`.
+/// Pipelined physical `LOCAL_FB` memset flags, the `LAUNCH_DMA` words of stock 580.178.04
+/// `channelFillCePb` (`kernel/gpu/mem_mgr/channel_utils.c:803-853`, `channelPushMethod` 1103-1168;
+/// `_nv019345rm` in `nv-kernel.o_binary`). A launch that does not end the memset is `PIPELINED` with
+/// no flush and no semaphore; the last one adds `FLUSH_ENABLE`, `FLUSH_TYPE_SYS` and
+/// `RELEASE_ONE_WORD_SEMAPHORE`. `ce_scrub_vectors.rs` holds the recorded stock words.
 pub const LAUNCH_DMA_PHYS_MEMSET_PIPELINED: u32 = LAUNCH_DMA_TRANSFER_PIPELINED
     | LAUNCH_DMA_SRC_PITCH
     | LAUNCH_DMA_DST_PITCH
@@ -474,15 +472,25 @@ pub fn encode_phys_memset_zero_push(
     )
 }
 
-/// Pipelined physical `LOCAL_FB` zero-fill with a fused 1-word SYS-flushed semaphore release
-/// on the final `LAUNCH_DMA`, matching Stock 580 OpenRM:
-/// - `mem_scrub.c:1084` (`NV0050_CTRL_MEMSET_FLAGS_ASYNC | NV0050_CTRL_MEMSET_FLAGS_PIPELINED`)
-/// - `ce_utils.c:573,646-662` (`ceutilsMemset_IMPL`: `bPipelined = NV_TRUE` for all chunks;
-///   `bInsertFinishPayload = (memsetSizeContig == memsetLength)` only on the final chunk)
-/// - `channel_utils.c:830-847,1108-1174` (`channelFillCePb` / `channelPushMethod`: single
-///   pipelined `LAUNCH_DMA` per chunk, fusing `SET_SEMAPHORE_A/B/PAYLOAD`, `FLUSH_ENABLE_TRUE`,
-///   `FLUSH_TYPE_SYS`, and `RELEASE_ONE_WORD_SEMAPHORE` onto the final launch so L2/SYS writes
-///   from all preceding chunks are flushed before the semaphore becomes visible).
+/// Pipelined physical `LOCAL_FB` zero-fill whose last `LAUNCH_DMA` also flushes (SYS) and releases
+/// the 1-word semaphore.
+///
+/// That the release covers the earlier pipelined launches is a property of the copy engine. Stock
+/// 580.178.04 depends on it for the same job (`kernel/gpu/mem_mgr/`, addresses in the closed
+/// `nv-kernel.o_binary`'s `.text`):
+/// - `ceutilsMemset_IMPL` (`ce_utils.c:624-663`, `_nv019134rm`) takes `PIPELINED` from the caller for the
+///   first launch (`0x4d8c4c`), sets it for every later one (`0x4d8d46`), and asks for the finish payload
+///   only on the launch that completes the length (`0x4d8d32`).
+/// - `_scrubMemory` (`mem_scrub.c:1084`) passes `ASYNC | PIPELINED`, so consecutive PMA scrubs are
+///   pipelined behind each other too, and `_waitForPayload` (`mem_scrub.c:908`) treats a payload as
+///   completion of every earlier one.
+/// - `channelFillCePb` (`_nv019345rm`) emits the finish payload as `SET_SEMAPHORE_A/B/PAYLOAD` before, and
+///   the flush and release bits in, that same launch.
+///
+/// The tests compare the words with the recorded stock ones (`tools/generate_ce_scrub_oracle.py`).
+/// They cannot show what the engine does with them; only a VRAM readback on a GPU can.
+///
+/// The push is cut differently from stock's (stock divergence SD-50).
 ///
 /// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
 pub fn encode_phys_memset_zero_push_pipelined(
@@ -1503,6 +1511,10 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
 }
 
 #[cfg(test)]
+#[path = "ce_scrub_vectors.rs"]
+mod ce_scrub_vectors;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
@@ -2028,187 +2040,187 @@ mod tests {
         assert!(untouched.iter().all(|&w| w == 0xfeed_face));
     }
 
-    #[test]
-    fn pipelined_phys_memset_completion_contract_multi_chunk_and_bulk_tail() {
-        /// Models CE pushbuffer execution with deferred (unflushed) pipelined writes:
-        /// writes remain queued until a `LAUNCH_DMA` with `FLUSH_ENABLE | FLUSH_TYPE_SYS`
-        /// drains all pending writes to VRAM, and only after that flush does
-        /// `SEMAPHORE_ONE_WORD` publish the payload to `sem_va`.
-        struct CeModel {
-            dst_phys_mode: Option<u32>,
-            const_a: u32,
-            const_b: u32,
-            remap_components: u32,
-            offset_out: u64,
-            line_len: u32,
-            sem_va: u64,
-            sem_payload: u32,
-            queued_writes: std::vec::Vec<(u64, u64)>,
-            flushed_writes: std::vec::Vec<(u64, u64)>,
-            observed_sem: Option<(u64, u32)>,
-            launches: usize,
-            flushes: usize,
-        }
-        impl CeModel {
-            fn execute(words: &[u32]) -> Self {
-                let mut m = Self {
-                    dst_phys_mode: None,
-                    const_a: 0xffff_ffff,
-                    const_b: 0xffff_ffff,
-                    remap_components: 0,
-                    offset_out: 0,
-                    line_len: 0,
-                    sem_va: 0,
-                    sem_payload: 0,
-                    queued_writes: std::vec::Vec::new(),
-                    flushed_writes: std::vec::Vec::new(),
-                    observed_sem: None,
-                    launches: 0,
-                    flushes: 0,
-                };
-                let mut i = 0usize;
-                while i < words.len() {
-                    let hdr = words[i];
-                    let op = hdr >> 29;
-                    let count = ((hdr >> 16) & 0x1fff) as usize;
-                    let subch = (hdr >> 13) & 0x7;
-                    let base_method = (hdr & 0x0fff) << 2;
-                    assert_eq!(
-                        op, 1,
-                        "expected incrementing Type-1 method header at word {i}"
-                    );
-                    assert_eq!(subch, SUBCH_CE, "expected CE subchannel at word {i}");
-                    assert!(i + 1 + count <= words.len(), "truncated method at word {i}");
-                    for k in 0..count {
-                        let method = base_method + (k as u32) * 4;
-                        let val = words[i + 1 + k];
-                        match method {
-                            METHOD_SET_DST_PHYS_MODE => m.dst_phys_mode = Some(val),
-                            METHOD_SET_REMAP_CONST_A => m.const_a = val,
-                            METHOD_SET_REMAP_CONST_B => m.const_b = val,
-                            METHOD_SET_REMAP_COMPONENTS => m.remap_components = val,
-                            METHOD_OFFSET_OUT_UPPER => {
-                                m.offset_out = (m.offset_out & 0xffff_ffff) | (u64::from(val) << 32)
-                            }
-                            x if x == METHOD_OFFSET_OUT_UPPER + 4 => {
-                                m.offset_out = (m.offset_out & !0xffff_ffff) | u64::from(val)
-                            }
-                            METHOD_LINE_LENGTH_IN => m.line_len = val,
-                            METHOD_SET_SEMAPHORE_A => {
-                                m.sem_va = (m.sem_va & 0xffff_ffff) | (u64::from(val) << 32)
-                            }
-                            METHOD_SET_SEMAPHORE_B => {
-                                m.sem_va = (m.sem_va & !0xffff_ffff) | u64::from(val)
-                            }
-                            METHOD_SET_SEMAPHORE_PAYLOAD => m.sem_payload = val,
-                            METHOD_LAUNCH_DMA => {
-                                m.launches += 1;
-                                assert_eq!(m.dst_phys_mode, Some(PHYS_MODE_LOCAL_FB));
-                                assert_eq!(val & 3, LAUNCH_DMA_TRANSFER_PIPELINED);
-                                assert_ne!(val & LAUNCH_DMA_REMAP_ENABLE, 0);
-                                assert_ne!(val & LAUNCH_DMA_DST_PHYSICAL, 0);
-                                assert_eq!(m.const_a, 0);
-                                assert_eq!(m.const_b, 0);
-                                let elem_bytes = match m.remap_components {
-                                    REMAP_COMPONENTS_16B => 16u64,
-                                    REMAP_COMPONENTS_8B => 8u64,
-                                    REMAP_COMPONENTS_1B => 1u64,
-                                    other => panic!("unexpected remap_components {other:#x}"),
-                                };
-                                let span_bytes = u64::from(m.line_len) * elem_bytes;
-                                assert!(span_bytes > 0);
-                                // Once a semaphore has been observed, no subsequent writes may follow.
-                                assert!(
-                                    m.observed_sem.is_none(),
-                                    "write launched after semaphore release"
-                                );
-                                m.queued_writes.push((m.offset_out, span_bytes));
-                                let has_flush = (val & LAUNCH_DMA_FLUSH_ENABLE) != 0;
-                                let flush_sys = (val & (1 << 25)) == LAUNCH_DMA_FLUSH_TYPE_SYS;
-                                let has_sem = (val & (3 << 3)) == LAUNCH_DMA_SEMAPHORE_ONE_WORD;
-                                if has_sem {
-                                    assert!(
-                                        has_flush && flush_sys,
-                                        "semaphore release requires FLUSH_ENABLE + FLUSH_TYPE_SYS"
-                                    );
-                                }
-                                if has_flush {
-                                    assert!(flush_sys);
-                                    m.flushes += 1;
-                                    m.flushed_writes.append(&mut m.queued_writes);
-                                }
-                                if has_sem {
-                                    assert!(
-                                        m.queued_writes.is_empty(),
-                                        "all prior pipelined chunks must be flushed before semaphore release"
-                                    );
-                                    m.observed_sem = Some((m.sem_va, m.sem_payload));
-                                }
-                            }
-                            other => panic!("unexpected CE method {other:#x}"),
-                        }
-                    }
-                    i += 1 + count;
+    /// One `LAUNCH_DMA` of a zero-fill, with the semaphore set up since the launch before it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct MemsetLaunch {
+        phys: u64,
+        bytes: u64,
+        elem: u64,
+        word: u32,
+        sem: Option<(u64, u32)>,
+    }
+
+    /// Decodes the CE methods of a push buffer, stock's or ours, into its launches. Decoding only: it
+    /// says what is asked of the engine, not in which order the engine makes writes visible.
+    fn decode_memset_launches(words: &[u32]) -> std::vec::Vec<MemsetLaunch> {
+        // Method values by dword index. All ones until written, so a missing setup shows.
+        let mut regs = [u32::MAX; 0x1000 / 4];
+        let reg = |regs: &[u32], method: u32| regs[(method / 4) as usize];
+        let wide = |regs: &[u32], upper: u32| {
+            (u64::from(reg(regs, upper)) << 32) | u64::from(reg(regs, upper + 4))
+        };
+        let mut launches = std::vec::Vec::new();
+        let mut sem = None;
+        let mut rest = words;
+        while let Some((&header, tail)) = rest.split_first() {
+            assert_eq!(header >> 29, 1, "not an incrementing method: {header:#x}");
+            let (values, next) = tail.split_at(((header >> 16) & 0x1fff) as usize);
+            rest = next;
+            for (method, &value) in ((header & 0xfff) << 2..).step_by(4).zip(values) {
+                regs[(method / 4) as usize] = value;
+                if method == METHOD_SET_SEMAPHORE_PAYLOAD {
+                    sem = Some((wide(&regs, METHOD_SET_SEMAPHORE_A), value));
                 }
-                m
+                if method != METHOD_LAUNCH_DMA {
+                    continue;
+                }
+                let const_a = reg(&regs, METHOD_SET_REMAP_CONST_A);
+                let const_b = reg(&regs, METHOD_SET_REMAP_CONST_B);
+                let (elem, fill) = match reg(&regs, METHOD_SET_REMAP_COMPONENTS) {
+                    REMAP_COMPONENTS_16B => (16, const_a | const_b),
+                    REMAP_COMPONENTS_8B => (8, const_a | const_b),
+                    REMAP_COMPONENTS_1B => (1, const_b),
+                    // Stock's 1-byte element: `DST_X = CONST_A` (`channel_utils.c:1029-1033`).
+                    4 => (1, const_a),
+                    other => panic!("unexpected remap components {other:#x}"),
+                };
+                assert_eq!(fill, 0, "the fill constant is zero");
+                assert_eq!(reg(&regs, METHOD_SET_DST_PHYS_MODE), PHYS_MODE_LOCAL_FB);
+                launches.push(MemsetLaunch {
+                    phys: wide(&regs, METHOD_OFFSET_OUT_UPPER),
+                    bytes: u64::from(reg(&regs, METHOD_LINE_LENGTH_IN)) * elem,
+                    elem,
+                    word: value,
+                    sem: sem.take(),
+                });
             }
         }
+        assert_eq!(sem, None, "semaphore set up without a launch to release it");
+        launches
+    }
 
-        let mut buf = [0u32; MAX_PUSH_DWORDS];
+    /// The launches fill `[phys, phys + bytes)` once each, in order, without a gap or an overrun.
+    fn assert_exact_cover(launches: &[MemsetLaunch], phys: u64, bytes: u64) {
+        let end = launches.iter().fold(phys, |at, launch| {
+            assert_eq!(launch.phys, at, "gap or overlap");
+            assert_ne!(launch.bytes, 0);
+            at + launch.bytes
+        });
+        assert_eq!(end, phys + bytes);
+    }
 
-        // 1. Multi-chunk 1 GiB (2 x 512 MiB) range: both chunks accumulate before the single
-        //    trailing SYS flush + semaphore release, covering [base, base + 1 GiB) seamlessly.
-        let base_multi = 0x2_0000_0000u64;
-        let len_multi = 0x4000_0000u64;
-        let sem_va = 0x2_0000_2000u64;
-        let (n_multi, cov_multi) = encode_phys_memset_zero_push_pipelined(
-            base_multi, len_multi, sem_va, 41, true, true, &mut buf,
-        )
-        .unwrap();
-        assert_eq!(cov_multi, len_multi);
-        let m_multi = CeModel::execute(&buf[..n_multi]);
-        assert_eq!(m_multi.launches, 2);
-        assert_eq!(m_multi.flushes, 1);
-        assert_eq!(m_multi.observed_sem, Some((sem_va, 41)));
-        assert!(m_multi.queued_writes.is_empty());
-        assert_eq!(
-            m_multi.flushed_writes,
-            std::vec![
-                (base_multi, MAX_CHUNK_16B_BYTES),
-                (base_multi + MAX_CHUNK_16B_BYTES, MAX_CHUNK_16B_BYTES),
-            ]
-        );
-
-        // 2. Bulk + 1B tail (`0x1004` bytes) backed by actual VRAM bytes initialized to `0xA5`
-        //    with 64B guard margins on both sides: immediately after observing `sem == 42`,
-        //    every byte in the cleared range is 0x00 and guard margins stay 0xA5.
-        let margin = 64usize;
-        let target_len = 0x1004usize;
-        let mut vram = std::vec![0xA5u8; margin + target_len + margin];
-        let base_tail = 0x10_0000u64;
-        let (n_tail, cov_tail) = encode_phys_memset_zero_push_pipelined(
-            base_tail,
-            target_len as u64,
-            sem_va,
-            42,
-            true,
-            true,
-            &mut buf,
-        )
-        .unwrap();
-        assert_eq!(cov_tail, target_len as u64);
-        let m_tail = CeModel::execute(&buf[..n_tail]);
-        assert_eq!(m_tail.launches, 2);
-        assert_eq!(m_tail.flushes, 1);
-        assert_eq!(m_tail.observed_sem, Some((sem_va, 42)));
-        assert!(m_tail.queued_writes.is_empty());
-        for (addr, span) in &m_tail.flushed_writes {
-            let off = (*addr - base_tail) as usize;
-            vram[margin + off..margin + off + (*span as usize)].fill(0);
+    /// Every launch before the last is `mid` with no semaphore; the last is `last` and releases `sem`.
+    fn assert_single_final_release(
+        launches: &[MemsetLaunch],
+        mid: u32,
+        last: u32,
+        sem: (u64, u32),
+    ) {
+        let (end, earlier) = launches.split_last().expect("at least one launch");
+        for launch in earlier {
+            assert_eq!((launch.word, launch.sem), (mid, None), "{launch:x?}");
         }
-        assert!(vram[..margin].iter().all(|&b| b == 0xA5));
-        assert!(vram[margin..margin + target_len].iter().all(|&b| b == 0x00));
-        assert!(vram[margin + target_len..].iter().all(|&b| b == 0xA5));
+        assert_eq!((end.word, end.sem), (last, Some(sem)), "{end:x?}");
+    }
+
+    /// Launch words, semaphore methods and their order against the push buffers the original
+    /// 580.178.04 `ceutilsMemset_IMPL` / `channelFillCePb` instructions wrote.
+    #[test]
+    fn pipelined_phys_memset_launches_match_stock_580_words() {
+        use super::ce_scrub_vectors::{PAYLOAD, SEM_VA, STOCK_MEMSETS};
+        const SEM: (u64, u32) = (SEM_VA, PAYLOAD);
+
+        let mut multi_launch = 0;
+        for stock in STOCK_MEMSETS {
+            // `channelPushMethod`: every class but Maxwell, Pascal and Volta.
+            let disable_plc = stock.copy_class != CLASS_VOLTA_DMA_COPY_A;
+            let words = stock.pushes.concat();
+            let theirs = decode_memset_launches(&words);
+            let mid = if disable_plc { 0x0400_2581 } else { 0x2581 };
+            let last = if disable_plc { 0x0400_258d } else { 0x258d };
+            assert_exact_cover(&theirs, stock.phys, stock.bytes);
+            assert_single_final_release(&theirs, mid, last, SEM);
+            multi_launch += usize::from(theirs.len() > 1);
+
+            let (mut phys, end) = (stock.phys, stock.phys + stock.bytes);
+            while phys < end {
+                let mut buf = [0u32; MAX_PUSH_DWORDS];
+                let (dwords, covered) = encode_phys_memset_zero_push_pipelined(
+                    phys,
+                    end - phys,
+                    SEM_VA,
+                    PAYLOAD,
+                    disable_plc,
+                    disable_plc,
+                    &mut buf,
+                )
+                .unwrap();
+                let ours = decode_memset_launches(&buf[..dwords]);
+                assert_exact_cover(&ours, phys, covered);
+                assert_single_final_release(&ours, mid, last, SEM);
+                phys += covered;
+            }
+            assert_eq!(phys, end);
+        }
+        // Without these the comparison says nothing about an earlier launch behind one release.
+        assert_eq!(multi_launch, 7);
+    }
+
+    /// Exact coverage and one release on the last launch for each way a range is cut into elements,
+    /// including ranges that never reach the wide-element setup.
+    #[test]
+    fn pipelined_phys_memset_covers_tail_only_and_unaligned_ranges() {
+        const MIB: u64 = 1 << 20;
+        const BASE: u64 = 0x2_0000_0000;
+        const SEM: (u64, u32) = (0x2_0000_2000, 42);
+        // (address, bytes, 16-byte elements allowed, expected (element, bytes) of each launch)
+        type Case = (u64, u64, bool, &'static [(u64, u64)]);
+        let cases: &[Case] = &[
+            // Shorter than one element: the byte tail is the whole push.
+            (BASE, 1, true, &[(1, 1)]),
+            (BASE, 7, true, &[(1, 7)]),
+            (BASE, 7, false, &[(1, 7)]),
+            // Shorter than 16 bytes but not than 8.
+            (BASE, 8, true, &[(8, 8)]),
+            (BASE, 15, true, &[(8, 8), (1, 7)]),
+            // Unaligned start: bytes from the first one on, whatever the length.
+            (BASE + 3, 5, true, &[(1, 5)]),
+            (BASE + 1, 0x1000, true, &[(1, 0x1000)]),
+            (BASE + 4, 0x1004, false, &[(1, 0x1004)]),
+            (BASE + 1, 256 * MIB, true, &[(1, 256 * MIB)]),
+            (BASE + 1, 256 * MIB + 1, true, &[(1, 256 * MIB), (1, 1)]),
+            (
+                BASE + 7,
+                600 * MIB,
+                true,
+                &[(1, 256 * MIB), (1, 256 * MIB), (1, 88 * MIB)],
+            ),
+            // Aligned to 8 but not to 16.
+            (BASE + 8, 0x1009, true, &[(8, 0x1008), (1, 1)]),
+            // Aligned bulk, with and without a tail.
+            (BASE, 0x1004, true, &[(16, 0x1000), (1, 4)]),
+            (BASE, 1024 * MIB, true, &[(16, 512 * MIB), (16, 512 * MIB)]),
+            (
+                BASE,
+                512 * MIB + 17,
+                true,
+                &[(16, 512 * MIB), (16, 16), (1, 1)],
+            ),
+        ];
+        for &(phys, bytes, use_16b, expected) in cases {
+            let mut buf = [0u32; MAX_PUSH_DWORDS];
+            let (dwords, covered) = encode_phys_memset_zero_push_pipelined(
+                phys, bytes, SEM.0, SEM.1, true, use_16b, &mut buf,
+            )
+            .unwrap();
+            assert_eq!(covered, bytes);
+            assert!(buf[dwords..].iter().all(|&word| word == 0));
+            let launches = decode_memset_launches(&buf[..dwords]);
+            assert_exact_cover(&launches, phys, bytes);
+            assert_single_final_release(&launches, 0x0400_2581, 0x0400_258d, SEM);
+            let cut: std::vec::Vec<_> = launches.iter().map(|l| (l.elem, l.bytes)).collect();
+            assert_eq!(cut, expected, "{phys:#x} + {bytes:#x}, use_16b {use_16b}");
+        }
     }
 
     #[test]

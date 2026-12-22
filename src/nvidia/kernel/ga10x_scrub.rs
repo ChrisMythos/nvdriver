@@ -554,10 +554,10 @@ fn ensure_init(g: &mut Ga10xGpu) {
     }
 }
 
-/// Encodes one pipelined physical VRAM zero-fill push into `SCRUB_PB_WORDS` using the
-/// Turing+ scrubber policy (`disable_plc = true`, `use_16b = true`), matching Stock 580
-/// OpenRM `mem_scrub.c:1084` (`NV0050_CTRL_MEMSET_FLAGS_PIPELINED`) / `ce_utils.c:573,646-662`
-/// / `channel_utils.c:830-847,1108-1174`.
+/// Encodes one pipelined physical VRAM zero-fill push into `SCRUB_PB_WORDS` with the Turing+
+/// scrubber policy (`disable_plc = true`, `use_16b = true`). Stock 580.178.04 `_scrubMemory`
+/// (`kernel/gpu/mem_mgr/mem_scrub.c:1084`) asks for the same pipelined memset; see
+/// [`ce::encode_phys_memset_zero_push_pipelined`] for the completion rule and its evidence.
 fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
     // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
     let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };

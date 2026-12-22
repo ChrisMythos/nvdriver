@@ -68,6 +68,30 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/mmu/vram.rs` (`GV100_INTERNAL_RESERVE_MB_BASE`, `GV100_INTERNAL_RESERVE_MB_DEFAULT`, `default_gv100_internal_reserve_mb`, `gv100_vram_window_with_reserve`, comment `stock divergence SD-31`).
 - **Status**: Open.
 
+### SD-50: a CE scrub push is cut into other pieces than stock's
+- **Stock:** 580.178.04 `ceutilsMemset_IMPL` (`kernel/gpu/mem_mgr/ce_utils.c:557-681`, `_nv019134rm` in
+  `nv-kernel.o_binary`) launches up to `0xffffffff` bytes at a time with 1-byte remap elements. Each launch has
+  its own GPFIFO entry, which ends in a host semaphore release (`channelAddHostSema`, `RELEASE_WFI_DIS`) that
+  only frees the entry. The finish payload is released once, by the last launch of the memset. On Hopper and
+  later, a fast-scrubber channel uses `MEMORY_SCRUB_ENABLE` launches instead (`channelFillPbFastScrub`).
+- **nvdriver:** one GPFIFO entry holds a push of up to 1 GiB: launches of up to 512 MiB with 16-byte elements or
+  256 MiB with 8-byte or 1-byte ones, and a 1-byte tail. Every push releases its own payload on its last launch.
+  There is no host semaphore; a push slot is reused once its payload has been seen. The fast scrubber is not used.
+- **Not a divergence:** the completion rule. Launches before the last are `PIPELINED` without flush or semaphore
+  (`LAUNCH_DMA` `0x04002581`), the last one adds the SYS flush and the one-word release (`0x0400258d`), and a
+  payload counts as completion of everything before it. The words are the same bits as stock's
+  (`tools/generate_ce_scrub_oracle.py`). Stock's UVM also puts several pipelined memsets in one push behind one
+  final SYS-flushed release (`uvm_va_block.c:2865-2888`).
+- **Why:** the cut is the one nvdriver's CE scrubber already used; the change to pipelined launches kept it. Capping
+  a launch at 256 or 512 MiB and a push at 1 GiB keeps each submission short.
+- **Stock's likely reason:** guess: byte elements need no alignment or tail handling, and one launch per entry lets
+  one push-buffer block size fit every CeUtils operation.
+- **Suspect it when:** VRAM handed out after a scrub is not zero, above all at a 256 or 512 MiB boundary, in the
+  last 1 to 15 bytes, or in a range that does not start on 16 bytes; or a scrub times out on Hopper or later.
+- **Code:** `src/nvidia/src/gpu/gv100_ce_scrub.rs` (`encode_phys_memset_zero_push_pipelined`, comment
+  `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
+- **Status:** open. No run has read VRAM back right after the payload was observed; that check needs a GPU.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
