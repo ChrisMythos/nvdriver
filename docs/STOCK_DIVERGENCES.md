@@ -90,7 +90,8 @@ a new entry starts at SD-26.
   last 1 to 15 bytes, or in a range that does not start on 16 bytes; or a scrub times out on Hopper or later.
 - **Code:** `src/nvidia/src/gpu/gv100_ce_scrub.rs` (`encode_phys_memset_zero_push_pipelined`, comment
   `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
-- **Status:** open. No run has read VRAM back right after the payload was observed; that check needs a GPU.
+- **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
+  and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
 
 ## DisplayPort link training
 
