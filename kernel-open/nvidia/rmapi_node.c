@@ -5517,6 +5517,18 @@ static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page *
     return index;
 }
 
+/* Restores WB on the `count` pages at `pages` if they may be uncached (`kernel_uc`) and frees them. As on free, pages
+ * that may still be uncached afterwards are leaked. Returns the count of leaked pages. */
+static u64 nv_rs_rmapi_free_or_leak_pages(struct page **pages, u64 count, bool kernel_uc)
+{
+    if (count == 0)
+        return 0;
+    if (!nv_rs_sysmem_may_release(pages, count, kernel_uc))
+        return count;
+    nv_rs_rmapi_free_page_array(pages, count);
+    return 0;
+}
+
 /* Releases partially populated `os_alloc_pages` slices laid out as:
  *   [0 .. pat_o9)                      = PAT-pooled order-9 (WC)
  *   [pat_o9 .. pat_o9 + fresh_o9)      = fresh order-9 (WB; freed iff `free_fresh_o9`)
@@ -5530,25 +5542,14 @@ static u64 nv_rs_rmapi_free_partial_alloc(struct page **pages, u64 filled,
 {
     u64 pat_sub_start = pat_o9 + fresh_o9;
     u64 tail_start = pat_sub_start + pat_sub;
-    u64 leaked = 0;
+    u64 leaked;
 
     if (filled > tail_start)
         nv_rs_rmapi_free_page_array(&pages[tail_start], filled - tail_start);
-    if (pat_sub > 0) {
-        if (nv_rs_sysmem_may_release(&pages[pat_sub_start], pat_sub, true))
-            nv_rs_rmapi_free_page_array(&pages[pat_sub_start], pat_sub);
-        else
-            leaked += pat_sub;
-    }
+    leaked = nv_rs_rmapi_free_or_leak_pages(&pages[pat_sub_start], pat_sub, true);
     if (free_fresh_o9 && fresh_o9 > 0)
         nv_rs_rmapi_free_page_array(&pages[pat_o9], fresh_o9);
-    if (pat_o9 > 0) {
-        if (nv_rs_sysmem_may_release(pages, pat_o9, true))
-            nv_rs_rmapi_free_page_array(pages, pat_o9);
-        else
-            leaked += pat_o9;
-    }
-    return leaked;
+    return leaked + nv_rs_rmapi_free_or_leak_pages(pages, pat_o9, true);
 }
 
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
@@ -5803,13 +5804,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                                                         pat_o9, fresh_o9, false, pat_sub);
             } else {
                 /* `fresh_b` leaked; `[0 .. fresh_b_start)` are all currently WC. */
-                leaked = fresh_b_len;
-                if (fresh_b_start > 0) {
-                    if (nv_rs_sysmem_may_release(alloc->pages, fresh_b_start, true))
-                        nv_rs_rmapi_free_page_array(alloc->pages, fresh_b_start);
-                    else
-                        leaked += fresh_b_start;
-                }
+                leaked = fresh_b_len +
+                         nv_rs_rmapi_free_or_leak_pages(alloc->pages, fresh_b_start, true);
             }
             pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
                                 leaked);
@@ -5873,9 +5869,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
     }
     if (!ok) {
-        /* as on free: pages that may still be uncached are leaked */
-        if (nv_rs_sysmem_may_release(alloc->pages, count, alloc->kernel_uc))
-            nv_rs_rmapi_free_page_array(alloc->pages, count);
+        (void)nv_rs_rmapi_free_or_leak_pages(alloc->pages, count, alloc->kernel_uc);
         kvfree(alloc);
         nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
         return NV_RS_STATUS_NO_MEMORY;

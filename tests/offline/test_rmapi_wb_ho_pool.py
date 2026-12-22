@@ -562,6 +562,7 @@ static struct page g_fresh_pages[FRESH_ARENA_PAGES];
 static size_t g_fresh_next;
 static int g_fail_o9_after = -1;
 static int g_o9_alloc_calls;
+static int g_o9_attempts;
 static bool g_fail_sub_orders;
 static int g_fail_o0_after = -1;
 static int g_o0_alloc_calls;
@@ -586,6 +587,7 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
     size_t aligned;
     (void)base_gfp;
     if (order == 9) {
+        g_o9_attempts++;
         if (g_fail_o9_after >= 0 && g_o9_alloc_calls >= g_fail_o9_after)
             return NULL;
         g_o9_alloc_calls++;
@@ -1085,6 +1087,7 @@ static void reset_all(void)
     g_fresh_next = 0;
     g_fail_o9_after = -1;
     g_o9_alloc_calls = 0;
+    g_o9_attempts = 0;
     g_fail_sub_orders = false;
     g_fail_o0_after = -1;
     g_o0_alloc_calls = 0;
@@ -2154,6 +2157,38 @@ int main(void)
         CHECK(g_make_wc_calls == 1 && g_make_wc_counts[0] == 480,
               "sc12d-3: single make_wc on 480p fresh tail");
         nv_rs_rmapi_alloc_destroy(a, 1024);
+    }
+
+    /* 12d-3b: The first fresh order-9 chunk succeeds and the next one fails in the same request ->
+     * the fresh chunk stays 2 MiB-aligned, pat_sub follows it, and the 1044p tail uses smaller
+     * orders only, although an aligned order-9 slot is left at index 1536. */
+    reset_all();
+    g_ledger_memory_max = 4096;
+    g_fail_o9_after = 1;
+    push_chunk(&nv_rs_pat_pool, 0, 512);
+    push_chunk(&nv_rs_pat_pool, 512, 32);
+    {
+        u64 tok = 0;
+        struct nv_rs_rmapi_alloc *a;
+        CHECK(nv_rs_rmapi_os_alloc_pages(2100, PAGE_SIZE, false, 2, &tok) == 0,
+              "sc12d-3b: WC alloc with a failed second order-9 chunk succeeds");
+        a = g_reg_allocs[tok];
+        CHECK(a->kernel_uc && a->kernel_wc, "sc12d-3b: WC attributes set");
+        CHECK(a->pages[0] == &g_pages[0] && a->pages[512] == &g_fresh_pages[0] &&
+              a->pages[1023] == &g_fresh_pages[511] && a->pages[1024] == &g_pages[512] &&
+              a->pages[1055] == &g_pages[543] && a->pages[1056] == &g_fresh_pages[512] &&
+              a->pages[2099] == &g_fresh_pages[1555],
+              "sc12d-3b: exact [pat_o9, fresh_o9, pat_sub, fresh_b] layout");
+        CHECK(g_o9_alloc_calls == 1 && g_o9_attempts == 3,
+              "sc12d-3b: one order-9 success, one failed chunk (two tries), then never again");
+        CHECK(g_make_wc_calls == 2 &&
+              g_make_wc_first[0] == &g_fresh_pages[0] && g_make_wc_counts[0] == 512 &&
+              g_make_wc_first[1] == &g_fresh_pages[512] && g_make_wc_counts[1] == 1044,
+              "sc12d-3b: both fresh slices made WC, neither PAT-pooled slice");
+        CHECK(g_last_telem.ho_pooled == 544 && g_last_telem.fresh == 1556,
+              "sc12d-3b: exact telemetry");
+        nv_rs_rmapi_alloc_destroy(a, 2100);
+        CHECK(check_invariants("sc12d-3b") == 0, "sc12d-3b invariants");
     }
 
     /* 12d-4: `fresh_a` falls back to WB (`rc=1`) and both PAT slices restore WB -> WB ok. */
