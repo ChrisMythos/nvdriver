@@ -4202,15 +4202,36 @@ static void nv_rs_rmapi_dma_map_unmap_pending_unlock(struct nv_rs_rmapi_alloc *a
 #define NV_RS_DMA_MAX_SEGMENT_SIZE 0x80000000u
 
 #ifdef CONFIG_IOMMU_API
-/* Returns true when `dev` sits behind a translating IOMMU domain that advertises 8 KiB
- * superpages (AMD-Vi `iommu_pt_amdv1` `NextLevel=7` PTEs). Intel VT-d (`4K/2M/1G`) and
- * passthrough/identity domains return false. */
-static bool nv_rs_dev_has_amdv1_8k_iommu(struct device *dev)
+/* The IOMMU domain that translates `dev`'s DMA; NULL without an IOMMU or in passthrough. */
+static struct iommu_domain *nv_rs_dev_translating_domain(struct device *dev)
 {
     struct iommu_domain *domain = dev ? iommu_get_domain_for_dev(dev) : NULL;
 
-    return domain && domain->type != IOMMU_DOMAIN_IDENTITY &&
-           (domain->pgsize_bitmap & (PAGE_SIZE << 1)) != 0;
+    return domain && domain->type != IOMMU_DOMAIN_IDENTITY ? domain : NULL;
+}
+
+/* Whether the IOMMU `dev` sits behind is driven by Linux's AMD-Vi driver. Its ops are static, so the
+ * driver is recognised by the name it registers every IOMMU instance under, "ivhd%d" (init.c
+ * iommu_init_pci -> iommu_device_sysfs_add, unchanged from 5.15 to 7.3); VT-d registers "dmar%d" and
+ * virtio-iommu its virtio bus name. That name is the /sys/class/iommu entry, and `dev->iommu` holds
+ * the instance for as long as `dev` has a domain. */
+static bool nv_rs_dev_iommu_is_amd_vi(const struct device *dev)
+{
+    const struct iommu_device *iommu = dev->iommu ? dev->iommu->iommu_dev : NULL;
+
+    return iommu && iommu->dev && str_has_prefix(dev_name(iommu->dev), "ivhd");
+}
+
+/* Returns true when `dev` is translated by an AMD-Vi v1 page table that may hold 8 KiB
+ * (`NextLevel=7`) PTEs. The page size alone does not say so: virtio-iommu advertises whatever mask
+ * the hypervisor configured, 8 KiB included. The AMD-Vi driver alone does not either: its v2
+ * tables are 4K/2M/1G, and `amd_iommu=nohugepages` limits v1 to 4K. */
+static bool nv_rs_dev_has_amdv1_8k_iommu(struct device *dev)
+{
+    const struct iommu_domain *domain = nv_rs_dev_translating_domain(dev);
+
+    return domain && (domain->pgsize_bitmap & (PAGE_SIZE << 1)) != 0 &&
+           nv_rs_dev_iommu_is_amd_vi(dev);
 }
 
 /* Counts how many bytes of `sgt` will be mapped with AMD-Vi `NextLevel=7` cliff superpages
@@ -4370,6 +4391,44 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
 #endif
 }
 
+/* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and that
+ * page's charge. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
+ * a CPU sync, and the page addresses read back from it are cleared. */
+static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool mapped)
+{
+    if (mapped)
+        dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
+    sg_free_table(&dm->sgt);
+    nv_rs_rmapi_dma_release_sg_pad_locked(dm);
+    if (mapped)
+        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+}
+
+/* Reads each page's DMA address back from the mapped scatterlist, past the guard page. One segment over
+ * the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base). False when the segments do
+ * not cover every page, with the addresses of the covered ones left in `encoded`. */
+static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
+{
+    struct scatterlist *sg;
+    unsigned int i;
+    u64 off, page = 0, skip = nv_rs_rmapi_dma_sg_lead_bytes(dm);
+
+    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT) + skip)
+        return true;
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        u64 seg_len = sg_dma_len(sg);
+
+        if (skip >= seg_len) {
+            skip -= seg_len;
+            continue;
+        }
+        for (off = skip; off < seg_len && page < dm->count; off += PAGE_SIZE)
+            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
+        skip = 0;
+    }
+    return page == dm->count;
+}
+
 /* nv_dma_map_scatterlist (620.73.04 nv-dma.c:356-399): every page of the allocation in one scatterlist
  * (NV_ALLOC_DMA_SUBMAP_SCATTERLIST, nv-linux.h:1060-1068), mapped with one dma_map_sg, and each page's DMA address
  * read back from the DMA segments, which the mapping may have merged (nv_load_dma_map_scatterlist, nv-dma.c:327-354).
@@ -4383,10 +4442,8 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
     if (dm->count < 2 || dm->count > UINT_MAX)
         return false;
     for (;;) {
-        struct scatterlist *sg;
-        unsigned int i;
-        u64 off, page = 0, lead_bytes, skip, bytes_nl7 = 0;
-        bool padded = false;
+        u64 bytes_nl7 = 0;
+        bool padded = false, mapped;
 
         if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
                                               (unsigned long)dm->count << PAGE_SHIFT,
@@ -4394,52 +4451,20 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
             return false;
         if (try_pad)
             padded = nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, pages, &bytes_nl7);
-        if (dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0)) {
-            sg_free_table(&dm->sgt);
-            nv_rs_rmapi_dma_release_sg_pad_locked(dm);
-            if (padded) {
-                /* Optional guard-page padding failed DMA mapping: retry the unpadded
-                 * whole-buffer scatterlist before degrading to per-page mappings. */
-                try_pad = false;
-                continue;
-            }
-            return false;
-        }
-        lead_bytes = nv_rs_rmapi_dma_sg_lead_bytes(dm);
-        if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT) + lead_bytes) {
+        mapped = dma_map_sgtable(dm->dev, &dm->sgt, dm->dir, 0) == 0;
+        if (mapped && nv_rs_rmapi_dma_load_segments(dm)) {
             dm->sg_mapped = true;
-            pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, 1 DMA segment (amdv1_pad=%u bytes_nl7=%llu)\n",
-                     dm->count, dm->sgt.orig_nents, padded ? 1u : 0u, bytes_nl7);
+            pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments (amdv1_pad=%u bytes_nl7=%llu)\n",
+                     dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_nl7);
             return true;
         }
-        skip = lead_bytes;
-        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            u64 seg_len = sg_dma_len(sg);
-
-            if (skip >= seg_len) {
-                skip -= seg_len;
-                continue;
-            }
-            for (off = skip; off < seg_len && page < dm->count; off += PAGE_SIZE)
-                dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
-            skip = 0;
-        }
-        if (page != dm->count) {
-            /* page-aligned segments cover every page; a table that does not is never used */
-            dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
-            sg_free_table(&dm->sgt);
-            nv_rs_rmapi_dma_release_sg_pad_locked(dm);
-            memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
-            if (padded) {
-                try_pad = false;
-                continue;
-            }
+        /* Not mapped, or mapped short: page-aligned segments cover every page, and a table that does not
+         * is never used. The guard page is optional, so a padded table that failed is retried once
+         * without it before the caller degrades to per-page mappings. */
+        nv_rs_rmapi_dma_drop_sgt_locked(dm, mapped);
+        if (!padded)
             return false;
-        }
-        dm->sg_mapped = true;
-        pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments (amdv1_pad=%u bytes_nl7=%llu)\n",
-                 dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_nl7);
-        return true;
+        try_pad = false;
     }
 }
 
@@ -4467,11 +4492,8 @@ static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
 {
     if (!dm->sg_mapped)
         return;
-    dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
-    sg_free_table(&dm->sgt);
-    nv_rs_rmapi_dma_release_sg_pad_locked(dm);
+    nv_rs_rmapi_dma_drop_sgt_locked(dm, true);
     memset(&dm->sgt, 0, sizeof(dm->sgt));
-    memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
     dm->sg_mapped = false;
     dm->needs_sync = false;
 }
@@ -8277,16 +8299,11 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
 static bool nv_rs_dev_has_translating_iommu(struct device *dev)
 {
 #ifdef CONFIG_IOMMU_API
-    if (dev) {
-        struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-
-        if (domain && domain->type != IOMMU_DOMAIN_IDENTITY)
-            return true;
-    }
+    return nv_rs_dev_translating_domain(dev) != NULL;
 #else
     (void)dev;
-#endif
     return false;
+#endif
 }
 
 #ifndef NV_RS_PCI_TEST_EDU

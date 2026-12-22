@@ -2,8 +2,10 @@
 
 Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi_node.c`
 (`nv_rs_rmapi_dma_free_sg_pad`, `nv_rs_rmapi_dma_sg_lead_bytes`,
+`nv_rs_dev_translating_domain`, `nv_rs_dev_iommu_is_amd_vi`,
 `nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_sg_amdv1_nl7_bytes`,
-`nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_map_whole`,
+`nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_drop_sgt_locked`,
+`nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
 `nv_rs_rmapi_dma_single_sg_base`, `nv_rs_rmapi_dma_unmap_whole_discard`,
 `nv_rs_dma_sync_range`, `nv_rs_dma_check_needs_sync`) against minimal host
 stubs, under both `CONFIG_IOMMU_API` and non-IOMMU builds.
@@ -130,11 +132,31 @@ struct iommu_domain {
     unsigned long pgsize_bitmap;
 };
 
+struct device;
+
+/* linux/iommu.h: the IOMMU instance a device is linked to, and that instance's class device. */
+struct iommu_device {
+    struct device *dev;
+};
+
+struct dev_iommu {
+    struct iommu_device *iommu_dev;
+};
+
 struct device {
+    const char *name;
+    struct dev_iommu *iommu;
     struct iommu_domain *domain;
 };
 
 #ifdef CONFIG_IOMMU_API
+static inline const char *dev_name(const struct device *dev) { return dev->name; }
+static inline size_t str_has_prefix(const char *str, const char *prefix)
+{
+    size_t len = strlen(prefix);
+
+    return strncmp(str, prefix, len) == 0 ? len : 0;
+}
 static inline struct iommu_domain *iommu_get_domain_for_dev(struct device *dev)
 {
     return dev->domain;
@@ -194,6 +216,10 @@ static unsigned int g_pad_pfn_count;
 #endif
 static bool g_fail_dma_map;
 static bool g_fail_dma_map_when_padded;
+/* How many of the next mappings succeed but leave the last page uncovered. */
+static unsigned int g_short_dma_maps;
+static unsigned int g_dma_unmap_calls;
+static int g_live_dma_maps;
 static u64 g_peak_extra_charged;
 static unsigned int g_dma_map_calls;
 static bool g_multi_dma_seg;
@@ -341,6 +367,11 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
         total += sgt->sgl[i].length;
     if (g_fail_dma_map_when_padded && total > (8192ULL << PAGE_SHIFT))
         return -12;
+    g_live_dma_maps++;
+    if (g_short_dma_maps) {
+        g_short_dma_maps--;
+        total -= PAGE_SIZE;
+    }
     if (!g_multi_dma_seg) {
         sgt->nents = 1;
         sgt->sgl[0].dma_address = g_dma_iova_base;
@@ -363,9 +394,12 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
                               enum dma_data_direction dir, unsigned long attrs)
 {
     (void)dev;
-    (void)sgt;
     (void)dir;
     (void)attrs;
+    /* The table is unmapped once, while it still exists. */
+    assert(sgt->sgl != NULL && g_live_dma_maps > 0);
+    g_live_dma_maps--;
+    g_dma_unmap_calls++;
 }
 
 struct nv_rs_rmapi_alloc {
@@ -490,6 +524,14 @@ static void build_contig_pages(struct page *backing, struct page **ptrs,
     }
 }
 
+static bool all_encoded_clear(const struct nv_rs_rmapi_dma_map *dm)
+{
+    for (u64 i = 0; i < dm->count; i++)
+        if (dm->encoded[i] != 0)
+            return false;
+    return true;
+}
+
 int main(void)
 {
     struct iommu_domain dom_amdv1 = {
@@ -504,9 +546,21 @@ int main(void)
         .type = IOMMU_DOMAIN_IDENTITY,
         .pgsize_bitmap = PAGE_SIZE | (PAGE_SIZE << 1),
     };
-    struct device dev_amd = { .domain = &dom_amdv1 };
-    struct device dev_vtd = { .domain = &dom_vtd };
-    struct device dev_ident = { .domain = &dom_ident };
+    /* The names the kernel's IOMMU drivers register their instances under. */
+    struct device ivhd = { .name = "ivhd0" };
+    struct device dmar = { .name = "dmar0" };
+    struct device viommu = { .name = "0000:00:03.0" };
+    struct iommu_device amd_iommu = { .dev = &ivhd };
+    struct iommu_device intel_iommu = { .dev = &dmar };
+    struct iommu_device virtio_iommu = { .dev = &viommu };
+    struct dev_iommu on_amd = { .iommu_dev = &amd_iommu };
+    struct dev_iommu on_intel = { .iommu_dev = &intel_iommu };
+    struct dev_iommu on_virtio = { .iommu_dev = &virtio_iommu };
+    struct device dev_amd = { .iommu = &on_amd, .domain = &dom_amdv1 };
+    struct device dev_vtd = { .iommu = &on_intel, .domain = &dom_vtd };
+    /* An unaffected translating domain with exactly the AMD-Vi v1 capabilities. */
+    struct device dev_virtio = { .iommu = &on_virtio, .domain = &dom_amdv1 };
+    struct device dev_ident = { .iommu = &on_amd, .domain = &dom_ident };
     struct device dev_none = { .domain = NULL };
 
 #ifdef CONFIG_IOMMU_API
@@ -516,6 +570,23 @@ int main(void)
     assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_ident) == false);
     assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_none) == false);
     assert(nv_rs_dev_has_amdv1_8k_iommu(NULL) == false);
+    assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_virtio) == false);
+    {
+        /* AMD-Vi without 8 KiB pages (v2 tables, or v1 limited to 4 KiB). */
+        struct device dev_amd_v2 = { .iommu = &on_amd, .domain = &dom_vtd };
+        /* A domain whose IOMMU instance is not known is not assumed to be AMD-Vi. */
+        struct iommu_device unnamed = { .dev = NULL };
+        struct dev_iommu on_none = { .iommu_dev = NULL };
+        struct dev_iommu on_unnamed = { .iommu_dev = &unnamed };
+        struct device dev_no_iommu = { .iommu = NULL, .domain = &dom_amdv1 };
+        struct device dev_no_instance = { .iommu = &on_none, .domain = &dom_amdv1 };
+        struct device dev_unnamed = { .iommu = &on_unnamed, .domain = &dom_amdv1 };
+
+        assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_amd_v2) == false);
+        assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_no_iommu) == false);
+        assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_no_instance) == false);
+        assert(nv_rs_dev_has_amdv1_8k_iommu(&dev_unnamed) == false);
+    }
 #endif
 
     /* Allocate reusable 32 MiB (8192 pages) backing array. */
@@ -544,6 +615,18 @@ int main(void)
     assert(dm_vtd->sg_pad_page == NULL);
     nv_rs_rmapi_dma_unmap_whole_discard(dm_vtd);
     free(dm_vtd);
+
+    /* 3a'. Nor does another IOMMU that advertises 8 KiB pages; its DMA base keeps its alignment. */
+    {
+        struct nv_rs_rmapi_dma_map *dm_virtio = alloc_dm(&dev_virtio, N_32M);
+        u64 base = 0;
+
+        assert(nv_rs_rmapi_dma_map_whole(dm_virtio, ptrs) == true);
+        assert(dm_virtio->sg_pad_page == NULL && dm_virtio->sg_pad_charge == 0);
+        assert(nv_rs_rmapi_dma_single_sg_base(dm_virtio, &base) == true && base == g_dma_iova_base);
+        nv_rs_rmapi_dma_unmap_whole_discard(dm_virtio);
+        free(dm_virtio);
+    }
 
     struct nv_rs_rmapi_dma_map *dm_id = alloc_dm(&dev_ident, N_32M);
     assert(nv_rs_rmapi_dma_map_whole(dm_id, ptrs) == true);
@@ -777,6 +860,62 @@ int main(void)
     free(dm);
     g_fail_dma_map_when_padded = false;
 
+    /* 8c. The padded table maps but its segments leave the last page uncovered: it is unmapped, the
+     *     addresses already read back are cleared, the guard page and its charge go once, and the
+     *     unpadded table is mapped instead. Both segment layouts read addresses back before failing. */
+    for (int multi = 0; multi < 2; multi++) {
+        u64 base = 0;
+
+        g_multi_dma_seg = multi != 0;
+        g_multi_dma_seg0_len = 4 * PAGE_SIZE;
+        g_short_dma_maps = 1;
+        g_dma_map_calls = 0;
+        g_dma_unmap_calls = 0;
+        g_alloc_page_calls = 0;
+        dm = alloc_dm(&dev_amd, N_32M);
+        if (multi) {
+            /* The stub splits a table only when it has a second entry to put the split in. */
+            build_contig_pages(backing + N_32M / 2, ptrs + N_32M / 2, N_32M / 2, 0x300002ULL);
+        }
+        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && g_live_dma_maps == 1);
+        assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 1);
+        assert(dm->sg_mapped == true && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+               g_extra_charged == 0);
+        if (multi) {
+            assert(dm->encoded[0] == g_dma_iova_base + 1);
+            assert(dm->encoded[4] == g_dma_iova_base + 0x40000000ULL + 1);
+            assert(dm->encoded[N_32M - 1] ==
+                   g_dma_iova_base + 0x40000000ULL + ((N_32M - 5ULL) << PAGE_SHIFT) + 1);
+        } else {
+            assert(all_encoded_clear(dm));
+            assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) && base == g_dma_iova_base);
+        }
+        nv_rs_rmapi_dma_unmap_whole_discard(dm);
+        assert(all_encoded_clear(dm) && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
+        free(dm);
+    }
+
+    /* 8d. Both attempts map short: both are unmapped and nothing is left for the per-page fallback
+     *     to trip over. */
+    for (int multi = 0; multi < 2; multi++) {
+        g_multi_dma_seg = multi != 0;
+        g_short_dma_maps = 2;
+        g_dma_map_calls = 0;
+        g_dma_unmap_calls = 0;
+        g_alloc_page_calls = 0;
+        dm = alloc_dm(&dev_amd, N_32M);
+        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
+        assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 0);
+        assert(dm->sg_mapped == false && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+               g_extra_charged == 0 && all_encoded_clear(dm));
+        free(dm);
+    }
+    g_multi_dma_seg = false;
+    g_multi_dma_seg0_len = 0;
+    build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
+
     /* 9. Peak-cost budget admission: headroom enough for persistent keep_charge (1) but NOT
      *    for peak overlap (2 + padded_sg_pages) refuses padding with 0 alloc_page calls! */
     g_budget_limit = 2; /* keep_charge == 1, peak_charge == 2 + 1 == 3 -> refused */
@@ -832,6 +971,7 @@ int main(void)
     dm->alloc_token = 77;
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
     assert(dm->sg_pad_page != NULL && dm->sg_pad_charge == 1 && g_extra_charged == 1);
+    dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, 0); /* by its caller, unlocked */
     nv_rs_rmapi_dma_map_free_unmapped(dm);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
            g_returned_reserved == 10);
@@ -961,6 +1101,17 @@ int main(void)
     (void)nv_rs_rmapi_total_max_pages;
     (void)nv_rs_rmapi_memory_max_pages;
     (void)nv_rs_alloc_reg_charge_extra;
+
+    /* A short mapping of a table that was never padded is dropped, not retried. */
+    g_short_dma_maps = 1;
+    g_dma_map_calls = 0;
+    g_dma_unmap_calls = 0;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+    assert(g_dma_map_calls == 1 && g_dma_unmap_calls == 1);
+    assert(dm->sg_mapped == false && all_encoded_clear(dm) && g_live_sg_tables == 0);
+    free(dm);
+
     g_dma_map_calls = 0;
     dm = alloc_dm(&dev_amd, N_32M);
     dm->charge = 10;
@@ -969,6 +1120,7 @@ int main(void)
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
     assert(g_dma_map_calls == 1);
     assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_extra_charged == 0);
+    dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, 0); /* by its caller, unlocked */
     nv_rs_rmapi_dma_map_free_unmapped(dm);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
            g_returned_reserved == 10);
@@ -977,6 +1129,7 @@ int main(void)
     free(ptrs);
     free(backing);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0);
+    assert(g_live_dma_maps == 0);
     return 0;
 }
 """
@@ -995,11 +1148,15 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             fns.insert(0, "nv_rs_rmapi_dma_sg_chained_pages")
             fns.insert(0, "nv_rs_rmapi_dma_sg_pages")
             fns.extend([
+                "nv_rs_dev_translating_domain",
+                "nv_rs_dev_iommu_is_amd_vi",
                 "nv_rs_dev_has_amdv1_8k_iommu",
                 "nv_rs_sg_amdv1_nl7_bytes",
             ])
         fns.extend([
             "nv_rs_rmapi_dma_try_pad_amdv1_sgt",
+            "nv_rs_rmapi_dma_drop_sgt_locked",
+            "nv_rs_rmapi_dma_load_segments",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_rmapi_dma_unmap_whole_discard",
