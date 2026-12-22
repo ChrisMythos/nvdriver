@@ -1610,8 +1610,9 @@ impl SysmemPageTree {
     ///
     /// Stops before the first slot that already holds a 4 KiB or 64 KiB subtable, returning
     /// `Ok(mapped_windows)` (`0` when the first slot has a subtable). Returns
-    /// `Err(mapped_windows)` on directory allocation or page-table write failure with the upper
-    /// bound of published 2 MiB windows for rollback accounting.
+    /// `Err(mapped_windows)` on directory allocation or page-table write failure with the exact
+    /// count of published 2 MiB windows (excluding any rejected/unflushed batch) for rollback
+    /// accounting.
     #[inline(never)]
     fn map_pde0_2m_run(
         &mut self,
@@ -1638,10 +1639,11 @@ impl SysmemPageTree {
             for off in 0..in_dir {
                 let slot = start_i0 + off as u16;
                 if self.find_child(p0, slot).is_some() || self.find_big_child(p0, slot).is_some() {
+                    let published = done - u64::from(batch.count);
                     return if batch.flush(self) {
                         Ok(done)
                     } else {
-                        Err(done)
+                        Err(published)
                     };
                 }
                 let pte = make_raw_pte(done);
@@ -1651,14 +1653,16 @@ impl SysmemPageTree {
                 } else {
                     pte
                 };
+                let published = done - u64::from(batch.count);
                 if !batch.push(self, p0, slot, pte) {
-                    return Err(done);
+                    return Err(published);
                 }
                 done += 1;
             }
         }
+        let published = done - u64::from(batch.count);
         if !batch.flush(self) {
-            return Err(done);
+            return Err(published);
         }
         Ok(done)
     }
@@ -3035,6 +3039,17 @@ fn map_external_sysmem_window_sub2m(
             && window_is_64k_run(win_contig_dma, &dma_buf[..n], k)
             && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
         if can_64k {
+            let published = batch_start.unwrap_or(k);
+            if !flush_small_batch(
+                tree,
+                small_pt,
+                page_in_pt as usize,
+                dma_buf,
+                &mut batch_start,
+                k,
+            ) {
+                return Err(no_mem(cur + (published as u64) * PAGE_4K));
+            }
             let big_idx = (cur_ip >> 4) as u32;
             let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
             let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
@@ -3055,16 +3070,6 @@ fn map_external_sysmem_window_sub2m(
                 false
             };
             if promoted {
-                if !flush_small_batch(
-                    tree,
-                    small_pt,
-                    page_in_pt as usize,
-                    dma_buf,
-                    &mut batch_start,
-                    k,
-                ) {
-                    return Err(no_mem(cur + ((k + 16) as u64) * PAGE_4K));
-                }
                 k += 16;
                 continue;
             }
@@ -3082,8 +3087,9 @@ fn map_external_sysmem_window_sub2m(
         };
         if let Some(bp) = big_pt {
             let big_idx = (cur_ip >> 4) as u32;
+            let published = batch_start.unwrap_or(k);
             let Some(pte_64k) = tree.read64(bp, big_idx * 8) else {
-                return Err(no_mem(cur + (k as u64) * PAGE_4K));
+                return Err(no_mem(cur + (published as u64) * PAGE_4K));
             };
             if (pte_64k & mmu_v2::PTE_VALID_TRUE) != 0 {
                 if !flush_small_batch(
@@ -3094,7 +3100,7 @@ fn map_external_sysmem_window_sub2m(
                     &mut batch_start,
                     k,
                 ) {
-                    return Err(no_mem(cur + (k as u64) * PAGE_4K));
+                    return Err(no_mem(cur + (published as u64) * PAGE_4K));
                 }
                 if !tree.split_64k_if_valid(p0, i0, chunk_va, sp, false, SplitTlb::Locked) {
                     return Err(ExternalHostMapFailure {
@@ -3115,6 +3121,7 @@ fn map_external_sysmem_window_sub2m(
         }
         k += count;
     }
+    let published = batch_start.unwrap_or(n);
     if !flush_small_batch(
         tree,
         small_pt,
@@ -3123,7 +3130,7 @@ fn map_external_sysmem_window_sub2m(
         &mut batch_start,
         n,
     ) {
-        return Err(no_mem(cur + (n as u64) * PAGE_4K));
+        return Err(no_mem(cur + (published as u64) * PAGE_4K));
     }
     Ok(())
 }
@@ -3190,13 +3197,13 @@ where
             let d0 = window_page_dma(win_contig_dma, dma_buf, 0);
             let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             if !batch_2m.push(tree, p0, i0, pte_2m) {
-                return Err(no_mem(cur));
+                return Err(no_mem(committed));
             }
             cur += PAGE_2M;
             continue;
         }
         if !batch_2m.flush(tree) {
-            return Err(no_mem(cur));
+            return Err(no_mem(committed));
         }
         map_external_sysmem_window_sub2m(
             tree,
@@ -3214,8 +3221,9 @@ where
         )?;
         cur += (n as u64) * PAGE_4K;
     }
+    let committed = cur - batch_2m.pending_bytes();
     if !batch_2m.flush(tree) {
-        return Err(no_mem(cur));
+        return Err(no_mem(committed));
     }
     Ok(())
 }
@@ -13867,7 +13875,7 @@ mod tests {
         let (p0, _) = tree.pde0_of(base).unwrap();
         assert!(tree.unmapped_record(p0, 0).is_some());
 
-        // 1. Fail batch #1 (slots 0..16): returns Err(16 * PAGE_2M) and keeps unmapped_record[0].
+        // 1. Fail batch #1 (slots 0..16): returns Err(0) (zero published windows) and keeps unmapped_record[0].
         fake_vid_mem::with(|f| {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
@@ -13887,11 +13895,11 @@ mod tests {
                 )
             })
         };
-        assert_eq!(err1, Err(16 * PAGE_2M));
+        assert_eq!(err1, Err(0));
         assert!(tree.unmapped_record(p0, 0).is_some());
 
         // 2. Succeed batch #1 (slots 0..16) and fail batch #2 (slots 16..20): returns
-        //    Err(20 * PAGE_2M), and rollback clears all published slots in 1 zero64_batch.
+        //    Err(16 * PAGE_2M) (only the published batch), and rollback clears all published slots in 1 zero64_batch.
         fake_vid_mem::with(|f| {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(2);
@@ -13911,7 +13919,7 @@ mod tests {
                 )
             })
         };
-        assert_eq!(err2, Err(20 * PAGE_2M));
+        assert_eq!(err2, Err(16 * PAGE_2M));
         assert_eq!(tree.unmapped_record(p0, 0), None);
         assert_ne!(tree.read64(p0, 15 * 16).unwrap(), 0);
         assert_eq!(tree.read64(p0, 16 * 16).unwrap(), 0);
@@ -14015,6 +14023,124 @@ mod tests {
         }
         for s in 0..17u32 {
             assert_eq!(tree.read64(p0, s * 16).unwrap(), 0);
+        }
+
+        // 5. Aligned one-window 2 MiB sysmem map whose final batch flush fails reports
+        //    mapped_bytes == 0 (the rejected batch was never written).
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.fail_on_batch_write = Some(1);
+        });
+        let err_final_2m = unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_into(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_, out| {
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0xb_0000_0000u64 + (i as u64) * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap_err()
+            })
+        };
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        assert_eq!(err_final_2m.status, status::NO_MEMORY);
+        assert_eq!(err_final_2m.stage, c"host-pte");
+        assert_eq!(err_final_2m.mapped_bytes, 0);
+        assert_eq!(tree.read64(p0, 0).unwrap(), 0);
+
+        // 6. Sub-2 MiB sysmem window with a 4 KiB staged prefix [0..16) followed by a 64 KiB
+        //    promotion [16..32): failing the pre-promotion small-batch flush returns
+        //    mapped_bytes == 0 and never publishes the 64 KiB PTE.
+        let sub_va_a = base + 32 * PAGE_2M;
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.fail_on_batch_write = Some(1);
+        });
+        let err_pre_promo = unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_into(
+                    &mut tree,
+                    &mut dma_buf,
+                    sub_va_a,
+                    32 * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_, out| {
+                        // First 16 pages non-contiguous (staged as 4 KiB), next 16 contiguous (64 KiB).
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = if i < 16 {
+                                0xc_0000_0000u64 + (i as u64) * (2 * PAGE_4K)
+                            } else {
+                                0xc_1000_0000u64 + ((i - 16) as u64) * PAGE_4K
+                            };
+                        }
+                        0
+                    },
+                )
+                .unwrap_err()
+            })
+        };
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        assert_eq!(err_pre_promo.status, status::NO_MEMORY);
+        assert_eq!(err_pre_promo.mapped_bytes, 0);
+        let (p0_a, i0_a) = tree.pde0_of(sub_va_a).unwrap();
+        assert!(
+            tree.find_big_child(p0_a, i0_a).is_none(),
+            "64 KiB table must not be published when pre-promotion 4 KiB flush fails"
+        );
+
+        // 7. Sub-2 MiB sysmem window with a published 64 KiB prefix [0..16) followed by a staged
+        //    4 KiB tail [16..20): failing the final small-batch flush reports mapped_bytes ==
+        //    16 * PAGE_4K (excluding the rejected 4 KiB tail).
+        let sub_va_b = base + 33 * PAGE_2M;
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.fail_on_batch_write = Some(1);
+        });
+        let err_tail_4k = unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_into(
+                    &mut tree,
+                    &mut dma_buf,
+                    sub_va_b,
+                    20 * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_, out| {
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = if i < 16 {
+                                0xc_2000_0000u64 + (i as u64) * PAGE_4K
+                            } else {
+                                0xc_3000_0000u64 + (i as u64) * (2 * PAGE_4K)
+                            };
+                        }
+                        0
+                    },
+                )
+                .unwrap_err()
+            })
+        };
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        assert_eq!(err_tail_4k.status, status::NO_MEMORY);
+        assert_eq!(err_tail_4k.mapped_bytes, 16 * PAGE_4K);
+        unsafe {
+            with_rmapi_lock(|| {
+                assert!(tree.unmap_range(sub_va_b, err_tail_4k.mapped_bytes));
+            });
         }
 
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
