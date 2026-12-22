@@ -7203,7 +7203,12 @@ fn s5_close_range_blocks(
                 b.live_mask = remaining;
                 b.live = remaining.weight();
             }
-            if b.live == 0 && mm::backing_fate(flush_outcome) != mm::BackingFate::Wait {
+            // only a block this close tore down: one kept by an earlier Deferred close (nothing left to close) still
+            // owns its chunks, which go with the range after its own invalidate (`free_range`)
+            if !closing.is_empty()
+                && b.live == 0
+                && mm::backing_fate(flush_outcome) != mm::BackingFate::Wait
+            {
                 if !range.policy.is_null() {
                     let mut _vp = super::VramPoolGuard::lock();
                     unsafe {
@@ -7946,6 +7951,34 @@ mod r13_tests {
         }
         close_range(&mut w, OWNER, BASE, BASE + 2 * PAGE_2M);
         assert!(!ranges(&w).as_slice()[idx].active);
+        drop(w);
+        s5_module_exit();
+        let _ = set_mode(saved_mode, saved_sys2m);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_kept_by_a_deferred_close_survives_the_next_close_of_the_range() {
+        const OWNER: usize = 0xdead_beef_4000;
+        const BASE: u64 = 0x7fbd_5000_0000;
+        let (saved_mode, saved_sys2m) = (mode(), SYS_2M.load(Ordering::Relaxed));
+        assert!(set_mode(4, 1));
+        let mut w = ManagedWrite::lock();
+        let idx = backed_lazy_range(&mut w, OWNER, BASE, 3);
+        let range = &mut ranges_mut(&mut w).as_mut_slice()[idx];
+        let geo = geometry(range).expect("valid geometry");
+        s5_close_range_blocks(range, &geo, BASE, BASE + PAGE_2M, TlbFlush::Deferred);
+        s5_close_range_blocks(range, &geo, BASE + PAGE_2M, BASE + 2 * PAGE_2M, TlbFlush::Done);
+        assert!(is_slot_dead(range, 1), "closed with a confirmed invalidate");
+        let SlotView::Live(kept, _) = slot_view(range, 0) else {
+            panic!("the kept block was dropped with its chunks");
+        };
+        assert!(kept.populated() && kept.live == 0);
+
+        // the last block goes, and with it the range and what it kept
+        close_range(&mut w, OWNER, BASE + 2 * PAGE_2M, BASE + 3 * PAGE_2M);
+        assert!(!ranges(&w).as_slice()[idx].active);
+        assert!(ranges(&w).as_slice()[idx].slots.is_null());
         drop(w);
         s5_module_exit();
         let _ = set_mode(saved_mode, saved_sys2m);
