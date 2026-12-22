@@ -15460,10 +15460,13 @@ pub(crate) fn scrub_retire(gpu: u32) {
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.
-/// `None`: not one; `Some(false)`: the flush or the invalidate timed out.
-pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
+/// `None`: not one; `Some(false)`: the flush or the invalidate timed out. `update`: see `Ga10xMem::tlb_invalidate_after`.
+pub(crate) fn ga10x_flush(
+    gpu: u32,
+    update: nv_rs_core::gpu::gsp_client::PteUpdate,
+) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok();
+    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate_after(0, update).is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }

@@ -17,6 +17,7 @@ use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
+use nv_rs_core::gpu::gsp_client::PteUpdate;
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 use nv_rs_core::rmapi::gpu::{self, GpuFacts, PciBars};
@@ -3952,22 +3953,34 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb_all(pdb_phys);
             return true;
         }
-        match crate::gsp_route::ga10x_flush(gpu_id) {
+        match crate::gsp_route::ga10x_flush(gpu_id, PteUpdate::Downgrade) {
             Some(ok) => ok,
             None => flush_gpu_tlb_checked(gpu_id, pdb_phys).is_ok(),
         }
     }
 }
 
+/// [`flush_gpu_tlb_checked_after`] a downgrade, which is right after any change.
 #[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
 pub(crate) unsafe fn flush_gpu_tlb_checked(
     gpu_id: u32,
     pdb_phys: u64,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    unsafe { flush_gpu_tlb_checked_after(gpu_id, pdb_phys, PteUpdate::Downgrade) }
+}
+
+/// Checked TLB invalidate. `Upgrade` skips the wait for accesses in flight on GA10x and later; the pre-GSP path always
+/// waits.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn flush_gpu_tlb_checked_after(
+    gpu_id: u32,
+    pdb_phys: u64,
+    update: PteUpdate,
+) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
 
-    match crate::gsp_route::ga10x_flush(gpu_id) {
+    match crate::gsp_route::ga10x_flush(gpu_id, update) {
         Some(true) => Ok(()),
         Some(false) => Err(status::TIMEOUT),
         None => unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) }
@@ -3990,7 +4003,7 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
             let (issued, completed) = engines.flush_gpu_tlb_completed(0, pdb_phys);
             return (gsp_issued || issued) && gsp_completed && completed;
         }
-        if let Some(completed) = crate::gsp_route::ga10x_flush(gpu_id) {
+        if let Some(completed) = crate::gsp_route::ga10x_flush(gpu_id, PteUpdate::Downgrade) {
             return completed;
         }
         let (issued, completed) = engines.flush_gpu_tlb_completed(gpu_id, pdb_phys);
@@ -4031,7 +4044,7 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
 pub(crate) unsafe fn flush_gpu_tlb_sysmem_after(
     gpu_id: u32,
     pdb_phys: u64,
-    _update: nv_rs_core::gpu::gsp_client::PteUpdate,
+    _update: PteUpdate,
 ) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
@@ -4048,7 +4061,7 @@ pub(crate) unsafe fn flush_gpu_tlb_sysmem_after(
 pub(crate) unsafe fn flush_gpu_tlb_trylock_sysmem_after(
     gpu_id: u32,
     pdb_phys: u64,
-    _update: nv_rs_core::gpu::gsp_client::PteUpdate,
+    _update: PteUpdate,
 ) -> Option<bool> {
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
@@ -4064,7 +4077,7 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock_sysmem_after(
 pub(crate) unsafe fn flush_gpu_tlb_after(
     gpu_id: u32,
     pdb_phys: u64,
-    update: nv_rs_core::gpu::gsp_client::PteUpdate,
+    update: PteUpdate,
 ) -> bool {
     unsafe { flush_gpu_tlb_sysmem_after(gpu_id, pdb_phys, update) }
 }
@@ -4072,7 +4085,7 @@ pub(crate) unsafe fn flush_gpu_tlb_after(
 pub(crate) unsafe fn flush_gpu_tlb_trylock_after(
     gpu_id: u32,
     pdb_phys: u64,
-    update: nv_rs_core::gpu::gsp_client::PteUpdate,
+    update: PteUpdate,
 ) -> Option<bool> {
     unsafe { flush_gpu_tlb_trylock_sysmem_after(gpu_id, pdb_phys, update) }
 }

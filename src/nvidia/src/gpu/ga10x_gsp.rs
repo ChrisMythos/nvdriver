@@ -807,18 +807,18 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
-    AllPdbs,
-    VideoPdb(u64),
+    AllPdbs(PteUpdate),
+    VideoPdb(u64, PteUpdate),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
-    /// `AllPdbs` and `VideoPdb` are always issued as a downgrade, with SYS_MEMBAR and ACK GLOBALLY: the caller may
-    /// free what the old translations reached, so the invalidate must not complete before the accesses in flight
-    /// through them have (`kgmmuInvalidateTlb_GM107` with `PTE_DOWNGRADE`; 620.85.02 nvidia.ko
-    /// `kgmmuSetTlbInvalidateMembarWarParameters_TU102`: `and 0xfffffe7f; or 0xc0`). Stock leaves both out after a
-    /// pure upgrade; the callers here do not say which they made, and the stricter form is right for either.
+    /// `AllPdbs` and `VideoPdb` after a downgrade carry SYS_MEMBAR and ACK GLOBALLY: the caller may free what the old
+    /// translations reached, so the invalidate must not complete before the accesses in flight through them have
+    /// (`kgmmuInvalidateTlb_GM107` with `PTE_DOWNGRADE`; 620.85.02 nvidia.ko
+    /// `kgmmuSetTlbInvalidateMembarWarParameters_TU102`: `and 0xfffffe7f; or 0xc0`). After a pure upgrade stock leaves
+    /// both out.
     ///
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
     /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
@@ -834,16 +834,18 @@ impl VfTlbInvalidate {
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
         const HUBTLB_ONLY: u32 = 1 << 2;
         const NON_LINK_TLBS: u32 = 2 << 15;
-        let downgrade = |scope| vf_tlb_invalidate(scope, PteUpdate::Downgrade).invalidate;
 
         let (pdb, command) = match self {
-            Self::AllPdbs => (None, downgrade(InvalidateScope::AllPdbs)),
-            Self::VideoPdb(address) => {
+            Self::AllPdbs(update) => (
+                None,
+                vf_tlb_invalidate(InvalidateScope::AllPdbs, update).invalidate,
+            ),
+            Self::VideoPdb(address, update) => {
                 let scope = InvalidateScope::Pdb {
                     address,
                     sysmem: false,
                 };
-                (Some(address), downgrade(scope))
+                (Some(address), vf_tlb_invalidate(scope, update).invalidate)
             }
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
@@ -1157,7 +1159,7 @@ impl Bar1Invalidate {
         let command = match self {
             Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
             Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
-            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs(PteUpdate::Downgrade),
         };
         command.issue(
             || io.invalidate_wait(),
@@ -5672,15 +5674,20 @@ mod tests {
         use core::cell::Cell;
 
         let mut writes = std::vec::Vec::new();
-        VfTlbInvalidate::AllPdbs
-            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
-            .unwrap();
-        assert_eq!(writes, [(0xb8_30b0, 0x8000_00c3)]);
-        writes.clear();
+        for (update, command) in [
+            (PteUpdate::Upgrade, 0x8000_0003),
+            (PteUpdate::Downgrade, 0x8000_00c3),
+        ] {
+            VfTlbInvalidate::AllPdbs(update)
+                .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+                .unwrap();
+            assert_eq!(writes, [(0xb8_30b0, command)]);
+            writes.clear();
+        }
 
         let waits = Cell::new(0);
         assert_eq!(
-            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000, PteUpdate::Downgrade).issue(
                 || {
                     waits.set(waits.get() + 1);
                     if waits.get() == 1 {

@@ -21,6 +21,7 @@ use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::gpu::gsp_client::PteUpdate;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -981,11 +982,7 @@ impl Ga10xMem {
         if crate::ga10x_gsp::now_ns() >= deadline_ns {
             return Err(ETIMEDOUT);
         }
-        let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
-        } else {
-            VfTlbInvalidate::VideoPdb(pdb)
-        };
+        let command = Self::invalidate_command(pdb, PteUpdate::Downgrade);
         let post_trigger = core::cell::Cell::new(false);
         command.issue(
             || {
@@ -996,16 +993,25 @@ impl Ga10xMem {
         )
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB) with the standard 200 ms per-wait timeout
-    /// (preserving pre-existing non-Turing BAR1 setup and live mapping headroom).
-    #[inline(never)]
-    pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
+    fn invalidate_command(pdb: u64, update: PteUpdate) -> VfTlbInvalidate {
+        if pdb == 0 {
+            VfTlbInvalidate::AllPdbs(update)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb)
-        };
-        command.issue(
+            VfTlbInvalidate::VideoPdb(pdb, update)
+        }
+    }
+
+    /// [`Self::tlb_invalidate_after`] a downgrade, which is right after any change.
+    pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_after(pdb, PteUpdate::Downgrade)
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) with the standard 200 ms per-wait timeout
+    /// (preserving pre-existing non-Turing BAR1 setup and live mapping headroom). `Upgrade` only when nothing was
+    /// unmapped or narrowed since the last invalidate that completed.
+    #[inline(never)]
+    pub fn tlb_invalidate_after(&self, pdb: u64, update: PteUpdate) -> Result<(), i32> {
+        Self::invalidate_command(pdb, update).issue(
             || self.invalidate_wait(200_000),
             |reg, value| self.regs.wr(reg, value),
         )

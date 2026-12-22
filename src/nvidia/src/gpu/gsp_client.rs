@@ -109,8 +109,7 @@ pub struct VfInvalidate {
 /// 231-236), on AD102 and GA10x `kgmmuSetTlbInvalidateMembarWarParameters_TU102`
 /// (g_kern_gmmu_nvoc.c:513-521, kern_gmmu_tu102.c:173-185): SYS_MEMBAR and ACK GLOBALLY, so the
 /// invalidate completes only once every TLB dropped the translations and the accesses made
-/// through them reached memory. An `Upgrade` sets neither. `Ga10xMem::tlb_invalidate` always
-/// issues a `Downgrade` (`ga10x_gsp::VfTlbInvalidate`).
+/// through them reached memory. An `Upgrade` sets neither.
 pub const fn vf_tlb_invalidate(scope: InvalidateScope, update: PteUpdate) -> VfInvalidate {
     let base = VF_MMU_INVALIDATE_TRIGGER
         | VF_MMU_INVALIDATE_ALL_VA

@@ -2938,18 +2938,36 @@ impl SysmemPageTree {
         self.flush_tlb_checked()
     }
 
+    /// [`Self::flush_tlb_checked_after`] a downgrade, which is right after any change.
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        self.flush_tlb_checked_after(PteUpdate::Downgrade)
+    }
+
+    /// The invalidate after PTEs were only added. As in stock (`uvm_map_external.c:245-262`) it does not wait for
+    /// accesses in flight, unless an earlier invalidate of a revoke, a split or a detached table is still owed.
+    fn flush_tlb_after_map(&mut self) -> Result<(), NvStatus> {
+        let owed = self.tlb_rollback_pending || self.has_pending_splits || self.detached_flush_failed;
+        self.flush_tlb_checked_after(if owed {
+            PteUpdate::Downgrade
+        } else {
+            PteUpdate::Upgrade
+        })
+    }
+
+    fn flush_tlb_checked_after(&mut self, update: PteUpdate) -> Result<(), NvStatus> {
+        let flush = |gpu_id, root| unsafe { rmapi_node::flush_gpu_tlb_checked_after(gpu_id, root, update) };
         #[cfg(test)]
         let res = {
             tests::run_tlb_invalidate_hook();
+            tests::record_tlb_update(update);
             match tests::tlb_invalidate_result() {
                 Some(true) => Ok(()),
                 Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
-                None => unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) },
+                None => flush(self.gpu_id, self.root_phys),
             }
         };
         #[cfg(not(test))]
-        let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        let res = flush(self.gpu_id, self.root_phys);
         if res.is_ok() {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
@@ -4499,8 +4517,14 @@ fn finish_or_rollback_external_map(
     mapped_bytes: u64,
     map_err: Option<NvStatus>,
 ) -> NvStatus {
+    // a complete map only added PTEs; whatever follows a failure removes them again
+    let mut mapped = map_err.is_none();
     finish_or_rollback_external_map_with(tree, base, mapped_bytes, map_err, |t| {
-        t.flush_tlb_checked()
+        if mem::take(&mut mapped) {
+            t.flush_tlb_after_map()
+        } else {
+            t.flush_tlb_checked()
+        }
     })
 }
 
@@ -8309,6 +8333,8 @@ mod tests {
         static TLB_INVALIDATE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static TLB_INVALIDATE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { core::cell::RefCell::new(None) };
+        static TLB_UPDATES: core::cell::RefCell<Vec<PteUpdate>> =
+            const { core::cell::RefCell::new(Vec::new()) };
         static L2_AT_UNMAP: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static L2_INVALIDATES: core::cell::RefCell<Vec<u32>> =
             const { core::cell::RefCell::new(Vec::new()) };
@@ -8376,6 +8402,10 @@ mod tests {
     /// [`SysmemPageTree::flush_tlb_checked`]); `None` runs the real one.
     pub(super) fn tlb_invalidate_result() -> Option<bool> {
         TLB_INVALIDATE.with(|cell| cell.get())
+    }
+
+    pub(super) fn record_tlb_update(update: PteUpdate) {
+        TLB_UPDATES.with(|cell| cell.borrow_mut().push(update));
     }
 
     pub(super) fn run_tlb_invalidate_hook() {
@@ -14285,6 +14315,47 @@ mod tests {
         );
 
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// Only the invalidate of a complete map with nothing owed may skip the wait for accesses in flight.
+    #[test]
+    fn only_a_clean_external_map_is_flushed_as_an_upgrade() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        let mut finish = |tree: &mut SysmemPageTree, err: Option<NvStatus>| {
+            TLB_UPDATES.with(|cell| cell.take());
+            finish_or_rollback_external_map(tree, 0, 0, err);
+            TLB_UPDATES.with(|cell| cell.take())
+        };
+        assert_eq!(finish(&mut tree, None), [PteUpdate::Upgrade]);
+        for owe in [
+            (|t| t.tlb_rollback_pending = true) as fn(&mut SysmemPageTree),
+            |t| t.has_pending_splits = true,
+            |t| t.set_detached_flush_failed(true),
+        ] {
+            owe(&mut tree);
+            assert_eq!(finish(&mut tree, None), [PteUpdate::Downgrade]);
+            tree.set_detached_flush_failed(false);
+            assert_eq!(finish(&mut tree, None), [PteUpdate::Upgrade]);
+        }
+
+        // the map's own invalidate fails: the PTEs go again, and that is a downgrade
+        let _fails = TlbInvalidateGuard::fails();
+        TLB_UPDATES.with(|cell| cell.take());
+        assert_eq!(
+            finish_or_rollback_external_map(&mut tree, 0, PAGE_4K, None),
+            nv_rs_core::rmapi::status::TIMEOUT
+        );
+        assert_eq!(
+            TLB_UPDATES.with(|cell| cell.take()),
+            [PteUpdate::Upgrade, PteUpdate::Downgrade]
+        );
+        assert!(tree.tlb_rollback_pending);
+
+        // unmaps and rollbacks after a failed map are downgrades
+        tree.flush_tlb_checked().unwrap_err();
+        assert_eq!(TLB_UPDATES.with(|cell| cell.take()), [PteUpdate::Downgrade]);
     }
 
     /// The tables a closed mapping left do not force a later 2 MiB capable mapping of the VA into 4 KiB PTEs: they are
