@@ -91,6 +91,7 @@ typedef u64 dma_addr_t;
 #define smp_store_release(p, v) (*(volatile typeof(*(p)) *)(p) = (v))
 #define min_t(type, x, y) ({ type _a = (x); type _b = (y); _a < _b ? _a : _b; })
 #define max_t(type, x, y) ({ type _a = (x); type _b = (y); _a > _b ? _a : _b; })
+#define swap(a, b) do { typeof(a) _t = (a); (a) = (b); (b) = _t; } while (0)
 #define IS_ALIGNED(x, a) (((x) & ((typeof(x))(a) - 1)) == 0)
 static unsigned int g_warn_count;
 #define WARN_ON_ONCE(cond) ({ bool _c = !!(cond); if (_c) g_warn_count++; _c; })
@@ -413,7 +414,7 @@ struct page {
     int node;
     bool highmem;
     bool compound;
-    bool freed;
+    unsigned int free_calls;
     u8 *vaddr;
 };
 
@@ -485,19 +486,10 @@ static int set_pages_wb(struct page *p, int nr)
 #endif
 static void __free_page(struct page *p)
 {
-    if (p)
-        p->freed = true;
+    p->free_calls++;
     g_free_page_calls++;
     if (g_trace_len == 0 || g_trace[g_trace_len - 1] != EV_FREE_PAGE)
         trace_push(EV_FREE_PAGE);
-}
-static u64 __attribute__((unused)) count_freed_range(const struct page *base, u64 count)
-{
-    u64 n = 0;
-    for (u64 i = 0; i < count; i++)
-        if (base[i].freed)
-            n++;
-    return n;
 }
 static void *kmalloc(size_t sz, gfp_t gfp)
 {
@@ -548,9 +540,17 @@ static unsigned int get_order(unsigned long size)
         order++;
     return order;
 }
+/* Runs once inside `kvmalloc()`: the first point after `os_alloc_pages` admission where the
+ * allocation lock is released and another thread can drain a pool the admission counted. */
+static void (*g_on_kvmalloc)(void);
 static void *kvmalloc(size_t sz, gfp_t gfp)
 {
+    void (*hook)(void) = g_on_kvmalloc;
     (void)gfp;
+    if (hook) {
+        g_on_kvmalloc = NULL;
+        hook();
+    }
     return malloc(sz);
 }
 static void kvfree(const void *p) { free((void *)p); }
@@ -606,7 +606,6 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
         g_fresh_pages[aligned + i].node = 0;
         g_fresh_pages[aligned + i].highmem = false;
         g_fresh_pages[aligned + i].compound = false;
-        g_fresh_pages[aligned + i].freed = false;
         g_fresh_pages[aligned + i].vaddr = &g_fresh_mem[(aligned + i) * PAGE_SIZE];
         memset(g_fresh_pages[aligned + i].vaddr, 0, PAGE_SIZE);
     }
@@ -811,22 +810,14 @@ static void nv_rs_alloc_reg_unreserve_map(u64 pages, bool user_pinned)
 }
 
 /* Mock order-0 WB pool interacting with nv_rs_pool_claims[NV_RS_POOL_WB]. */
-#define O0_POOL_CAP 1024
+#define O0_POOL_CAP 2048
+static struct page g_o0_pages[O0_POOL_CAP];
 static struct page *g_wb_o0_stack[O0_POOL_CAP];
 static u64 g_wb_o0_pages;
-static int g_o0_pop_cap = -1;
 static u64 nv_rs_sysmem_pool_len(void) { return g_wb_o0_pages; }
 static u32 nv_rs_sysmem_pool_pop_batch(struct page **out, u32 limit)
 {
-    u32 n;
-    if (g_o0_pop_cap >= 0) {
-        /* Simulate a concurrent pop/trim draining the order-0 pool down to `g_o0_pop_cap`
-         * pages between admission and pop so `os_alloc_pages` observes an unaligned prefix. */
-        if (g_wb_o0_pages > (u64)g_o0_pop_cap)
-            g_wb_o0_pages = (u64)g_o0_pop_cap;
-        g_o0_pop_cap = -1;
-    }
-    n = (u32)min_t(u64, limit, g_wb_o0_pages);
+    u32 n = (u32)min_t(u64, limit, g_wb_o0_pages);
     for (u32 i = 0; i < n; i++) {
         g_wb_o0_pages--;
         out[i] = g_wb_o0_stack[g_wb_o0_pages];
@@ -925,6 +916,42 @@ static void race_finish_scrub_on_unlock(spinlock_t *s)
         g_race_hook_ran = true;
         CHECK_VOID(nv_rs_ho_pool_scrub_finish(&nv_rs_wb_ho_pool, c, true));
     }
+}
+
+/* A concurrent allocation pops the order-0 WB pool down to `g_race_o0_keep` pages. */
+static u64 g_race_o0_keep;
+static void race_drain_o0_on_kvmalloc(void)
+{
+    static struct page *taken[O0_POOL_CAP];
+    u64 no_claim = 0;
+
+    CHECK_VOID(g_wb_o0_pages > g_race_o0_keep);
+    (void)nv_rs_sysmem_pool_pop_pages(taken, (u32)(g_wb_o0_pages - g_race_o0_keep),
+                                      NV_RS_POOL_NONE, &no_claim);
+    g_race_hook_ran = true;
+}
+
+static bool freed_times(const struct page *first, size_t n, unsigned int times)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (first[i].free_calls != times)
+            return false;
+    }
+    return true;
+}
+
+/* Release identity of the `[pat_o9=512, fresh_a=512, pat_sub=32, fresh_b=44]` layout the
+ * scenario 12d rollbacks share: each named slice was freed exactly once, every other page
+ * never. `pat_o9` and `fresh_a` are equally long, so a page count cannot tell them apart. */
+static bool __attribute__((unused)) split_slices_freed(bool pat_o9, bool fresh_a,
+                                                       bool pat_sub, size_t fresh_b)
+{
+    return freed_times(&g_pages[0], 512, pat_o9) &&
+           freed_times(&g_pages[512], 32, pat_sub) &&
+           freed_times(&g_pages[544], ARRAY_SIZE(g_pages) - 544, 0) &&
+           freed_times(&g_fresh_pages[0], 512, fresh_a) &&
+           freed_times(&g_fresh_pages[512], fresh_b, 1) &&
+           freed_times(&g_fresh_pages[512 + fresh_b], FRESH_ARENA_PAGES - 512 - fresh_b, 0);
 }
 
 static u64 ho_avail(const struct nv_rs_ho_pool *p)
@@ -1051,11 +1078,11 @@ static void reset_all(void)
     g_ledger_memory_max = 1024;
     g_ledger_underflow = false;
     g_wb_o0_pages = 0;
-    g_o0_pop_cap = -1;
     memset(g_wb_o0_stack, 0, sizeof(g_wb_o0_stack));
+    memset(g_o0_pages, 0, sizeof(g_o0_pages));
+    g_on_kvmalloc = NULL;
+    memset(g_fresh_pages, 0, sizeof(g_fresh_pages));
     g_fresh_next = 0;
-    for (size_t i = 0; i < FRESH_ARENA_PAGES; i++)
-        g_fresh_pages[i].freed = false;
     g_fail_o9_after = -1;
     g_o9_alloc_calls = 0;
     g_fail_sub_orders = false;
@@ -1101,7 +1128,7 @@ static void reset_all(void)
         g_pages[i].node = 0;
         g_pages[i].highmem = false;
         g_pages[i].compound = false;
-        g_pages[i].freed = false;
+        g_pages[i].free_calls = 0;
         g_pages[i].vaddr = &g_backing_mem[i * PAGE_SIZE];
         memset(g_pages[i].vaddr, 0xA5, PAGE_SIZE);
     }
@@ -2148,21 +2175,23 @@ int main(void)
         CHECK(g_may_release_calls == 2 &&
               g_may_release_first[0] == &g_pages[0] && g_may_release_counts[0] == 512 &&
               g_may_release_first[1] == &g_pages[512] && g_may_release_counts[1] == 32,
-              "sc12d-4: restored WB on both pat_o9 and pat_sub with exact starting pointers");
+              "sc12d-4: restored WB on both pat_o9 and pat_sub");
+        CHECK(split_slices_freed(false, false, false, 0), "sc12d-4: no page freed");
         nv_rs_rmapi_alloc_destroy(a, 1100);
         CHECK(check_invariants("sc12d-4") == 0, "sc12d-4 invariants");
     }
 
-    /* 12d-5: `fresh_a` returns `1`, `pat_o9` WB restore ok, `pat_sub` WB restore fails ->
-     * returns NO_MEMORY, frees pat_o9 + fresh_a + fresh_b (1068p), leaks only pat_sub (32p). */
-    reset_all();
-    g_ledger_memory_max = 4096;
-    push_chunk(&nv_rs_pat_pool, 0, 512);
-    push_chunk(&nv_rs_pat_pool, 512, 32);
-    {
+    /* 12d-5: `fresh_a` returns `1` and one PAT slice cannot be restored to WB -> returns
+     * NO_MEMORY, leaks only that slice and frees the other three. */
+    for (unsigned int bad_o9 = 0; bad_o9 < 2; bad_o9++) {
         static const int wc_rc[] = { 1 };
-        static const bool rel_rc[] = { true, false };
+        const bool rel_rc[] = { !bad_o9, bad_o9 };
         u64 tok = 0;
+
+        reset_all();
+        g_ledger_memory_max = 4096;
+        push_chunk(&nv_rs_pat_pool, 0, 512);
+        push_chunk(&nv_rs_pat_pool, 512, 32);
         g_make_wc_script = wc_rc;
         g_make_wc_script_len = ARRAY_SIZE(wc_rc);
         g_may_release_script = rel_rc;
@@ -2173,41 +2202,37 @@ int main(void)
         CHECK(g_may_release_calls == 2 &&
               g_may_release_first[0] == &g_pages[0] && g_may_release_counts[0] == 512 &&
               g_may_release_first[1] == &g_pages[512] && g_may_release_counts[1] == 32,
-              "sc12d-5: exact WB restore starting pointers and counts");
-        CHECK(g_free_page_calls == 1068 &&
-              count_freed_range(&g_pages[0], 512) == 512 &&
-              count_freed_range(&g_fresh_pages[0], 512) == 512 &&
-              count_freed_range(&g_pages[512], 32) == 0 &&
-              count_freed_range(&g_fresh_pages[512], 44) == 44,
-              "sc12d-5: freed exact pat_o9+fresh_a+fresh_b slices, leaked only pat_sub(32)");
+              "sc12d-5: restore attempted on exactly pat_o9 and pat_sub");
+        CHECK(split_slices_freed(!bad_o9, true, bad_o9, 44),
+              "sc12d-5: leaked exactly the unrestorable PAT slice");
         CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-5: reservation rolled back");
         CHECK(check_invariants("sc12d-5") == 0, "sc12d-5 invariants");
     }
 
-    /* 12d-6: `fresh_a` returns `-1` (leak) -> frees fresh_b(44) + pat_sub(32) + pat_o9(512)
-     * = 588p, leaks only fresh_a(512). */
-    reset_all();
-    g_ledger_memory_max = 4096;
-    push_chunk(&nv_rs_pat_pool, 0, 512);
-    push_chunk(&nv_rs_pat_pool, 512, 32);
-    {
+    /* 12d-6: `fresh_a` returns `-1` (leak) -> restores and frees both PAT slices and frees
+     * fresh_b, leaking only fresh_a; an unrestorable pat_o9 is leaked with it. */
+    for (unsigned int bad_o9 = 0; bad_o9 < 2; bad_o9++) {
         static const int wc_rc[] = { -1 };
+        const bool rel_rc[] = { true, !bad_o9 };
         u64 tok = 0;
+
+        reset_all();
+        g_ledger_memory_max = 4096;
+        push_chunk(&nv_rs_pat_pool, 0, 512);
+        push_chunk(&nv_rs_pat_pool, 512, 32);
         g_make_wc_script = wc_rc;
         g_make_wc_script_len = ARRAY_SIZE(wc_rc);
+        g_may_release_script = rel_rc;
+        g_may_release_script_len = ARRAY_SIZE(rel_rc);
         CHECK(nv_rs_rmapi_os_alloc_pages(1100, PAGE_SIZE, false, 2, &tok) ==
               NV_RS_STATUS_NO_MEMORY,
               "sc12d-6: fresh_a leak returns NO_MEMORY");
         CHECK(g_may_release_calls == 2 &&
               g_may_release_first[0] == &g_pages[512] && g_may_release_counts[0] == 32 &&
               g_may_release_first[1] == &g_pages[0] && g_may_release_counts[1] == 512,
-              "sc12d-6: restored exact pat_sub and pat_o9 starting pointers");
-        CHECK(g_free_page_calls == 588 &&
-              count_freed_range(&g_pages[0], 512) == 512 &&
-              count_freed_range(&g_fresh_pages[0], 512) == 0 &&
-              count_freed_range(&g_pages[512], 32) == 32 &&
-              count_freed_range(&g_fresh_pages[512], 44) == 44,
-              "sc12d-6: freed exact pat_o9+pat_sub+fresh_b slices, leaked only fresh_a(512)");
+              "sc12d-6: restored WB on pat_sub(32) and pat_o9(512)");
+        CHECK(split_slices_freed(!bad_o9, false, true, 44),
+              "sc12d-6: leaked exactly fresh_a and an unrestorable pat_o9");
         CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-6: reservation rolled back");
         CHECK(check_invariants("sc12d-6") == 0, "sc12d-6 invariants");
     }
@@ -2228,9 +2253,10 @@ int main(void)
               "sc12d-7: fresh_b WB fallback restores [0..1056) and succeeds as WB");
         a = g_reg_allocs[tok];
         CHECK(!a->kernel_uc && !a->kernel_wc, "sc12d-7: uniform WB flags");
-        CHECK(g_may_release_calls == 1 &&
-              g_may_release_first[0] == &g_pages[0] && g_may_release_counts[0] == 1056,
-              "sc12d-7: single contiguous WB restore on [0..1056) starting at pat_o9");
+        CHECK(g_may_release_calls == 1 && g_may_release_first[0] == &g_pages[0] &&
+              g_may_release_counts[0] == 1056,
+              "sc12d-7: single contiguous WB restore on [0..1056)");
+        CHECK(split_slices_freed(false, false, false, 0), "sc12d-7: no page freed");
         nv_rs_rmapi_alloc_destroy(a, 1100);
         CHECK(check_invariants("sc12d-7") == 0, "sc12d-7 invariants");
     }
@@ -2252,15 +2278,11 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(1100, PAGE_SIZE, false, 2, &tok) ==
               NV_RS_STATUS_NO_MEMORY,
               "sc12d-8: unrestorable [0..1056) returns NO_MEMORY");
-        CHECK(g_may_release_calls == 1 &&
-              g_may_release_first[0] == &g_pages[0] && g_may_release_counts[0] == 1056,
-              "sc12d-8: exact contiguous WB restore attempt at pat_o9");
-        CHECK(g_free_page_calls == 44 &&
-              count_freed_range(&g_pages[0], 512) == 0 &&
-              count_freed_range(&g_fresh_pages[0], 512) == 0 &&
-              count_freed_range(&g_pages[512], 32) == 0 &&
-              count_freed_range(&g_fresh_pages[512], 44) == 44,
-              "sc12d-8: freed only exact fresh_b(44) slice, leaked [0..1056)");
+        CHECK(g_may_release_calls == 1 && g_may_release_first[0] == &g_pages[0] &&
+              g_may_release_counts[0] == 1056,
+              "sc12d-8: WB restore attempted once on contiguous [0..1056)");
+        CHECK(split_slices_freed(false, false, false, 44),
+              "sc12d-8: freed exactly fresh_b(44), leaked [0..1056)");
         CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-8: reservation rolled back");
         CHECK(check_invariants("sc12d-8") == 0, "sc12d-8 invariants");
     }
@@ -2279,42 +2301,39 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(1100, PAGE_SIZE, false, 2, &tok) ==
               NV_RS_STATUS_NO_MEMORY,
               "sc12d-9: fresh_b leak returns NO_MEMORY");
-        CHECK(g_may_release_calls == 1 &&
-              g_may_release_first[0] == &g_pages[0] && g_may_release_counts[0] == 1056,
-              "sc12d-9: restored WB on contiguous [0..1056) starting at pat_o9");
-        CHECK(g_free_page_calls == 1056 &&
-              count_freed_range(&g_pages[0], 512) == 512 &&
-              count_freed_range(&g_fresh_pages[0], 512) == 512 &&
-              count_freed_range(&g_pages[512], 32) == 32 &&
-              count_freed_range(&g_fresh_pages[512], 44) == 0,
-              "sc12d-9: freed exact [0..1056) slices, leaked only fresh_b(44)");
+        CHECK(g_may_release_calls == 1 && g_may_release_first[0] == &g_pages[0] &&
+              g_may_release_counts[0] == 1056,
+              "sc12d-9: restored WB on contiguous [0..1056)");
+        CHECK(split_slices_freed(true, true, true, 0),
+              "sc12d-9: freed exactly [0..1056), leaked only fresh_b(44)");
         CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-9: reservation rolled back");
         CHECK(check_invariants("sc12d-9") == 0, "sc12d-9 invariants");
     }
 
     /* 12d-10: OOM mid-tail after [pat_o9=512, fresh_o9=512, pat_sub=32, partial_tail=3] ->
-     * releases all 1059 pages with exact WB/WC handling and zero reservation leak. */
-    reset_all();
-    g_ledger_memory_max = 4096;
-    g_fail_sub_orders = true;
-    g_fail_o0_after = 3;
-    push_chunk(&nv_rs_pat_pool, 0, 512);
-    push_chunk(&nv_rs_pat_pool, 512, 32);
-    {
+     * releases every populated page with exact WB/WC handling and zero reservation leak; an
+     * unrestorable pat_o9 is leaked, never freed in place of the equally long fresh_o9. */
+    for (unsigned int bad_o9 = 0; bad_o9 < 2; bad_o9++) {
+        const bool rel_rc[] = { true, !bad_o9 };
         u64 tok = 0;
+
+        reset_all();
+        g_ledger_memory_max = 4096;
+        g_fail_sub_orders = true;
+        g_fail_o0_after = 3;
+        push_chunk(&nv_rs_pat_pool, 0, 512);
+        push_chunk(&nv_rs_pat_pool, 512, 32);
+        g_may_release_script = rel_rc;
+        g_may_release_script_len = ARRAY_SIZE(rel_rc);
         CHECK(nv_rs_rmapi_os_alloc_pages(1100, PAGE_SIZE, false, 2, &tok) ==
               NV_RS_STATUS_NO_MEMORY,
               "sc12d-10: mid-tail OOM returns NO_MEMORY");
         CHECK(g_may_release_calls == 2 &&
               g_may_release_first[0] == &g_pages[512] && g_may_release_counts[0] == 32 &&
               g_may_release_first[1] == &g_pages[0] && g_may_release_counts[1] == 512,
-              "sc12d-10: restored WB on exact pat_sub(32) and pat_o9(512) pointers");
-        CHECK(g_free_page_calls == 1059 &&
-              count_freed_range(&g_pages[0], 512) == 512 &&
-              count_freed_range(&g_fresh_pages[0], 512) == 512 &&
-              count_freed_range(&g_pages[512], 32) == 32 &&
-              count_freed_range(&g_fresh_pages[512], 3) == 3,
-              "sc12d-10: freed all 1059 exact populated pages (3 + 32 + 512 + 512)");
+              "sc12d-10: restored WB on pat_sub(32) and pat_o9(512)");
+        CHECK(split_slices_freed(!bad_o9, true, true, 3),
+              "sc12d-10: freed exactly the populated, restorable pages");
         CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-10: reservation rolled back");
         CHECK(check_invariants("sc12d-10") == 0, "sc12d-10 invariants");
     }
@@ -2347,69 +2366,80 @@ int main(void)
     }
 #endif
 
-    /* 12f. End-to-end WB allocation with an unaligned 100-page order-0 prefix,
-     * pooled 32-page + 512-page chunks in `nv_rs_wb_ho_pool`, and fresh memory
-     * exhausted at 380 pages (right at the 512-page boundary): MUST align the
-     * prefix with fresh pages, revisit `nv_rs_wb_ho_pool` at index 512, consume
-     * the pooled order-9 chunk into 2 MiB-aligned `[512..1024)`, succeed despite
-     * fresh OOM after index 512, and keep reservation/telemetry accounting exact. */
-    reset_all();
-    g_ledger_memory_max = 4096;
-    for (u64 i = 0; i < 1024; i++)
-        g_wb_o0_stack[g_wb_o0_pages++] = &g_pages[544 + (i % 480)];
-    g_o0_pop_cap = 100; /* concurrent drain leaves an unaligned 100-page order-0 prefix */
-    push_chunk(&nv_rs_wb_ho_pool, 0, 512);  /* pooled order-9 */
-    push_chunk(&nv_rs_wb_ho_pool, 512, 32); /* pooled order-5 */
-    g_fail_o9_after = 0;                    /* fresh order-9 unavailable */
-    g_fail_sub_orders = true;               /* force exact 380-page order-0 fresh budget */
-    g_fail_o0_after = 380;                  /* OOM immediately after reaching index 512 */
+    /* 12f. Unaligned order-0 prefix on the WB path: admission counts `count` order-0 pooled
+     * pages, a concurrent allocation takes all but `prefix` of them before the pop, and the
+     * fresh memory left (`fresh_room`) cannot complete the request without the pooled order-9
+     * chunks. All of them must be used, each at a 2 MiB-aligned index, under the tightest
+     * `memory_max` the admission accepts. */
     {
-        u64 tok = 0;
-        struct nv_rs_rmapi_alloc *a;
-        CHECK(nv_rs_rmapi_os_alloc_pages(1024, PAGE_SIZE, false, 0, &tok) == 0,
-              "sc12f: unaligned WB prefix revisits pooled order-9 at index 512 and succeeds under fresh OOM");
-        a = g_reg_allocs[tok];
-        CHECK(a->pages[100] == &g_pages[512] && a->pages[131] == &g_pages[543],
-              "sc12f: pooled order-5 fills [100..132)");
-        CHECK(a->pages[132] == &g_fresh_pages[0] && a->pages[511] == &g_fresh_pages[379],
-              "sc12f: 380 fresh pages align prefix through index 512");
-        CHECK(a->pages[512] == &g_pages[0] && a->pages[1023] == &g_pages[511],
-              "sc12f: pooled order-9 placed at 2 MiB-aligned [512..1024)");
-        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
-              "sc12f: pooled order-9 and order-5 chunks both consumed");
-        CHECK(g_last_telem.count == 1024 && g_last_telem.o0_pooled == 100 &&
-              g_last_telem.ho_pooled == 544 && g_last_telem.fresh == 380,
-              "sc12f: exact WB telemetry (100 o0 + 544 ho + 380 fresh)");
-        CHECK(g_ledger_live == 1024 && g_ledger_reserved == 0 && !g_ledger_underflow,
-              "sc12f: exact reservation and live accounting");
-        nv_rs_rmapi_alloc_destroy(a, 1024);
-        CHECK(check_invariants("sc12f e2e done") == 0, "sc12f e2e invariants");
-    }
+        static const struct {
+            u64 prefix, count, chunks, sub, fresh_room;
+        } cases[] = {
+            { 100, 1024, 1, 32, 512 }, /* sub-2M pool chunk + 380 fresh pages in the tail */
+            { 612, 1636, 2, 0, 0 },    /* prefix longer than one 2 MiB window, no fresh page */
+            { 100, 612, 1, 0, 0 },     /* no aligned 2 MiB window left behind the prefix */
+        };
 
-    /* 12f-2. Unaligned helper alignment via pool sub-orders: when `start_index == 256`
-     * and the pool holds 1x o8 (256p) + 1x o9 (512p), `nv_rs_ho_pool_fill_o9_first()`
-     * caps the prefix sub-order pop at `align_rem` (256p) to reach index 512, then
-     * immediately pops the pooled order-9 chunk at 2 MiB-aligned offset 512. */
-    reset_all();
-    g_ledger_memory_max = 4096;
-    push_chunk(&nv_rs_wb_ho_pool, 0, 512);   /* order-9 */
-    push_chunk(&nv_rs_wb_ho_pool, 512, 256); /* order-8 */
-    {
-        struct page *aligned_out[1024];
-        u64 claim = 0, o9_pop = 0, fr_o9 = 0, sub_pop = 0;
-        bool allow_o9 = false;
-        memset(aligned_out, 0, sizeof(aligned_out));
-        u64 got = nv_rs_ho_pool_fill_o9_first(&nv_rs_wb_ho_pool, &aligned_out[256], 256, 768,
-                                              NV_RS_POOL_NONE, &claim, &allow_o9,
-                                              &o9_pop, &fr_o9, &sub_pop);
-        CHECK(sub_pop == 256 && o9_pop == 512 && fr_o9 == 0 && got == 768,
-              "sc12f-2: sub-order pop aligns to 512 and immediately consumes pooled order-9");
-        CHECK(aligned_out[256] == &g_pages[512] && aligned_out[511] == &g_pages[767] &&
-              aligned_out[512] == &g_pages[0] && aligned_out[1023] == &g_pages[511],
-              "sc12f-2: exact [256..512)=o8 and [512..1024)=o9 placement");
-        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) == 0,
-              "sc12f-2: pool drained cleanly");
-        CHECK(check_invariants("sc12f-2 done") == 0, "sc12f-2 invariants");
+        for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
+            const u64 prefix = cases[c].prefix, count = cases[c].count;
+            const u64 o9 = cases[c].chunks * 512, sub = cases[c].sub;
+            const u64 base = prefix & ~511ULL, fresh_at = prefix + o9 + sub;
+            struct nv_rs_rmapi_alloc *a;
+            u64 tok = 0, i;
+
+            reset_all();
+            g_ledger_memory_max = count + o9 + sub;
+            for (i = 0; i < cases[c].chunks; i++)
+                push_chunk(&nv_rs_wb_ho_pool, i * 512, 512);
+            if (sub)
+                push_chunk(&nv_rs_wb_ho_pool, o9, (u32)sub);
+            for (i = 0; i < count; i++)
+                g_wb_o0_stack[g_wb_o0_pages++] = &g_o0_pages[i];
+            g_fresh_next = FRESH_ARENA_PAGES - cases[c].fresh_room;
+            g_race_o0_keep = prefix;
+            g_race_hook_ran = false;
+            g_on_kvmalloc = race_drain_o0_on_kvmalloc;
+
+            CHECK(nv_rs_rmapi_os_alloc_pages(count, PAGE_SIZE, false, 0, &tok) == 0,
+                  "sc12f: succeeds only by reusing the pooled order-9 chunks");
+            CHECK(g_race_hook_ran, "sc12f: order-0 pool drained after admission");
+            a = g_reg_allocs[tok];
+            for (i = 0; i < count; i++) {
+                const struct page *p = a->pages[i];
+
+                if (i >= base && i < base + o9) {
+                    /* LIFO chunk order, each contiguous from a 2 MiB-aligned index. */
+                    u64 chunk = cases[c].chunks - 1 - (i - base) / 512;
+                    CHECK(p == &g_pages[chunk * 512 + (i - base) % 512],
+                          "sc12f: pooled order-9 chunks contiguous at aligned indices");
+                } else if (i < prefix + o9) {
+                    CHECK(p >= &g_o0_pages[0] && p < &g_o0_pages[prefix],
+                          "sc12f: order-0 prefix pages surround the chunks");
+                    CHECK(g_o0_pages[p - g_o0_pages].refcount++ == 0,
+                          "sc12f: every order-0 page used exactly once");
+                } else if (i < fresh_at) {
+                    CHECK(p == &g_pages[o9 + (i - prefix - o9)],
+                          "sc12f: sub-2M pooled chunk follows");
+                } else {
+                    CHECK(p >= &g_fresh_pages[0] && p < &g_fresh_pages[FRESH_ARENA_PAGES],
+                          "sc12f: fresh pages only in the tail");
+                }
+            }
+            CHECK(g_o9_alloc_calls == 0, "sc12f: no fresh order-9 chunk needed");
+            CHECK(g_last_telem.ho_pooled == o9 + sub && g_last_telem.o0_pooled == prefix &&
+                  g_last_telem.fresh == count - fresh_at,
+                  "sc12f: exact telemetry");
+            CHECK(nv_rs_rmapi_total_pool_pages() == 0, "sc12f: all pools consumed");
+            CHECK(g_ledger_reserved == 0 && g_ledger_live == count && g_ledger_pool_claim == 0 &&
+                  nv_rs_pool_claims[NV_RS_POOL_WB] == 0 &&
+                  nv_rs_pool_claims[NV_RS_POOL_WB_HO] == 0,
+                  "sc12f: reservation converted to exactly `count` live pages");
+            CHECK(check_invariants("sc12f alloc") == 0, "sc12f alloc invariants");
+            nv_rs_rmapi_alloc_destroy(a, count);
+            CHECK(nv_rs_wb_ho_pool.order_pages[5] == o9,
+                  "sc12f: the chunks return to the pool as order-9");
+            CHECK(g_ledger_live == 0 && check_invariants("sc12f done") == 0, "sc12f invariants");
+        }
     }
 
     /* =========================================================================

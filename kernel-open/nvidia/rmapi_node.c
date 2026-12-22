@@ -5462,60 +5462,59 @@ static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start,
     return index;
 }
 
-/* Two-pass high-order pool + fresh order-9 fill:
- * 1. When `start_index` is unaligned (`(start_index & 511) != 0`), pop `< order-9`
- *    pooled chunks up to `align_rem` (when an aligned order-9 window still fits in
- *    `count`) so pooled order-9 chunks are never placed at unaligned IOVA offsets
- *    and sub-order chunks do not overshoot the next 2 MiB boundary.
- * 2. Whenever `start_index + idx` is 2 MiB-aligned (`((start_index + idx) & 511) == 0`),
- *    pop order-9 (2 MiB) chunks from `pool` first, then allocate fresh order-9 chunks
- *    immediately after `o9_pop` (when `*local_claim == 0` and >= 2 MiB remain) so every
- *    2 MiB chunk lands at a 2 MiB-aligned IOVA offset (avoiding AMD-Vi 128 KiB
- *    NextLevel=7 downgrade from sub-2 MiB pool prefixes), then pop `< order-9` pooled
- *    chunks into the tail. */
+/* Two-pass high-order pool + fresh order-9 fill of `pages[start..count)`, keeping every
+ * order-9 (2 MiB) chunk at a 2 MiB-aligned index so no chunk is downgraded to AMD-Vi
+ * 128 KiB NextLevel=7 by a sub-2 MiB prefix:
+ * 1. Pop order-9 chunks from `pool`. When `start` is not 2 MiB-aligned (the order-0 WB
+ *    pool returned fewer pages than its admission counted), the chunks trade places with
+ *    the `start & 511` prefix pages below them. Waiting for the next aligned index
+ *    instead would strand pooled chunks behind fresh pages the system may not have.
+ * 2. When the index reached is 2 MiB-aligned, `*local_claim == 0`, and >= 2 MiB remain,
+ *    allocate fresh order-9 chunks immediately after the pooled ones.
+ * 3. Pop `< order-9` pooled chunks into the tail for remaining `< 2 MiB` pages,
+ *    unaligned indices, or fallback when fresh order-9 fails or `*local_claim > 0`.
+ * `pages[0..start)` must be interchangeable order-0 pages. Returns the index reached. */
 static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page **pages,
-                                       u64 start_index, u64 count,
+                                       u64 start, u64 count,
                                        enum nv_rs_pool_kind claim_kind,
                                        u64 *local_claim, bool *allow_o9,
                                        u64 *o9_pop_out, u64 *fresh_o9_out,
                                        u64 *sub_pop_out)
 {
-    const u64 o9_span = 1ULL << NV_RS_HO_MAX_ORDER;
-    u64 o9_pop = 0, fresh_o9 = 0, sub_pop = 0, idx = 0;
+    const u64 o9_mask = (1ULL << NV_RS_HO_MAX_ORDER) - 1;
+    u64 o9_pop = 0, fresh_o9 = 0, sub_pop = 0, index = start;
 
     if (nv_rs_ho_pool_enabled(pool)) {
-        u64 align_rem = (o9_span - (start_index & (o9_span - 1))) & (o9_span - 1);
+        u64 prefix = start & o9_mask;
 
-        if (align_rem > 0) {
-            u64 sub_cap = count >= align_rem + o9_span ? align_rem : count;
-            sub_pop = nv_rs_ho_pool_pop_pages(pool, pages, sub_cap,
+        o9_pop = nv_rs_ho_pool_pop_pages(pool, &pages[index], count - index,
+                                         NV_RS_HO_MAX_ORDER, NV_RS_HO_MAX_ORDER,
+                                         claim_kind, local_claim);
+        if (prefix) {
+            u64 k;
+
+            /* Ascending swaps move the popped run down in order; the prefix pages end up
+             * behind it (a non-empty run is at least 512 pages, so longer than `prefix`). */
+            for (k = start - prefix; k < start - prefix + o9_pop; k++)
+                swap(pages[k], pages[k + prefix]);
+        }
+        index += o9_pop;
+        if ((index & o9_mask) == 0 && *local_claim == 0) {
+            fresh_o9 = nv_rs_alloc_fresh_order9(&pages[index], count - index, allow_o9);
+            index += fresh_o9;
+        }
+        if (index < count) {
+            sub_pop = nv_rs_ho_pool_pop_pages(pool, &pages[index], count - index,
                                               pool->cfg->min_order,
                                               NV_RS_HO_MAX_ORDER - 1,
                                               claim_kind, local_claim);
-            idx += sub_pop;
-        }
-        if (idx < count && ((start_index + idx) & (o9_span - 1)) == 0) {
-            o9_pop = nv_rs_ho_pool_pop_pages(pool, &pages[idx], count - idx, NV_RS_HO_MAX_ORDER,
-                                             NV_RS_HO_MAX_ORDER, claim_kind, local_claim);
-            idx += o9_pop;
-            if (*local_claim == 0 && count - idx >= o9_span) {
-                fresh_o9 = nv_rs_alloc_fresh_order9(&pages[idx], count - idx, allow_o9);
-                idx += fresh_o9;
-            }
-            if (idx < count) {
-                u64 tail_sub = nv_rs_ho_pool_pop_pages(pool, &pages[idx], count - idx,
-                                                       pool->cfg->min_order,
-                                                       NV_RS_HO_MAX_ORDER - 1,
-                                                       claim_kind, local_claim);
-                sub_pop += tail_sub;
-                idx += tail_sub;
-            }
+            index += sub_pop;
         }
     }
     *o9_pop_out = o9_pop;
     *fresh_o9_out = fresh_o9;
     *sub_pop_out = sub_pop;
-    return idx;
+    return index;
 }
 
 /* Releases partially populated `os_alloc_pages` slices laid out as:
@@ -5694,10 +5693,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             if (index < count) {
                 u64 wb_o9 = 0, wb_fresh_o9 = 0, wb_sub = 0;
 
-                index += nv_rs_ho_pool_fill_o9_first(&nv_rs_wb_ho_pool, &alloc->pages[index],
-                                                     index, count - index, claim_kind,
-                                                     &local_claim, &allow_o9,
-                                                     &wb_o9, &wb_fresh_o9, &wb_sub);
+                index = nv_rs_ho_pool_fill_o9_first(&nv_rs_wb_ho_pool, alloc->pages, index,
+                                                    count, claim_kind, &local_claim, &allow_o9,
+                                                    &wb_o9, &wb_fresh_o9, &wb_sub);
                 ho_pooled += wb_o9 + wb_sub;
             }
             if (index < count && nv_rs_sysmem_pool_len() > 0) {
@@ -5708,7 +5706,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 index += popped_o0;
             }
         } else if (want_wc) {
-            index = nv_rs_ho_pool_fill_o9_first(&nv_rs_pat_pool, &alloc->pages[0], 0, count,
+            index = nv_rs_ho_pool_fill_o9_first(&nv_rs_pat_pool, alloc->pages, 0, count,
                                                 claim_kind, &local_claim, &allow_o9,
                                                 &pat_o9, &fresh_o9, &pat_sub);
             pat_pooled = pat_o9 + pat_sub;
@@ -5751,39 +5749,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 return NV_RS_STATUS_NO_MEMORY;
             }
         }
-        {
-            bool fresh_oom = false;
-
-            if (cache == 0 && index < count && nv_rs_ho_pool_enabled(&nv_rs_wb_ho_pool)) {
-                const u64 o9_span = 1ULL << NV_RS_HO_MAX_ORDER;
-                u64 align_rem = (o9_span - (index & (o9_span - 1))) & (o9_span - 1);
-
-                if (align_rem > 0 && count - index >= align_rem + o9_span &&
-                    nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) >= o9_span) {
-                    /* Fill the unaligned WB prefix to the next 2 MiB boundary, then revisit
-                     * `nv_rs_wb_ho_pool` so any pooled order-9 chunk lands at the aligned
-                     * window even if fresh memory is exhausted after the boundary. */
-                    u64 aligned_end = index + align_rem;
-
-                    index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, aligned_end,
-                                                              &allow_o9);
-                    if (index == aligned_end) {
-                        u64 wb_o9 = 0, wb_fresh_o9 = 0, wb_sub = 0;
-
-                        index += nv_rs_ho_pool_fill_o9_first(&nv_rs_wb_ho_pool,
-                                                             &alloc->pages[index], index,
-                                                             count - index, claim_kind,
-                                                             &local_claim, &allow_o9,
-                                                             &wb_o9, &wb_fresh_o9, &wb_sub);
-                        ho_pooled += wb_o9 + wb_sub;
-                    } else {
-                        fresh_oom = true;
-                    }
-                }
-            }
-            if (!fresh_oom && index < count)
-                index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
-        }
+        index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
         if (index < count) {
             (void)nv_rs_rmapi_free_partial_alloc(alloc->pages, index,
                                                  pat_o9, fresh_o9, true, pat_sub);
