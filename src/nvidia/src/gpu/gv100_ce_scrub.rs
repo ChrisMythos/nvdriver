@@ -2052,7 +2052,7 @@ mod tests {
 
     /// Decodes the CE methods of a push buffer, stock's or ours, into its launches. Decoding only: it
     /// says what is asked of the engine, not in which order the engine makes writes visible.
-    fn decode_memset_launches(words: &[u32]) -> std::vec::Vec<MemsetLaunch> {
+    fn decode_memset_launches(words: &[u32], expected_subch: u32) -> std::vec::Vec<MemsetLaunch> {
         // Method values by dword index. All ones until written, so a missing setup shows.
         let mut regs = [u32::MAX; 0x1000 / 4];
         let reg = |regs: &[u32], method: u32| regs[(method / 4) as usize];
@@ -2064,6 +2064,11 @@ mod tests {
         let mut rest = words;
         while let Some((&header, tail)) = rest.split_first() {
             assert_eq!(header >> 29, 1, "not an incrementing method: {header:#x}");
+            assert_eq!(
+                (header >> 13) & 0x7,
+                expected_subch,
+                "unexpected subchannel in header: {header:#x}"
+            );
             let (values, next) = tail.split_at(((header >> 16) & 0x1fff) as usize);
             rest = next;
             for (method, &value) in ((header & 0xfff) << 2..).step_by(4).zip(values) {
@@ -2135,7 +2140,7 @@ mod tests {
             // `channelPushMethod`: every class but Maxwell, Pascal and Volta.
             let disable_plc = stock.copy_class != CLASS_VOLTA_DMA_COPY_A;
             let words = stock.pushes.concat();
-            let theirs = decode_memset_launches(&words);
+            let theirs = decode_memset_launches(&words, 0);
             let mid = if disable_plc { 0x0400_2581 } else { 0x2581 };
             let last = if disable_plc { 0x0400_258d } else { 0x258d };
             assert_exact_cover(&theirs, stock.phys, stock.bytes);
@@ -2155,7 +2160,7 @@ mod tests {
                     &mut buf,
                 )
                 .unwrap();
-                let ours = decode_memset_launches(&buf[..dwords]);
+                let ours = decode_memset_launches(&buf[..dwords], SUBCH_CE);
                 assert_exact_cover(&ours, phys, covered);
                 assert_single_final_release(&ours, mid, last, SEM);
                 phys += covered;
@@ -2215,7 +2220,7 @@ mod tests {
             .unwrap();
             assert_eq!(covered, bytes);
             assert!(buf[dwords..].iter().all(|&word| word == 0));
-            let launches = decode_memset_launches(&buf[..dwords]);
+            let launches = decode_memset_launches(&buf[..dwords], SUBCH_CE);
             assert_exact_cover(&launches, phys, bytes);
             assert_single_final_release(&launches, 0x0400_2581, 0x0400_258d, SEM);
             let cut: std::vec::Vec<_> = launches.iter().map(|l| (l.elem, l.bytes)).collect();
