@@ -115,6 +115,10 @@ fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
 }
 
 impl Tsg {
+    fn is_empty(&self) -> bool {
+        self.handle == 0 && self.ctx_map_root == 0
+    }
+
     fn retain_gr_backing(
         &mut self,
         pages: [u64; 3],
@@ -128,6 +132,17 @@ impl Tsg {
         self.ctx_map_root = root;
         self.ctx_map_va = va;
         self.ctx_map_len = len;
+    }
+
+    fn clear_gr_backing(&mut self) {
+        self.ctx_map_root = 0;
+        for k in 0..3 {
+            // Avoid LLVM lowering zeroing loops in kernel-object code to a `memset` libcall.
+            self.ctx[k] = core::hint::black_box(0);
+            self.ctx_size[k] = core::hint::black_box(0);
+            self.ctx_map_va[k] = core::hint::black_box(0);
+            self.ctx_map_len[k] = core::hint::black_box(0);
+        }
     }
 }
 
@@ -305,9 +320,33 @@ impl Objects {
     }
 
     fn shrink_tsg_end(&mut self) {
-        while self.tsg_end > 0 && self.tsg[self.tsg_end - 1].handle == 0 {
+        while self.tsg_end > 0 && self.tsg[self.tsg_end - 1].is_empty() {
             self.tsg_end -= 1;
         }
+    }
+
+    fn free_tsg_slot(&self) -> Option<usize> {
+        self.tsg.iter().position(Tsg::is_empty)
+    }
+
+    fn reserve_unretired_gr_backing_slot(&mut self) -> bool {
+        let active_unretired = self
+            .unretired_gr_backing
+            .iter()
+            .filter(|e| e.root != 0)
+            .count();
+        let live_mapped_tsgs = self
+            .active_tsgs()
+            .iter()
+            .filter(|t| t.handle != 0 && t.ctx_map_root != 0)
+            .count();
+        let Some(needed) = active_unretired
+            .checked_add(live_mapped_tsgs)
+            .and_then(|n| n.checked_add(1))
+        else {
+            return false;
+        };
+        self.unretired_gr_backing.reserve_total(needed)
     }
 
     fn active_channels(&self) -> &[Chan] {
@@ -1424,23 +1463,28 @@ pub(crate) fn vas_dup(
 }
 
 #[inline(never)]
-fn record_unretired_gr_backing(g: &mut Ga10xGpu, root: u64, pages: [u64; 3], sizes: [u64; 3]) {
+fn record_unretired_gr_backing(
+    g: &mut Ga10xGpu,
+    root: u64,
+    pages: [u64; 3],
+    sizes: [u64; 3],
+) -> bool {
     if root == 0 || pages.iter().zip(sizes).all(|(&p, s)| p == 0 || s == 0) {
-        return;
+        return true;
     }
     // Bind deferred reclamation strictly to a live or quarantined VAS root so `retire_vas(root)`
     // drains these buffers before `root` can be recycled; untracked roots stay reserved until stop.
     if !has_vas_root(g, root) && !is_vas_space_unretired(g, root, 0) {
-        return;
+        return true;
     }
     let entry = UnretiredGrBacking { root, pages, sizes };
     for slot in g.objs.unretired_gr_backing.iter_mut() {
         if slot.root == 0 {
             *slot = entry;
-            return;
+            return true;
         }
     }
-    let _ = g.objs.unretired_gr_backing.push(entry);
+    g.objs.unretired_gr_backing.push(entry).is_some()
 }
 
 #[inline(never)]
@@ -1469,6 +1513,29 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     }
     if !remaining {
         g.objs.unretired_gr_backing.clear();
+    }
+    // Allocation-free fallback: drain any dead TSG slots (`handle == 0, ctx_map_root != 0`) that
+    // retained unreclaimed GR backing when `unretired_gr_backing` could not grow.
+    let mut drained_dead_tsg = false;
+    let tsg_end = g.objs.tsg_end;
+    for i in 0..tsg_end {
+        let t = g.objs.tsg[i];
+        if t.handle == 0 && t.ctx_map_root != 0 && (root == 0 || t.ctx_map_root == root) {
+            g.objs.tsg[i].clear_gr_backing();
+            release_ctx_pages(
+                g,
+                &[
+                    (t.ctx[0], t.ctx_size[0]),
+                    (t.ctx[1], t.ctx_size[1]),
+                    (t.ctx[2], t.ctx_size[2]),
+                ],
+                true,
+            );
+            drained_dead_tsg = true;
+        }
+    }
+    if drained_dead_tsg {
+        g.objs.shrink_tsg_end();
     }
 }
 
@@ -1699,27 +1766,26 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    if !release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true) {
-        record_unretired_gr_backing(g, ctx_map_root, ctx, ctx_size);
+    {
+        let t = &mut g.objs.tsg[i];
+        t.handle = 0;
+        t.client = 0;
+        t.implicit = false;
+        t.privileged = false;
+        t.ctx_promoted = false;
+        t.subctx = 0;
+        t.h_error = 0;
+        t.mthd_size = 0;
+        t.mthd[0] = core::hint::black_box(0);
+        t.mthd[1] = core::hint::black_box(0);
     }
-    let t = &mut g.objs.tsg[i];
-    t.handle = 0;
-    t.client = 0;
-    t.implicit = false;
-    t.privileged = false;
-    t.ctx_promoted = false;
-    t.ctx_map_root = 0;
-    t.subctx = 0;
-    t.h_error = 0;
-    for k in 0..3 {
-        t.ctx[k] = core::hint::black_box(0);
-        t.ctx_size[k] = core::hint::black_box(0);
-        t.ctx_map_va[k] = core::hint::black_box(0);
-        t.ctx_map_len[k] = core::hint::black_box(0);
+    let backing_transferred =
+        release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true)
+            || record_unretired_gr_backing(g, ctx_map_root, ctx, ctx_size);
+    if backing_transferred {
+        g.objs.tsg[i].clear_gr_backing();
+        g.objs.shrink_tsg_end();
     }
-    t.mthd[0] = core::hint::black_box(0);
-    t.mthd[1] = core::hint::black_box(0);
-    g.objs.shrink_tsg_end();
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -1770,12 +1836,7 @@ pub(crate) fn tsg_alloc(
     if g.objs.tsg(client, object).is_some() {
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
-    let slot = g
-        .objs
-        .tsg
-        .iter()
-        .position(|t| t.handle == 0)
-        .ok_or(ENOSPC)?;
+    let slot = g.objs.free_tsg_slot().ok_or(ENOSPC)?;
     let size = match g.ce_mthd_buf_size_status()? {
         Ok(sz) => sz,
         Err(st) => {
@@ -2718,12 +2779,7 @@ pub(crate) fn gr_object_alloc(
     let ch_vas = g.objs.chan[c].vas;
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
-        let ts = g
-            .objs
-            .tsg
-            .iter()
-            .position(|x| x.handle == 0)
-            .ok_or(ENOSPC)?;
+        let ts = g.objs.free_tsg_slot().ok_or(ENOSPC)?;
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
@@ -2803,6 +2859,15 @@ pub(crate) fn gr_object_alloc(
         let mut mapped_len = [0u64; 3];
         let zero_fb = g.is_zero_fb();
         if let Some(root) = vas_root(g, client, ch_vas) {
+            // Reserve deferred GR-backing reclamation capacity BEFORE writing any page-table
+            // entries so `tsg_release` can transfer ownership without heap allocation if unmap
+            // or TLB invalidation later fails.
+            if !g.objs.reserve_unretired_gr_backing_slot() {
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Err(ENOMEM);
+            }
             // Kernel-managed RM VA space (Vulkan/OpenGL): map & promote all 3D/2D/compute GR buffers
             // in the reserved top-of-47-bit region (`KERNEL_CTX_VA_START..=KERNEL_CTX_VA_END`).
             // Global buffers (3..=6, 9, 10/11) share fixed VAs at `KERNEL_CTX_VA_START`; per-TSG buffers
@@ -6741,6 +6806,27 @@ mod tests {
         });
     }
 
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+
+    struct TestGspRegsGuard;
+
+    impl TestGspRegsGuard {
+        fn enable() -> Self {
+            // SAFETY: enables test-only zero-filled GSP register fixture for XAL UFLUSH reads.
+            unsafe { fixture_gsp_regs(true) };
+            Self
+        }
+    }
+
+    impl Drop for TestGspRegsGuard {
+        fn drop(&mut self) {
+            // SAFETY: toggles test-only register fixture state back off on unwind or exit.
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+
     #[test]
     fn unreclaimed_gr_rollback_retains_backing_blocks_retry_and_reclaims_on_tsg_release() {
         with_ram_backed_test_gpu(0x0007_0067, 0x800_0000, 128, false, |g, bitmap, _| {
@@ -6782,9 +6868,28 @@ mod tests {
                 g.mem.free(p, 0x1000);
             }
 
+            // 0) Pre-reservation OOM BEFORE any page-table mutation fails cleanly with ENOMEM
+            //    and releases all 3 context buffers immediately.
+            let mut gr_params = [0u8; 0x20];
+            let used_before_pre_oom = g.mem.int_used;
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                let err_oom = gr_object_alloc(
+                    g,
+                    client,
+                    0x5001_0004,
+                    ch_h,
+                    0x5001_0005,
+                    0xc797,
+                    &mut gr_params,
+                );
+                assert_eq!(err_oom, Err(ENOMEM));
+            }
+            assert_eq!(g.mem.int_used, used_before_pre_oom);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, 0);
+
             // Fail rollback TLB invalidation so `release_gr_backing` cannot release the 3 buffers.
             TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
-            let mut gr_params = [0u8; 0x20];
             let err1 = gr_object_alloc(g, client, 0x5001_0004, ch_h, 0x5001_0005, 0xc797, &mut gr_params);
             assert_eq!(err1, Err(ENOMEM));
             assert_ne!(g.objs.tsg[0].ctx[0], 0, "unreclaimed rollback backing must be recorded on TSG");
@@ -6804,27 +6909,20 @@ mod tests {
             assert_eq!(g.mem.int_used, used_after_fail, "EBUSY retry must not allocate fresh backing");
 
             // Keep TLB invalidation failing across `tsg_release` and `vas_release`:
-            // 1) `tsg_release` clears the TSG slot (single-shot method-buffer cleanup) while
-            //    transferring unreclaimed GR backing ownership to `unretired_gr_backing`.
+            // 1) Because `gr_object_alloc` pre-reserved `unretired_gr_backing`, `tsg_release`
+            //    succeeds even under forced heap OOM (`FailAfterGuard::fail_after(0)`), clears
+            //    the TSG slot (single-shot method-buffer cleanup), and transfers ownership.
             // 2) `vas_release` quarantines `root` and keeps both VAS tables and GR backing intact.
             // 3) Once TLB invalidation recovers, `retry_unretired_vas` retires `root`, reclaims
             //    all 3 GR backing buffers before `root` can be reused, and frees all VAS tables.
-            unsafe extern "C" {
-                fn fixture_gsp_regs(on: bool);
-            }
-            struct GspRegsGuard;
-            impl Drop for GspRegsGuard {
-                fn drop(&mut self) {
-                    // SAFETY: toggles test-only register fixture state back off on unwind or exit.
-                    unsafe { fixture_gsp_regs(false) };
-                }
-            }
-            // SAFETY: enables test-only zero-filled GSP register fixture for XAL UFLUSH reads.
-            unsafe { fixture_gsp_regs(true) };
-            let _regs = GspRegsGuard;
+            let _regs = TestGspRegsGuard::enable();
             g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
-            tsg_release(g, 0);
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                tsg_release(g, 0);
+            }
             assert_eq!(g.objs.tsg[0].handle, 0);
+            assert_eq!(g.objs.free_tsg_slot(), Some(0));
             assert_eq!(
                 g.mem.int_used, used_after_fail,
                 "failed tsg_release must keep GR backing reserved until VAS retirement"
@@ -6841,6 +6939,61 @@ mod tests {
             TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
             assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
             assert!(g.objs.unretired_gr_backing.is_empty());
+            assert_eq!(g.mem.int_used, 0);
+            assert!(bitmap.iter().all(|&w| w == 0));
+        });
+    }
+
+    #[test]
+    fn tsg_release_oom_fallback_retains_backing_on_dead_tsg_slot_until_vas_retire() {
+        with_ram_backed_test_gpu(0x0007_0068, 0x800_0000, 128, false, |g, bitmap, _| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+
+            let mut vas_params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut vas_params).expect("vas_server_pdes");
+            let client = 0xc1d0_5002u32;
+            let vas_h = 0x5002_0001u32;
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+
+            let p0 = g.mem.alloc(0x1000, 0x1000).expect("alloc gr buf");
+            let va0 = KERNEL_CTX_TSG_VA_BASE;
+            g.mem
+                .map4k_flags(root, va0, p0, false, 0, true, false)
+                .expect("map gr buf");
+            g.objs.tsg[0].client = client;
+            g.objs.tsg[0].handle = 0x5002_0002;
+            g.objs.tsg[0].vas = vas_h;
+            g.objs.tsg[0].ctx_promoted = true;
+            g.objs.tsg[0].retain_gr_backing(
+                [p0, 0, 0],
+                [0x1000, 0, 0],
+                root,
+                [va0, 0, 0],
+                [0x1000, 0, 0],
+            );
+            g.objs.note_tsg_used(0);
+            let used_with_backing = g.mem.int_used;
+
+            // Without pre-reserved `unretired_gr_backing` capacity AND under forced heap OOM,
+            // `tsg_release` clears handle/mthd single-shot while retaining GR backing on dead
+            // TSG slot 0 (blocking reuse) until `retire_vas(root)` drains and frees it.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                tsg_release(g, 0);
+            }
+            assert_eq!(g.objs.tsg[0].handle, 0);
+            assert_eq!(g.objs.tsg[0].mthd, [0, 0]);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, root);
+            assert_eq!(g.objs.free_tsg_slot(), Some(1));
+            assert_eq!(g.mem.int_used, used_with_backing);
+
+            assert!(!vas_release(g, 0), "vas_release must quarantine root while TLB fails");
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+            assert_eq!(g.objs.free_tsg_slot(), Some(0));
+            assert_eq!(g.objs.tsg_end, 0);
             assert_eq!(g.mem.int_used, 0);
             assert!(bitmap.iter().all(|&w| w == 0));
         });
