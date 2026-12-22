@@ -250,6 +250,13 @@ impl Vas {
 }
 
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
+#[derive(Clone, Copy)]
+struct UnretiredGrBacking {
+    root: u64,
+    pages: [u64; 3],
+    sizes: [u64; 3],
+}
+
 pub(crate) struct Objects {
     tsg: [Tsg; MAX_TSG],
     /// One past the last occupied `tsg` slot.
@@ -275,6 +282,10 @@ pub(crate) struct Objects {
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
+    /// GR context backing buffers whose `tsg_release` unmap/TLB invalidation failed while their
+    /// `ctx_map_root` was still live or quarantined; reclaimed inside `retire_vas(root)` right
+    /// before `root` is freed for reuse (or during `release_all` at stop).
+    unretired_gr_backing: KernelVec<UnretiredGrBacking>,
     chids: [u64; CHIDS / 64],
     next_chan_seq: u64,
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
@@ -1413,7 +1424,56 @@ pub(crate) fn vas_dup(
 }
 
 #[inline(never)]
+fn record_unretired_gr_backing(g: &mut Ga10xGpu, root: u64, pages: [u64; 3], sizes: [u64; 3]) {
+    if root == 0 || pages.iter().zip(sizes).all(|(&p, s)| p == 0 || s == 0) {
+        return;
+    }
+    // Bind deferred reclamation strictly to a live or quarantined VAS root so `retire_vas(root)`
+    // drains these buffers before `root` can be recycled; untracked roots stay reserved until stop.
+    if !has_vas_root(g, root) && !is_vas_space_unretired(g, root, 0) {
+        return;
+    }
+    let entry = UnretiredGrBacking { root, pages, sizes };
+    for slot in g.objs.unretired_gr_backing.iter_mut() {
+        if slot.root == 0 {
+            *slot = entry;
+            return;
+        }
+    }
+    let _ = g.objs.unretired_gr_backing.push(entry);
+}
+
+#[inline(never)]
+fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
+    let n = g.objs.unretired_gr_backing.len();
+    let mut remaining = false;
+    for i in 0..n {
+        let entry = g.objs.unretired_gr_backing.as_slice()[i];
+        if entry.root == 0 {
+            continue;
+        }
+        if root == 0 || entry.root == root {
+            g.objs.unretired_gr_backing.as_mut_slice()[i].root = 0;
+            release_ctx_pages(
+                g,
+                &[
+                    (entry.pages[0], entry.sizes[0]),
+                    (entry.pages[1], entry.sizes[1]),
+                    (entry.pages[2], entry.sizes[2]),
+                ],
+                true,
+            );
+        } else {
+            remaining = true;
+        }
+    }
+    if !remaining {
+        g.objs.unretired_gr_backing.clear();
+    }
+}
+
 fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    drain_unretired_gr_backing_for_root(g, root);
     free_space(g, root);
     if space_id != 0 {
         let slot = g.objs.next_retired_vas;
@@ -1639,7 +1699,9 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    let _ = release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true);
+    if !release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true) {
+        record_unretired_gr_backing(g, ctx_map_root, ctx, ctx_size);
+    }
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
@@ -4185,6 +4247,8 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     }
     g.objs.unretired_vas.clear_and_free();
     g.objs.unretired_vas_oom = false;
+    drain_unretired_gr_backing_for_root(g, 0);
+    g.objs.unretired_gr_backing.clear_and_free();
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
@@ -6739,8 +6803,12 @@ mod tests {
             assert_eq!(err2, Err(EBUSY));
             assert_eq!(g.mem.int_used, used_after_fail, "EBUSY retry must not allocate fresh backing");
 
-            // Re-enable TLB invalidation and XAL UFLUSH L2 eviction, then confirm `tsg_release`
-            // reclaims all 3 buffers cleanly.
+            // Keep TLB invalidation failing across `tsg_release` and `vas_release`:
+            // 1) `tsg_release` clears the TSG slot (single-shot method-buffer cleanup) while
+            //    transferring unreclaimed GR backing ownership to `unretired_gr_backing`.
+            // 2) `vas_release` quarantines `root` and keeps both VAS tables and GR backing intact.
+            // 3) Once TLB invalidation recovers, `retry_unretired_vas` retires `root`, reclaims
+            //    all 3 GR backing buffers before `root` can be reused, and frees all VAS tables.
             unsafe extern "C" {
                 fn fixture_gsp_regs(on: bool);
             }
@@ -6755,9 +6823,24 @@ mod tests {
             unsafe { fixture_gsp_regs(true) };
             let _regs = GspRegsGuard;
             g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
-            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
             tsg_release(g, 0);
-            assert!(g.mem.free_tracked_vas_pages(root));
+            assert_eq!(g.objs.tsg[0].handle, 0);
+            assert_eq!(
+                g.mem.int_used, used_after_fail,
+                "failed tsg_release must keep GR backing reserved until VAS retirement"
+            );
+            assert!(
+                g.objs.unretired_gr_backing.iter().any(|e| e.root == root),
+                "unreclaimed GR backing must transfer to unretired_gr_backing tied to root"
+            );
+            assert!(!vas_release(g, 0), "vas_release must quarantine root while TLB fails");
+            assert_eq!(
+                g.mem.int_used, used_after_fail,
+                "quarantined VAS must keep both page tables and GR backing reserved"
+            );
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+            assert!(g.objs.unretired_gr_backing.is_empty());
             assert_eq!(g.mem.int_used, 0);
             assert!(bitmap.iter().all(|&w| w == 0));
         });
