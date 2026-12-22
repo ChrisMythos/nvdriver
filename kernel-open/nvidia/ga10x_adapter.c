@@ -50,6 +50,16 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
 
+/* PRIVATE diagnostic for PR #2165 (src/nvidia/kernel/ga10x_scrub/readback.rs) */
+static bool ce_readback_test;
+module_param(ce_readback_test, bool, 0444);
+MODULE_PARM_DESC(ce_readback_test, "Diagnostic: before the first zero of the free client heap, check by VRAM readback that the CE scrubber's semaphore covers every pipelined launch; needs a free gap of 2.5 GiB and takes up to about 40 s (default: 0)");
+bool nv_rs_ce_readback_test(void);
+bool nv_rs_ce_readback_test(void)
+{
+    return ce_readback_test;
+}
+
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "

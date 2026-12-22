@@ -19,6 +19,9 @@ use crate::ga10x_objects::{self as objs, SysPool};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gv100_ce_scrub::{self as ce, MAX_PUSH_DWORDS};
 
+/// PRIVATE hardware diagnostic for #2165 (`ce_readback_test=1`).
+pub(crate) mod readback;
+
 const STATE_UNINIT: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
 const STATE_FAILED: u8 = 2;

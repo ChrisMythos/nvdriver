@@ -103,6 +103,7 @@ bool nv_rs_uvm_kchan_enabled(void) { return false; }
 u32 nv_rs_uvm_r620_faults_param(void) { return 0; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
+bool nv_rs_ce_readback_test(void) { return false; }
 /* Copies a recorded line out and forgets it. */
 static u32 take_line(const uint8_t *line, u32 *line_len, uint8_t *out, u32 len)
 {

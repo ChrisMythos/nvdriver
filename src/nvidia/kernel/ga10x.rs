@@ -6380,6 +6380,7 @@ fn boot_zero_heap(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) -> bool {
     let (mut bytes, mut chunks, mut seq) = (0u64, 0u64, 0u32);
     let queued = unsafe {
         crate::rmapi_node::ga10x_zero_client_heap(gpu_id, base, last, &mut |b, l, note| {
+            crate::ga10x_scrub::readback::run(g, b, l);
             crate::ga10x_scrub::submit_noted(g, b, l, &mut |chunk_base, chunk_len, s| {
                 bytes = bytes.saturating_add(chunk_len);
                 chunks += 1;
