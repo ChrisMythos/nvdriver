@@ -2989,6 +2989,15 @@ fn window_is_64k_run(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> b
     }
 }
 
+/// A page-table allocation or write that failed with `mapped_bytes` of the external mapping published.
+const fn host_pte_no_mem(mapped_bytes: u64) -> ExternalHostMapFailure {
+    ExternalHostMapFailure {
+        status: status::NO_MEMORY,
+        stage: c"host-pte",
+        mapped_bytes,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn map_external_sysmem_window_sub2m(
@@ -3005,18 +3014,13 @@ fn map_external_sysmem_window_sub2m(
     win_contig_dma: Option<u64>,
     mut big_pt: Option<usize>,
 ) -> Result<(), ExternalHostMapFailure> {
-    let no_mem = |mapped_bytes| ExternalHostMapFailure {
-        status: status::NO_MEMORY,
-        stage: c"host-pte",
-        mapped_bytes,
-    };
     // 4 KiB and 64 KiB PTEs go into the window's tables directly: a valid 2 MiB PTE is split first and an earlier
     // split's unconfirmed invalidate completed, as `pde0_split::write_4k` does (the map ioctl holds
     // `nv_rs_rmapi_lock`)
     if tree.split_2m(p0, i0, SplitTlb::Locked).is_none()
         || !tree.settle_pending_split(p0, i0, SplitTlb::Locked)
     {
-        return Err(no_mem(cur));
+        return Err(host_pte_no_mem(cur));
     }
     let mut small_pt = tree.find_child(p0, i0);
     // Only a pure 64 KiB-aligned, all-64 KiB-contiguous window without an existing small table
@@ -3048,14 +3052,14 @@ fn map_external_sysmem_window_sub2m(
                 &mut batch_start,
                 k,
             ) {
-                return Err(no_mem(cur + (published as u64) * PAGE_4K));
+                return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
             }
             let big_idx = (cur_ip >> 4) as u32;
             let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
             let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
             let promoted = if let Some(bp) = big_pt {
                 if !tree.write64(bp, big_idx * 8, pte_64k) {
-                    return Err(no_mem(cur + (k as u64) * PAGE_4K));
+                    return Err(host_pte_no_mem(cur + (k as u64) * PAGE_4K));
                 }
                 true
             } else if let Some(bp) =
@@ -3079,7 +3083,7 @@ fn map_external_sysmem_window_sub2m(
             None => {
                 allow_reserved_big = false;
                 let Some(sp) = tree.attach_small_table(p0, i0) else {
-                    return Err(no_mem(cur + (k as u64) * PAGE_4K));
+                    return Err(host_pte_no_mem(cur + (k as u64) * PAGE_4K));
                 };
                 small_pt = Some(sp);
                 sp
@@ -3089,7 +3093,7 @@ fn map_external_sysmem_window_sub2m(
             let big_idx = (cur_ip >> 4) as u32;
             let published = batch_start.unwrap_or(k);
             let Some(pte_64k) = tree.read64(bp, big_idx * 8) else {
-                return Err(no_mem(cur + (published as u64) * PAGE_4K));
+                return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
             };
             if (pte_64k & mmu_v2::PTE_VALID_TRUE) != 0 {
                 if !flush_small_batch(
@@ -3100,7 +3104,7 @@ fn map_external_sysmem_window_sub2m(
                     &mut batch_start,
                     k,
                 ) {
-                    return Err(no_mem(cur + (published as u64) * PAGE_4K));
+                    return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
                 }
                 if !tree.split_64k_if_valid(p0, i0, chunk_va, sp, false, SplitTlb::Locked) {
                     return Err(ExternalHostMapFailure {
@@ -3130,7 +3134,7 @@ fn map_external_sysmem_window_sub2m(
         &mut batch_start,
         n,
     ) {
-        return Err(no_mem(cur + (published as u64) * PAGE_4K));
+        return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
     }
     Ok(())
 }
@@ -3154,11 +3158,6 @@ where
     debug_assert!(length.is_multiple_of(PAGE_4K));
     let tpl = tree.sysmem_pte_template(prot, cached, kind);
     let tree_v3 = tree.v3;
-    let no_mem = |mapped_bytes| ExternalHostMapFailure {
-        status: status::NO_MEMORY,
-        stage: c"host-pte",
-        mapped_bytes,
-    };
     let mut batch_2m = Pde0Batch2m::new();
     let mut cur = 0u64;
     while cur < length {
@@ -3172,17 +3171,23 @@ where
             SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
                 let page = start_page + cur / PAGE_4K;
                 if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
+                    // The staged windows precede this one, so a failure to write them is the one reported. Stock keeps that
+                    // order too: `map_rm_pt_range` has written every PTE it queried (`copy_ptes`) before it queries more
+                    // (580.178.04 uvm_map_external.c:313-349).
+                    if !batch_2m.flush(tree) {
+                        return Err(host_pte_no_mem(committed));
+                    }
                     return Err(ExternalHostMapFailure {
                         status: st,
                         stage: c"host-dma",
-                        mapped_bytes: committed,
+                        mapped_bytes: cur,
                     });
                 }
                 None
             }
         };
         let Some((p0, i0)) = tree.pde0_alloc(va) else {
-            return Err(no_mem(committed));
+            return Err(host_pte_no_mem(committed));
         };
         let small_pt = tree.find_child(p0, i0);
         let big_pt = tree.find_big_child(p0, i0);
@@ -3197,13 +3202,13 @@ where
             let d0 = window_page_dma(win_contig_dma, dma_buf, 0);
             let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             if !batch_2m.push(tree, p0, i0, pte_2m) {
-                return Err(no_mem(committed));
+                return Err(host_pte_no_mem(committed));
             }
             cur += PAGE_2M;
             continue;
         }
         if !batch_2m.flush(tree) {
-            return Err(no_mem(committed));
+            return Err(host_pte_no_mem(committed));
         }
         map_external_sysmem_window_sub2m(
             tree,
@@ -3223,7 +3228,7 @@ where
     }
     let committed = cur - batch_2m.pending_bytes();
     if !batch_2m.flush(tree) {
-        return Err(no_mem(committed));
+        return Err(host_pte_no_mem(committed));
     }
     Ok(())
 }
@@ -4330,6 +4335,8 @@ impl Backend for KernelUvmBackend {
                 return Ok(st);
             }
             let mut mapped_bytes = 0u64;
+            // SAFETY: the map ioctl holds `nv_rs_rmapi_node_lock`, so the RM API node and its memory table stay in
+            // place for the whole walk; the closure writes only `tree`, `mapped_bytes` and their page tables.
             let map_res = unsafe {
                 rmapi_node::visit_video_range(
                     memory.client,
@@ -7879,6 +7886,14 @@ mod tests {
         }
     }
 
+    /// [`with_rmapi_lock`] for a test that owns its trees and its [`fake_vid_mem`].
+    fn rmapi_locked<T>(f: impl FnOnce() -> T) -> T {
+        // SAFETY: the two locks `with_rmapi_lock` asks for only keep other threads out of `RMAPI_LOCK_HELD` and the
+        // page-table state. `tools/test_kernel_unit.sh` runs these tests on one thread (`--test-threads=1`), and no
+        // caller's closure starts another.
+        unsafe { with_rmapi_lock(f) }
+    }
+
     /// A tree of `gpu` with its root made under the RM API lock.
     fn tree_with_root(gpu: u32) -> SysmemPageTree {
         let mut tree = SysmemPageTree::new();
@@ -7942,12 +7957,6 @@ mod tests {
 
     #[test]
     fn vidmem_write64_and_zero64_batch_match_scalar_and_hoist_checks() {
-        fn locked<R>(f: impl FnOnce() -> R) -> R {
-            // SAFETY: This unit test installs and exclusively owns `fake_vid_mem` for `GPU`,
-            // running on a single thread while holding the test RM API lock scope.
-            unsafe { with_rmapi_lock(f) }
-        }
-
         const GPU: u32 = 17;
         let _fake = fake_vid_mem::install(GPU, 3, 4);
         let mut pools = SemaphorePoolTable::new();
@@ -7963,7 +7972,7 @@ mod tests {
         });
 
         // Batch write dispatches once, matches scalar results, and never loops per entry.
-        assert!(locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(rmapi_locked(|| tree.write64_batch(0, 16, &vals)));
         for (i, &want) in vals.iter().enumerate() {
             assert_eq!(fake_vid_mem::rd64(base + 16 + i as u64 * 8), want);
         }
@@ -7972,7 +7981,7 @@ mod tests {
         });
 
         // Batch zero dispatches once and clears only the targeted slice.
-        assert!(locked(|| tree.zero64_batch(0, 24, 2)));
+        assert!(rmapi_locked(|| tree.zero64_batch(0, 24, 2)));
         assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
         assert_eq!(fake_vid_mem::rd64(base + 24), 0);
         assert_eq!(fake_vid_mem::rd64(base + 32), 0);
@@ -7982,7 +7991,7 @@ mod tests {
         });
 
         // Exact end-of-page boundary succeeds in one dispatch.
-        assert!(locked(|| tree.write64_batch(0, 0x1000 - 16, &vals[..2])));
+        assert!(rmapi_locked(|| tree.write64_batch(0, 0x1000 - 16, &vals[..2])));
         assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 16), vals[0]);
         assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 8), vals[1]);
         fake_vid_mem::with(|f| {
@@ -7991,14 +8000,14 @@ mod tests {
 
         // Unaligned, partially out-of-bounds, and stale-generation batches are rejected
         // all-or-nothing without mutating the in-bounds tail entries.
-        assert!(!locked(|| tree.write64_batch(0, 12, &vals)));
-        assert!(!locked(|| tree.write64_batch(0, 0x1000 - 16, &vals)));
-        assert!(!locked(|| tree.zero64_batch(0, 0x1000 - 8, 2)));
+        assert!(!rmapi_locked(|| tree.write64_batch(0, 12, &vals)));
+        assert!(!rmapi_locked(|| tree.write64_batch(0, 0x1000 - 16, &vals)));
+        assert!(!rmapi_locked(|| tree.zero64_batch(0, 0x1000 - 8, 2)));
         assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 16), vals[0]);
         assert_eq!(fake_vid_mem::rd64(base + 0x1000 - 8), vals[1]);
         fake_vid_mem::with(|f| f.generation = 4);
-        assert!(!locked(|| tree.write64_batch(0, 16, &vals)));
-        assert!(!locked(|| tree.zero64_batch(0, 16, 1)));
+        assert!(!rmapi_locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(!rmapi_locked(|| tree.zero64_batch(0, 16, 1)));
         assert_eq!(fake_vid_mem::rd64(base + 16), vals[0]);
         assert_eq!(fake_vid_mem::rd64(base + 40), vals[3]);
         fake_vid_mem::with(|f| {
@@ -8010,14 +8019,14 @@ mod tests {
             f.generation = 3;
             f.fail_writes = true;
         });
-        assert!(!locked(|| tree.write64_batch(0, 16, &vals)));
-        assert!(!locked(|| tree.zero64_batch(0, 16, 1)));
+        assert!(!rmapi_locked(|| tree.write64_batch(0, 16, &vals)));
+        assert!(!rmapi_locked(|| tree.zero64_batch(0, 16, 1)));
         fake_vid_mem::with(|f| {
             f.fail_writes = false;
             assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 3, 2));
         });
 
-        locked(|| tree.destroy(&mut pools));
+        rmapi_locked(|| tree.destroy(&mut pools));
     }
 
     #[test]
@@ -9370,9 +9379,9 @@ mod tests {
         assert_eq!(read_pte(&tree, base - PAGE_4K), 0);
         assert_eq!(read_pte(&tree, base + length), 0);
 
-        // 2. Mid-range DMA lookup failure reports only committed (already-published) prefix bytes:
-        //    (a) a staged-only 2 MiB window was never written, so mapped_bytes == 0;
-        //    (b) an unaligned sub-2 MiB prefix was committed immediately, so mapped_bytes == 511 * 4 KiB.
+        // 2. Mid-range DMA lookup failure reports the published prefix before the window that failed:
+        //    (a) a staged 2 MiB window is written before the error returns, so mapped_bytes == 2 MiB;
+        //    (b) an unaligned sub-2 MiB prefix was written directly, so mapped_bytes == 511 * 4 KiB.
         let base2 = 4 * PAGE_2M;
         let mut call_idx = 0usize;
         let err = map_external_sysmem_runs_into(
@@ -9400,11 +9409,11 @@ mod tests {
             Err(ExternalHostMapFailure {
                 status: status::INVALID_ARGUMENT,
                 stage: c"host-dma",
-                mapped_bytes: 0,
+                mapped_bytes: PAGE_2M,
             })
         );
         let (p0_2, i0_2) = tree.pde0_of(base2).unwrap();
-        assert_eq!(tree.read64(p0_2, u32::from(i0_2) * 16).unwrap(), 0);
+        assert_ne!(tree.read64(p0_2, u32::from(i0_2) * 16).unwrap(), 0);
         assert!(tree.find_child(p0_2, i0_2).is_none());
 
         let base2_sub = 6 * PAGE_2M + PAGE_4K;
@@ -13384,22 +13393,20 @@ mod tests {
             f.batch_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                map_external_vram_segment(
-                    &mut tree,
-                    vram_va,
-                    vram_phys,
-                    vram_len,
-                    false,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                vram_va,
+                vram_phys,
+                vram_len,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+            )
+            .unwrap();
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(
                 f.batch_writes, 2,
@@ -13425,11 +13432,9 @@ mod tests {
             f.scalar_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(vram_va, vram_len));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(vram_va, vram_len));
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
             assert_eq!(
@@ -13452,22 +13457,20 @@ mod tests {
             f.batch_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                map_external_vram_segment(
-                    &mut tree,
-                    cross_va,
-                    cross_phys,
-                    cross_len,
-                    false,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_PITCH,
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                cross_va,
+                cross_phys,
+                cross_len,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+            .unwrap();
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(
                 f.batch_writes, 2,
@@ -13494,11 +13497,9 @@ mod tests {
             f.scalar_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(cross_va, cross_len));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(cross_va, cross_len));
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
             assert_eq!(
@@ -13521,18 +13522,16 @@ mod tests {
             f.batch_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                map_peer_bar1(
-                    &mut tree,
-                    peer_va,
-                    peer_bus,
-                    20 * PAGE_2M,
-                    Protection::ReadWriteAtomic,
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            map_peer_bar1(
+                &mut tree,
+                peer_va,
+                peer_bus,
+                20 * PAGE_2M,
+                Protection::ReadWriteAtomic,
+            )
+            .unwrap();
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
             assert_eq!(
@@ -13551,11 +13550,9 @@ mod tests {
             assert_eq!(tree.read64(dir, u32::from(slot) * 16).unwrap(), want);
             assert_eq!(tree.read64(dir, u32::from(slot) * 16 + 8).unwrap(), 0);
         }
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(peer_va, 20 * PAGE_2M));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(peer_va, 20 * PAGE_2M));
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.batch_zeros, 1);
         });
@@ -13568,29 +13565,27 @@ mod tests {
             f.batch_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                map_external_sysmem_runs_into(
-                    &mut tree,
-                    &mut dma_buf,
-                    sys_batched_va,
-                    18 * PAGE_2M,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |page, out| {
-                        let win = page / 512;
-                        let win_base = 0x7_0000_0000u64 + (win * 3) * PAGE_2M;
-                        for (i, slot) in out.iter_mut().enumerate() {
-                            *slot = win_base + (i as u64) * PAGE_4K;
-                        }
-                        0
-                    },
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                sys_batched_va,
+                18 * PAGE_2M,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |page, out| {
+                    let win = page / 512;
+                    let win_base = 0x7_0000_0000u64 + (win * 3) * PAGE_2M;
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = win_base + (i as u64) * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap();
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
             assert_eq!(
@@ -13607,11 +13602,9 @@ mod tests {
             );
             assert_eq!(tree.read64(dir, u32::from(slot) * 16 + 8).unwrap(), 0);
         }
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(sys_batched_va, 18 * PAGE_2M));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(sys_batched_va, 18 * PAGE_2M));
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.batch_zeros, 1);
         });
@@ -13621,22 +13614,20 @@ mod tests {
         tree.ga10x_leaf = true;
         let ga10x_va = vram_va + 128 * PAGE_2M;
         let ga10x_phys = 0x3_0000_0000u64;
-        unsafe {
-            with_rmapi_lock(|| {
-                map_external_vram_segment(
-                    &mut tree,
-                    ga10x_va,
-                    ga10x_phys,
-                    2 * PAGE_2M,
-                    false,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                ga10x_va,
+                ga10x_phys,
+                2 * PAGE_2M,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+            )
+            .unwrap();
+        });
         for w in 0..2u64 {
             let (dir, slot) = tree.pde0_of(ga10x_va + w * PAGE_2M).unwrap();
             let raw = mmu_v2::make_pte_4k_kind(
@@ -13658,17 +13649,15 @@ mod tests {
             f.scalar_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(0x10_0000_0000u64, 16 * PAGE_2M));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(0x10_0000_0000u64, 16 * PAGE_2M));
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
             assert_eq!(f.batch_zeros, 0);
         });
 
-        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        rmapi_locked(|| tree.destroy(&mut pools));
     }
 
     #[test]
@@ -13689,43 +13678,41 @@ mod tests {
         // - slot 4: existing 64 KiB subtable
         // - slot 5: empty
         // - slot 7: unrelated slot with pending_split bit set (must stay untouched)
-        unsafe {
-            with_rmapi_lock(|| {
-                let seed = mmu_v2::make_pte_4k_kind(
-                    0x1000_0000,
-                    true,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_PITCH,
-                );
-                assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
-                assert_eq!(
-                    tree.write_pte_2m(base + PAGE_2M, seed + PAGE_2M),
-                    HugeMapResult::Mapped
-                );
-                assert!(tree.unmap_range(base + 3 * PAGE_4K, 2 * PAGE_4K));
-                assert!(tree.write_pte_4k(base + 2 * PAGE_2M, seed + 2 * PAGE_2M));
-                map_external_sysmem_runs_into(
-                    &mut tree,
-                    &mut dma_buf,
-                    base + 4 * PAGE_2M,
-                    PAGE_2M,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |_page, out| {
-                        for (i, slot) in out.iter_mut().enumerate() {
-                            let chunk = (i / 16) as u64;
-                            let sub = (i % 16) as u64;
-                            *slot = 0x6_0000_0000u64 + (chunk * 2) * PAGE_64K + sub * PAGE_4K;
-                        }
-                        0
-                    },
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            let seed = mmu_v2::make_pte_4k_kind(
+                0x1000_0000,
+                true,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            );
+            assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
+            assert_eq!(
+                tree.write_pte_2m(base + PAGE_2M, seed + PAGE_2M),
+                HugeMapResult::Mapped
+            );
+            assert!(tree.unmap_range(base + 3 * PAGE_4K, 2 * PAGE_4K));
+            assert!(tree.write_pte_4k(base + 2 * PAGE_2M, seed + 2 * PAGE_2M));
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                base + 4 * PAGE_2M,
+                PAGE_2M,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_page, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        let chunk = (i / 16) as u64;
+                        let sub = (i % 16) as u64;
+                        *slot = 0x6_0000_0000u64 + (chunk * 2) * PAGE_64K + sub * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap();
+        });
         let (p0, _) = tree.pde0_of(base).unwrap();
         assert!(tree.unmapped_record(p0, 0).is_some());
         assert!(tree.find_child(p0, 2).is_some());
@@ -13740,22 +13727,20 @@ mod tests {
         //    - slot 4 keeps its 64 KiB subtable, splits 64 KiB -> 4 KiB, and maps 4 KiB PTEs
         //    - slot 5 gets 1 batched 2 MiB write
         let new_phys = 0x8000_0000u64;
-        unsafe {
-            with_rmapi_lock(|| {
-                map_external_vram_segment(
-                    &mut tree,
-                    base,
-                    new_phys,
-                    6 * PAGE_2M,
-                    false,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_PITCH,
-                )
-                .unwrap();
-            });
-        }
+        rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                base,
+                new_phys,
+                6 * PAGE_2M,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+            .unwrap();
+        });
         assert_eq!(tree.unmapped_record(p0, 0), None);
         assert!(tree.find_child(p0, 0).is_none() && tree.find_big_child(p0, 0).is_none());
         assert!(tree.find_child(p0, 1).is_none() && tree.find_big_child(p0, 1).is_none());
@@ -13807,12 +13792,10 @@ mod tests {
         //    - slot 4 clears big_pt + small_pt (2 zero64_batch)
         //    - slot 5 clears PDE0[5] (1 zero64_batch) & unmapped[5]
         //    - unrelated slot 7 keeps pending_split = true!
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(base + PAGE_4K, PAGE_4K));
-                assert!(tree.unmap_range(base + 5 * PAGE_2M + 2 * PAGE_4K, PAGE_4K));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(base + PAGE_4K, PAGE_4K));
+            assert!(tree.unmap_range(base + 5 * PAGE_2M + 2 * PAGE_4K, PAGE_4K));
+        });
         assert!(tree.unmapped_record(p0, 0).is_some());
         assert!(tree.unmapped_record(p0, 5).is_some());
         tree.set_pending_split_slot(p0, 1, true);
@@ -13821,11 +13804,9 @@ mod tests {
             f.scalar_writes = 0;
             f.batch_zeros = 0;
         });
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(base, 6 * PAGE_2M));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(base, 6 * PAGE_2M));
+        });
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
             assert_eq!(
@@ -13844,7 +13825,7 @@ mod tests {
         assert_eq!(tree.read64(sp2, 0).unwrap(), 0);
         assert_eq!(tree.read64(sp4, 0).unwrap(), 0);
 
-        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        rmapi_locked(|| tree.destroy(&mut pools));
     }
 
     #[test]
@@ -13866,12 +13847,10 @@ mod tests {
             true,
             mmu_v2::PTE_KIND_PITCH,
         );
-        unsafe {
-            with_rmapi_lock(|| {
-                assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
-                assert!(tree.unmap_range(base + 4 * PAGE_4K, PAGE_4K));
-            });
-        }
+        rmapi_locked(|| {
+            assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
+            assert!(tree.unmap_range(base + 4 * PAGE_4K, PAGE_4K));
+        });
         let (p0, _) = tree.pde0_of(base).unwrap();
         assert!(tree.unmapped_record(p0, 0).is_some());
 
@@ -13880,21 +13859,19 @@ mod tests {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
         });
-        let err1 = unsafe {
-            with_rmapi_lock(|| {
-                map_external_vram_segment(
-                    &mut tree,
-                    base,
-                    0x9000_0000,
-                    20 * PAGE_2M,
-                    false,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_PITCH,
-                )
-            })
-        };
+        let err1 = rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                base,
+                0x9000_0000,
+                20 * PAGE_2M,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+        });
         assert_eq!(err1, Err(0));
         assert!(tree.unmapped_record(p0, 0).is_some());
 
@@ -13904,21 +13881,19 @@ mod tests {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(2);
         });
-        let err2 = unsafe {
-            with_rmapi_lock(|| {
-                map_external_vram_segment(
-                    &mut tree,
-                    base,
-                    0x9000_0000,
-                    20 * PAGE_2M,
-                    false,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_PITCH,
-                )
-            })
-        };
+        let err2 = rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                base,
+                0x9000_0000,
+                20 * PAGE_2M,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+        });
         assert_eq!(err2, Err(16 * PAGE_2M));
         assert_eq!(tree.unmapped_record(p0, 0), None);
         assert_ne!(tree.read64(p0, 15 * 16).unwrap(), 0);
@@ -13928,17 +13903,15 @@ mod tests {
             f.fail_on_batch_write = None;
             f.batch_zeros = 0;
         });
-        let st = unsafe {
-            with_rmapi_lock(|| {
-                finish_or_rollback_external_map_with(
-                    &mut tree,
-                    base,
-                    err2.unwrap_err(),
-                    Some(status::NO_MEMORY),
-                    |_| Ok(()),
-                )
-            })
-        };
+        let st = rmapi_locked(|| {
+            finish_or_rollback_external_map_with(
+                &mut tree,
+                base,
+                err2.unwrap_err(),
+                Some(status::NO_MEMORY),
+                |_| Ok(()),
+            )
+        });
         assert_eq!(st, status::NO_MEMORY);
         fake_vid_mem::with(|f| {
             assert_eq!(f.batch_zeros, 1);
@@ -13948,79 +13921,68 @@ mod tests {
         }
 
         // 3. Failed batched unmap keeps BOTH unmapped_record and pending_split_slot fail-closed.
-        unsafe {
-            with_rmapi_lock(|| {
-                assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
-                assert!(tree.unmap_range(base + 2 * PAGE_4K, PAGE_4K));
-            });
-        }
+        rmapi_locked(|| {
+            assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
+            assert!(tree.unmap_range(base + 2 * PAGE_4K, PAGE_4K));
+        });
         tree.set_pending_split_slot(p0, 1, true);
         fake_vid_mem::with(|f| f.fail_writes = true);
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(!tree.unmap_range(base, 4 * PAGE_2M));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(!tree.unmap_range(base, 4 * PAGE_2M));
+        });
         fake_vid_mem::with(|f| f.fail_writes = false);
         assert!(tree.unmapped_record(p0, 0).is_some());
         assert!(tree.pending_split_slot(p0, 1));
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(base, 4 * PAGE_2M));
-            });
-        }
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(base, 4 * PAGE_2M));
+        });
         assert_eq!(tree.unmapped_record(p0, 0), None);
         assert!(!tree.pending_split_slot(p0, 1));
 
         // 4. Batched sysmem DMA lookup error after 1 flushed batch (16 windows) + 1 staged window:
-        //    reports committed mapped_bytes == 16 * PAGE_2M (excluding staged window 16), does not
-        //    write window 16, and rolls back cleanly.
+        //    writes staged window 16 first, reports mapped_bytes == 17 * PAGE_2M, and rolls back cleanly.
         fake_vid_mem::with(|f| {
             f.batch_writes = 0;
             f.batch_zeros = 0;
         });
-        let err_dma = unsafe {
-            with_rmapi_lock(|| {
-                map_external_sysmem_runs_into(
-                    &mut tree,
-                    &mut dma_buf,
-                    base,
-                    20 * PAGE_2M,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |page, out| {
-                        let win = page / 512;
-                        if win == 17 {
-                            return status::BUSY_RETRY.0;
-                        }
-                        let win_base = 0xa_0000_0000u64 + win * PAGE_2M;
-                        for (i, slot) in out.iter_mut().enumerate() {
-                            *slot = win_base + (i as u64) * PAGE_4K;
-                        }
-                        0
-                    },
-                )
-                .unwrap_err()
-            })
-        };
+        let err_dma = rmapi_locked(|| {
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                base,
+                20 * PAGE_2M,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |page, out| {
+                    let win = page / 512;
+                    if win == 17 {
+                        return status::BUSY_RETRY.0;
+                    }
+                    let win_base = 0xa_0000_0000u64 + win * PAGE_2M;
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = win_base + (i as u64) * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap_err()
+        });
         assert_eq!(err_dma.status, status::BUSY_RETRY);
         assert_eq!(err_dma.stage, c"host-dma");
-        assert_eq!(err_dma.mapped_bytes, 16 * PAGE_2M);
+        assert_eq!(err_dma.mapped_bytes, 17 * PAGE_2M);
         fake_vid_mem::with(|f| {
             assert_eq!(
-                f.batch_writes, 1,
-                "only windows 0..16 flushed before window 17 failed"
+                f.batch_writes, 2,
+                "windows 0..16, then window 16 when window 17 failed"
             );
         });
-        assert_ne!(tree.read64(p0, 15 * 16).unwrap(), 0);
-        assert_eq!(tree.read64(p0, 16 * 16).unwrap(), 0);
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(base, err_dma.mapped_bytes));
-            });
-        }
+        assert_ne!(tree.read64(p0, 16 * 16).unwrap(), 0);
+        assert_eq!(tree.read64(p0, 17 * 16).unwrap(), 0);
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(base, err_dma.mapped_bytes));
+        });
         for s in 0..17u32 {
             assert_eq!(tree.read64(p0, s * 16).unwrap(), 0);
         }
@@ -14031,27 +13993,25 @@ mod tests {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
         });
-        let err_final_2m = unsafe {
-            with_rmapi_lock(|| {
-                map_external_sysmem_runs_into(
-                    &mut tree,
-                    &mut dma_buf,
-                    base,
-                    PAGE_2M,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |_, out| {
-                        for (i, slot) in out.iter_mut().enumerate() {
-                            *slot = 0xb_0000_0000u64 + (i as u64) * PAGE_4K;
-                        }
-                        0
-                    },
-                )
-                .unwrap_err()
-            })
-        };
+        let err_final_2m = rmapi_locked(|| {
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                base,
+                PAGE_2M,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = 0xb_0000_0000u64 + (i as u64) * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap_err()
+        });
         fake_vid_mem::with(|f| f.fail_on_batch_write = None);
         assert_eq!(err_final_2m.status, status::NO_MEMORY);
         assert_eq!(err_final_2m.stage, c"host-pte");
@@ -14066,32 +14026,30 @@ mod tests {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
         });
-        let err_pre_promo = unsafe {
-            with_rmapi_lock(|| {
-                map_external_sysmem_runs_into(
-                    &mut tree,
-                    &mut dma_buf,
-                    sub_va_a,
-                    32 * PAGE_4K,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |_, out| {
-                        // First 16 pages non-contiguous (staged as 4 KiB), next 16 contiguous (64 KiB).
-                        for (i, slot) in out.iter_mut().enumerate() {
-                            *slot = if i < 16 {
-                                0xc_0000_0000u64 + (i as u64) * (2 * PAGE_4K)
-                            } else {
-                                0xc_1000_0000u64 + ((i - 16) as u64) * PAGE_4K
-                            };
-                        }
-                        0
-                    },
-                )
-                .unwrap_err()
-            })
-        };
+        let err_pre_promo = rmapi_locked(|| {
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                sub_va_a,
+                32 * PAGE_4K,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_, out| {
+                    // First 16 pages non-contiguous (staged as 4 KiB), next 16 contiguous (64 KiB).
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = if i < 16 {
+                            0xc_0000_0000u64 + (i as u64) * (2 * PAGE_4K)
+                        } else {
+                            0xc_1000_0000u64 + ((i - 16) as u64) * PAGE_4K
+                        };
+                    }
+                    0
+                },
+            )
+            .unwrap_err()
+        });
         fake_vid_mem::with(|f| f.fail_on_batch_write = None);
         assert_eq!(err_pre_promo.status, status::NO_MEMORY);
         assert_eq!(err_pre_promo.mapped_bytes, 0);
@@ -14109,41 +14067,171 @@ mod tests {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
         });
-        let err_tail_4k = unsafe {
-            with_rmapi_lock(|| {
+        let err_tail_4k = rmapi_locked(|| {
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                sub_va_b,
+                20 * PAGE_4K,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = if i < 16 {
+                            0xc_2000_0000u64 + (i as u64) * PAGE_4K
+                        } else {
+                            0xc_3000_0000u64 + (i as u64) * (2 * PAGE_4K)
+                        };
+                    }
+                    0
+                },
+            )
+            .unwrap_err()
+        });
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        assert_eq!(err_tail_4k.status, status::NO_MEMORY);
+        assert_eq!(err_tail_4k.mapped_bytes, 16 * PAGE_4K);
+        rmapi_locked(|| {
+            assert!(tree.unmap_range(sub_va_b, err_tail_4k.mapped_bytes));
+        });
+
+        rmapi_locked(|| tree.destroy(&mut pools));
+    }
+
+    /// Which failure an external map reports, and how much it says it published, when the failure
+    /// comes while 2 MiB windows are staged but not written.
+    #[test]
+    fn pde0_2m_batch_staged_windows_fail_in_va_order() {
+        const GPU: u32 = 31;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+        let base = 0x6_0000_0000u64;
+        let mut map_sysmem = |tree: &mut SysmemPageTree, va: u64, windows: u64, bad_window: u64| {
+            let mut fetched = 0u64;
+            let err = rmapi_locked(|| {
                 map_external_sysmem_runs_into(
-                    &mut tree,
+                    tree,
                     &mut dma_buf,
-                    sub_va_b,
-                    20 * PAGE_4K,
+                    va,
+                    windows * PAGE_2M,
                     0,
                     Protection::ReadWriteAtomic,
                     false,
                     mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |_, out| {
+                    |page, out| {
+                        fetched += 1;
+                        if page / 512 == bad_window {
+                            return status::INVALID_ARGUMENT.0;
+                        }
                         for (i, slot) in out.iter_mut().enumerate() {
-                            *slot = if i < 16 {
-                                0xc_2000_0000u64 + (i as u64) * PAGE_4K
-                            } else {
-                                0xc_3000_0000u64 + (i as u64) * (2 * PAGE_4K)
-                            };
+                            *slot = 0xa_0000_0000u64 + (page + i as u64) * PAGE_4K;
                         }
                         0
                     },
                 )
                 .unwrap_err()
+            });
+            (err, fetched)
+        };
+        let fail_batch = |nth: Option<usize>| {
+            fake_vid_mem::with(|f| {
+                f.batch_writes = 0;
+                f.fail_on_batch_write = nth;
+            });
+        };
+        let batch_writes = || fake_vid_mem::with(|f| f.batch_writes);
+
+        // 1. Window 0 is staged, the lookup of window 1 fails, and so does the write of window 0:
+        //    the write failure is reported, after exactly one attempt.
+        fail_batch(Some(1));
+        let (err, fetched) = map_sysmem(&mut tree, base, 2, 1);
+        assert_eq!(err, host_pte_no_mem(0));
+        assert_eq!((fetched, batch_writes()), (2, 1));
+        let (p0, _) = tree.pde0_of(base).unwrap();
+        assert_eq!(tree.read64(p0, 0).unwrap(), 0);
+
+        // 2. The same with 16 windows already published: they are the prefix to roll back.
+        fail_batch(Some(2));
+        let (err, fetched) = map_sysmem(&mut tree, base, 20, 17);
+        assert_eq!(err, host_pte_no_mem(16 * PAGE_2M));
+        assert_eq!((fetched, batch_writes()), (18, 2));
+        assert_ne!(tree.read64(p0, 15 * 16).unwrap(), 0);
+        assert_eq!(tree.read64(p0, 16 * 16).unwrap(), 0);
+
+        // 3. No memory for the next PDE0 directory with a full batch published and four windows
+        //    staged (slots 236..252 and 252..256): only the published batch counts, and the staged
+        //    windows are not written. Local video memory first, then system memory.
+        let first_slot = 256 - 20u32;
+        let cross_va = base + u64::from(first_slot) * PAGE_2M;
+        let assert_prefix = |tree: &SysmemPageTree| {
+            assert_eq!(batch_writes(), 1, "the staged windows must not be written");
+            for slot in first_slot..256 {
+                let published = slot < first_slot + 16;
+                assert_eq!(tree.read64(p0, slot * 16).unwrap() != 0, published, "slot {slot}");
+            }
+            assert_eq!(tree.pde0_of(cross_va + 20 * PAGE_2M), None);
+        };
+        let map_vram = |tree: &mut SysmemPageTree| {
+            rmapi_locked(|| {
+                map_external_vram_segment(
+                    tree,
+                    cross_va,
+                    0x9000_0000,
+                    24 * PAGE_2M,
+                    false,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    true,
+                    mmu_v2::PTE_KIND_PITCH,
+                )
             })
         };
-        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
-        assert_eq!(err_tail_4k.status, status::NO_MEMORY);
-        assert_eq!(err_tail_4k.mapped_bytes, 16 * PAGE_4K);
-        unsafe {
-            with_rmapi_lock(|| {
-                assert!(tree.unmap_range(sub_va_b, err_tail_4k.mapped_bytes));
+        let roll_back = |tree: &mut SysmemPageTree, mapped_bytes: u64| {
+            let st = rmapi_locked(|| {
+                finish_or_rollback_external_map_with(
+                    tree,
+                    cross_va,
+                    mapped_bytes,
+                    Some(status::NO_MEMORY),
+                    |_| Ok(()),
+                )
             });
-        }
+            assert_eq!(st, status::NO_MEMORY);
+            for slot in first_slot..256 {
+                assert_eq!(tree.read64(p0, slot * 16).unwrap(), 0, "slot {slot}");
+            }
+        };
 
-        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        fail_batch(None);
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(map_vram(&mut tree), Err(16 * PAGE_2M));
+        }
+        assert_prefix(&tree);
+        roll_back(&mut tree, 16 * PAGE_2M);
+
+        fail_batch(None);
+        {
+            let _oom = PtAllocOomGuard::enable();
+            let (err, _) = map_sysmem(&mut tree, cross_va, 24, u64::MAX);
+            assert_eq!(err, host_pte_no_mem(16 * PAGE_2M));
+        }
+        assert_prefix(&tree);
+        roll_back(&mut tree, 16 * PAGE_2M);
+
+        // With memory back the same map completes across the directory boundary.
+        assert_eq!(map_vram(&mut tree), Ok(()));
+        let (next_p0, next_i0) = tree.pde0_of(cross_va + 20 * PAGE_2M).unwrap();
+        assert_ne!(next_p0, p0);
+        assert_eq!(next_i0, 0);
+        assert_ne!(tree.read64(next_p0, 3 * 16).unwrap(), 0);
+
+        rmapi_locked(|| tree.destroy(&mut pools));
     }
 
     #[test]
