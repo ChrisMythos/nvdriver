@@ -61,6 +61,7 @@ file is the current entry point; go to the history file for detail on any item.
   - Behaviour change, as stock: a writable shared mapping of a file on a writeback filesystem can no longer be registered (tmpfs, `/dev/shm`, memfd and hugetlb can).
   - Offline gate: 72 PASS, 0 FAIL, 5 SKIP. Review: no defect. Modules in `local/work/runs/145-longterm/ko-P`. Side finding, not changed: our nvidia-drm sets the flag for `GEM_IMPORT_USERSPACE_MEMORY`, stock 620 does not.
 - **Run 146 (hardware, starting 2026-12-22 17:15, approved by the machine owner):** all 61 metrics, `S P P S S P P S S P P S`, `P` = `d5beeb6c4` (FOLL_LONGTERM, `nvidia_rs.ko` `0cae8fbd`), evaluated like run 143, plus the page layout of `cuMemHostAlloc` after each load. The harness puts the installed `6fb3e01ca` back at the end. Data in `local/work/runs/146-full-longterm`.
+- **Run 147 (installation, starting 2026-12-22 17:37):** `d5beeb6c4` (`0cae8fbd`) into `/opt/nvrs/modules/7.3.10-1-omarchy`, one load with the run 128 harness. Previous modules (`6fb3e01ca`) in `*.6fb3e01c-backup`.
 - **Pending kernel 7.3.10-4:** installed by the package manager, not booted yet. A build of `6fb3e01ca` for it is in `/opt/nvrs/modules/7.3.10-4-omarchy`, checked offline only. If the load fails at boot, `nvrs-boot.sh` is written to fall back to stock.
 - **Upstream:** `origin/master` has `UvmPmmPool` but no kernel code that uses it (`src/nvidia/kernel/uvm_managed.rs` exists only here), so the ported change (PR #2289) has no runtime effect there yet.
 
