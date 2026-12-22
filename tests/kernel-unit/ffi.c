@@ -740,7 +740,13 @@ void nv_rs_uvm_chunk_zero_pages(void *chunk, bool array, u32 first, u32 count)
             memset(kva, 0, 4096u);
     }
 }
-void nv_rs_uvm_chunk_free(void *kva) { free(kva); }
+static u32 uvm_chunk_frees;
+u32 nv_rs_test_uvm_chunk_frees(void) { return uvm_chunk_frees; }
+void nv_rs_uvm_chunk_free(void *kva)
+{
+    uvm_chunk_frees++;
+    free(kva);
+}
 int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out)
 {
     (void)dev_ptr;

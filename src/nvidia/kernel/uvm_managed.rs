@@ -291,7 +291,7 @@ const BLOCK_CHUNK_2M: u32 = 1 << 1;
 /// A GPU may still translate to the backing (its invalidate failed): it is never freed.
 const BLOCK_LEAKED: u32 = 1 << 2;
 
-/// One VA block of a tracked range: stock's `uvm_va_block_t` reduced to what S1 needs (80 bytes). Allocated zeroed
+/// One VA block of a tracked range: stock's `uvm_va_block_t` reduced to what S1 needs (96 bytes). Allocated zeroed
 /// (kvzalloc) in one array per range; fields are written one at a time, never copied by value. `live` and `live_mask`
 /// are written only by a holder of `managed_sem` for writing. `flags` and `chunk` are atomics: an eager range writes
 /// them under `managed_sem` for writing only, but a lazy range's block (stage S4b) gets its backing under `managed_sem`
@@ -7889,8 +7889,10 @@ mod r13_tests {
         let geo = geometry(range).expect("valid geometry");
         for i in 0..blocks as usize {
             let block = geo.block(i).expect("block in range");
-            let (b, _) = ensure_slot(range, i, &block).expect("slot");
+            let (b, s5) = ensure_slot(range, i, &block).expect("slot");
             assert!(populate_block(b, &block));
+            let order9 = b.flags() & BLOCK_CHUNK_2M != 0;
+            s5.expect("S5 block").residency.apply_cpu_chunk(order9);
         }
         idx
     }
@@ -7961,24 +7963,32 @@ mod r13_tests {
     fn a_block_kept_by_a_deferred_close_survives_the_next_close_of_the_range() {
         const OWNER: usize = 0xdead_beef_4000;
         const BASE: u64 = 0x7fbd_5000_0000;
+        unsafe extern "C" {
+            fn nv_rs_test_uvm_chunk_frees() -> u32;
+        }
+        let frees = || unsafe { nv_rs_test_uvm_chunk_frees() };
         let (saved_mode, saved_sys2m) = (mode(), SYS_2M.load(Ordering::Relaxed));
         assert!(set_mode(4, 1));
         let mut w = ManagedWrite::lock();
         let idx = backed_lazy_range(&mut w, OWNER, BASE, 3);
         let range = &mut ranges_mut(&mut w).as_mut_slice()[idx];
         let geo = geometry(range).expect("valid geometry");
+        let before = frees();
         s5_close_range_blocks(range, &geo, BASE, BASE + PAGE_2M, TlbFlush::Deferred);
+        assert_eq!(frees() - before, 0, "kept until an invalidate is confirmed");
         s5_close_range_blocks(range, &geo, BASE + PAGE_2M, BASE + 2 * PAGE_2M, TlbFlush::Done);
         assert!(is_slot_dead(range, 1), "closed with a confirmed invalidate");
         let SlotView::Live(kept, _) = slot_view(range, 0) else {
             panic!("the kept block was dropped with its chunks");
         };
         assert!(kept.populated() && kept.live == 0);
+        assert_eq!(frees() - before, 1);
 
         // the last block goes, and with it the range and what it kept
         close_range(&mut w, OWNER, BASE + 2 * PAGE_2M, BASE + 3 * PAGE_2M);
         assert!(!ranges(&w).as_slice()[idx].active);
         assert!(ranges(&w).as_slice()[idx].slots.is_null());
+        assert_eq!(frees() - before, 3);
         drop(w);
         s5_module_exit();
         let _ = set_mode(saved_mode, saved_sys2m);
