@@ -13,6 +13,9 @@
 //! visible by then. The run checks that instead of assuming it: the same words are read as pattern before the push, a
 //! guard word past the range must still read as pattern after the semaphore, and both controls must read pattern.
 //!
+//! PASS needs more than zeros: in every production scenario each launch must have been the first one read in at least
+//! one iteration whose first sample ended at most `MAX_GAP_NS` after a poll that still found the semaphore unreleased.
+//!
 //! The caller holds the RM API node's mutex and may sleep. Nothing here disables preemption or interrupts; a spin
 //! lasts at most `SCRUB_TIMEOUT_US`, and every iteration ends in a sleep.
 //!
@@ -42,8 +45,14 @@ const MAX_LAUNCHES: usize = 8;
 /// 120 s of the hung-task check.
 const BUDGET_NS: u64 = 30_000_000_000;
 
+/// Longest time from the last poll that found the semaphore unreleased to the end of the first sample for which that
+/// sample still counts as read immediately. A sample costs two MMIO reads; a preempted iteration does not count.
+const MAX_GAP_NS: u64 = 20_000;
+
 const FAIL: u32 = 1;
 const INCONCLUSIVE: u32 = 2;
+/// Comes with `FAIL`: a non-zero word was not this iteration's pattern, so it is not a word the push had yet to clear.
+const OTHER_VALUE: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -60,67 +69,69 @@ struct Scenario {
     /// From the 2 MiB aligned start of the region.
     off: u64,
     bytes: u64,
-    /// Iterations = laps * 2 * launches: one lap reads every launch first at least once.
+    /// Planned iterations = laps * 2 * launches: one lap reads every launch first at least once. Up to as many again
+    /// follow while a launch still lacks an iteration that counts.
     laps: u32,
     mode: Mode,
 }
 
+/// The controls come first: without them a run proves nothing, so the time budget must not cut them off.
 static SCENARIOS: [Scenario; 8] = [
     Scenario {
-        name: b"CE readback 0: 1 GiB, 2 launches (iterations, samples, non-zero, first bad offset)\0",
-        off: 0,
-        bytes: 0x4000_0000,
-        laps: 4,
-        mode: Mode::Production,
-    },
-    Scenario {
-        name: b"CE readback 1: 1 GiB from an 8-byte offset, 4 launches (iterations, samples, non-zero, first bad offset)\0",
-        off: 8,
-        bytes: 0x4000_0000,
-        laps: 2,
-        mode: Mode::Production,
-    },
-    Scenario {
-        name: b"CE readback 2: 1 GiB - 1, bulk + 15-byte tail (iterations, samples, non-zero, first bad offset)\0",
-        off: 0,
-        bytes: 0x3fff_ffff,
-        laps: 2,
-        mode: Mode::Production,
-    },
-    Scenario {
-        name: b"CE readback 3: 1 GiB - 3 from an 8-byte offset, bulk + 5-byte tail (iterations, samples, non-zero, first bad offset)\0",
-        off: 8,
-        bytes: 0x3fff_fffd,
-        laps: 2,
-        mode: Mode::Production,
-    },
-    Scenario {
-        name: b"CE readback 4: 16 MiB + 5, bulk + 5-byte tail (iterations, samples, non-zero, first bad offset)\0",
-        off: 0,
-        bytes: 0x100_0005,
-        laps: 16,
-        mode: Mode::Production,
-    },
-    Scenario {
-        name: b"CE readback 5: 2.5 GiB - 3, three pushes, last semaphore only (iterations, samples, non-zero, first bad offset)\0",
-        off: 0,
-        bytes: 0x9fff_fffd,
-        laps: 1,
-        mode: Mode::Production,
-    },
-    Scenario {
-        name: b"CE readback 6: CONTROL read without waiting, must be non-zero (iterations, samples, non-zero, first bad offset)\0",
+        name: b"CE readback 0: CONTROL read without waiting, must be non-zero (iterations, samples, non-zero, first bad offset)\0",
         off: 0,
         bytes: 0x4000_0000,
         laps: 1,
         mode: Mode::NoWait,
     },
     Scenario {
-        name: b"CE readback 7: CONTROL release on the first launch, must be non-zero (iterations, samples, non-zero, first bad offset)\0",
+        name: b"CE readback 1: CONTROL release on the first launch, must be non-zero (iterations, samples, non-zero, first bad offset)\0",
         off: 0,
         bytes: 0x4000_0000,
         laps: 1,
         mode: Mode::EarlyRelease,
+    },
+    Scenario {
+        name: b"CE readback 2: 1 GiB, 2 launches (iterations, samples, non-zero, first bad offset)\0",
+        off: 0,
+        bytes: 0x4000_0000,
+        laps: 4,
+        mode: Mode::Production,
+    },
+    Scenario {
+        name: b"CE readback 3: 1 GiB from an 8-byte offset, 4 launches (iterations, samples, non-zero, first bad offset)\0",
+        off: 8,
+        bytes: 0x4000_0000,
+        laps: 2,
+        mode: Mode::Production,
+    },
+    Scenario {
+        name: b"CE readback 4: 1 GiB - 1, bulk + 15-byte tail (iterations, samples, non-zero, first bad offset)\0",
+        off: 0,
+        bytes: 0x3fff_ffff,
+        laps: 2,
+        mode: Mode::Production,
+    },
+    Scenario {
+        name: b"CE readback 5: 1 GiB - 3 from an 8-byte offset, bulk + 5-byte tail (iterations, samples, non-zero, first bad offset)\0",
+        off: 8,
+        bytes: 0x3fff_fffd,
+        laps: 1,
+        mode: Mode::Production,
+    },
+    Scenario {
+        name: b"CE readback 6: 16 MiB + 5, bulk + 5-byte tail (iterations, samples, non-zero, first bad offset)\0",
+        off: 0,
+        bytes: 0x100_0005,
+        laps: 16,
+        mode: Mode::Production,
+    },
+    Scenario {
+        name: b"CE readback 7: 2.5 GiB - 3, three pushes, last semaphore only (iterations, samples, non-zero, first bad offset)\0",
+        off: 0,
+        bytes: 0x9fff_fffd,
+        laps: 1,
+        mode: Mode::Production,
     },
 ];
 
@@ -134,6 +145,8 @@ struct Launches {
 struct Seen {
     samples: u64,
     miss: u64,
+    /// Those of `miss` that are not the word the push had to clear either.
+    other: u64,
     first_off: u64,
     first_val: u32,
 }
@@ -143,12 +156,14 @@ impl Seen {
         Self {
             samples: 0,
             miss: 0,
+            other: 0,
             first_off: u64::MAX,
             first_val: 0,
         }
     }
 
-    fn check(&mut self, off: u64, value: u32, want: u32) {
+    /// `stale` is what the word held before the push.
+    fn check(&mut self, off: u64, value: u32, want: u32, stale: u32) {
         self.samples += 1;
         if value != want {
             if self.miss == 0 {
@@ -156,6 +171,9 @@ impl Seen {
                 self.first_val = value;
             }
             self.miss += 1;
+            if value != stale {
+                self.other += 1;
+            }
         }
     }
 }
@@ -168,10 +186,14 @@ struct Tally {
     guard_miss: u64,
     /// Iterations whose first sampled word still held the pattern after the doorbell.
     early: u64,
-    /// Iterations whose first semaphore poll was too early, so the release was seen as it happened.
-    live: u64,
+    /// Iterations that saw the release happen and finished the first sample within `MAX_GAP_NS`.
+    valid: u64,
+    /// Bit `i`: launch `i` was read first in a valid iteration.
+    led: u32,
     /// Iterations with a non-zero timed sample.
     caught: u64,
+    /// The last iteration's fill.
+    pattern: u32,
     min_ns: u64,
     max_ns: u64,
 }
@@ -182,6 +204,30 @@ struct Round<'a> {
     phys: u64,
     lead: usize,
     head_first: bool,
+    /// Moves the samples away from the launch's ends, by another distance in every iteration.
+    shift: u64,
+    /// The first sample at each end moves too. Otherwise it stays on the launch's first or last byte.
+    shift_first: bool,
+}
+
+impl Round<'_> {
+    /// Sample `j` at the head or tail of launch `idx`. `None`: the launch is too short for it. The first sample of a
+    /// launch always exists.
+    fn sample(&self, idx: usize, head: bool, j: u64) -> Option<(u64, u32)> {
+        let (base, end) = (self.map.at[idx], self.map.at[idx + 1]);
+        let shift = if j == 0 && !self.shift_first {
+            0
+        } else {
+            self.shift
+        };
+        sample_at(base, end, head, j * STRIDE + shift).or_else(|| {
+            if j == 0 {
+                sample_at(base, end, head, 0)
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// The production rule of `zero_vram` and `submit_range`, which have it inline and stay untouched here.
@@ -345,18 +391,21 @@ fn submit_early_release(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
 }
 
 /// Waits like `wait_seq`, but never sleeps between two polls, so the first sample follows the release as closely as
-/// the CPU can see it. True: the first poll was too early, so the release was seen as it happened.
-fn spin_seq(g: &Ga10xGpu, seq: u32) -> Result<bool, i32> {
-    let end = ga10x_gsp::now_ns() + SCRUB_TIMEOUT_US * 1000;
-    let mut waited = false;
+/// the CPU can see it. Returns the time just before the last poll that found it unreleased: the release came after
+/// it. `None`: it was there at the first poll, so nobody knows for how long.
+fn spin_seq(g: &Ga10xGpu, seq: u32) -> Result<Option<u64>, i32> {
+    let mut now = ga10x_gsp::now_ns();
+    let end = now + SCRUB_TIMEOUT_US * 1000;
+    let mut unreleased = None;
     loop {
         if read_sem(g).is_some_and(|done| ce::scrub_seq_reached(done, seq)) {
-            return Ok(waited);
+            return Ok(unreleased);
         }
-        waited = true;
-        if ga10x_gsp::now_ns() > end {
+        unreleased = Some(now);
+        if now > end {
             return Err(ETIMEDOUT);
         }
+        now = ga10x_gsp::now_ns();
         core::hint::spin_loop();
     }
 }
@@ -371,10 +420,9 @@ fn read_vram(g: &Ga10xGpu, at: u64) -> Result<u32, i32> {
     }
 }
 
-/// The aligned word that holds byte `j * STRIDE` from the head or tail of `[base, end)`, with the mask of its bytes
-/// that belong to the launch. `None`: the launch is shorter than that.
-fn sample_at(base: u64, end: u64, head: bool, j: u64) -> Option<(u64, u32)> {
-    let off = j * STRIDE;
+/// The aligned word that holds byte `off` from the head or tail of `[base, end)`, with the mask of its bytes that
+/// belong to the launch. `None`: the launch is shorter than that.
+fn sample_at(base: u64, end: u64, head: bool, off: u64) -> Option<(u64, u32)> {
     if off >= end - base {
         return None;
     }
@@ -385,9 +433,16 @@ fn sample_at(base: u64, end: u64, head: bool, j: u64) -> Option<(u64, u32)> {
     Some((at, (u32::MAX << below) & (u32::MAX >> above)))
 }
 
-/// Reads both ends of every launch and compares with `want`. Returns the time the first read finished.
+/// Reads both ends of every launch and compares with `want`; `stale` as in `Seen::check`. Returns the time the first
+/// read finished.
 #[inline(never)]
-fn sample_round(g: &Ga10xGpu, r: &Round, want: u32, seen: &mut Seen) -> Result<u64, i32> {
+fn sample_round(
+    g: &Ga10xGpu,
+    r: &Round,
+    want: u32,
+    stale: u32,
+    seen: &mut Seen,
+) -> Result<u64, i32> {
     let mut first_ns = 0;
     let mut i = 0;
     while i < r.map.n {
@@ -401,20 +456,24 @@ fn sample_round(g: &Ga10xGpu, r: &Round, want: u32, seen: &mut Seen) -> Result<u
                 down - 1
             }
         };
-        let (base, end) = (r.map.at[idx], r.map.at[idx + 1]);
         let mut side = 0;
         while side < 2 {
             let head = (side == 0) == r.head_first;
             let mut j = 0;
             while j < PER_END {
-                let Some((at, mask)) = sample_at(base, end, head, j) else {
+                let Some((at, mask)) = r.sample(idx, head, j) else {
                     break;
                 };
                 let value = read_vram(g, at)?;
                 if first_ns == 0 {
                     first_ns = ga10x_gsp::now_ns();
                 }
-                seen.check(at.saturating_sub(r.phys), value & mask, want & mask);
+                seen.check(
+                    at.saturating_sub(r.phys),
+                    value & mask,
+                    want & mask,
+                    stale & mask,
+                );
                 j += 1;
             }
             side += 1;
@@ -424,15 +483,15 @@ fn sample_round(g: &Ga10xGpu, r: &Round, want: u32, seen: &mut Seen) -> Result<u
     Ok(first_ns)
 }
 
-/// `WIDE_WORDS` words spread over `[phys, phys + bytes)` must read zero.
+/// `WIDE_WORDS` words spread over `[phys, phys + bytes)` must read zero; `stale` as in `Seen::check`.
 #[inline(never)]
-fn wide_check(g: &Ga10xGpu, phys: u64, bytes: u64, seen: &mut Seen) -> Result<(), i32> {
+fn wide_check(g: &Ga10xGpu, phys: u64, bytes: u64, stale: u32, seen: &mut Seen) -> Result<(), i32> {
     // The extra word makes the offset inside a page and a line change from sample to sample.
     let step = (bytes / WIDE_WORDS + 4) & !3;
     let end = phys + bytes;
     let mut at = phys;
     while at + 4 <= end {
-        seen.check(at - phys, read_vram(g, at)?, 0);
+        seen.check(at - phys, read_vram(g, at)?, 0, stale);
         if seen.samples & 0x3ff == 0 {
             ga10x_gsp::sleep_us(20);
         }
@@ -446,6 +505,33 @@ fn fill_bytes(s: &Scenario) -> u64 {
     ((s.off + s.bytes + 0xffff) & !0xffff) + 0x1_0000
 }
 
+fn planned(s: &Scenario, map: &Launches) -> u32 {
+    s.laps * 2 * map.n as u32
+}
+
+/// The reads of iteration `k`; `led` as in `Tally`. Even iterations read the last launch first, odd ones go through all
+/// of them; the end read first changes after every lap. Extra iterations read a launch first that has no valid
+/// iteration yet.
+fn round_of<'a>(s: &Scenario, map: &'a Launches, phys: u64, k: u32, led: u32) -> Round<'a> {
+    let n = map.n as u32;
+    let lap = k / (2 * n);
+    let lead = if k >= planned(s, map) {
+        (!led).trailing_zeros().min(n - 1)
+    } else if k % 2 == 0 {
+        n - 1
+    } else {
+        (k / 2) % n
+    };
+    Round {
+        map,
+        phys,
+        lead: lead as usize,
+        head_first: lap % 2 == 1,
+        shift: u64::from(k) * 0x340 % 0x1_0000,
+        shift_first: lap / 2 % 2 == 1,
+    }
+}
+
 #[inline(never)]
 fn iterate(
     g: &mut Ga10xGpu,
@@ -456,21 +542,13 @@ fn iterate(
     t: &mut Tally,
 ) -> Result<(), i32> {
     let phys = start + s.off;
-    let n = map.n as u32;
-    // Even iterations read the last launch first, odd ones go through all of them; the end read first changes
-    // after every lap.
-    let lead = (if k % 2 == 0 { n - 1 } else { (k / 2) % n }) as usize;
-    let round = Round {
-        map,
-        phys,
-        lead,
-        head_first: (k / (2 * n)) % 2 == 1,
-    };
+    let round = round_of(s, map, phys, k, t.led);
     // One byte value 0x01..=0xfe in all four bytes, so no byte is zero and no word is all ones.
     let pattern = (k % 0xfe + 1) * 0x0101_0101;
+    t.pattern = pattern;
 
     fill_range(g, start, fill_bytes(s), pattern)?;
-    sample_round(g, &round, pattern, &mut t.prefill)?;
+    sample_round(g, &round, pattern, pattern, &mut t.prefill)?;
 
     if s.mode == Mode::EarlyRelease {
         submit_early_release(g, phys, s.bytes)?;
@@ -478,24 +556,29 @@ fn iterate(
         submit_range(g, phys, s.bytes)?;
     }
     let seq = g.scrub.last_submit;
+    let mut unreleased = None;
     if s.mode != Mode::NoWait {
         // Reading the first sample's word once before the wait points the BAR0 window at it, so the sample itself
         // costs two reads, and shows whether the word was still to be cleared.
-        let (at, mask) =
-            sample_at(map.at[lead], map.at[lead + 1], round.head_first, 0).ok_or(EINVAL)?;
+        let (at, mask) = round
+            .sample(round.lead, round.head_first, 0)
+            .ok_or(EINVAL)?;
         if read_vram(g, at)? & mask == pattern & mask {
             t.early += 1;
         }
-        if spin_seq(g, seq)? {
-            t.live += 1;
+        unreleased = spin_seq(g, seq)?;
+    }
+    let before = t.timed.miss;
+    let first_ns = sample_round(g, &round, 0, pattern, &mut t.timed)?;
+    if let Some(since) = unreleased {
+        let gap = first_ns.saturating_sub(since);
+        t.min_ns = t.min_ns.min(gap);
+        t.max_ns = t.max_ns.max(gap);
+        if gap <= MAX_GAP_NS {
+            t.valid += 1;
+            t.led |= 1 << round.lead;
         }
     }
-    let seen_ns = ga10x_gsp::now_ns();
-    let before = t.timed.miss;
-    let first_ns = sample_round(g, &round, 0, &mut t.timed)?;
-    let delay = first_ns.saturating_sub(seen_ns);
-    t.min_ns = t.min_ns.min(delay);
-    t.max_ns = t.max_ns.max(delay);
     if t.timed.miss != before {
         t.caught += 1;
     }
@@ -523,14 +606,20 @@ fn run_scenario(g: &mut Ga10xGpu, id: usize, start: u64, deadline: u64, totals: 
         wide: Seen::new(),
         guard_miss: 0,
         early: 0,
-        live: 0,
+        valid: 0,
+        led: 0,
         caught: 0,
+        pattern: 0,
         min_ns: core::hint::black_box(u64::MAX),
         max_ns: 0,
     };
     let mut result = plan(g, start + s.off, s.bytes, &mut map);
-    let wanted = s.laps * 2 * map.n as u32;
-    while result.is_ok() && t.iterations < wanted {
+    let production = s.mode == Mode::Production;
+    let wanted = planned(s, &map);
+    let every = (1u32 << map.n) - 1;
+    while result.is_ok()
+        && (t.iterations < wanted || (production && t.led != every && t.iterations < 2 * wanted))
+    {
         if ga10x_gsp::now_ns() > deadline {
             result = Err(ETIMEDOUT);
             break;
@@ -541,11 +630,10 @@ fn run_scenario(g: &mut Ga10xGpu, id: usize, start: u64, deadline: u64, totals: 
         }
         ga10x_gsp::sleep_us(50);
     }
-    let production = s.mode == Mode::Production;
     if production && result.is_ok() {
-        result = wide_check(g, start + s.off, s.bytes, &mut t.wide);
+        result = wide_check(g, start + s.off, s.bytes, t.pattern, &mut t.wide);
     }
-    report(g, id, &t, wanted, result);
+    report(g, id, &t, every, wanted, result);
 
     let mut bits = 0;
     if result.is_err() || t.prefill.miss != 0 || t.guard_miss != 0 {
@@ -557,8 +645,11 @@ fn run_scenario(g: &mut Ga10xGpu, id: usize, start: u64, deadline: u64, totals: 
         if t.timed.miss != 0 || t.wide.miss != 0 {
             bits |= FAIL;
         }
-        // Every release was already there at the first poll: nothing was read "immediately upon" it.
-        if t.live == 0 {
+        if t.timed.other != 0 || t.wide.other != 0 {
+            bits |= OTHER_VALUE;
+        }
+        // Some launch was never read immediately upon the release.
+        if t.led != every {
             bits |= INCONCLUSIVE;
         }
     } else if t.caught == 0 {
@@ -569,39 +660,47 @@ fn run_scenario(g: &mut Ga10xGpu, id: usize, start: u64, deadline: u64, totals: 
 }
 
 #[inline(never)]
-fn report(g: &Ga10xGpu, id: usize, t: &Tally, wanted: u32, result: Result<(), i32>) {
-    let id = id as u64;
+fn report(g: &Ga10xGpu, id: usize, t: &Tally, every: u32, wanted: u32, result: Result<(), i32>) {
     ga10x_gsp::note(
         g.pci,
-        SCENARIOS[id as usize].name,
+        SCENARIOS[id].name,
         u64::from(t.iterations),
         t.timed.samples,
         t.timed.miss,
         t.timed.first_off,
     );
+    let id = id as u64;
     ga10x_gsp::note(
         g.pci,
-        b"CE readback:  semaphore seen to first sample (scenario, min ns, max ns, iterations that saw the release happen)\0",
+        b"CE readback:  last unreleased poll to end of first sample (scenario, min ns, max ns, iterations within 0x4e20 ns)\0",
         id,
         t.min_ns,
         t.max_ns,
-        t.live,
+        t.valid,
     );
     ga10x_gsp::note(
         g.pci,
-        b"CE readback:  sanity (scenario, prefill misses, guard misses, iterations with pattern after the doorbell)\0",
+        b"CE readback:  launches read first in such an iteration (scenario, bit mask, all launches, iterations with pattern after the doorbell)\0",
         id,
-        t.prefill.miss,
-        t.guard_miss,
+        u64::from(t.led),
+        u64::from(every),
         t.early,
     );
     ga10x_gsp::note(
         g.pci,
-        b"CE readback:  non-zero (scenario, iterations with any, first value, first prefill miss value)\0",
+        b"CE readback:  sanity (scenario, prefill misses, first such value, guard misses)\0",
+        id,
+        t.prefill.miss,
+        u64::from(t.prefill.first_val),
+        t.guard_miss,
+    );
+    ga10x_gsp::note(
+        g.pci,
+        b"CE readback:  non-zero (scenario, iterations with any, first value, words that are not the pattern)\0",
         id,
         t.caught,
         u64::from(t.timed.first_val),
-        u64::from(t.prefill.first_val),
+        t.timed.other + t.wide.other,
     );
     ga10x_gsp::note(
         g.pci,
@@ -630,7 +729,7 @@ fn report(g: &Ga10xGpu, id: usize, t: &Tally, wanted: u32, result: Result<(), i3
 fn clean_up(g: &mut Ga10xGpu, start: u64) -> bool {
     let mut left = Seen::new();
     let zeroed =
-        fill_range(g, start, REGION, 0).and_then(|()| wide_check(g, start, REGION, &mut left));
+        fill_range(g, start, REGION, 0).and_then(|()| wide_check(g, start, REGION, 0, &mut left));
     if zeroed.is_ok() && left.miss == 0 {
         return true;
     }
@@ -640,12 +739,19 @@ fn clean_up(g: &mut Ga10xGpu, start: u64) -> bool {
     while done < REGION && status.is_ok() {
         let piece = (REGION - done).min(64 << 20);
         status = zero_vram(g, start + done, piece);
-        done += piece;
+        if status.is_ok() {
+            done += piece;
+        }
         ga10x_gsp::sleep_us(50);
     }
+    let what: &'static [u8] = if status.is_ok() {
+        b"CE readback: scrubber retired, region zeroed by the CPU (engine errno, non-zero left, CPU errno, bytes zeroed)\0"
+    } else {
+        b"CE readback: scrubber retired, region NOT zeroed, the heap is held or zeroed per alloc (engine errno, non-zero left, CPU errno, bytes zeroed)\0"
+    };
     ga10x_gsp::error(
         g.pci,
-        b"CE readback: scrubber retired, region zeroed by the CPU (engine errno, non-zero left, CPU errno, bytes)\0",
+        what,
         u64::from(zeroed.err().unwrap_or(0).unsigned_abs()),
         left.miss,
         u64::from(status.err().unwrap_or(0).unsigned_abs()),
@@ -711,4 +817,134 @@ pub(crate) fn run(g: &mut Ga10xGpu, base: u64, bytes: u64) {
         (ga10x_gsp::now_ns() - began) / 1_000_000,
         u64::from(bits),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec::Vec;
+
+    const START: u64 = 0x1_0000_0000;
+
+    fn with_gpu(f: impl FnOnce(&mut Ga10xGpu)) {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_00a2, gsp, || {
+                f(crate::ga10x::get(0x0007_00a2).unwrap());
+            });
+        });
+    }
+
+    fn plan_of(g: &mut Ga10xGpu, s: &Scenario) -> Launches {
+        let mut map = Launches {
+            n: 0,
+            at: [0; MAX_LAUNCHES + 1],
+        };
+        plan(g, START + s.off, s.bytes, &mut map).expect("plan");
+        map
+    }
+
+    #[test]
+    fn every_launch_leads_and_every_sample_lies_inside_its_launch() {
+        with_gpu(|g| {
+            for (s, launches) in SCENARIOS.iter().zip([2, 2, 2, 4, 3, 5, 2, 6]) {
+                assert!(fill_bytes(s) <= REGION);
+                assert!(fill_bytes(s) >= s.off + s.bytes + 8, "guard word");
+                let map = plan_of(g, s);
+                assert_eq!(map.n, launches);
+                assert_eq!(map.at[0], START + s.off);
+                assert_eq!(map.at[map.n], START + s.off + s.bytes);
+                let every = (1u32 << map.n) - 1;
+                let wanted = planned(s, &map);
+                let mut led = 0;
+                for k in 0..wanted {
+                    let r = round_of(s, &map, START + s.off, k, 0);
+                    led |= 1 << r.lead;
+                    for idx in 0..map.n {
+                        let (base, end) = (map.at[idx], map.at[idx + 1]);
+                        assert!(base < end);
+                        for (head, j) in (0..2 * PER_END).map(|i| (i < PER_END, i % PER_END)) {
+                            let Some((at, mask)) = r.sample(idx, head, j) else {
+                                assert_ne!(j, 0, "a launch without a first sample");
+                                continue;
+                            };
+                            assert_eq!(at & 3, 0);
+                            assert_ne!(mask, 0);
+                            for byte in (0..4).filter(|b| (mask >> (8 * b)) & 0xff != 0) {
+                                assert!((base..end).contains(&(at + byte)));
+                            }
+                        }
+                    }
+                }
+                assert_eq!(led, every);
+                // The extra iterations go for what is missing.
+                for missing in 0..map.n {
+                    let r = round_of(s, &map, START + s.off, wanted, every & !(1 << missing));
+                    assert_eq!(r.lead, missing);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn early_release_control_only_moves_the_release() {
+        fn launches(dwords: usize) -> Vec<(u32, Vec<u32>)> {
+            let mut all = Vec::new();
+            walk_push(dwords, &mut |method, data| {
+                all.push((method, data.to_vec()))
+            });
+            all
+        }
+        with_gpu(|g| {
+            let s = &SCENARIOS[1];
+            assert!(s.mode == Mode::EarlyRelease);
+            let (dwords, covered) = encode_scrub_push(g, START, s.bytes, 9).expect("encode");
+            assert_eq!(covered, s.bytes);
+            let before = launches(dwords);
+            assert!(release_on_first_launch(dwords));
+            let after = launches(dwords);
+            assert_eq!(before.len(), after.len());
+
+            let of = |list: &[(u32, Vec<u32>)], method: u32| -> Vec<Vec<u32>> {
+                list.iter()
+                    .filter(|(m, _)| *m == method)
+                    .map(|(_, d)| d.clone())
+                    .collect()
+            };
+            for same in [
+                ce::METHOD_SET_DST_PHYS_MODE,
+                ce::METHOD_SET_REMAP_CONST_A,
+                ce::METHOD_OFFSET_OUT_UPPER,
+                ce::METHOD_LINE_LENGTH_IN,
+                ce::METHOD_SET_SEMAPHORE_A,
+            ] {
+                assert!(!of(&before, same).is_empty());
+                assert_eq!(of(&before, same), of(&after, same));
+            }
+            let release = ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | ce::LAUNCH_DMA_DISABLE_PLC;
+            let plain = ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED | ce::LAUNCH_DMA_DISABLE_PLC;
+            assert_eq!(
+                of(&before, ce::METHOD_LAUNCH_DMA),
+                [[plain].to_vec(), [release].to_vec()]
+            );
+            assert_eq!(
+                of(&after, ce::METHOD_LAUNCH_DMA),
+                [[release].to_vec(), [plain].to_vec()]
+            );
+            let first = |method: u32| after.iter().position(|(m, _)| *m == method).unwrap();
+            assert!(first(ce::METHOD_SET_SEMAPHORE_A) < first(ce::METHOD_LAUNCH_DMA));
+        });
+    }
+
+    #[test]
+    fn check_separates_stale_words_from_other_values() {
+        let mut seen = Seen::new();
+        seen.check(0, 0, 0, 0x0101_0101);
+        seen.check(4, 0x0101_0101, 0, 0x0101_0101);
+        seen.check(8, 0xbad0_0200, 0, 0x0101_0101);
+        assert_eq!(
+            (seen.samples, seen.miss, seen.other, seen.first_off),
+            (3, 2, 1, 4)
+        );
+        assert_eq!(seen.first_val, 0x0101_0101);
+    }
 }
