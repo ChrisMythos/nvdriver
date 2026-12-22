@@ -1619,9 +1619,12 @@ fn release_ctx_pages(
 fn release_gr_backing(
     g: &mut Ga10xGpu, pa: &[u64; 3], sizes: &[u64; 3], root: u64,
     va: &[u64; 3], len: &[u64; 3], published: bool,
-) {
+) -> bool {
     if unmap_ctx_bufs(g, root, va, len, 0) {
         release_ctx_pages(g, &[(pa[0], sizes[0]), (pa[1], sizes[1]), (pa[2], sizes[2])], published);
+        true
+    } else {
+        false
     }
 }
 
@@ -1636,7 +1639,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true);
+    let _ = release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true);
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
@@ -2799,7 +2802,13 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        release_gr_backing(g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len, false);
+                        if !release_gr_backing(
+                            g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len, false,
+                        ) {
+                            g.objs.tsg[t].retain_gr_backing(
+                                pa, ctx, mapped_root, mapped_va, mapped_len,
+                            );
+                        }
                         return Err(err);
                     }
                     if id < 3 {
@@ -2859,13 +2868,13 @@ pub(crate) fn gr_object_alloc(
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         let reply = g.rm_control_staged(client, subdevice, 0x2080_012b, p);
-        if promotion_may_own_backing(reply) {
-            g.objs.tsg[t].retain_gr_backing(pa, ctx, mapped_root, mapped_va, mapped_len);
-        } else {
-            release_gr_backing(
+        if promotion_may_own_backing(reply)
+            || !release_gr_backing(
                 g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len,
                 !matches!(reply, Err((_, false))),
-            );
+            )
+        {
+            g.objs.tsg[t].retain_gr_backing(pa, ctx, mapped_root, mapped_va, mapped_len);
         }
         if reply != Ok(0) {
             ga10x_gsp::error(
@@ -6663,6 +6672,92 @@ mod tests {
             assert!(g.mem.free_tracked_vas_pages(root_v3));
             assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert!(bitmap.iter().all(|&w| w == 0));
+        });
+    }
+
+    #[test]
+    fn unreclaimed_gr_rollback_retains_backing_blocks_retry_and_reclaims_on_tsg_release() {
+        with_ram_backed_test_gpu(0x0007_0067, 0x800_0000, 128, false, |g, bitmap, _| {
+            g.golden_done = true;
+            g.golden_held.held = false;
+            g.gr_global_init = true;
+            g.gr_size[0] = 0x1000;
+            g.gr_size[9] = 0x1000;
+            g.gr_size[0x10] = 0x1000;
+            let ctx = g.ctx_sizes();
+            let ctx_pages = (ctx[0] + ctx[1] + ctx[2]).div_ceil(0x1000) as usize;
+            let mut vas_params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut vas_params).expect("vas_server_pdes");
+            let client = 0xc1d0_5001u32;
+            let vas_h = 0x5001_0001u32;
+            let tsg_h = 0x5001_0002u32;
+            let ch_h = 0x5001_0003u32;
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            g.objs.tsg[0].client = client;
+            g.objs.tsg[0].handle = tsg_h;
+            g.objs.tsg[0].vas = vas_h;
+            g.objs.note_tsg_used(0);
+            g.objs.chan[0].client = client;
+            g.objs.chan[0].handle = ch_h;
+            g.objs.chan[0].tsg = tsg_h;
+            g.objs.chan[0].vas = vas_h;
+            g.objs.note_chan_used(0);
+
+            // Leave exact pages for the 3 context buffers + 4 page-table levels (PD2/PD1/PD0/PT)
+            // for buffer 0 so buffer 0 maps and buffer 1's `map_ctx_buf` fails with ENOMEM.
+            let mut filler = Vec::new();
+            while let Some(p) = g.mem.alloc(0x1000, 0x1000) {
+                filler.push(p);
+            }
+            let budget = ctx_pages + 4;
+            assert!(filler.len() >= budget, "test pool must fit ctx + 4 PT pages");
+            for _ in 0..budget {
+                let p = filler.pop().unwrap();
+                g.mem.free(p, 0x1000);
+            }
+
+            // Fail rollback TLB invalidation so `release_gr_backing` cannot release the 3 buffers.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            let mut gr_params = [0u8; 0x20];
+            let err1 = gr_object_alloc(g, client, 0x5001_0004, ch_h, 0x5001_0005, 0xc797, &mut gr_params);
+            assert_eq!(err1, Err(ENOMEM));
+            assert_ne!(g.objs.tsg[0].ctx[0], 0, "unreclaimed rollback backing must be recorded on TSG");
+            assert_ne!(g.objs.tsg[0].ctx[1], 0);
+            assert_ne!(g.objs.tsg[0].ctx[2], 0);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, root);
+            assert_ne!(g.objs.tsg[0].ctx_map_va[0], 0);
+
+            // Restore pool capacity and verify a second attempt returns EBUSY instead of
+            // allocating a fresh set of buffers.
+            for p in filler {
+                g.mem.free(p, 0x1000);
+            }
+            let used_after_fail = g.mem.int_used;
+            let err2 = gr_object_alloc(g, client, 0x5001_0004, ch_h, 0x5001_0006, 0xc797, &mut gr_params);
+            assert_eq!(err2, Err(EBUSY));
+            assert_eq!(g.mem.int_used, used_after_fail, "EBUSY retry must not allocate fresh backing");
+
+            // Re-enable TLB invalidation and XAL UFLUSH L2 eviction, then confirm `tsg_release`
+            // reclaims all 3 buffers cleanly.
+            unsafe extern "C" {
+                fn fixture_gsp_regs(on: bool);
+            }
+            struct GspRegsGuard;
+            impl Drop for GspRegsGuard {
+                fn drop(&mut self) {
+                    // SAFETY: toggles test-only register fixture state back off on unwind or exit.
+                    unsafe { fixture_gsp_regs(false) };
+                }
+            }
+            // SAFETY: enables test-only zero-filled GSP register fixture for XAL UFLUSH reads.
+            unsafe { fixture_gsp_regs(true) };
+            let _regs = GspRegsGuard;
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            tsg_release(g, 0);
+            assert!(g.mem.free_tracked_vas_pages(root));
             assert_eq!(g.mem.int_used, 0);
             assert!(bitmap.iter().all(|&w| w == 0));
         });
