@@ -171,6 +171,8 @@ pub(crate) struct Ga10xMem {
     /// Direct-mapped CPU-side cache of `(root, va >> 29, pd0_pa)` avoiding 3 BAR1 WC reads
     /// (`PD3 -> PD2 -> PD1`) on repeated maps/unmaps in the same 512 MiB region.
     pd0_cache: [(u64, u64, u64); 64],
+    /// RM mapped system memory through the L2 at least once (`Ga10xGpu::note_cached_sysmem_map`). Never cleared.
+    pub rm_cached_sysmem: bool,
     /// Per-VAS CPU-side table tracking (`root != 0` active slots). Valid all-zero.
     vas_pages: crate::kernel_vec::KernelVec<VasPageList>,
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.

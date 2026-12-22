@@ -846,6 +846,33 @@ impl VfTlbInvalidate {
     }
 }
 
+/// Whether an MMU version 2 leaf PTE maps system memory through the L2: valid, a system aperture and not volatile,
+/// which is what `kmemsysNeedInvalidateGpuCacheOnUnmap_T194` asks of a mapping (for peer memory it also says yes;
+/// nothing here maps that).
+pub const fn v2_pte_caches_sysmem(pte: u64) -> bool {
+    use crate::uvm::mmu_v2::{
+        PTE_APERTURE_SYSTEM_COHERENT_MEMORY, PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY,
+    };
+    const VALID: u64 = 1;
+    const APERTURE: u64 = 3 << 1;
+    const VOLATILE: u64 = 1 << 3;
+    let aperture = pte & APERTURE;
+    pte & VALID != 0
+        && pte & VOLATILE == 0
+        && (aperture == PTE_APERTURE_SYSTEM_COHERENT_MEMORY
+            || aperture == PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY)
+}
+
+/// Whether the unmap of an RM DMA mapping has to be followed by an L2 invalidate, from what `walk_4k` found at its
+/// first page: a cached system-memory PTE, or a 4 KiB PTE that is no longer valid. The latter is what a retry sees
+/// after an unmap that cleared PTEs but failed later, and nothing else remembers what was mapped there.
+pub const fn v2_unmap_needs_l2_invalidate(level: u32, pte: u64) -> bool {
+    level == V2_LEAF_LEVEL && (pte & 1 == 0 || v2_pte_caches_sysmem(pte))
+}
+
+/// What `walk_4k` returns as the level of a 4 KiB PTE in an MMU version 2 tree.
+pub const V2_LEAF_LEVEL: u32 = 4;
+
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
 /// which stock runs on Turing, Ampere and Ada after `kbusSendSysmembar` (the caller's FB flush):
 /// `NV_UFLUSH_L2_FLUSH_DIRTY` (0x70010), then `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (VF 0xf00,
@@ -5545,6 +5572,38 @@ mod tests {
                 Err(-110)
             );
         }
+    }
+
+    #[test]
+    fn only_valid_nonvolatile_sysmem_ptes_are_cached() {
+        const KIND_AND_ADDRESS: u64 = 0x0600_0012_3456_7800;
+        for (low, cached) in [
+            (0b0101, true),  // coherent system memory
+            (0b0111, true),  // non-coherent system memory
+            (0b1101, false), // volatile
+            (0b1111, false),
+            (0b0001, false), // video memory
+            (0b0011, false), // peer
+            (0b0100, false), // not valid
+            (0b1000, false), // sparse
+            (0b0000, false),
+        ] {
+            assert_eq!(
+                v2_pte_caches_sysmem(KIND_AND_ADDRESS | low),
+                cached,
+                "{low:#b}"
+            );
+        }
+        assert!(v2_pte_caches_sysmem(KIND_AND_ADDRESS | 0b0101 | 1 << 6)); // read-only
+
+        assert!(v2_unmap_needs_l2_invalidate(4, KIND_AND_ADDRESS | 0b0101));
+        assert!(!v2_unmap_needs_l2_invalidate(4, KIND_AND_ADDRESS | 0b1101));
+        assert!(!v2_unmap_needs_l2_invalidate(4, KIND_AND_ADDRESS | 0b0001));
+        // Cleared or sparse: an earlier unmap failed after it wrote the PTEs.
+        assert!(v2_unmap_needs_l2_invalidate(4, 0));
+        assert!(v2_unmap_needs_l2_invalidate(4, 0b1000));
+        // A larger video memory page ends the walk one level up.
+        assert!(!v2_unmap_needs_l2_invalidate(3, 0));
     }
 
     #[test]

@@ -1228,6 +1228,7 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
         if !flush_and_invalidate_tlb_until(g, inv_root, deadline_ns) {
             return Some(false);
         }
+        g.invalidate_l2_after_rm_unmap();
         let invalidated_all = inv_root == 0;
         for u in g.objs.unretired_vas.iter_mut() {
             if u.root != 0 && (invalidated_all || u.root == inv_root) {
@@ -1934,6 +1935,8 @@ fn vas_release_until<T: FnMut() -> u64>(
         // TLB invalidation; otherwise quarantine `(client, root, space_id)` so hardware cannot
         // walk stale PTEs in a reused root page.
         if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
+            // For the RM DMA mappings still in it: their own unmaps come later and find the VA space gone.
+            g.invalidate_l2_after_rm_unmap();
             if let Some(b) = budget {
                 // CPU-tracked VAS spaces free all tables purely in RAM (zero PCIe BAR1/BAR0 reads,
                 // stock `mmuWalkDestroy` parity), completing synchronously without parking the
@@ -6144,6 +6147,56 @@ mod tests {
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
                 TEST_LAST_TLB_DEADLINE.with(|c| c.set(0));
                 g.objs.unretired_vas.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn va_space_teardown_invalidates_the_l2_once_its_tlb_invalidate_is_confirmed() {
+        use crate::ga10x::TEST_L2_INVALIDATES;
+        let gpu_id = 0x0007_000bu32;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b1u64; 1];
+                let root = 0x10_0000u64;
+                g.mem.test_set_pool(root, 8, bitmap.as_mut_ptr());
+                g.mem.v3 = false;
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                assert!(g.objs.unretired_vas.reserve(4));
+                let mut release = |cached: bool, tlb_ok: bool, space_id: u64| {
+                    bitmap[0] = 0b1;
+                    g.mem.int_used = 0x1000;
+                    g.mem.rm_cached_sysmem = cached;
+                    g.objs.vas[0] = Vas {
+                        client: 0xc1e0_00b1,
+                        parent: 0xc1e0_00b1,
+                        handle: 0x000b_0001,
+                        gsp_handle: 0x000b_0001,
+                        retained: false,
+                        root,
+                        space_id,
+                    };
+                    g.objs.note_vas_used(0);
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(tlb_ok)));
+                    TEST_L2_INVALIDATES.with(|c| c.set(0));
+                    vas_release(g, 0);
+                    let at_release = TEST_L2_INVALIDATES.with(|c| c.take());
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                    let retry = retry_unretired_vas(g, root, space_id);
+                    (at_release, retry, TEST_L2_INVALIDATES.with(|c| c.take()))
+                };
+                assert_eq!(release(true, true, 501), (1, None, 0));
+                // Unconfirmed: the engines may still fill lines, so it waits for the retry.
+                assert_eq!(release(true, false, 502), (0, Some(true), 1));
+                // RM never mapped system memory through the L2.
+                assert_eq!(release(false, true, 503), (0, None, 0));
+                assert_eq!(release(false, false, 504), (0, Some(true), 0));
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.objs.unretired_vas.clear_and_free();
+                g.mem.rm_cached_sysmem = false;
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
         });

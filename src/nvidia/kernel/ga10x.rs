@@ -432,6 +432,11 @@ enum SubdevCtrlErr {
 /// as a large RPC (`Ga10xGsp::rpc_large`), and its reply is joined here.
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_L2_INVALIDATES: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 impl Ga10xGpu {
     /// Returns the cached CE fault method buffer size (`0x2080_2a08`), querying GSP-RM at most once.
     #[inline(never)]
@@ -1008,6 +1013,53 @@ impl Ga10xGpu {
     /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
     /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
     /// unchanged.
+    /// `kmemsysNeedInvalidateGpuCacheOnUnmap` for a GPU-cached system-memory mapping: stock's `_T194` predicate, checked
+    /// in the 620.85.02 binary for AD102 and taken from its source for Ampere. Turing invalidates at map time instead;
+    /// Hopper and later need `kmemsysCacheOp_GH100`, which [`Self::evict_sysmem_from_l2`] does not have.
+    pub fn needs_l2_invalidate_at_unmap(&self) -> bool {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Ampere | ArchFamily::Ada)
+        )
+    }
+
+    /// RM is about to map system memory through the L2. Stock keeps `bNeedL2InvalidateAtUnmap` per mapping; here the
+    /// PTEs say it, and until the first such mapping (clients have to ask for one) no unmap has to read them.
+    pub fn note_cached_sysmem_map(&mut self) {
+        if self.needs_l2_invalidate_at_unmap() {
+            self.mem.rm_cached_sysmem = true;
+        }
+    }
+
+    /// Whether the RM DMA mapping at `va` needs [`Self::invalidate_l2_after_rm_unmap`] once it is unmapped; asked
+    /// before its PTEs are cleared. One mapping has one set of attributes, so its first PTE answers for all of it.
+    pub fn rm_unmap_needs_l2_invalidate(&self, root: u64, va: u64) -> bool {
+        self.mem.rm_cached_sysmem && {
+            let (level, pte, _) = self.mem.probe4k(root, va);
+            fw::v2_unmap_needs_l2_invalidate(level, pte)
+        }
+    }
+
+    /// Whether a map at `va` replaces a mapping of system memory through the L2 (an exact remap).
+    pub fn rm_map_replaces_cached_sysmem(&self, root: u64, va: u64) -> bool {
+        self.mem.rm_cached_sysmem && {
+            let (level, pte, _) = self.mem.probe4k(root, va);
+            level == fw::V2_LEAF_LEVEL && fw::v2_pte_caches_sysmem(pte)
+        }
+    }
+
+    /// The `kmemsysCacheOp` of `dmaFreeMapping_GM107`, after the TLB invalidate of the unmap completed. It covers the
+    /// whole L2, so one call serves every mapping of a VA space that goes away; it does nothing if RM never mapped
+    /// system memory through the L2.
+    pub fn invalidate_l2_after_rm_unmap(&mut self) {
+        if self.mem.rm_cached_sysmem {
+            #[cfg(test)]
+            TEST_L2_INVALIDATES.with(|c| c.set(c.get() + 1));
+            self.evict_sysmem_from_l2();
+        }
+    }
+
     /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
     /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
     /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.

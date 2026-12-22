@@ -1246,19 +1246,10 @@ pub(crate) unsafe fn uvm_unpin_memory(pin: u32) {
     }
 }
 
-/// `kmemsysNeedInvalidateGpuCacheOnUnmap` for a GPU-cached system-memory mapping: stock's `_T194` predicate, checked
-/// in the 620.85.02 binary for AD102 and taken from its source for Ampere. Turing invalidates at map time instead;
-/// Hopper and later need `kmemsysCacheOp_GH100`, which [`uvm_invalidate_l2_sysmem`] does not have. The caller holds
-/// the RM API node's lock.
+/// [`crate::ga10x::Ga10xGpu::needs_l2_invalidate_at_unmap`] of `gpu_id`. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn cached_sysmem_needs_l2_invalidate_at_unmap(gpu_id: u32) -> bool {
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    crate::ga10x::get(gpu_id).is_some_and(|g| {
-        matches!(
-            g.boot_id().arch_family(),
-            Some(ArchFamily::Ampere | ArchFamily::Ada)
-        )
-    })
+    crate::ga10x::get(gpu_id).is_some_and(|g| g.needs_l2_invalidate_at_unmap())
 }
 
 /// `uvm_mmu_l2_invalidate` for system memory, with the registers stock RM uses for its own unmaps

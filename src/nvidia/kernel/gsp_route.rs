@@ -5687,6 +5687,7 @@ fn map_dma_ga10x(
     let pages_n = map_len >> 12;
     let mut mapped_pages = 0u64;
     let mut written_pages = 0u64;
+    let replaces_cached = g.rm_map_replaces_cached_sysmem(root, va);
     let res: Result<(), u32> = match mem.backing {
         nv_rs_core::rmapi::memory::Backing::Video { pte_kind, .. } => {
             let Ok((kind, read_only, volatile)) =
@@ -5788,6 +5789,9 @@ fn map_dma_ga10x(
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
             let eff_ro =
                 read_only || shared || access_ro || node.classes.rusd.is_buffer(mem.gpu, pages);
+            if !volatile {
+                g.note_cached_sysmem_map();
+            }
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -5842,6 +5846,9 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
+            if !volatile {
+                g.note_cached_sysmem_map();
+            }
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -5881,11 +5888,19 @@ fn map_dma_ga10x(
     };
     if let Err(st) = res.and_then(|()| sync_dma_vas(g, root)) {
         let rollback_confirmed = written_pages == 0 || {
+            let l2 = replaces_cached || g.rm_unmap_needs_l2_invalidate(root, va);
             let unmap = g.mem.unmap4k_range_opt(root, va, written_pages, dma_sparse);
             let sync = sync_dma_vas(g, root);
-            unmap.is_ok() && sync.is_ok()
+            let confirmed = unmap.is_ok() && sync.is_ok();
+            if confirmed && l2 {
+                g.invalidate_l2_after_rm_unmap();
+            }
+            confirmed
         };
         return Err((st, written_pages << 12, rollback_confirmed));
+    }
+    if replaces_cached {
+        g.invalidate_l2_after_rm_unmap();
     }
     trace(
         b"map_dma -> GA10x PT (mem, va_page, pages, space)\0",
@@ -6324,6 +6339,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         va_aligned,
         effective_sz,
     )?;
+    let l2 = g.rm_unmap_needs_l2_invalidate(unmap.root, unmap.va);
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
         let _ = g.fb_flush();
         let _ = g.mem.tlb_invalidate(unmap.root);
@@ -6331,6 +6347,9 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
     }
     if g.fb_flush().is_err() || g.mem.tlb_invalidate(unmap.root).is_err() {
         return Some(ST_TIMEOUT);
+    }
+    if l2 {
+        g.invalidate_l2_after_rm_unmap();
     }
     record_pre_unmapped_dma(gpu, unmap.root, space_id, va_aligned, effective_sz);
     None
@@ -15231,6 +15250,7 @@ pub(crate) fn ga10x_unmap_root(
     }
     let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
+        let l2 = g.rm_unmap_needs_l2_invalidate(root, va & !0xfff);
         if !restore_sparse {
             // Final teardown/invalidation (including sparse reservation retirement when
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
@@ -15257,6 +15277,9 @@ pub(crate) fn ga10x_unmap_root(
         }
         if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
+        }
+        if l2 {
+            g.invalidate_l2_after_rm_unmap();
         }
         return Some(nv_rs_core::rmapi::status::OK);
     }
