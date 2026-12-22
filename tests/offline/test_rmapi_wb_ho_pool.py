@@ -560,6 +560,9 @@ static void kvfree(const void *p) { free((void *)p); }
 static u8 g_fresh_mem[FRESH_ARENA_PAGES * PAGE_SIZE];
 static struct page g_fresh_pages[FRESH_ARENA_PAGES];
 static size_t g_fresh_next;
+/* Free memory ends here. Direct reclaim (`mock_direct_reclaim`) moves the end by the pages it freed. */
+static size_t g_fresh_limit = FRESH_ARENA_PAGES;
+static size_t mock_direct_reclaim(gfp_t gfp);
 static int g_fail_o9_after = -1;
 static int g_o9_alloc_calls;
 static int g_o9_attempts;
@@ -585,7 +588,6 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
 {
     size_t span = (size_t)1U << order;
     size_t aligned;
-    (void)base_gfp;
     if (order == 9) {
         g_o9_attempts++;
         if (g_fail_o9_after >= 0 && g_o9_alloc_calls >= g_fail_o9_after)
@@ -599,7 +601,15 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
         g_o0_alloc_calls++;
     }
     aligned = (g_fresh_next + span - 1) & ~(span - 1);
-    if (aligned + span > FRESH_ARENA_PAGES)
+    /* An order-0 GFP_KERNEL request runs the shrinkers before it fails. The higher orders pass
+     * __GFP_NORETRY or __GFP_RETRY_MAYFAIL and are taken to fail at once. */
+    while (order == 0 && aligned + span > g_fresh_limit) {
+        size_t freed = mock_direct_reclaim(base_gfp);
+        if (freed == 0)
+            break;
+        g_fresh_limit += freed;
+    }
+    if (aligned + span > g_fresh_limit)
         return NULL;
     g_fresh_next = aligned + span;
     for (size_t i = 0; i < span; i++) {
@@ -1024,6 +1034,23 @@ static struct shrinker *pool_shrinker_ptr(struct nv_rs_ho_pool *pool)
 #endif
 }
 
+/* shrink_slab() on both pools' registered shrinkers. Returns the pages they freed. */
+static size_t mock_direct_reclaim(gfp_t gfp)
+{
+    struct nv_rs_ho_pool *pools[] = { &nv_rs_wb_ho_pool, &nv_rs_pat_pool };
+    struct shrink_control sc = { .gfp_mask = gfp, .nr_to_scan = 512 };
+    size_t freed = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(pools); i++) {
+        struct shrinker *shr = pool_shrinker_ptr(pools[i]);
+        unsigned long got = shr ? shr->scan_objects(shr, &sc) : SHRINK_STOP;
+
+        if (got != SHRINK_STOP)
+            freed += got;
+    }
+    return freed;
+}
+
 /* Mirrors nv_rs_rmapi_gpu_add() + misc_register rollback using the real extracted helpers. */
 static int sim_gpu_add(struct nv_rs_rmapi_gpu_node *node, u32 boot0, bool fail_misc_register)
 {
@@ -1085,6 +1112,7 @@ static void reset_all(void)
     g_on_kvmalloc = NULL;
     memset(g_fresh_pages, 0, sizeof(g_fresh_pages));
     g_fresh_next = 0;
+    g_fresh_limit = FRESH_ARENA_PAGES;
     g_fail_o9_after = -1;
     g_o9_alloc_calls = 0;
     g_o9_attempts = 0;
@@ -2475,6 +2503,55 @@ int main(void)
                   "sc12f: the chunks return to the pool as order-9");
             CHECK(g_ledger_live == 0 && check_invariants("sc12f done") == 0, "sc12f invariants");
         }
+    }
+
+    /* 12g. The fresh order-9 chunk takes the last free memory and leaves 16 pages to go, which neither
+     * pooled order-8 chunk fits. The order-0 tail then reclaims the pool through its own shrinker, so
+     * the request succeeds. Without pooled chunks there is nothing to reclaim and it fails cleanly. */
+    for (unsigned int c = 0; c < 4; c++) {
+        const u32 cache = (c & 1) ? 2 : 0;
+        const bool pooled = c < 2;
+        struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+        struct nv_rs_rmapi_alloc *a;
+        u64 tok = 0;
+        u32 st;
+
+#ifndef CONFIG_X86
+        if (cache)
+            continue;
+#endif
+        reset_all();
+        g_ledger_memory_max = 4096;
+        if (pooled) {
+            push_chunk(pool, 0, 256);
+            push_chunk(pool, 256, 256);
+        }
+        g_fresh_limit = 512;
+        g_free_page_calls = 0;
+        st = nv_rs_rmapi_os_alloc_pages(528, PAGE_SIZE, false, cache, &tok);
+        CHECK(g_o9_alloc_calls == 1, "sc12g: the fresh order-9 chunk took all free memory");
+        CHECK(nv_rs_ho_pool_total_pages(pool) == 0, "sc12g: no chunk is stranded in the pool");
+        CHECK(g_ledger_reserved == 0, "sc12g: no reservation left");
+        if (!pooled) {
+            CHECK(st == NV_RS_STATUS_NO_MEMORY, "sc12g: nothing to reclaim, NO_MEMORY");
+            CHECK(g_ledger_live == 0 && g_free_page_calls == 512, "sc12g: the fresh chunk was freed");
+            for (u32 i = 0; i < 512; i++)
+                CHECK(g_fresh_pages[i].free_calls == 1, "sc12g: each fresh page freed once");
+            CHECK(check_invariants("sc12g oom") == 0, "sc12g oom invariants");
+            continue;
+        }
+        CHECK(st == 0, "sc12g: 528p succeed with 512 free pages and two pooled order-8 chunks");
+        a = g_reg_allocs[tok];
+        CHECK(g_ledger_live == 528, "sc12g: exactly 528 live pages");
+        CHECK(g_free_page_calls == 512, "sc12g: both pooled chunks went back to the kernel");
+        for (u32 i = 0; i < 512; i++)
+            CHECK(g_pages[i].free_calls == 1, "sc12g: each pooled page freed once");
+        for (u32 i = 0; i < 528; i++)
+            CHECK(a->pages[i] == &g_fresh_pages[i] && a->pages[i]->free_calls == 0,
+                  "sc12g: aligned order-9 chunk, then the order-0 tail, all owned");
+        CHECK(check_invariants("sc12g alloc") == 0, "sc12g alloc invariants");
+        nv_rs_rmapi_alloc_destroy(a, 528);
+        CHECK(g_ledger_live == 0 && check_invariants("sc12g done") == 0, "sc12g invariants");
     }
 
     /* =========================================================================
