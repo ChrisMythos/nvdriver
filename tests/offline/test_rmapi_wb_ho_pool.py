@@ -332,20 +332,47 @@ static int param_set_int(const char *val, const struct kernel_param *kp)
     *(int *)kp->arg = (int)parsed;
     return 0;
 }
+static spinlock_t *g_held_spinlocks[8];
+static spinlock_t *g_reclaimable_asserted_lock;
+static bool spinlock_is_held(const spinlock_t *s)
+{
+    int i;
+    if (!s || !s->locked)
+        return false;
+    for (i = 0; i < g_spin_depth && i < 8; i++) {
+        if (g_held_spinlocks[i] == s)
+            return true;
+    }
+    return false;
+}
 static void spin_lock(spinlock_t *s)
 {
-    if (s->locked)
+    if (s->locked || g_spin_depth >= 8)
         g_lock_order_violation = true;
     s->locked = true;
+    if (g_spin_depth < 8)
+        g_held_spinlocks[g_spin_depth] = s;
     g_spin_depth++;
 }
 static void (*g_on_spin_unlock)(spinlock_t *s);
 static void spin_unlock(spinlock_t *s)
 {
     void (*hook)(spinlock_t *) = g_on_spin_unlock;
+    int i;
     if (!s->locked || g_spin_depth <= 0)
         g_lock_order_violation = true;
     s->locked = false;
+    for (i = g_spin_depth - 1; i >= 0; i--) {
+        if (i < 8 && g_held_spinlocks[i] == s) {
+            for (; i + 1 < g_spin_depth && i + 1 < 8; i++)
+                g_held_spinlocks[i] = g_held_spinlocks[i + 1];
+            if (g_spin_depth - 1 < 8)
+                g_held_spinlocks[g_spin_depth - 1] = NULL;
+            break;
+        }
+    }
+    if (g_reclaimable_asserted_lock == s)
+        g_reclaimable_asserted_lock = NULL;
     g_spin_depth--;
     if (hook) {
         g_on_spin_unlock = NULL;
@@ -363,6 +390,17 @@ static struct pglist_data g_nodes[2] = { { 0 }, { 1 } };
 static long g_misc_reclaimable[2];
 static unsigned int g_misc_reclaimable_calls __attribute__((unused));
 static bool g_misc_reclaimable_violation;
+
+static void lockdep_assert_held(spinlock_t *s)
+{
+    if (!spinlock_is_held(s)) {
+        g_lock_order_violation = true;
+        g_misc_reclaimable_violation = true;
+        g_reclaimable_asserted_lock = NULL;
+        return;
+    }
+    g_reclaimable_asserted_lock = s;
+}
 
 struct page {
     unsigned long pfn;
@@ -391,8 +429,11 @@ static void __attribute__((unused)) mod_node_page_state(struct pglist_data *pgda
                                                         enum node_stat_item item,
                                                         long delta)
 {
+    spinlock_t *expected = g_reclaimable_asserted_lock;
+    g_reclaimable_asserted_lock = NULL;
     if (!pgdat || pgdat->node_id < 0 || pgdat->node_id >= 2 ||
-        item != NR_KERNEL_MISC_RECLAIMABLE || delta == 0 || g_spin_depth <= 0) {
+        item != NR_KERNEL_MISC_RECLAIMABLE || delta == 0 || g_spin_depth <= 0 ||
+        !spinlock_is_held(expected)) {
         g_misc_reclaimable_violation = true;
         return;
     }
@@ -930,6 +971,8 @@ static void reset_all(void)
     nv_rs_rmapi_alloc_lock.locked = false;
     nv_rs_sysmem_pool_lock.locked = false;
     g_spin_depth = 0;
+    memset(g_held_spinlocks, 0, sizeof(g_held_spinlocks));
+    g_reclaimable_asserted_lock = NULL;
     g_lock_order_violation = false;
     g_warn_count = 0;
     g_trace_len = 0;
@@ -1969,6 +2012,36 @@ int main(void)
 #endif
 #endif
         CHECK(check_invariants("sc12 done") == 0, "sc12 done invariants");
+
+        /* 12h. Wrong-lock regression check: holding WB pool->lock during a PAT
+         * reclaimable update (or holding an unrelated spinlock directly around
+         * mod_node_page_state) must trigger g_misc_reclaimable_violation. */
+        {
+            spinlock_t unrelated_lock = { false };
+
+            spin_lock(&nv_rs_wb_ho_pool.lock);
+            nv_rs_ho_pool_mod_reclaimable(&nv_rs_pat_pool, &g_pages[0], 1);
+            spin_unlock(&nv_rs_wb_ho_pool.lock);
+            CHECK(g_misc_reclaimable_violation && g_lock_order_violation,
+                  "sc12h: wrong pool lock rejected by nv_rs_ho_pool_mod_reclaimable");
+            CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0,
+                  "sc12h: wrong pool lock did not mutate accounting");
+            g_misc_reclaimable_violation = false;
+            g_lock_order_violation = false;
+
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+            spin_lock(&unrelated_lock);
+            mod_node_page_state(&g_nodes[0], NR_KERNEL_MISC_RECLAIMABLE, 1);
+            spin_unlock(&unrelated_lock);
+            CHECK(g_misc_reclaimable_violation,
+                  "sc12h: unrelated spinlock rejected by mod_node_page_state");
+            CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0,
+                  "sc12h: unrelated spinlock did not mutate accounting");
+            g_misc_reclaimable_violation = false;
+#else
+            (void)unrelated_lock;
+#endif
+        }
     }
 
     nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
