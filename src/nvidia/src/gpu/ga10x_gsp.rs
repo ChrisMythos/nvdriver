@@ -19,6 +19,7 @@
 //! `g_rpc-structures.h`, `nvfw/hs.h`). The sequence was checked call by call against NVIDIA's open 580.178.04 kernel
 //! modules on an RTX 3090.
 
+use super::gsp_client::{vf_tlb_invalidate, InvalidateScope, PteUpdate};
 use super::gsp_rpc::{
     mctp_header_version, nvdm_header_vendor_id, GspAbiVersion, RpcHeader as RpcHeaderV2,
     MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
@@ -813,6 +814,12 @@ pub enum VfTlbInvalidate {
 }
 
 impl VfTlbInvalidate {
+    /// `AllPdbs` and `VideoPdb` are always issued as a downgrade, with SYS_MEMBAR and ACK GLOBALLY: the caller may
+    /// free what the old translations reached, so the invalidate must not complete before the accesses in flight
+    /// through them have (`kgmmuInvalidateTlb_GM107` with `PTE_DOWNGRADE`; 620.85.02 nvidia.ko
+    /// `kgmmuSetTlbInvalidateMembarWarParameters_TU102`: `and 0xfffffe7f; or 0xc0`). Stock leaves both out after a
+    /// pure upgrade; the callers here do not say which they made, and the stricter form is right for either.
+    ///
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
     /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
     /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
@@ -825,13 +832,19 @@ impl VfTlbInvalidate {
         const PDB: u32 = 0xb8_30a0;
         const UPPER_PDB: u32 = 0xb8_30a4;
         const TRIGGER_ALL_VA: u32 = 0x8000_0001;
-        const ALL_PDBS: u32 = 1 << 1;
         const HUBTLB_ONLY: u32 = 1 << 2;
         const NON_LINK_TLBS: u32 = 2 << 15;
+        let downgrade = |scope| vf_tlb_invalidate(scope, PteUpdate::Downgrade).invalidate;
 
         let (pdb, command) = match self {
-            Self::AllPdbs => (None, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), TRIGGER_ALL_VA),
+            Self::AllPdbs => (None, downgrade(InvalidateScope::AllPdbs)),
+            Self::VideoPdb(address) => {
+                let scope = InvalidateScope::Pdb {
+                    address,
+                    sysmem: false,
+                };
+                (Some(address), downgrade(scope))
+            }
             Self::TuringBar1(pdb) => (Some(pdb), crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
@@ -5662,7 +5675,7 @@ mod tests {
         VfTlbInvalidate::AllPdbs
             .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
             .unwrap();
-        assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
+        assert_eq!(writes, [(0xb8_30b0, 0x8000_00c3)]);
         writes.clear();
 
         let waits = Cell::new(0);
@@ -5685,7 +5698,7 @@ mod tests {
             [
                 (0xb8_30a0, 0x3456_7890),
                 (0xb8_30a4, 0x12),
-                (0xb8_30b0, 0x8000_0001)
+                (0xb8_30b0, 0x8000_00c1)
             ]
         );
         assert_eq!(

@@ -4026,7 +4026,8 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     }
 }
 
-/// TLB invalidate after a PTE upgrade/downgrade on `gpu_id` (caller holds `nv_rs_rmapi_lock`).
+/// TLB invalidate after a PTE upgrade/downgrade on `gpu_id` (caller holds `nv_rs_rmapi_lock`). Both are issued as a
+/// downgrade, the stricter of the two.
 pub(crate) unsafe fn flush_gpu_tlb_sysmem_after(
     gpu_id: u32,
     pdb_phys: u64,

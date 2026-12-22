@@ -163,7 +163,7 @@ fn bar1_remap_issues_only_the_selected_invalidate() {
         *io.trace.borrow(),
         [
             Read(INVALIDATE, 0),
-            Write(INVALIDATE, 0x8000_0003),
+            Write(INVALIDATE, 0x8000_00c3),
             Read(INVALIDATE, 0)
         ]
     );
