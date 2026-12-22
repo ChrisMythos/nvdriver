@@ -2938,6 +2938,25 @@ impl SysmemPageTree {
         self.flush_tlb_checked()
     }
 
+    /// Unmaps `[va, va + len)` and invalidates with `flush`. An error (a PTE that was not cleared, or an invalidate
+    /// that did not complete) also leaves the invalidate owed, so the tree is not used again before one completes.
+    fn revoke_range(
+        &mut self,
+        va: u64,
+        len: u64,
+        flush: impl FnOnce(&mut Self) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        let unmapped = self.unmap_range(va, len);
+        let flushed = flush(self);
+        let res = if unmapped {
+            flushed
+        } else {
+            Err(status::NO_MEMORY)
+        };
+        self.tlb_rollback_pending |= res.is_err();
+        res
+    }
+
     /// [`Self::flush_tlb_checked_after`] a downgrade, which is right after any change.
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
         self.flush_tlb_checked_after(PteUpdate::Downgrade)
@@ -4503,10 +4522,7 @@ fn finish_or_rollback_external_map_with(
         },
     };
     if mapped_bytes > 0 {
-        let unmapped = tree.unmap_range(base, mapped_bytes);
-        if flush(tree).is_err() || !unmapped {
-            tree.tlb_rollback_pending = true;
-        }
+        let _ = tree.revoke_range(base, mapped_bytes, flush);
     }
     err
 }
@@ -5570,14 +5586,7 @@ impl Backend for KernelUvmBackend {
             // Every PTE clear must succeed before returning `Ok` and allowing VaSpace to unpin
             // backing memory; if any VRAM write or PDE0 read was refused, latch rollback and report
             // `PostUnmapUnconfirmed` so the pin stays held and the VA space is quarantined.
-            let unmapped = tree.unmap_range(base, length);
-            let flushed = tree.flush_tlb_checked();
-            if !unmapped {
-                tree.tlb_rollback_pending = true;
-                return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
-            }
-            if let Err(st) = flushed {
-                tree.tlb_rollback_pending = true;
+            if let Err(st) = tree.revoke_range(base, length, SysmemPageTree::flush_tlb_checked) {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
             }
         }
@@ -5703,7 +5712,8 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_mut(&mut g, gpu_va_space) {
             let len = (size / PAGE_4K) * PAGE_4K;
             if len > 0 {
-                let _ = tree.unmap_range(va, len);
+                // stock clears these PTEs with a downgrade membar (`uvm_va_range_destroy_channel`)
+                let _ = tree.revoke_range(va, len, SysmemPageTree::flush_tlb_checked);
             }
         }
         Ok(())
@@ -14323,7 +14333,7 @@ mod tests {
         let _tlb = TlbInvalidateGuard::completes();
         let mut tree = SysmemPageTree::new();
         tree.active = true;
-        let mut finish = |tree: &mut SysmemPageTree, err: Option<NvStatus>| {
+        let finish = |tree: &mut SysmemPageTree, err: Option<NvStatus>| {
             TLB_UPDATES.with(|cell| cell.take());
             finish_or_rollback_external_map(tree, 0, 0, err);
             TLB_UPDATES.with(|cell| cell.take())
@@ -14353,9 +14363,55 @@ mod tests {
         );
         assert!(tree.tlb_rollback_pending);
 
-        // unmaps and rollbacks after a failed map are downgrades
-        tree.flush_tlb_checked().unwrap_err();
+        // a map that failed half way only removes PTEs
+        let _tlb = TlbInvalidateGuard::completes();
+        tree.tlb_rollback_pending = false;
+        assert_eq!(
+            finish_or_rollback_external_map(&mut tree, 0, PAGE_4K, Some(status::NO_MEMORY)),
+            status::NO_MEMORY
+        );
         assert_eq!(TLB_UPDATES.with(|cell| cell.take()), [PteUpdate::Downgrade]);
+    }
+
+    /// The context buffers of a channel go with an invalidate of their own, and one that does not complete stays owed.
+    #[test]
+    fn unmapping_a_channel_resource_invalidates_as_a_downgrade() {
+        let page_trees = PageTreesTestGuard::lock();
+        let token = 0xfeed_1003u64;
+        let mut tree = SysmemPageTree::new();
+        tree.token = token;
+        tree.gpu_id = 0x11;
+        tree.active = true;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+        let resource = ChannelResource {
+            id: 0,
+            descriptor: 0x20_0000,
+            alignment: PAGE_4K,
+            size: 2 * PAGE_4K,
+            page_size: PAGE_4K,
+        };
+        let mut backend = KernelUvmBackend::default();
+        for (completes, va) in [(true, 0x2_0000_0000u64), (false, 0x2_0001_0000)] {
+            {
+                let _tlb = TlbInvalidateGuard::completes();
+                let st = backend.map_channel_resource(token, &resource, va).unwrap();
+                assert_eq!(st, status::OK);
+            }
+            let _tlb = if completes {
+                TlbInvalidateGuard::completes()
+            } else {
+                TlbInvalidateGuard::fails()
+            };
+            TLB_UPDATES.with(|cell| cell.take());
+            backend
+                .unmap_channel_resource(token, va, resource.size)
+                .unwrap();
+            assert_eq!(TLB_UPDATES.with(|cell| cell.take()), [PteUpdate::Downgrade]);
+            let mut pt = PtGuard::lock();
+            let tree = find_tree_mut(&mut pt, token).unwrap();
+            assert_eq!(tree.tlb_rollback_pending, !completes);
+        }
     }
 
     /// The tables a closed mapping left do not force a later 2 MiB capable mapping of the VA into 4 KiB PTEs: they are
