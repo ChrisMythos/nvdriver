@@ -4308,6 +4308,23 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
     unsafe { rmapi_node::flush_gpu_tlb_checked(gpu_id, root_phys) }
 }
 
+fn cached_sysmem_needs_l2_invalidate_at_unmap(gpu_id: u32) -> bool {
+    #[cfg(test)]
+    if let Some(needed) = tests::l2_invalidate_at_unmap() {
+        return needed;
+    }
+    rmapi_node::cached_sysmem_needs_l2_invalidate_at_unmap(gpu_id)
+}
+
+fn invalidate_l2_sysmem(gpu_id: u32) {
+    #[cfg(test)]
+    if tests::l2_invalidate_at_unmap().is_some() {
+        tests::record_l2_invalidate(gpu_id);
+        return;
+    }
+    rmapi_node::uvm_invalidate_l2_sysmem(gpu_id)
+}
+
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
@@ -4464,6 +4481,8 @@ fn external_object_bounds(
 #[derive(Default)]
 struct KernelUvmBackend {
     diagnostic: ExternalMapDiagnostic,
+    /// [`Backend::external_map_needs_l2_invalidate`]
+    l2_invalidate_at_unmap: bool,
     releasing_file: bool,
 }
 
@@ -5043,6 +5062,7 @@ impl Backend for KernelUvmBackend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
+        self.l2_invalidate_at_unmap = false;
         let backing = match external_object_bounds(memory, length, offset) {
             Ok(info) => info,
             Err(st) => return Ok(st),
@@ -5237,6 +5257,7 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        self.l2_invalidate_at_unmap = cached && cached_sysmem_needs_l2_invalidate_at_unmap(gpu_id);
         let result = map_external_sysmem_runs(
             tree,
             base,
@@ -5276,6 +5297,21 @@ impl Backend for KernelUvmBackend {
                 };
                 Ok(failure.status)
             }
+        }
+    }
+
+    fn external_map_needs_l2_invalidate(&self) -> bool {
+        self.l2_invalidate_at_unmap
+    }
+
+    fn invalidate_l2_sysmem(&mut self, gpu_va_space: u64) {
+        // The page-table lock is not held across the register polls.
+        let gpu_id = {
+            let mut g = PtGuard::lock();
+            find_tree_mut(&mut g, gpu_va_space).map(|tree| tree.gpu_id)
+        };
+        if let Some(gpu_id) = gpu_id {
+            invalidate_l2_sysmem(gpu_id);
         }
     }
 
@@ -8187,6 +8223,9 @@ mod tests {
         static TLB_INVALIDATE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static TLB_INVALIDATE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { core::cell::RefCell::new(None) };
+        static L2_AT_UNMAP: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
+        static L2_INVALIDATES: core::cell::RefCell<Vec<u32>> =
+            const { core::cell::RefCell::new(Vec::new()) };
         static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
             const { core::cell::RefCell::new(None) };
         static EAGER_FAULT_BUF_OVERRIDE: core::cell::Cell<Option<(u32, bool)>> =
@@ -8259,6 +8298,36 @@ mod tests {
                 hook();
             }
         });
+    }
+
+    /// What a test says about the GPU's L2 ([`L2Guard`]); `None` asks the real GPU.
+    pub(super) fn l2_invalidate_at_unmap() -> Option<bool> {
+        L2_AT_UNMAP.with(|cell| cell.get())
+    }
+
+    pub(super) fn record_l2_invalidate(gpu_id: u32) {
+        L2_INVALIDATES.with(|cell| cell.borrow_mut().push(gpu_id));
+    }
+
+    /// Forces [`l2_invalidate_at_unmap`] and records the GPU of each L2 invalidate until dropped.
+    struct L2Guard;
+
+    impl L2Guard {
+        fn needed_at_unmap(needed: bool) -> Self {
+            L2_AT_UNMAP.with(|cell| cell.set(Some(needed)));
+            Self
+        }
+
+        fn taken(&self) -> Vec<u32> {
+            L2_INVALIDATES.with(|cell| cell.take())
+        }
+    }
+
+    impl Drop for L2Guard {
+        fn drop(&mut self) {
+            L2_AT_UNMAP.with(|cell| cell.set(None));
+            L2_INVALIDATES.with(|cell| cell.take());
+        }
     }
 
     /// Forces [`tlb_invalidate_result`] until dropped: no GPU completes an invalidate in a host test.
@@ -13510,6 +13579,117 @@ mod tests {
             assert!(tree.tlb_rollback_pending);
             tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn map_external_flags_only_gpu_cached_sysmem_for_an_l2_invalidate() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let node = unsafe { &mut *rm_node.node };
+        assert_eq!(
+            node.server
+                .alloc(&caller, &mut alloc, false, &mut [], &mut NoOpObjects),
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            node.server
+                .import_resource(&caller, client, client, &mut device, 0x0080, 0xe0ac20, false)
+                .is_ok()
+        );
+        const PAGES: u32 = 0x3301;
+        const VIDEO: u32 = 0x3302;
+        const GPU: u32 = 0x31;
+        const TOKEN: u64 = 0x131;
+        assert_eq!(
+            node.register_external_user_pages(client, device, PAGES, 0, 0x9301, PAGE_2M),
+            status::OK
+        );
+        assert_eq!(
+            node.register_external_video_memory(
+                client,
+                device,
+                VIDEO,
+                GPU,
+                0x6_0000_0000,
+                PAGE_2M,
+                mmu_v2::PTE_KIND_PITCH as u8,
+            ),
+            status::OK
+        );
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        tree.gpu_id = GPU;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+
+        let base = 0x2_0000_0000u64;
+        let mut backend = KernelUvmBackend::default();
+        // caching_type: 0 default (these user pages are not GPU-cacheable), 1 uncached, 2 cached.
+        let mut flag = |object, caching_type, offset| {
+            let memory = RmUserObject { control_fd: -1, client, object };
+            let attributes = MappingAttributes {
+                gpu_uuid: [0; 16],
+                mapping_type: 1,
+                caching_type,
+                format_type: 0,
+                element_bits: 0,
+                compression_type: 0,
+            };
+            let st = backend
+                .map_external(TOKEN, &memory, base, PAGE_64K, offset, &attributes)
+                .unwrap();
+            if st == status::OK {
+                assert_eq!(
+                    backend.unmap_external_checked(TOKEN, base, PAGE_64K),
+                    Ok(UnmapOutcome::Ok)
+                );
+            }
+            (st, backend.external_map_needs_l2_invalidate())
+        };
+        {
+            let _l2 = L2Guard::needed_at_unmap(true);
+            assert_eq!(flag(PAGES, 2, 0), (status::OK, true));
+            assert_eq!(flag(PAGES, 0, 0), (status::OK, false));
+            assert_eq!(flag(PAGES, 2, 0), (status::OK, true));
+            assert_eq!(flag(PAGES, 1, 0), (status::OK, false));
+            assert_eq!(flag(PAGES, 2, 0), (status::OK, true));
+            assert_eq!(flag(VIDEO, 2, 0), (status::OK, false));
+            // A refused map does not keep the last answer.
+            assert_eq!(flag(PAGES, 2, 0), (status::OK, true));
+            assert_eq!(flag(PAGES, 2, PAGE_2M), (status::INVALID_ARGUMENT, false));
+        }
+        {
+            let _l2 = L2Guard::needed_at_unmap(false);
+            assert_eq!(flag(PAGES, 2, 0), (status::OK, false));
+        }
+
+        // The invalidate goes to the GPU of the VA space; the unmap itself does none.
+        let l2 = L2Guard::needed_at_unmap(true);
+        backend.invalidate_l2_sysmem(TOKEN);
+        assert_eq!(l2.taken(), [GPU]);
+        backend.invalidate_l2_sysmem(TOKEN + 1);
+        assert!(l2.taken().is_empty());
     }
 
     #[test]
