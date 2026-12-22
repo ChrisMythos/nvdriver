@@ -32,7 +32,7 @@
 //! page trees by the leaf [`PtGuard`], which is never held across an invalidate (a push may wait 4 s; a runtime-worker
 //! fallback longer) nor across a population.
 use super::*;
-use core::sync::atomic::{AtomicPtr, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
 use nv_rs_core::uvm::managed::{
     self as mm, Block, BlockRegion, FlushOutcome, MapResult, PageMask, RangeGeometry,
     PAGES_PER_BLOCK,
@@ -407,10 +407,12 @@ pub(super) struct BlockBacking {
     /// a compound chunk of order `4..=8` (O8b full order ladder `{9..4,0}`). Published before `flags` Release.
     chunk_64k_mask: AtomicU32,
     /// Internal binary-tree bits for orders `8, 7, 6, 5` (see [`ChunkOrderMap`]). Fills the 4-byte
-    /// alignment hole before `live_mask` (`size_of::<BlockBacking>()` unchanged). Published before `flags` Release.
+    /// alignment hole before `live_mask`. Published before `flags` Release.
     chunk_hi_mask: AtomicU32,
     /// The live pages, window-relative.
     live_mask: PageMask,
+    /// See [`Self::gpu_pte_written`]. Not a bit of `flags`: every new backing overwrites those.
+    gpu_pte_written: AtomicBool,
 }
 
 impl BlockBacking {
@@ -439,6 +441,19 @@ impl BlockBacking {
 
     fn populated(&self) -> bool {
         self.flags() & BLOCK_POPULATED != 0
+    }
+
+    /// A GPU PTE of the block is about to be written. Every function that writes one calls this first.
+    fn note_gpu_pte_write(&self) {
+        self.gpu_pte_written.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a GPU PTE of the block was ever written, into any tree. Never cleared: the mapping bits and the page
+    /// tables can both be empty while the invalidate that followed them is unconfirmed (session stop, detached tree),
+    /// so only a block that never had a PTE needs none. Writers hold `managed_sem` for reading, the closes that ask
+    /// hold it for writing.
+    fn gpu_pte_written(&self) -> bool {
+        self.gpu_pte_written.load(Ordering::Relaxed)
     }
 
     /// The backing `chunk` with `flags`: the chunk (and the page array behind it, written before) first, then the flags
@@ -1170,6 +1185,7 @@ fn map_block(
         managed_pte_for(ga10x_leaf, v3, dma)
     };
     let mask = b.live_mask;
+    b.note_gpu_pte_write();
     let r = if pte_2m.is_none() && mask_64k != 0 {
         let pte_64k = |sub: usize| -> Option<u64> {
             let dma = cached_dma(sub * 16)?;
@@ -1334,18 +1350,15 @@ fn unmap_range_from(range: &ManagedRange, ti: usize, close: Option<(u64, u64)>) 
     };
     let mut any = false;
     for i in 0..(range.nblocks as usize) {
-        let SlotView::Live(b, s5) = slot_view(range, i) else {
+        let SlotView::Live(b, _) = slot_view(range, i) else {
             continue;
         };
         let Some(block) = geo.block(i) else {
             continue;
         };
-        // a block without backing has no translation in any tree (stage S4b: PTEs are written only for populated
-        // blocks); in stage S5 a VRAM-only block has `!b.populated()` while `gpu_mapped_vid` is non-empty!
-        let has_s5_map = s5.is_some_and(|s| {
-            !s.residency.gpu_mapped_vid.is_empty() || !s.residency.gpu_mapped_sys.is_empty()
-        });
-        if !b.populated() && !has_s5_map {
+        // nothing to unmap and nothing to invalidate, as in stock's `block_unmap_gpu`, which returns before its push
+        // without page tables or mapped pages (uvm_va_block.c:7806-7810)
+        if !b.gpu_pte_written() {
             continue;
         }
         let mask = match close {
@@ -1945,6 +1958,7 @@ fn s5_map_into_new_tree(range: &ManagedRange, ti: usize) -> Result<(), NvStatus>
                 mm::PteSize::Pte4K
             };
             map_vid_into_tree(
+                b,
                 token,
                 None,
                 block.window(),
@@ -2535,6 +2549,7 @@ pub(crate) fn finish_fault_batch_maps(
                     }
                     if still_valid {
                         let map_res = match map_vid_into_tree(
+                            b,
                             m.token,
                             Some(m.pdb),
                             m.window,
@@ -2544,6 +2559,7 @@ pub(crate) fn finish_fault_batch_maps(
                             m.prot,
                         ) {
                             Err(ENOMEM) => map_vid_into_tree(
+                                b,
                                 m.token,
                                 Some(m.pdb),
                                 m.window,
@@ -4494,7 +4510,9 @@ fn merge_prepare_2m_pushed(
 
 /// Writes VID PTEs (`GENERIC_MEMORY 0x06`, `VOL=0`, `prot`) for `mask` into tree `token`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn map_vid_into_tree(
+    b: &BlockBacking,
     token: u64,
     expected_pdb: Option<uvm_push::Phys>,
     window: u64,
@@ -4515,6 +4533,7 @@ fn map_vid_into_tree(
     {
         return Err(-19);
     }
+    b.note_gpu_pte_write();
     let r = match mm::map_window(tree, window, mask, pte_2m, &pte_4k) {
         Ok(MapResult::NeedsMerge) => mm::map_window(tree, window, mask, None, &pte_4k),
         other => other,
@@ -4574,6 +4593,7 @@ fn map_sys_into_tree(
     {
         return Err(-19);
     }
+    b.note_gpu_pte_write();
     let r = if pte_2m.is_none() && mask_64k != 0 {
         let pte_64k = |sub: usize| -> Option<u64> {
             let dma = dma_addrs[sub * 16];
@@ -5510,6 +5530,7 @@ fn execute_make_resident_gpu_inner(
                         }
                     }
                     match map_vid_into_tree(
+                        b,
                         token,
                         expected_pdb,
                         block.window(),
@@ -6608,6 +6629,7 @@ fn execute_set_accessed_by(
                     }
                     let eff_size = if merge_ok { pte_size } else { mm::PteSize::Pte4K };
                     map_vid_into_tree(
+                        b,
                         token,
                         None,
                         block.window(),
@@ -7408,9 +7430,10 @@ mod r13_tests {
     }
 
     #[test]
-    fn block_backing_size_unchanged_with_chunk_hi_mask() {
-        // `chunk_hi_mask: AtomicU32` fills the 4-byte alignment hole before `live_mask: PageMask`.
-        assert_eq!(core::mem::size_of::<BlockBacking>(), 88);
+    fn block_backing_size_with_the_gpu_pte_marker() {
+        // `chunk_hi_mask: AtomicU32` fills the 4-byte alignment hole before `live_mask: PageMask`; the marker after it
+        // adds one aligned word.
+        assert_eq!(core::mem::size_of::<BlockBacking>(), 96);
     }
 
     #[test]
@@ -7845,6 +7868,85 @@ mod r13_tests {
             }
         }
 
+        s5_module_exit();
+        let _ = set_mode(saved_mode, saved_sys2m);
+    }
+
+    /// A lazy S5 range of `blocks` 2 MiB blocks with every block backed by CPU pages; its index in the range table.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn backed_lazy_range(w: &mut ManagedWrite, owner: usize, base: u64, blocks: u64) -> usize {
+        assert_eq!(map_range(w, owner, ptr::null_mut(), base, blocks * PAGE_2M, true), status::OK);
+        let idx = ranges(w)
+            .iter()
+            .position(|r| r.active && r.owner == owner && r.base == base)
+            .expect("mapped lazy range present");
+        let range = &ranges(w).as_slice()[idx];
+        let geo = geometry(range).expect("valid geometry");
+        for i in 0..blocks as usize {
+            let block = geo.block(i).expect("block in range");
+            let (b, _) = ensure_slot(range, i, &block).expect("slot");
+            assert!(populate_block(b, &block));
+        }
+        idx
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_close_skips_the_invalidate_only_for_blocks_the_gpu_never_had_a_pte_for() {
+        const OWNER: usize = 0xdead_beef_3000;
+        const BASE: u64 = 0x7fbd_4000_0000;
+        let (saved_mode, saved_sys2m) = (mode(), SYS_2M.load(Ordering::Relaxed));
+        assert!(set_mode(4, 1));
+        let mut w = ManagedWrite::lock();
+        let idx = backed_lazy_range(&mut w, OWNER, BASE, 2);
+        let ti = {
+            let mut g = PtGuard::lock();
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = OWNER;
+            tree.gpu_id = 0x00e2;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            tree.root_phys = 0x1000;
+            trees(&mut g).push(tree).expect("tree slot")
+        };
+        let range = &ranges(&w).as_slice()[idx];
+        let geo = geometry(range).expect("valid geometry");
+        let whole = Some((BASE, BASE + 2 * PAGE_2M));
+        assert!(!unmap_range_from(range, ti, whole), "touched by the CPU only");
+
+        let block = geo.block(1).expect("second block");
+        let (b, _) = ensure_slot(range, 1, &block).expect("slot");
+        {
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, ti).expect("tree");
+            map_block(b, tree, &block, true).expect("mapped");
+        }
+        // the first block still needs nothing, the second does
+        assert!(!unmap_range_from(range, ti, Some((BASE, BASE + PAGE_2M))));
+        assert!(unmap_range_from(range, ti, Some((BASE + PAGE_2M, BASE + 2 * PAGE_2M))));
+
+        // PTEs gone, tables detached, no mapping bit, a new backing published: the invalidate after the revoke may
+        // still be unconfirmed, so the close asks for its own
+        {
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, ti).expect("tree");
+            mm::merge_prepare(tree, block.window());
+            assert_eq!(tree.slot(block.window()), mm::SlotState::Empty);
+        }
+        free_block(b);
+        assert!(!b.populated());
+        assert!(unmap_range_from(range, ti, whole));
+        assert!(populate_block(b, &block));
+        assert!(unmap_range_from(range, ti, whole));
+
+        {
+            let mut pools = SemaphorePoolTable::new();
+            let mut g = PtGuard::lock();
+            tree_at(&mut g, ti).expect("tree").destroy(&mut pools);
+        }
+        close_range(&mut w, OWNER, BASE, BASE + 2 * PAGE_2M);
+        assert!(!ranges(&w).as_slice()[idx].active);
+        drop(w);
         s5_module_exit();
         let _ = set_mode(saved_mode, saved_sys2m);
     }

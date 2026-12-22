@@ -67,15 +67,15 @@ impl PageMask {
 
     /// `uvm_page_mask_region_fill`.
     pub fn region_fill(&mut self, region: BlockRegion) {
-        for page in region.pages() {
-            self.set(page);
+        for (w, word) in self.words.iter_mut().enumerate() {
+            *word |= region.word_bits(w);
         }
     }
 
     /// `uvm_page_mask_region_clear`.
     pub fn region_clear(&mut self, region: BlockRegion) {
-        for page in region.pages() {
-            self.clear(page);
+        for (w, word) in self.words.iter_mut().enumerate() {
+            *word &= !region.word_bits(w);
         }
     }
 
@@ -166,17 +166,27 @@ impl PageMask {
 
     /// Lowest set page index (`0..PAGES_PER_BLOCK`), or `None` when empty.
     pub fn first_set(&self) -> Option<usize> {
-        for (w, &bits) in self.words.iter().enumerate() {
+        self.next_page(0, true)
+    }
+
+    /// The first page at or after `from` that is set (`set`) or clear (`!set`), a word at a time
+    /// (`find_next_bit` / `find_next_zero_bit`).
+    fn next_page(&self, from: usize, set: bool) -> Option<usize> {
+        let flip = if set { 0 } else { u64::MAX };
+        let mut keep = u64::MAX << (from % 64);
+        for (w, &word) in self.words.iter().enumerate().skip(from / 64) {
+            let bits = (word ^ flip) & keep;
             if bits != 0 {
                 return Some(w * 64 + bits.trailing_zeros() as usize);
             }
+            keep = u64::MAX;
         }
         None
     }
 
     /// `uvm_page_mask_region_empty`.
     pub fn region_empty(&self, region: BlockRegion) -> bool {
-        !region.pages().any(|p| self.test(p))
+        self.region_weight(region) == 0
     }
 
     /// Sets every 64-bit word in place to `word` without constructing a stack temporary or
@@ -196,21 +206,23 @@ impl PageMask {
     /// The next contiguous run `[first, outer)` of set pages at or after `from_page`, for coalescing CE `memset_8` /
     /// `memcopy` transfers (`for_each_va_block_subregion_in_mask`, uvm_va_block.c:2818).
     pub fn next_contiguous_run(&self, from_page: usize) -> Option<BlockRegion> {
-        let first = (from_page..PAGES_PER_BLOCK).find(|p| self.test(*p))?;
-        let outer = (first + 1..PAGES_PER_BLOCK)
-            .find(|p| !self.test(*p))
-            .unwrap_or(PAGES_PER_BLOCK);
+        let first = self.next_page(from_page, true)?;
+        let outer = self.next_page(first, false).unwrap_or(PAGES_PER_BLOCK);
         Some(BlockRegion::new(first, outer))
     }
 
     /// `uvm_page_mask_region_weight`.
     pub fn region_weight(&self, region: BlockRegion) -> u32 {
-        region.pages().filter(|p| self.test(*p)).count() as u32
+        let mut n = 0;
+        for (w, word) in self.words.iter().enumerate() {
+            n += (word & region.word_bits(w)).count_ones();
+        }
+        n
     }
 
     /// The lowest and one past the highest set page (`uvm_va_block_region_from_mask`), `None` when empty.
     pub fn bounds(&self) -> Option<BlockRegion> {
-        let first = (0..PAGES_PER_BLOCK).find(|p| self.test(*p))?;
+        let first = self.first_set()?;
         let last = (0..PAGES_PER_BLOCK).rev().find(|p| self.test(*p))?;
         Some(BlockRegion::new(first, last + 1))
     }
@@ -241,6 +253,17 @@ impl BlockRegion {
 
     pub fn pages(&self) -> core::ops::Range<usize> {
         usize::from(self.first)..usize::from(self.outer)
+    }
+
+    /// The bits of the region in word `word` of a [`PageMask`].
+    fn word_bits(&self, word: usize) -> u64 {
+        let base = word * 64;
+        let first = usize::from(self.first).clamp(base, base + 64) - base;
+        let outer = usize::from(self.outer).clamp(base, base + 64) - base;
+        if first >= outer {
+            return 0;
+        }
+        (u64::MAX << first) & (u64::MAX >> (64 - outer))
     }
 
     /// `uvm_va_block_region_contains_region`.

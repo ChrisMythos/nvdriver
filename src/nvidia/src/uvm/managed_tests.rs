@@ -115,6 +115,70 @@ fn page_mask_operations() {
     assert!(!m.test(PAGES_PER_BLOCK));
 }
 
+/// Every region operation against its page-by-page definition, for all region bounds around the word edges and on masks
+/// with runs that cross them.
+#[test]
+fn page_mask_regions_match_the_page_by_page_definition() {
+    let edges = [
+        0, 1, 5, 63, 64, 65, 127, 128, 200, 255, 256, 257, 447, 448, 510, 511, 512,
+    ];
+    let mut masks = [PageMask::empty(); 5];
+    for page in 0..PAGES_PER_BLOCK {
+        for (i, on) in [
+            false,
+            true,
+            page % 3 == 0,
+            (60..70).contains(&page) || (128..256).contains(&page) || page == 511,
+            page.wrapping_mul(0x9e37_79b9) >> 7 & 3 != 0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if on {
+                masks[i].set(page);
+            }
+        }
+    }
+    for m in &masks {
+        for &first in &edges {
+            for &outer in &edges {
+                let r = BlockRegion::new(first, outer);
+                let inside = |p: usize| p >= first && p < outer;
+                let (mut filled, mut cleared) = (*m, *m);
+                filled.region_fill(r);
+                cleared.region_clear(r);
+                for p in 0..PAGES_PER_BLOCK {
+                    assert_eq!(
+                        filled.test(p),
+                        m.test(p) || inside(p),
+                        "{first}..{outer} page {p}"
+                    );
+                    assert_eq!(
+                        cleared.test(p),
+                        m.test(p) && !inside(p),
+                        "{first}..{outer} page {p}"
+                    );
+                }
+                let weight = (first..outer).filter(|p| m.test(*p)).count();
+                assert_eq!(m.region_weight(r) as usize, weight);
+                assert_eq!(m.region_empty(r), weight == 0);
+            }
+        }
+        for from in 0..=PAGES_PER_BLOCK + 65 {
+            let first = (from..PAGES_PER_BLOCK).find(|p| m.test(*p));
+            let run = first.map(|f| {
+                let outer = (f..PAGES_PER_BLOCK).find(|p| !m.test(*p));
+                BlockRegion::new(f, outer.unwrap_or(PAGES_PER_BLOCK))
+            });
+            assert_eq!(m.next_contiguous_run(from), run, "from {from}");
+        }
+        let set = || (0..PAGES_PER_BLOCK).filter(|p| m.test(*p));
+        assert_eq!(m.first_set(), set().next());
+        let bounds = set().next().zip(set().next_back());
+        assert_eq!(m.bounds(), bounds.map(|(f, l)| BlockRegion::new(f, l + 1)));
+    }
+}
+
 #[test]
 fn access_type_mask_highest_and_lowest() {
     let m = access_bit(AccessType::Read) | access_bit(AccessType::AtomicWeak);
