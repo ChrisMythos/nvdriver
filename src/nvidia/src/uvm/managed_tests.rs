@@ -5403,10 +5403,18 @@ fn s5_merge_2m_requires_pre_install_invalidate_in_fake_tree() {
 }
 
 /// The pool hands out the lowest free chunk first, like stock's PMA: once a freed buffer's chunks are back in the
-/// pool, allocating it again yields the same chunks in the same order, whatever order they were freed in.
+/// pool, allocating it again yields the same chunks in the same order, whatever order they were freed in, as long as
+/// no lower chunk entered the pool in between (that one would go out first).
 #[test]
 fn uvm_pmm_pool_reallocation_gets_the_same_chunks_back() {
-    let chunk = |n: usize| VramChunk::new(0, n as u32 + 1, (n as u64 + 1) * VA_BLOCK_SIZE);
+    // Slab ids run against the addresses, so a pool ordered by `slab_id` fails here.
+    let chunk = |n: usize| {
+        VramChunk::new(
+            0,
+            (VRAM_POOL_HIGH_WATER - n) as u32,
+            (n as u64 + 1) * VA_BLOCK_SIZE,
+        )
+    };
     let mut pool = UvmPmmPool::new(4096);
     for i in 0..VRAM_POOL_HIGH_WATER {
         assert_eq!(pool.push_refilled(chunk(i)), Ok(()));
