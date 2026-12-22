@@ -1174,13 +1174,42 @@ impl SysmemPageTree {
         false
     }
 
+    /// The table [`Self::clear_pde0`] detached from child slot `entry`, once the invalidate after it is confirmed.
+    fn detached_child(&self, entry: *mut u32) -> Option<usize> {
+        let old = unsafe { ptr::read(entry) };
+        let table = (old & !CHILD_DETACHED) as usize;
+        (!self.detach_guard_active() && old & CHILD_DETACHED != 0 && table < self.pages.len()).then_some(table)
+    }
+
+    /// An empty 4 KiB (or, with `big`, 64 KiB) table for PDE0 `slot` of `p0`: the one detached from it, else a new
+    /// one ([`Self::alloc_big_page`] for `allow_reserved_big`). The slot does not point at it yet; a caller that gives
+    /// up instead of linking it calls [`Self::release_leaf`].
+    fn leaf_for_slot(&mut self, p0: usize, slot: u16, big: bool, allow_reserved_big: bool) -> Option<usize> {
+        if let Some(table) = self.slot_ptr(p0, slot, big).and_then(|entry| self.detached_child(entry)) {
+            return self.zero64_batch(table, 0, if big { 32 } else { 512 }).then_some(table);
+        }
+        if big {
+            self.alloc_big_page(allow_reserved_big)
+        } else {
+            self.alloc_page(4)
+        }
+    }
+
+    /// Gives back the 4 KiB `table` of [`Self::leaf_for_slot`] that was not linked: one detached from the slot stays
+    /// there for the next caller, a new one is freed.
+    fn release_leaf(&mut self, p0: usize, slot: u16, table: usize) {
+        let detached = self
+            .slot_ptr(p0, slot, false)
+            .is_some_and(|entry| unsafe { ptr::read(entry) } == table as u32 | CHILD_DETACHED);
+        if !detached {
+            self.release_last_page(table);
+        }
+    }
+
     fn alloc_or_reuse_small_table(&mut self, entry: *mut u32) -> Option<(usize, bool)> {
         let old = unsafe { ptr::read(entry) };
-        if !self.detach_guard_active()
-            && old & CHILD_DETACHED != 0
-            && ((old & !CHILD_DETACHED) as usize) < self.pages.len()
-        {
-            Some(((old & !CHILD_DETACHED) as usize, true))
+        if let Some(table) = self.detached_child(entry) {
+            Some((table, true))
         } else if old != 0 && old & CHILD_DETACHED == 0 && (old as usize) < self.pages.len() {
             Some((old as usize, true))
         } else {
@@ -1214,19 +1243,7 @@ impl SysmemPageTree {
             self.pages.as_mut_slice()[p0].big_children = arr;
         }
         let entry = self.slot_ptr(p0, slot, true)?;
-        let old = unsafe { ptr::read(entry) };
-        let table = if !self.detach_guard_active()
-            && old & CHILD_DETACHED != 0
-            && ((old & !CHILD_DETACHED) as usize) < self.pages.len()
-        {
-            let idx = (old & !CHILD_DETACHED) as usize;
-            if !self.zero64_batch(idx, 0, 32) {
-                return None;
-            }
-            idx
-        } else {
-            self.alloc_big_page(false)?
-        };
+        let table = self.leaf_for_slot(p0, slot, true, false)?;
         let child = self.pages.as_slice()[table];
         unsafe { ptr::write(entry, table as u32) };
         let pde = self.pde_big(child.phys, child.vid());
@@ -1327,6 +1344,43 @@ impl SysmemPageTree {
 
     fn clear_pde0(&mut self, p0: usize, slot: u16) -> bool {
         self.clear_pde0_with(p0, slot, SysmemPageTree::zero64_batch)
+    }
+
+    /// Detaches the page tables an earlier mapping left in the 2 MiB windows that a new external mapping of
+    /// `[va, va + len)` at `phys` covers completely and can map with a 2 MiB PTE; whether there was one, and then the
+    /// caller must have [`Self::confirm_detached_tables`] succeed before it maps. Nothing in such a window is live:
+    /// the caller unmapped what the new mapping replaces, and no other VA range reaches into it.
+    ///
+    /// Stock has no table left there: `uvm_page_tree_put_ptes_async` (uvm_mmu.c:1246-1376) clears the PDE and
+    /// invalidates as soon as the last PTE of a table is released. Ours stay attached at unmap, and without this every
+    /// later mapping of the VA would write 4 KiB PTEs.
+    fn detach_tables_under_2m(&mut self, va: u64, phys: u64, len: u64) -> bool {
+        let mut detached = false;
+        let mut cur = va.wrapping_neg() & (PAGE_2M - 1);
+        if !(phys.wrapping_add(cur)).is_multiple_of(PAGE_2M) {
+            return false;
+        }
+        while cur < len && len - cur >= PAGE_2M {
+            if let Some((p0, i0)) = self.pde0_of(va + cur)
+                && (self.find_child(p0, i0).is_some() || self.find_big_child(p0, i0).is_some())
+            {
+                detached |= self.clear_pde0(p0, i0);
+            }
+            cur += PAGE_2M;
+        }
+        detached
+    }
+
+    /// The invalidate after [`Self::detach_tables_under_2m`]. When it fails the detached tables are not reused and the
+    /// tree takes no mapping until a checked invalidate completes ([`Self::ensure_tlb_clean`]).
+    fn confirm_detached_tables(&mut self) -> Result<(), NvStatus> {
+        let epoch = self.begin_detached_downgrade_flush();
+        let res = self.flush_tlb_checked();
+        self.end_detached_downgrade_flush(epoch, res.is_ok());
+        if res.is_err() {
+            self.tlb_rollback_pending = true;
+        }
+        res
     }
 
     /// Maps the live pages of 2 MiB `window` (`mask`) choosing 64 KiB big PTEs where `mask_64k` bit
@@ -1685,7 +1739,7 @@ impl SysmemPageTree {
             }
             self.pages.as_mut_slice()[p0].big_children = arr;
         }
-        let table = self.alloc_big_page(allow_reserved_big)?;
+        let table = self.leaf_for_slot(p0, slot, true, allow_reserved_big)?;
         let arr = self.pages.as_slice()[p0].big_children;
         let slice = unsafe { slice::from_raw_parts_mut(arr, slots) };
         if !mmu_v2::set_dir_child(slice, slot, table) {
@@ -2268,11 +2322,11 @@ impl SysmemPageTree {
             if usize::from(i0) >= self.children(p0).len() {
                 return false;
             }
-            let Some(table) = self.alloc_page(4) else {
+            let Some(table) = self.leaf_for_slot(p0, i0, false, false) else {
                 return false;
             };
             if !self.write64_batch(table, (start_ip as u32) * 8, ptes) {
-                self.release_last_page(table);
+                self.release_leaf(p0, i0, table);
                 return false;
             }
             let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
@@ -3046,12 +3100,12 @@ impl Pde0Entry for Pde0Slot<'_> {
 
     fn alloc_table(&mut self) -> Option<usize> {
         // outside the tree until `write_pde` records it in the PDE0 directory's child array
-        self.tree.alloc_page(4)
+        self.tree.leaf_for_slot(self.p0, self.slot, false, false)
     }
 
     fn free_table(&mut self, table: usize) {
         // `write_4k` frees the table it allocated before anything else was allocated, and before `write_pde`
-        self.tree.release_last_page(table);
+        self.tree.release_leaf(self.p0, self.slot, table);
     }
 
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
@@ -3672,6 +3726,16 @@ where
     }
     let tpl = tree.sysmem_pte_template(prot, cached, kind);
     let tree_v3 = tree.v3;
+    if let SysmemDmaSource::Contiguous(dma_base) = source
+        && tree.detach_tables_under_2m(base, dma_base, length)
+        && let Err(status) = tree.confirm_detached_tables()
+    {
+        return Err(ExternalHostMapFailure {
+            status,
+            stage: c"table-tlb",
+            mapped_bytes: 0,
+        });
+    }
     let no_mem = |mapped_bytes| ExternalHostMapFailure {
         status: status::NO_MEMORY,
         stage: c"host-pte",
@@ -5158,6 +5222,28 @@ impl Backend for KernelUvmBackend {
             };
             if let Err(st) = preflight {
                 return Ok(st);
+            }
+            // A peer mapping may go through a BAR1 bus address instead of `seg_phys`: it keeps the tables it finds.
+            if !is_peer_vram {
+                let mut detached = false;
+                let visited = unsafe {
+                    rmapi_node::visit_video_range(
+                        memory.client,
+                        memory.object,
+                        offset,
+                        length,
+                        |cur, seg_phys, seg_len| {
+                            detached |= tree.detach_tables_under_2m(base + cur, seg_phys, seg_len);
+                            Ok(())
+                        },
+                    )
+                };
+                if detached && let Err(st) = tree.confirm_detached_tables() {
+                    return Ok(st);
+                }
+                if let Err(st) = visited {
+                    return Ok(st);
+                }
             }
             let mut mapped_bytes = 0u64;
             let map_res = unsafe {
@@ -11833,6 +11919,25 @@ mod tests {
                 )
             );
         }
+
+        // 3. The 4 KiB table of step 2 stays attached at unmap; the next aligned VRAM mapping of the
+        //    window drops it and gets its 2 MiB PTE back.
+        assert_eq!(backend.unmap_external(TOKEN, base, PAGE_2M), Ok(status::OK));
+        {
+            let mut pt = PtGuard::lock();
+            let tree = find_tree_mut(&mut pt, TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert!(tree.find_child(p0, i0).is_some());
+        }
+        assert_eq!(
+            backend.map_external(TOKEN, &aligned_mem, base, PAGE_2M, 0, &attrs),
+            Ok(status::OK)
+        );
+        let mut pt = PtGuard::lock();
+        let tree = find_tree_mut(&mut pt, TOKEN).unwrap();
+        let (p0, i0) = tree.pde0_of(base).unwrap();
+        assert_eq!(tree.pde0_low(p0, i0).unwrap(), expected_new_2m);
+        assert!(tree.find_child(p0, i0).is_none());
     }
 
     #[test]
@@ -14178,6 +14283,105 @@ mod tests {
             tree.read64(sp, 48 * 8).unwrap(),
             expected_sysmem_pte(dma_mix + 47 * PAGE_4K, false)
         );
+
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// The tables a closed mapping left do not force a later 2 MiB capable mapping of the VA into 4 KiB PTEs: they are
+    /// detached with one invalidate, before any new PTE.
+    #[test]
+    fn map_external_detaches_the_tables_an_earlier_mapping_left() {
+        const GPU: u32 = 28;
+        const VA: u64 = 0x2_0000_0000;
+        const DMA: u64 = 0x5_0000_0000;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+        let mut map = |tree: &mut SysmemPageTree, va: u64, len: u64, dma: u64| unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    tree,
+                    &mut dma_buf,
+                    va,
+                    len,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma),
+                    |_page, _out| 1,
+                )
+            })
+        };
+        let has_table = |tree: &SysmemPageTree, w: u64| {
+            let (p0, i0) = tree.pde0_of(VA + w * PAGE_2M).unwrap();
+            tree.find_child(p0, i0).is_some() || tree.find_big_child(p0, i0).is_some()
+        };
+        let low = |tree: &SysmemPageTree, w: u64| {
+            let (p0, i0) = tree.pde0_of(VA + w * PAGE_2M).unwrap();
+            tree.pde0_low(p0, i0).unwrap()
+        };
+        // window 0 gets a 64 KiB table, windows 1 and 2 a 4 KiB table; window 2 keeps a live neighbour
+        map(&mut tree, VA, PAGE_2M, DMA + PAGE_64K).unwrap();
+        map(&mut tree, VA + PAGE_2M, PAGE_2M, DMA + PAGE_4K).unwrap();
+        map(&mut tree, VA + 2 * PAGE_2M, PAGE_2M, DMA + PAGE_4K).unwrap();
+        assert!(unsafe { with_rmapi_lock(|| tree.unmap_range(VA, 2 * PAGE_2M + PAGE_64K)) });
+        assert!((0..3).all(|w| has_table(&tree, w)));
+
+        // the invalidate fails: nothing is mapped, and the tree waits for one that completes
+        {
+            let _fails = TlbInvalidateGuard::fails();
+            let err = map(&mut tree, VA, 2 * PAGE_2M + PAGE_64K, DMA).unwrap_err();
+            assert_eq!((err.status, err.mapped_bytes), (nv_rs_core::rmapi::status::TIMEOUT, 0));
+            assert!(tree.tlb_rollback_pending && tree.detached_flush_failed);
+            assert_eq!((low(&tree, 0), low(&tree, 1)), (0, 0));
+        }
+        tree.ensure_tlb_clean().unwrap();
+
+        // again with a table to detach: one invalidate, and at that moment both windows are empty
+        map(&mut tree, VA, PAGE_2M, DMA + PAGE_4K).unwrap();
+        assert!(unsafe { with_rmapi_lock(|| tree.unmap_range(VA, PAGE_2M)) });
+        assert!(has_table(&tree, 0));
+        let seen = std::rc::Rc::new(core::cell::Cell::new(0u32));
+        {
+            let seen = seen.clone();
+            let _hook = TlbInvalidateHookGuard::install(move || seen.set(seen.get() + 1));
+            map(&mut tree, VA, 2 * PAGE_2M + PAGE_64K, DMA).unwrap();
+        }
+        assert_eq!(seen.get(), 1);
+        for w in 0..2 {
+            assert!(!has_table(&tree, w));
+            assert_eq!(low(&tree, w), expected_sysmem_pte(DMA + w * PAGE_2M, false));
+        }
+        // a window covered only in part keeps its table and the neighbour's PTEs
+        assert!(has_table(&tree, 2));
+        let (p0, i0) = tree.pde0_of(VA + 2 * PAGE_2M).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        assert_eq!(
+            tree.read64(sp, 16 * 8).unwrap(),
+            expected_sysmem_pte(DMA + PAGE_4K + PAGE_64K, false)
+        );
+
+        // 4 KiB, 64 KiB and 2 MiB mappings taking turns at one VA use the same two tables every time
+        let mut cycle = |tree: &mut SysmemPageTree| {
+            for off in [PAGE_4K, PAGE_64K, 0] {
+                map(tree, VA, PAGE_2M, DMA + off).unwrap();
+                let first = match (off, tree.pde0_of(VA).unwrap()) {
+                    (PAGE_4K, (p0, i0)) => tree.read64(tree.find_child(p0, i0).unwrap(), 0),
+                    (PAGE_64K, (p0, i0)) => tree.read64(tree.find_big_child(p0, i0).unwrap(), 0),
+                    (_, (p0, i0)) => tree.pde0_low(p0, i0),
+                };
+                assert_eq!(first, Some(expected_sysmem_pte(DMA + off, false)));
+                assert!(unsafe { with_rmapi_lock(|| tree.unmap_range(VA, PAGE_2M)) });
+            }
+            tree.pages.len()
+        };
+        let pages = cycle(&mut tree);
+        for _ in 0..4 {
+            assert_eq!(cycle(&mut tree), pages);
+        }
 
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
