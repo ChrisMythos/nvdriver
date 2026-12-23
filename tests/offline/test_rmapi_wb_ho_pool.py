@@ -2907,6 +2907,11 @@ int main(void)
               "sc12k: the order-5 chunk is used or freed once");
         CHECK(g_ledger_live == 544 && g_ledger_reserved == 0 && g_ledger_pool_claim == 0,
               "sc12k: 544 pages live, no reservation or claim left");
+        CHECK(freed_times(&g_fresh_pages[0], pooled ? 512 : 544, 0), "sc12k: no page of the result was freed");
+        CHECK(g_make_wc_calls == (cache ? 1 : 0), "sc12k: one attribute change for WC");
+        if (cache)
+            CHECK(g_make_wc_first[0] == &g_fresh_pages[0] && g_make_wc_counts[0] == (pooled ? 512 : 544),
+                  "sc12k: WC set on exactly the fresh pages");
         nv_rs_rmapi_alloc_destroy(a, 544);
         CHECK(g_ledger_live == 0 && check_invariants("sc12k done") == 0, "sc12k invariants");
     }
