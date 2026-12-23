@@ -169,6 +169,7 @@ static void nv_rs_modeset_op(void *sp, void *ops_cmd)
         cmd->status = 0x57U;
 }
 
+static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
 {
     assert(buf->os_handle);
@@ -362,6 +363,7 @@ class UnloadRetainedBackingTests(unittest.TestCase):
             for signature in (
                 "static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)\n{",
                 "void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client)\n{",
+                "static void nv_rs_retained_release_entry(struct nv_rs_retained_dma *r)\n{",
                 "u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)\n{",
                 "void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)\n{",
                 "void nv_rs_modeset_dma_drain(void)\n{",

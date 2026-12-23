@@ -182,7 +182,15 @@ bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
-void nv_rs_rmapi_engine_events_later(void) {}
+/* Counts the deferred event passes scheduled since the last nv_rs_test_events_later(). */
+static u32 events_later;
+void nv_rs_rmapi_engine_events_later(void) { events_later++; }
+u32 nv_rs_test_events_later(void)
+{
+    u32 n = events_later;
+    events_later = 0;
+    return n;
+}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 

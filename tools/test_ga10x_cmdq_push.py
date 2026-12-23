@@ -201,6 +201,24 @@ fn oversize_payload_keeps_cmdq_seq() {
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
+
+#[test]
+fn deadline_that_passes_before_the_copy_publishes_nothing() {
+    // The clock moves 400 ms per reading. The queue has room, so without a deadline each push succeeds.
+    // 400 ms: passed on entry. 1200 ms: on entering the wait for room. 1600 ms: with room found.
+    for ms in [400, 1200, 1600] {
+        CLOCK.with(|clock| clock.set(0));
+        let mut g = G::new();
+        assert_eq!(g.push_until(1, &[], 0, Some(ms * 1_000_000)), Err(ETIMEDOUT), "{ms} ms");
+        g.assert_publication(0, 0);
+        assert_eq!(g.cmdq_seq, 7);
+    }
+    CLOCK.with(|clock| clock.set(0));
+    let mut g = G::new();
+    g.push_until(1, &[], 0, Some(1_601_000_000)).unwrap();
+    g.assert_publication(1, 1);
+    assert_eq!(g.cmdq_seq, 8);
+}
 '''
 
 
@@ -224,7 +242,8 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push\("),
+        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(")
+                            for name in ("push", "push_until")),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:
@@ -234,7 +253,7 @@ def main():
         source = Path(directory) / "cmdq_push.rs"
         binary = Path(directory) / "cmdq_push_tests"
         source.write_text(harness, encoding="utf-8")
-        subprocess.run([args.rustc, "--edition=2021", "--test", "-Dwarnings",
+        subprocess.run([args.rustc, "--edition=2024", "--test", "-Dwarnings",
                         str(source), "-o", str(binary)], check=True, timeout=60)
         subprocess.run([str(binary)], check=True, timeout=10)
 

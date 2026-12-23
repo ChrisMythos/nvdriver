@@ -312,6 +312,14 @@ impl Ga10xMem {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_pool(&mut self, floor: u64, pages: usize, map: *mut u64) {
+        self.int_floor = floor;
+        self.int_top = floor + (pages as u64) * 0x1000;
+        self.int_pages = pages;
+        self.map = map;
+    }
+
     #[inline(never)]
     pub fn init(
         &mut self,
@@ -631,25 +639,35 @@ impl Ga10xMem {
     /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
     /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
     /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
-    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
-    pub fn fb_flush(&self) -> Result<(), i32> {
+    /// must call [`crate::ga10x::Ga10xGpu::fb_flush_until`] and fail closed here with `EOPNOTSUPP`.
+    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() >= d`. The
+    /// deadline is checked after the BAR1 WC drain (whose readback can stall) and immediately
+    /// before the flush is triggered, so an expired budget never issues a new flush.
+    pub fn fb_flush_until(&self, deadline_ns: Option<u64>) -> Result<(), i32> {
         self.drain_bar1_wc();
+        if let Some(deadline) = deadline_ns
+            && crate::ga10x_gsp::now_ns() >= deadline
+        {
+            return Err(ETIMEDOUT);
+        }
         let ok = match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
-                fw::xal_fb_flush_wait(
+                fw::xal_fb_flush_wait_until(
                     start,
                     || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
+                    deadline_ns,
                 )
             }
             fw::SysmembarFlush::LegacyUflush => {
                 self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-                fw::fb_flush_wait(
+                fw::fb_flush_wait_until(
                     || self.regs.rd(fw::UFLUSH_FB_FLUSH),
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
+                    deadline_ns,
                 )
             }
             fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
@@ -1105,25 +1123,47 @@ impl Ga10xMem {
 
     /// After channel retirement, a new owner may immediately zero the same
     /// pages via the CPU. A sysmembar alone does not evict GPU L2 lines.
-    /// Keep the bitmap reservations until GSP stop if eviction fails.
+    /// Keep the bitmap reservations until GSP stop if eviction fails or the
+    /// optional background retirement `deadline_ns` expires.
     #[inline(never)]
-    pub fn retire_channel_pages(&mut self, ranges: &[(u64, u64)]) {
+    pub fn retire_channel_pages_until(
+        &mut self,
+        ranges: &[(u64, u64)],
+        deadline_ns: Option<u64>,
+    ) -> bool {
         if self.zero_fb && ranges.iter().any(|&(pa, len)| pa != 0 && len != 0) {
+            #[cfg(test)]
+            if let Some(ok) = TEST_ZERO_FB_EVICT_OK.with(|c| c.get()) {
+                if !ok {
+                    return false;
+                }
+                for &(pa, len) in ranges {
+                    self.free(pa, len);
+                }
+                return true;
+            }
             self.drain_bar1_wc();
             if self.flush_mode != fw::SysmembarFlush::XalUflush
-                || !evict_sysmem_l2(|reg| self.regs.rd(reg))
+                || !evict_sysmem_l2_until(|reg| self.regs.rd(reg), deadline_ns)
             {
                 crate::ga10x_gsp::error(
                     self.regs.0,
                     b"ZERO_FB: L2 eviction failed, retaining channel pages until stop\0",
                     0, 0, 0, 0,
                 );
-                return;
+                return false;
             }
         }
         for &(pa, len) in ranges {
             self.free(pa, len);
         }
+        true
+    }
+
+    /// Unbounded wrapper around [`Self::retire_channel_pages_until`] for synchronous paths.
+    #[inline(never)]
+    pub fn retire_channel_pages(&mut self, ranges: &[(u64, u64)]) {
+        let _ = self.retire_channel_pages_until(ranges, None);
     }
 
     /// Returns pages to the area; a range outside it or with free pages in it is refused (logged).
@@ -1163,32 +1203,63 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || {
-            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
-        }) {
-            Ok(())
+    fn invalidate_wait_until(&self, deadline_ns: u64, allow_at_deadline: bool) -> Result<(), i32> {
+        let ready = || self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0;
+        let ok = if allow_at_deadline {
+            crate::ga10x_gsp::poll_busy_until(deadline_ns, ready)
         } else {
-            Err(ETIMEDOUT)
-        }
+            crate::ga10x_gsp::poll_busy_before(deadline_ns, ready)
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
-    #[inline(never)]
-    pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let command = if pdb == 0 {
+    fn invalidate_wait(&self, timeout_us: u64) -> Result<(), i32> {
+        let deadline_ns =
+            crate::ga10x_gsp::now_ns().saturating_add(timeout_us.saturating_mul(1_000));
+        self.invalidate_wait_until(deadline_ns, true)
+    }
+
+    #[inline(always)]
+    fn tlb_invalidate_command(&self, pdb: u64) -> VfTlbInvalidate {
+        if pdb == 0 {
             VfTlbInvalidate::AllPdbs
         } else if self.zero_fb {
             VfTlbInvalidate::SysmemPdb(pdb)
         } else {
             VfTlbInvalidate::VideoPdb(pdb)
-        };
+        }
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) bounded by one absolute monotonic `deadline_ns`
+    /// shared across both pre-trigger and post-trigger waits in `VfTlbInvalidate::issue`.
+    /// The pre-trigger wait refuses to issue register writes once `now_ns() >= deadline_ns`;
+    /// the post-trigger wait observes completion up to the deadline without starting another wait.
+    #[inline(never)]
+    pub fn tlb_invalidate_until(&self, pdb: u64, deadline_ns: u64) -> Result<(), i32> {
+        if crate::ga10x_gsp::now_ns() >= deadline_ns {
+            return Err(ETIMEDOUT);
+        }
+        let command = self.tlb_invalidate_command(pdb);
+        let post_trigger = core::cell::Cell::new(false);
         command.issue(
-            || self.invalidate_wait(),
+            || {
+                let allow_at_deadline = post_trigger.replace(true);
+                self.invalidate_wait_until(deadline_ns, allow_at_deadline)
+            },
             |reg, value| self.regs.wr(reg, value),
         )
     }
 
+    /// TLB invalidate of `pdb` (0 = every PDB) with the standard 200 ms per-wait timeout
+    /// (preserving pre-existing non-Turing BAR1 setup and live mapping headroom).
+    #[inline(never)]
+    pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        let command = self.tlb_invalidate_command(pdb);
+        command.issue(
+            || self.invalidate_wait(200_000),
+            |reg, value| self.regs.wr(reg, value),
+        )
+    }
     // ---- page-table entries ----
 
     /// A directory entry to a table in video memory (or coherent sysmem on `ZERO_FB`).
@@ -1475,7 +1546,7 @@ impl Ga10xMem {
                     fb += 2 << 20;
                 }
                 let restored_hw =
-                    writes_ok && self.fb_flush().is_ok() && kind.issue(self, root).is_ok();
+                    writes_ok && self.fb_flush_until(None).is_ok() && kind.issue(self, root).is_ok();
                 if restored_hw {
                     let upper_probe_ok = fw::bar1_static_fallback_probe_va(
                         self.client_base,
@@ -2722,7 +2793,7 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 
     fn invalidate_wait(&self) -> Result<(), i32> {
-        Ga10xMem::invalidate_wait(self)
+        Ga10xMem::invalidate_wait(self, 200_000)
     }
 }
 
@@ -2759,30 +2830,48 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
                 status::INVALID_STATE
             }
         };
-        self.fb_flush().map_err(map_err)?;
+        self.fb_flush_until(None).map_err(map_err)?;
         self.bar1_invalidate.issue(self, pde3).map_err(map_err)?;
-        self.fb_flush().map_err(map_err)?;
+        self.fb_flush_until(None).map_err(map_err)?;
         Ok(())
     }
 }
 
 /// R580 kmemsysCacheOp_GH100 / kmemsysDoCacheOp_GH100, FB_CACHE_SYSTEM_MEMORY.
 /// Each read starts one operation. Wait for its ticket before the next
-/// read. The VF register pair is relative to FULL_PHYS_OFFSET (dev_vm.h).
-fn evict_sysmem_l2(mut read: impl FnMut(u32) -> u32) -> bool {
+/// read (bounded by `deadline_ns` when supplied). The VF register pair is
+/// relative to FULL_PHYS_OFFSET (dev_vm.h).
+fn evict_sysmem_l2_until(mut read: impl FnMut(u32) -> u32, deadline_ns: Option<u64>) -> bool {
     const FLUSH_DIRTY: u32 = 0x10_f810;
     const INVALIDATE_SYSMEM: u32 = 0xb8_0000 + 0x0f10;
     for reg in [fw::XAL_UFLUSH_FB_FLUSH, FLUSH_DIRTY, INVALIDATE_SYSMEM] {
-        if !fw::xal_fb_flush_wait(
+        if !fw::xal_fb_flush_wait_until(
             read(reg),
             || read(reg + 4),
             crate::ga10x_gsp::now_ns,
             || crate::ga10x_gsp::busy_us(1),
+            deadline_ns,
         ) {
             return false;
         }
     }
     true
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ZERO_FB_EVICT_OK: core::cell::Cell<Option<bool>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_zero_fb_evict_ok(ok: Option<bool>) {
+    TEST_ZERO_FB_EVICT_OK.with(|c| c.set(ok));
+}
+
+#[cfg(test)]
+fn evict_sysmem_l2(read: impl FnMut(u32) -> u32) -> bool {
+    evict_sysmem_l2_until(read, None)
 }
 
 #[cfg(test)]
@@ -2811,6 +2900,25 @@ mod tests {
             assert_eq!(ok, fail_at == expected.len());
             assert_eq!(i, (fail_at + 1).min(expected.len()));
         }
+
+        // An already-expired retirement deadline stops L2 eviction promptly without spinning.
+        let mut polls = 0usize;
+        let expired = evict_sysmem_l2_until(
+            |reg| {
+                polls += 1;
+                if reg == fw::XAL_UFLUSH_FB_FLUSH {
+                    7
+                } else {
+                    0x8000_0007
+                }
+            },
+            Some(0),
+        );
+        assert!(!expired);
+        assert!(
+            polls <= 16,
+            "expired deadline must bound ZERO_FB L2 eviction wait, got {polls} polls"
+        );
     }
 
     #[test]
@@ -2902,6 +3010,23 @@ mod tests {
         assert_eq!(lvl, 5);
         assert_ne!(pte & mmu_v3::PTE_VALID_TRUE, 0);
         assert_eq!((pte >> 1) & 3, 2); // coherent sysmem aperture
+
+        // Both bounded and unbounded TLB invalidation must select SysmemPdb on ZERO_FB,
+        // AllPdbs for pdb == 0, and VideoPdb for dedicated-VRAM roots.
+        assert!(matches!(
+            mem.tlb_invalidate_command(root),
+            VfTlbInvalidate::SysmemPdb(p) if p == root
+        ));
+        assert!(matches!(
+            mem.tlb_invalidate_command(0),
+            VfTlbInvalidate::AllPdbs
+        ));
+        mem.zero_fb = false;
+        assert!(matches!(
+            mem.tlb_invalidate_command(root),
+            VfTlbInvalidate::VideoPdb(p) if p == root
+        ));
+        mem.zero_fb = true;
 
         // `fini()` releases CPU bitmap and clears `sys_cpu` while retaining `sys_pool` until GSP stop.
         mem.fini();

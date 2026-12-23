@@ -121,6 +121,9 @@ pub(crate) struct CeScrubber {
     /// Set only when `SCRUB_VAS`'s own `vas_release` failed TLB invalidation, decoupling
     /// scrubber retirement from unrelated clients' `unretired_vas_oom` fallback state.
     vas_unretired: bool,
+    /// Set when `SCRUB_VAS` overflowed `unretired_vas` under OOM and another caller cleared the
+    /// global `unretired_vas_oom` flag before `SCRUB_VAS`'s root was reclaimed.
+    vas_untracked_oom: bool,
     /// Monotonic timestamp (`now_ns`) before which a stopped scrubber will not re-run
     /// synchronous `SCRUB_VAS` TLB invalidation retries on ordinary settlement/zero paths.
     vas_retry_after_ns: u64,
@@ -149,9 +152,34 @@ fn has_retained_resources(g: &Ga10xGpu) -> bool {
         || g.scrub.chid != 0
 }
 
-/// Called from `ga10x_objects::retire_vas` (and global OOM quarantine clear) when a
-/// quarantined VAS root retires, so `CeScrubber` clears `vas_unretired` immediately and
-/// cannot later match an unrelated client that reuses the same physical root page.
+/// Returns `(vas_root, vas_space_id)` while `SCRUB_VAS` awaits quarantined VAS retirement.
+pub(crate) fn unretired_vas_id(g: &Ga10xGpu) -> Option<(u64, u64)> {
+    g.scrub
+        .vas_unretired
+        .then_some((g.scrub.vas_root, g.scrub.vas_space_id))
+}
+
+/// Latches that `SCRUB_VAS`'s unretired root overflowed `unretired_vas` under OOM before another
+/// caller cleared the global `unretired_vas_oom` flag, so `retry_unretired_vas_scoped` still
+/// reclaims `SCRUB_VAS`'s page tables on scrubber cleanup.
+pub(crate) fn note_untracked_oom_vas(g: &mut Ga10xGpu) {
+    if g.scrub.vas_unretired && g.scrub.vas_root != 0 {
+        g.scrub.vas_untracked_oom = true;
+    }
+}
+
+/// True iff `(root, space_id)` is `SCRUB_VAS`'s genuinely untracked OOM root awaiting reclamation.
+pub(crate) fn is_untracked_oom_vas(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
+    g.scrub.vas_unretired
+        && g.scrub.vas_untracked_oom
+        && root != 0
+        && g.scrub.vas_root == root
+        && (g.scrub.vas_space_id == 0 || g.scrub.vas_space_id == space_id)
+}
+
+/// Called from `ga10x_objects::retire_vas` (and zero-root OOM fallback) once a quarantined VAS
+/// root has been reclaimed, so `CeScrubber` clears `vas_unretired` immediately and cannot later
+/// match an unrelated client that reuses the same physical root page.
 pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
     if g.scrub.vas_unretired
         && (root == 0
@@ -159,6 +187,7 @@ pub(crate) fn on_vas_retired(g: &mut Ga10xGpu, root: u64, space_id: u64) {
                 && (g.scrub.vas_space_id == 0 || g.scrub.vas_space_id == space_id)))
     {
         g.scrub.vas_unretired = false;
+        g.scrub.vas_untracked_oom = false;
         g.scrub.vas_root = 0;
         g.scrub.vas_space_id = 0;
         g.scrub.vas_retry_after_ns = 0;
@@ -198,6 +227,7 @@ fn release_resources(g: &mut Ga10xGpu) -> bool {
             return false;
         }
     }
+    g.scrub.vas_untracked_oom = false;
     g.scrub.vas_root = 0;
     g.scrub.vas_space_id = 0;
     g.scrub.vas_retry_after_ns = 0;
@@ -244,7 +274,9 @@ fn retire(g: &mut Ga10xGpu) -> bool {
         // Accept OK and already-gone client/object statuses (0x23 INVALID_CLIENT,
         // 0x33 INVALID_OBJECT_HANDLE, 0x57 OBJECT_NOT_FOUND) so an ambiguous first
         // free followed by a confirmed-absent retry does not wedge video allocations.
-        if !matches!(freed, Ok(0 | 0x23 | 0x33 | 0x57)) {
+        if !objs::rm_root_free_confirmed(freed)
+            && freed != Ok(nv_rs_core::rmapi::status::INVALID_CLIENT.0)
+        {
             ga10x_gsp::error(
                 g.pci,
                 b"CE scrubber: client free failed (status, errno), retaining buffers\0",
@@ -1476,6 +1508,96 @@ mod tests {
                 drop(clock);
                 assert!(!g.scrub.ring.live);
                 assert!(retired_clean(g));
+
+                // 8. Client-filtered global TLB invalidation for an unrelated client MUST NOT
+                // clear `SCRUB_VAS`'s `vas_unretired` flag while `SCRUB_VAS` remains un-reclaimed
+                // in `unretired_vas`; scrubber cleanup subsequently reclaims `SCRUB_VAS` cleanly.
+                let (other_client, other_vas) = (0xc1d0_8800u32, 0x0088_0001u32);
+                let scrub_root_8 = 0x8_0000_u64;
+                let other_root_8 = 0x8_4000_u64;
+                objs::seed_test_vas(
+                    g,
+                    0,
+                    other_client,
+                    0,
+                    other_vas,
+                    other_root_8,
+                    0x8801,
+                );
+                objs::seed_test_vas(
+                    g,
+                    1,
+                    SCRUB_CLIENT,
+                    SCRUB_DEVICE,
+                    SCRUB_VAS,
+                    scrub_root_8,
+                    0x8802,
+                );
+                g.scrub.vas_root = scrub_root_8;
+                g.scrub.vas_space_id = 0x8802;
+                g.scrub.vas_unretired = false;
+                g.scrub.vas_untracked_oom = false;
+                g.scrub.client_live = false;
+                g.scrub.chan_live = false;
+                g.scrub.needs_release = false;
+                g.scrub.retire_clean = false;
+                g.scrub.state = STATE_FAILED;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 8");
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert!(!objs::release_kernel_vas(g, other_client, other_vas));
+                assert!(!release_resources(g));
+                assert!(g.scrub.vas_unretired);
+                assert!(objs::is_vas_space_unretired(g, scrub_root_8, 0x8802));
+                // Force global TLB invalidation (`unretired_vas_oom = true`) on `other_client`'s
+                // client-filtered retry: `other_root_8` reclaims, `scrub_root_8` stays queued and
+                // `g.scrub.vas_unretired` MUST stay true until scrubber reclaims it!
+                objs::set_test_unretired_vas_oom(g, true);
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(
+                    objs::retry_unretired_vas_bounded(g, 0, 0, other_client, None),
+                    Some(true)
+                );
+                assert!(!objs::is_vas_space_unretired(g, other_root_8, 0x8801));
+                assert!(objs::is_vas_space_unretired(g, scrub_root_8, 0x8802));
+                assert!(g.scrub.vas_unretired);
+                assert_eq!(g.scrub.vas_root, scrub_root_8);
+                g.scrub.vas_retry_after_ns = 0;
+                assert!(release_resources(g));
+                assert!(!objs::is_vas_space_unretired(g, scrub_root_8, 0x8802));
+                assert!(!g.scrub.vas_unretired);
+                assert!(!g.scrub.ring.live);
+
+                // 9. Genuinely untracked OOM `SCRUB_VAS` root: another client's global retry
+                // clearing `unretired_vas_oom` latches `vas_untracked_oom` so scrubber's scoped
+                // retry still reclaims `SCRUB_VAS`'s root and finishes cleanly.
+                let oom_root_9 = 0x9_0000_u64;
+                let other_root_9 = 0x9_4000_u64;
+                objs::seed_test_vas(g, 0, other_client, 0, other_vas, other_root_9, 0x9901);
+                unsafe { fixture_tlb_invalidate_stuck(true) };
+                assert!(!objs::release_kernel_vas(g, other_client, other_vas));
+                g.scrub.vas_root = oom_root_9;
+                g.scrub.vas_space_id = 0x9902;
+                g.scrub.vas_unretired = true;
+                g.scrub.vas_untracked_oom = false;
+                g.scrub.vas_retry_after_ns = 0;
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, 0x1000)
+                    .expect("alloc test scrub ring 9");
+                objs::set_test_unretired_vas_oom(g, true);
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                assert_eq!(
+                    objs::retry_unretired_vas_bounded(g, 0, 0, other_client, None),
+                    Some(true)
+                );
+                assert!(g.scrub.vas_unretired);
+                assert!(g.scrub.vas_untracked_oom);
+                assert_eq!(g.scrub.vas_root, oom_root_9);
+                assert!(release_resources(g));
+                assert!(!g.scrub.vas_unretired);
+                assert!(!g.scrub.vas_untracked_oom);
+                assert!(!g.scrub.ring.live);
 
                 assert!(g.sys.close());
                 objs::release_all(g);
