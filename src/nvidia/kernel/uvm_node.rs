@@ -2282,6 +2282,16 @@ impl SysmemPageTree {
         self.tlb_rollback_pending || self.pdb_detached || self.quarantine_unset_pending
     }
 
+    /// After a confirmed invalidate of the whole tree (`root_phys`), or for a tree without a GPU: nothing that
+    /// waited for one is open any more, an older [`Self::tlb_flush_needed`] included. Every PTE store that stands for
+    /// came earlier under `nv_rs_uvm_lock`.
+    fn note_tlb_invalidated(&mut self) {
+        self.clear_all_pending_splits();
+        self.tlb_rollback_pending = false;
+        self.channel_tlb_dirty = false;
+        self.tlb_flush_needed = false;
+    }
+
     /// Completes one checked GPU TLB invalidate while `nv_rs_rmapi_lock` is held, shared by both
     /// 2 MiB splits ([`Pde0Slot::invalidate`]) and 64 KiB splits ([`Self::split_64k_if_valid`]).
     fn invalidate_for_split(&mut self) -> bool {
@@ -2298,9 +2308,7 @@ impl SysmemPageTree {
         #[cfg(not(test))]
         let ok = unsafe { rmapi_node::flush_gpu_tlb_completed(self.gpu_id, self.root_phys) };
         if ok {
-            self.clear_all_pending_splits();
-            self.tlb_rollback_pending = false;
-            self.channel_tlb_dirty = false;
+            self.note_tlb_invalidated();
         }
         ok
     }
@@ -2311,9 +2319,7 @@ impl SysmemPageTree {
             return self.flush_tlb_checked();
         }
         if self.gpu_id == 0 {
-            self.clear_all_pending_splits();
-            self.tlb_rollback_pending = false;
-            self.channel_tlb_dirty = false;
+            self.note_tlb_invalidated();
             return Ok(());
         }
         self.flush_tlb_checked()
@@ -2332,9 +2338,7 @@ impl SysmemPageTree {
         #[cfg(not(test))]
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
         if res.is_ok() {
-            self.clear_all_pending_splits();
-            self.tlb_rollback_pending = false;
-            self.channel_tlb_dirty = false;
+            self.note_tlb_invalidated();
         }
         res
     }
@@ -8693,7 +8697,8 @@ mod tests {
         assert!(!flush_flag());
     }
 
-    /// A confirmed invalidate settles what its tree owed from before, whichever caller makes it: the file
+    /// A confirmed invalidate settles what its tree owed from before, whichever caller makes it (a managed
+    /// mapping, `munmap`, the checked flush of the ioctls, a split of a large PTE): the file
     /// keeps its ioctls off the RM node lock, and the next drain has nothing to flush. The debt is that of
     /// a range held for another tree, which itself goes on waiting for the hold. A kept tree gets no flush
     /// and keeps its debt.
@@ -8701,7 +8706,7 @@ mod tests {
     fn a_confirmed_flush_settles_an_older_debt_of_its_tree() {
         const OWNER: usize = 1;
         let _guard = RealFlushGuard;
-        for by_munmap in [false, true] {
+        for flush in ["managed map", "munmap", "checked", "split"] {
             let kept = push_tree(OWNER, 3, TreeHold::Kept);
             let healthy = push_tree(OWNER, 4, TreeHold::Normal);
             let owes = |tree: usize| {
@@ -8720,19 +8725,34 @@ mod tests {
             assert!(owner_has_pending_deferred_flush(OWNER, 0));
 
             TLB_FLUSH_OK.with(|ok| ok.set(true));
-            if by_munmap {
+            if flush == "munmap" {
                 push_unmapped_page(OWNER, 0x2_0020_0000);
             } else {
                 // SAFETY: as above, for this block.
-                let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-                flush_eager_managed_trees_trylock(trees.as_mut_slice(), OWNER);
+                let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.as_mut_slice();
+                let invalidate = |tree: &mut SysmemPageTree| match flush {
+                    "checked" => tree.flush_tlb_checked().is_ok(),
+                    _ => tree.invalidate_for_split(),
+                };
+                if flush == "managed map" {
+                    flush_eager_managed_trees_trylock(trees, OWNER);
+                } else {
+                    let failing = TlbInvalidateGuard::fails();
+                    assert!(!invalidate(&mut trees[healthy]), "{flush}");
+                    assert!(trees[healthy].tlb_flush_needed, "{flush}");
+                    drop(failing);
+                    let _completes = TlbInvalidateGuard::completes();
+                    assert!(invalidate(&mut trees[healthy]), "{flush}");
+                }
             }
-            assert_eq!(taken_flushes(), [4]);
-            assert!(!owes(healthy) && owes(kept), "by_munmap={by_munmap}");
+            // The last two are counted by their own hook.
+            let counted = matches!(flush, "managed map" | "munmap");
+            assert_eq!(taken_flushes(), [4][..usize::from(counted)]);
+            assert!(!owes(healthy) && owes(kept), "{flush}");
             assert!(!owner_has_pending_deferred_flush(OWNER, 0));
 
             assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, false));
-            assert!(taken_flushes().is_empty(), "by_munmap={by_munmap}");
+            assert!(taken_flushes().is_empty(), "{flush}");
             assert!(!flush_flag());
             assert!(managed_range(held).pending_free, "waits for the hold");
             release_real_flush_fixture();
