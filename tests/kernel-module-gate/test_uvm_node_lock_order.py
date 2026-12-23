@@ -427,7 +427,7 @@ def uvm_vma_ops_hardening_errors(uvm_c):
     mmap_body = c_body(uvm_c, "nv_rs_uvm_mmap")
     mmap_flags_pos = unconditional_c_statement_pos(
         mmap_body,
-        r"\bnv_rs_uvm_set_vma_flags\s*\(\s*vma\s*,(?=[^;]*\bVM_DONTCOPY\b)(?=[^;]*\bVM_WIPEONFORK\b)[^;]*\)\s*;",
+        r"\bnv_rs_vm_flags_set\s*\(\s*vma\s*,(?=[^;]*\bVM_DONTCOPY\b)(?=[^;]*\bVM_WIPEONFORK\b)[^;]*\)\s*;",
     )
     mmap_call_pos = unconditional_c_statement_pos(mmap_body, r"\bnv_rs_uvm_file_mmap\s*\(")
     if mmap_flags_pos is None or mmap_call_pos is None or mmap_flags_pos >= mmap_call_pos:
@@ -448,7 +448,7 @@ def uvm_vma_ops_hardening_errors(uvm_c):
     # never unconditionally zap the parent on Linux >= 6.9, and provide the < 6.9 zap+remap fallback.
     fork_body = c_body(uvm_c, "nv_rs_uvm_disable_forked_vma")
     for label, pat in (
-        ("VM_WIPEONFORK flag", r"\bnv_rs_uvm_set_vma_flags\s*\(\s*vma\s*,[^;]*\bVM_WIPEONFORK\b[^;]*\)\s*;"),
+        ("VM_WIPEONFORK flag", r"\bnv_rs_vm_flags_set\s*\(\s*vma\s*,[^;]*\bVM_WIPEONFORK\b[^;]*\)\s*;"),
         ("detach helper", r"\bnv_rs_uvm_detach_vma\s*\(\s*vma\s*\)\s*;"),
     ):
         if unconditional_c_statement_pos(fork_body, pat) is None:
@@ -1641,9 +1641,9 @@ class TestNodeLockOrder(unittest.TestCase):
         )
 
         # Conditionally skipping VM_WIPEONFORK in mmap or fork helper must fail.
-        mmap_flags = "nv_rs_uvm_set_vma_flags(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);"
+        mmap_flags = "nv_rs_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);"
         self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, mmap_flags, f"if (0) {{ {mmap_flags} }}")))
-        fork_flags = "nv_rs_uvm_set_vma_flags(vma, VM_WIPEONFORK);"
+        fork_flags = "nv_rs_vm_flags_set(vma, VM_WIPEONFORK);"
         self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, fork_flags, f"if (0) {{ {fork_flags} }}")))
 
         # Dropping or disabling legacy < 6.9 guards, zap, or remap fallback (or reordering error
@@ -1794,6 +1794,11 @@ class TestNodeLockOrder(unittest.TestCase):
         part_lock_with_node = slice_span(
             "static int nv_rs_uvm_lock_with_node(",
             "bool nv_rs_uvm_drain_deferred_work(",
+        )
+        part_vm_flags = "".join(
+            line
+            for line in (ROOT / "kernel-open/nvidia/nv_rs_vm_flags.h").read_text(encoding="utf-8").splitlines(True)
+            if not line.startswith("#include")
         )
         part_open_insert = slice_span("struct nv_rs_uvm_handle {", "/* nvidia_rs extension")
         part_vma_ops = slice_span(
@@ -2007,6 +2012,8 @@ static pgprot_t vm_get_page_prot(vm_flags_t f) {
 }
 __attribute__((unused)) /* Linux < 6.3 has no vm_flags_set(). */
 static void vm_flags_set(struct vm_area_struct *vma, vm_flags_t f) { vma->vm_flags |= f; }
+__attribute__((unused))
+static void vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f) { vma->vm_flags &= ~f; }
 
 /* Event trace & injectable stub state. */
 static int g_zap_count;
@@ -2209,7 +2216,7 @@ static int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct
 static int vm_insert_pages(struct vm_area_struct *vma, unsigned long addr, struct page **pages,
                            unsigned long *num);
 #endif
-""" + part_lock_with_node + "\n" + part_open_insert + "\n" + part_vma_ops + r"""
+""" + part_vm_flags + "\n" + part_lock_with_node + "\n" + part_open_insert + "\n" + part_vma_ops + r"""
 static int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct page *page) {
     struct nv_rs_uvm_handle *h = vma->vm_file ? vma->vm_file->private_data : NULL;
     (void)addr; (void)page;

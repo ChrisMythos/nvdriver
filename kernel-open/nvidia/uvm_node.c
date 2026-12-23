@@ -28,6 +28,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "nv_rs_vm_flags.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -1250,17 +1251,6 @@ static const struct vm_operations_struct nv_rs_uvm_vm_ops_disabled = {
 static const struct vm_operations_struct nv_rs_uvm_vm_ops;
 static const struct vm_operations_struct nv_rs_uvm_vm_ops_eager;
 
-static inline void nv_rs_uvm_set_vma_flags(struct vm_area_struct *vma, vm_flags_t flags)
-{
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_set_word(&vma->flags, flags);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, flags);
-#else
-    vma->vm_flags |= flags;
-#endif
-}
-
 static void nv_rs_uvm_zap_file_va_span(struct vm_area_struct *vma, u64 full_start, u64 full_end)
 {
     /* unmap_mapping_range() treats holelen == 0 as "unmap to EOF"; skip empty spans. */
@@ -1414,7 +1404,7 @@ static void nv_rs_uvm_disable_forked_vma(struct vm_area_struct *vma,
      * and VM_WIPEONFORK (MADV_KEEPONFORK), without ever calling unmap_mapping_range()
      * on the parent's mapping.
      */
-    nv_rs_uvm_set_vma_flags(vma, VM_WIPEONFORK);
+    nv_rs_vm_flags_set(vma, VM_WIPEONFORK);
     nv_rs_uvm_detach_vma(vma);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
@@ -1677,7 +1667,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
-    nv_rs_uvm_set_vma_flags(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);
+    nv_rs_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);
     vma->vm_ops = &nv_rs_uvm_vm_ops;
     vma->vm_private_data = ctx;
 
