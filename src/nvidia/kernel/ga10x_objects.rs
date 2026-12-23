@@ -135,11 +135,18 @@ impl Tsg {
     }
 
     fn clear_gr_backing(&mut self) {
-        self.ctx_map_root = 0;
+        self.clear_gr_mapping();
         for k in 0..3 {
             // Avoid LLVM lowering zeroing loops in kernel-object code to a `memset` libcall.
             self.ctx[k] = core::hint::black_box(0);
             self.ctx_size[k] = core::hint::black_box(0);
+        }
+    }
+
+    /// Forgets where the GR context buffers are mapped; the group keeps the buffers.
+    fn clear_gr_mapping(&mut self) {
+        self.ctx_map_root = 0;
+        for k in 0..3 {
             self.ctx_map_va[k] = core::hint::black_box(0);
             self.ctx_map_len[k] = core::hint::black_box(0);
         }
@@ -1468,13 +1475,20 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     if !remaining {
         g.objs.unretired_gr_backing.clear();
     }
-    // Allocation-free fallback: drain any dead TSG slots (`handle == 0, ctx_map_root != 0`) that
-    // retained unreclaimed GR backing when `unretired_gr_backing` could not grow.
+    // Dead TSG slots (`handle == 0`) kept their unreclaimed GR backing when `unretired_gr_backing` could not grow:
+    // it goes now. A live TSG can outlive the VA space too: freeing the space destroys the groups in it, but their
+    // handles, and so their slots, stay until the client frees them. It keeps its buffers and loses the mapping,
+    // which goes with the root's tables; `tsg_release` must not walk them once they belong to someone else.
     let mut drained_dead_tsg = false;
     let tsg_end = g.objs.tsg_end;
     for i in 0..tsg_end {
         let t = g.objs.tsg[i];
-        if t.handle == 0 && t.ctx_map_root != 0 && (root == 0 || t.ctx_map_root == root) {
+        if t.ctx_map_root == 0 || (root != 0 && t.ctx_map_root != root) {
+            continue;
+        }
+        if t.handle != 0 {
+            g.objs.tsg[i].clear_gr_mapping();
+        } else {
             g.objs.tsg[i].clear_gr_backing();
             release_ctx_pages(
                 g,
@@ -6953,6 +6967,49 @@ mod tests {
                 assert_eq!((g.objs.tsg[0].ctx[0], g.objs.tsg_end), (0, 0));
                 assert_eq!(g.mem.int_used, kept_tables, "only the kept root's tables go with `mem.fini`");
                 assert!(g.mem.free_tracked_vas_pages(root));
+                assert!(bitmap.iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// A VA space goes before a channel group whose GR buffers are mapped in it (GSP-RM confirmed the free, at once
+    /// or after a quarantine): the group's later release leaves the retired page tables alone. Their pages have
+    /// new owners by then.
+    #[test]
+    fn tsg_outliving_its_vas_does_not_touch_the_retired_page_tables() {
+        for (gpu, quarantined) in [(0x0007_0076, false), (0x0007_0077, true)] {
+            // The base makes the eighth page, the one of the GR buffer's page table, the first 32 KiB-aligned one.
+            with_ram_backed_test_gpu(gpu, 0x880_1000, 64, false, |g, bitmap, _| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                let client = 0xc1d0_5004u32;
+                let (vas_h, tsg_h) = (0x5004_0001u32, 0x5004_0002u32);
+                let mut params = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+                seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+                let backing = seed_tsg_with_gr_backing(g, client, tsg_h, vas_h, root);
+                let pd0 = g.mem.test_find_pd0(root, KERNEL_CTX_TSG_VA_BASE).expect("PD0");
+                let pt = g.mem.pde_target(g.mem.rd64(pd0 + 8)).expect("small page table");
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(!quarantined)));
+                obj_free(g, client, vas_h);
+                if quarantined {
+                    // The tables are still the space's own: the group stays mapped until the root retires.
+                    assert_eq!(g.objs.tsg[0].ctx_map_root, root);
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                    assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+                }
+                assert_eq!(g.objs.tsg[0].handle, tsg_h);
+                assert_eq!((g.objs.tsg[0].ctx[0], g.mem.int_used), (backing, 0x1000), "the group keeps its buffer");
+
+                let reused = g.mem.alloc(0x1000, 0x8000).expect("reuse the page table's page");
+                assert_eq!(reused, pt);
+                g.mem.wr64(reused, 0x5a5a_5a5a_5a5a_5a5a);
+                obj_free(g, client, tsg_h);
+                assert_eq!(g.mem.rd64(reused), 0x5a5a_5a5a_5a5a_5a5a, "the page has a new owner");
+                assert_eq!((g.objs.tsg_end, g.mem.int_used), (0, 0x1000), "the group's buffer is freed");
+                g.mem.free(reused, 0x1000);
+                assert!(g.objs.unretired_gr_backing.is_empty());
                 assert!(bitmap.iter().all(|&w| w == 0));
             });
         }
