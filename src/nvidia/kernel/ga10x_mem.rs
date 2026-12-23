@@ -2796,11 +2796,36 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// Splits the 2 MiB leaf or 64 KiB entry that `end`, the end of an MMU v2 range to unmap, cuts through. The
+    /// translations stay the same. `keep_sparse`: a sparse 64 KiB entry stays whole.
+    #[inline(never)]
+    fn split_unmap_end(&mut self, root: u64, end: u64, keep_sparse: bool) -> Result<(), i32> {
+        let pt_idx = (end >> 12) & 0x1ff;
+        if pt_idx == 0 {
+            return Ok(());
+        }
+        let Some(pd0) = self.find_pd0(root, end) else {
+            return Ok(());
+        };
+        let low = self.rd64(pd0 + ((end >> 21) & 0xff) * 16);
+        let mut cut = (low & 1) != 0;
+        if !cut && (low >> 1) & 3 != 0 && pt_idx & 0xf != 0 {
+            let big_pt = ((low >> 8) & ((1 << 46) - 1)) << 12;
+            let entry = self.rd64(big_pt + (pt_idx >> 4) * 8);
+            cut = (entry & 1) != 0 || (entry == SPARSE_PTE && !keep_sparse);
+        }
+        if cut {
+            self.prepare_small_pt_with_pd0(root, pd0, end, pt_idx, 1)?;
+        }
+        Ok(())
+    }
+
     /// Clears `pages_n` 4 KiB-equivalent VA pages starting at `va` across 2 MiB leaf PTEs,
     /// 64 KiB Big-PTs, and 4 KiB Small-PTs (demoting cleanly on partial unmaps). When
     /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
     /// Propagates demotion allocation errors on partial unmaps while keeping whole-leaf clears
-    /// allocation-free.
+    /// allocation-free. After such an error the whole range is still mapped: only the pages the range's ends cut
+    /// through need a table, the end's is made first and the start's before the first clear.
     #[inline(never)]
     pub fn unmap4k_range_opt(
         &mut self,
@@ -2819,6 +2844,7 @@ impl Ga10xMem {
             return fw::v3_set_4k(&mut v3t, root, va, pages_n, false, |_, _| fill)
                 .map_err(|_| ENOMEM);
         }
+        self.split_unmap_end(root, va + (pages_n << 12), restore_sparse)?;
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;

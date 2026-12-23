@@ -6496,17 +6496,9 @@ fn prepare_ga10x_dma_unmap(
 
 #[inline(never)]
 fn unmap_dma_ga10x_no_flush(g: &mut Ga10xGpu, unmap: &Ga10xDmaUnmap) -> Result<(), i32> {
-    const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-    let total_pages = (unmap.end - unmap.va).div_ceil(0x1000);
-    let mut done = 0u64;
-    while done < total_pages {
-        let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-        let cur_va = unmap.va + (done << 12);
-        g.mem
-            .unmap4k_range_opt(unmap.root, cur_va, chunk, unmap.sparse)?;
-        done += chunk;
-    }
-    Ok(())
+    // In one call: a failed unmap leaves the whole range mapped.
+    let pages = (unmap.end - unmap.va).div_ceil(0x1000);
+    g.mem.unmap4k_range_opt(unmap.root, unmap.va, pages, unmap.sparse)
 }
 
 /// Unmaps `hMemory` pages from the GA10x kernel-managed `0x90f1` VA space (or implicit device
@@ -13121,29 +13113,20 @@ pub(crate) fn ga10x_unmap_root(
     }
     let g = ga10x::get(gpu)?;
     if objs::has_vas_root_for_space(g, root, space_id) {
-        if !restore_sparse {
+        let failed = if restore_sparse {
+            g.mem
+                .unmap4k_range_opt(root, va, size.div_ceil(0x1000), true)
+                .is_err()
+        } else {
             // Final teardown/invalidation (including sparse reservation retirement when
             // `pre_free_virtual_sparse` was bypassed): clear any sparse PD1/PD0 directory entries
             // as well as 2 MiB / 64 KiB / 4 KiB leaf PTEs covering `[va, va + size)`.
-            if g.mem.unsparsify_range(root, va, size).is_err() {
-                let _ = g.fb_flush();
-                let _ = g.mem.tlb_invalidate(root);
-                return Some(nv_rs_core::rmapi::status::NO_MEMORY);
-            }
-        } else {
-            let total_pages = size.div_ceil(0x1000);
-            const MAX_UNMAP_CHUNK: u64 = 0x10_0000;
-            let mut done = 0u64;
-            while done < total_pages {
-                let chunk = (total_pages - done).min(MAX_UNMAP_CHUNK);
-                let cur_va = va + (done << 12);
-                if g.mem.unmap4k_range_opt(root, cur_va, chunk, true).is_err() {
-                    let _ = g.fb_flush();
-                    let _ = g.mem.tlb_invalidate(root);
-                    return Some(nv_rs_core::rmapi::status::NO_MEMORY);
-                }
-                done += chunk;
-            }
+            g.mem.unsparsify_range(root, va, size).is_err()
+        };
+        if failed {
+            let _ = g.fb_flush();
+            let _ = g.mem.tlb_invalidate(root);
+            return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
         if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);

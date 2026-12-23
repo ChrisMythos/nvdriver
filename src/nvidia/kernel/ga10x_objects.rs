@@ -6479,6 +6479,67 @@ mod tests {
         });
     }
 
+    /// An unmap whose end cuts through a large page needs a table for the rest of that page. With no room for it, in
+    /// the table list (host heap) or in the page-table pool, nothing is unmapped, and the repeated unmap works.
+    #[test]
+    fn unmap_without_room_for_the_split_at_its_end_leaves_the_range_mapped() {
+        const VA: u64 = 0x1_0000_0000;
+        // (page size, whole pages before the cut one)
+        for (page, whole) in [(0x20_0000u64, 1u64), (0x1_0000, 3)] {
+            for heap in [true, false] {
+                with_ram_backed_test_gpu(0x0007_0078, 0x8c0_0000, 128, false, |g, _, _| {
+                    let mut params = [0u8; 0xb8];
+                    let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+                    let mapped = page * (whole + 1);
+                    let end = VA + mapped - 0x3000;
+                    g.mem.map4k_range_vram(root, VA, 0x2000_0000, mapped >> 12, 0).expect("map large pages");
+                    // the entries of the large pages: in the PD0, or in the big page table it points to
+                    let pd0 = g.mem.test_find_pd0(root, VA).expect("PD0");
+                    let (table, step) = match page {
+                        0x20_0000 => (pd0, 16),
+                        _ => (g.mem.pde_target(g.mem.rd64(pd0)).expect("big page table"), 8),
+                    };
+                    let entries = |g: &Ga10xGpu| [0, 1, 2, 3].map(|i| g.mem.rd64(table + i * step));
+                    let before = entries(g);
+                    assert!(before[..=whole as usize].iter().all(|e| e & 1 != 0), "mapped with large pages");
+
+                    // Other 2 MiB slots use up the list's capacity, or the pool itself.
+                    let mut other = VA + 0x1000_0000;
+                    let mut full = Vec::new();
+                    if heap {
+                        while g.mem.test_vas_page_count(root) != g.mem.test_vas_page_cap(root) {
+                            g.mem.map4k(root, other, 0x2800_0000, false).expect("fill the list");
+                            other += 0x20_0000;
+                        }
+                    } else {
+                        full.extend(core::iter::from_fn(|| g.mem.alloc(0x1000, 0x1000)));
+                    }
+                    let used = g.mem.int_used;
+                    let pages = (end - VA) >> 12;
+                    {
+                        let _oom = heap.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
+                        assert_eq!(g.mem.unmap4k_range(root, VA, pages), Err(ENOMEM));
+                    }
+                    assert_eq!((entries(g), g.mem.int_used), (before, used), "page {page:#x}, heap {heap}");
+
+                    for p in full {
+                        g.mem.free(p, 0x1000);
+                    }
+                    g.mem.unmap4k_range(root, VA, pages).expect("the repeated unmap");
+                    assert_eq!(entries(g), [0; 4]);
+                    let pte = |va| g.mem.probe4k(root, va).1;
+                    assert_eq!((pte(VA) & 1, pte(end - 0x1000) & 1), (0, 0));
+                    for left in 0..3 {
+                        let pa = 0x2000_0000 + mapped - 0x3000 + left * 0x1000;
+                        assert_eq!((pte(end + left * 0x1000) >> 8) << 12, pa, "the rest of the cut page");
+                    }
+                    assert!(g.mem.free_tracked_vas_pages(root));
+                    assert_eq!(g.mem.int_used, 0);
+                });
+            }
+        }
+    }
+
     #[test]
     fn demote_2m_to_64k_tracking_oom_preserves_2m_leaf_and_releases_big_pt() {
         with_ram_backed_test_gpu(0x0007_0069, 0x540_0000, 128, false, |g, bitmap, _| {
