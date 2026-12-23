@@ -201,6 +201,32 @@ a new entry starts at SD-26.
   `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
+- **Stock**: UVM writes page table entries in a channel push (by CPU only to bootstrap some GPUs, `uvm_mmu_use_cpu`,
+  580.178.04 `uvm_mmu.c:268-276`). A push that fails is a channel error, and `uvm_channel_check_errors` makes it a
+  global fatal error (`uvm_channel.c:2092-2125`): from then on the UVM ioctls of every process return that error
+  (`uvm_api.h:53`, `:92`), and open and mmap fail (`uvm.c:147`, `:763`). So stock does not look at the status when it
+  clears the entries of a channel buffer (`uvm_va_range_destroy_channel`, `uvm_va_range.c:537-541`), and the split of
+  a 64 KiB entry (`block_gpu_map_big_and_4k`, `uvm_va_block.c:7103`) has no rollback.
+- **nvdriver**: Integrated UVM's CPU writes the entries, and a write or clear of a table in video memory can be refused.
+  Only the GPU VA space concerned is then held back:
+  - A channel resource or global GR context buffer whose entries are not confirmed clear: the VA space takes no new
+    mapping and no new channel until it is unregistered. Nothing retries the clear.
+  - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
+    4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
+    invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
+    either, because only one restore can be recorded.
+- **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
+  not have to stop UVM for every process.
+- **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
+  to write the entries.
+- **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
+  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (second case). In both cases replayable
+  faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY` (0x03).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range` and `PendingBigRestore`, comments
+  `stock divergence SD-82`; `split_64k_if_valid`, `retry_pending_big_restore`, `ensure_ready`, `is_quarantined`).
+- **Status**: open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read

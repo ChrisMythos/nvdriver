@@ -431,7 +431,7 @@ const RESERVED_BIG_LEAF_LEVEL: u8 = 5;
 /// did not complete. Retried by [`SysmemPageTree::retry_pending_big_restore`] (via
 /// [`SysmemPageTree::ensure_tlb_clean`], [`SysmemPageTree::ensure_ready`], and
 /// [`SysmemPageTree::prepare_unmap_boundaries_opt`]) and kept separate from `tlb_rollback_pending`
-/// so an unrelated TLB flush cannot clear it before the page-table restore lands.
+/// so an unrelated TLB flush cannot clear it before the page-table restore lands (stock divergence SD-82).
 #[derive(Clone, Copy)]
 struct PendingBigRestore {
     big_pt: u32,
@@ -2495,7 +2495,7 @@ impl SysmemPageTree {
 
     /// Unmaps `[va, va + length)` of a channel resource or global context buffer. No caller can retry the clear, so one
     /// that is not confirmed latches `channel_unmap_failed` (which a later TLB flush alone cannot clear) and the GPU
-    /// VA space stays quarantined until teardown/replacement.
+    /// VA space stays quarantined until teardown/replacement (stock divergence SD-82).
     fn clear_channel_range(&mut self, va: u64, length: u64) {
         if length > 0 && !self.unmap_range_best_effort(va, length) {
             self.channel_unmap_failed = true;
