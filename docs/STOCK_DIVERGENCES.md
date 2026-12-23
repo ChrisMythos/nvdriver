@@ -241,8 +241,9 @@ a new entry starts at SD-26.
   a 64 KiB entry (`block_gpu_map_big_and_4k`, `uvm_va_block.c:7103`) has no rollback.
 - **nvdriver**: Integrated UVM's CPU writes the entries, and a write or clear of a table in video memory can be refused.
   Only the GPU VA space concerned is then held back:
-  - A channel resource, global GR context buffer or SKED-reflected range whose entries are not confirmed clear: the VA
-    space takes no new mapping and no new channel until it is unregistered. Nothing retries the clear.
+  - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
+    confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
+    clear.
   - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
     4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
     invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
@@ -263,9 +264,9 @@ a new entry starts at SD-26.
   (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
   replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
   (0x03), which the program sees as `EAGAIN`.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `PendingBigRestore`, and `PendingOrphanClear`,
-  comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`, `retry_pending_big_restore`,
-  `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
+  `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
 ## UVM

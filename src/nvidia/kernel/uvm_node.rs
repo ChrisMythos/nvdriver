@@ -513,10 +513,10 @@ struct SysmemPageTree {
     pdb_detached: bool,
     /// Quarantine attempted `UNSET` after channel stop, but RM/GSP-RM has not yet confirmed it.
     quarantine_unset_pending: bool,
-    /// A channel-resource or global-context PTE clear could not be confirmed ([`Self::clear_channel_range`]):
+    /// A PTE clear that nothing repeats could not be confirmed ([`Self::note_refused_clear`]):
     /// a TLB flush alone cannot remove the stale PTEs, so the tree stays quarantined until
     /// `destroy()` tears down the GPU VA space.
-    channel_unmap_failed: bool,
+    clear_refused: bool,
     /// Per-closed-file retirement identity assigned in `release_file` so deferred managed-backing
     /// frees remain scoped to the closed file's own trees rather than every `KEPT_OWNER` tree.
     closed_owner: u16,
@@ -555,7 +555,7 @@ impl SysmemPageTree {
             channel_tlb_dirty: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
-            channel_unmap_failed: false,
+            clear_refused: false,
             closed_owner: 0,
             drain_flush_failed: false,
         }
@@ -1029,7 +1029,7 @@ impl SysmemPageTree {
         self.channel_tlb_dirty = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
-        self.channel_unmap_failed = false;
+        self.clear_refused = false;
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -2535,13 +2535,18 @@ impl SysmemPageTree {
     }
 
     /// Unmaps `[va, va + length)` of a channel resource, global context buffer or SKED-reflected range. No caller can
-    /// retry the clear, so one that is not confirmed latches `channel_unmap_failed` (which a later TLB flush alone
+    /// retry the clear, so one that is not confirmed latches `clear_refused` (which a later TLB flush alone
     /// cannot clear) and the GPU VA space stays quarantined until teardown/replacement (stock divergence SD-82).
     fn clear_channel_range(&mut self, va: u64, length: u64) {
         if length > 0 && !self.unmap_range_best_effort(va, length) {
-            self.channel_unmap_failed = true;
-            self.tlb_rollback_pending = true;
+            self.note_refused_clear();
         }
+    }
+
+    /// PTEs that no caller clears again may still be valid (stock divergence SD-82).
+    fn note_refused_clear(&mut self) {
+        self.clear_refused = true;
+        self.tlb_rollback_pending = true;
     }
 
     /// Unmaps `[base, base + length)`: whole 2 MiB windows ([`pde0_split::unmap_2m`], and every PTE of a 64 KiB
@@ -2787,13 +2792,19 @@ impl SysmemPageTree {
         false
     }
 
-    fn is_quarantined(&self) -> bool {
+    /// Whether an earlier failure still owes a page table write or a TLB invalidate, which [`Self::ensure_tlb_clean`]
+    /// tries again.
+    fn rollback_pending(&self) -> bool {
         self.tlb_rollback_pending
             || self.pending_big_restore.is_some()
             || self.pending_orphan_clear.is_some()
+    }
+
+    fn is_quarantined(&self) -> bool {
+        self.rollback_pending()
             || self.pdb_detached
             || self.quarantine_unset_pending
-            || self.channel_unmap_failed
+            || self.clear_refused
     }
 
     #[inline(never)]
@@ -2916,7 +2927,7 @@ impl SysmemPageTree {
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
         self.ensure_tlb_clean()?;
-        if self.pdb_detached || self.quarantine_unset_pending || self.channel_unmap_failed {
+        if self.pdb_detached || self.quarantine_unset_pending || self.clear_refused {
             return Err(status::INVALID_STATE);
         }
         Ok(())
@@ -3561,7 +3572,8 @@ where
             if let Some(bp) = big_pt {
                 let big_idx = (cur_ip >> 4) as u32;
                 let Some(pte_64k) = tree.read64(bp, big_idx * 8) else {
-                    return Err(no_mem(cur + (k as u64) * PAGE_4K));
+                    // The 4 KiB PTEs from `batch_start` on are only buffered.
+                    return Err(failed_at(batch_start.unwrap_or(k)));
                 };
                 if (pte_64k & mmu_v2::PTE_VALID_TRUE) != 0 {
                     flush_small_batch(
@@ -4118,10 +4130,9 @@ fn map_vram_4k_run(
 
 /// Runs the final checked TLB invalidate for an external mapping, or rolls back
 /// `[base, base + mapped_bytes)` with a checked rollback invalidate on any failure.
-/// If the rollback invalidate also fails or a clear is refused, marks `tree.tlb_rollback_pending`.
-/// `VaSpace::map_external_allocation` then quarantines the GPU VA space and keeps the pin, so an
-/// entry that is still valid reaches no freed memory, and a later invalidate alone does not reopen
-/// the VA space (`pdb_detached`).
+/// If the rollback invalidate also fails, marks `tree.tlb_rollback_pending` so
+/// further GPU access is blocked until a checked invalidate completes. After a refused clear an
+/// invalidate alone does not lift that ([`SysmemPageTree::note_refused_clear`]).
 fn finish_or_rollback_external_map_with(
     tree: &mut SysmemPageTree,
     base: u64,
@@ -4138,11 +4149,24 @@ fn finish_or_rollback_external_map_with(
     };
     if mapped_bytes > 0 {
         let unmapped = tree.unmap_range(base, mapped_bytes);
-        if flush(tree).is_err() || !unmapped {
+        if flush(tree).is_err() {
             tree.tlb_rollback_pending = true;
+        }
+        if !unmapped {
+            tree.note_refused_clear();
         }
     }
     err
+}
+
+/// Runs `bind` for a channel of `client` and invalidates the TLB of the GPU VA space it reports. The bind stands when
+/// that invalidate does not complete: it is owed then ([`SysmemPageTree::flush_rollback_tlb`]).
+fn bind_and_invalidate(client: u32, bind: impl FnOnce() -> (NvStatus, u32)) -> NvStatus {
+    let (st, gpu_id) = bind();
+    if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        tree.flush_rollback_tlb();
+    }
+    st
 }
 
 fn finish_or_rollback_external_map(
@@ -4962,7 +4986,7 @@ impl Backend for KernelUvmBackend {
             let unmapped = tree.unmap_range(base, length);
             let flushed = tree.flush_tlb_checked();
             if !unmapped {
-                tree.tlb_rollback_pending = true;
+                tree.note_refused_clear();
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
             }
             if let Err(st) = flushed {
@@ -5163,11 +5187,9 @@ impl Backend for KernelUvmBackend {
                 tree.globals_mapped = true;
             }
         }
-        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            tree.flush_rollback_tlb();
-        }
-        Ok(st)
+        Ok(bind_and_invalidate(client, || unsafe {
+            rmapi_node::bind_channel_context(client, handle, resources)
+        }))
     }
 
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
@@ -5615,11 +5637,7 @@ impl Backend for KernelUvmBackend {
     }
 
     fn external_map_rollback_pending(&self, gpu_va_space: u64) -> bool {
-        find_tree(gpu_va_space).is_some_and(|tree| {
-            tree.tlb_rollback_pending
-                || tree.pending_big_restore.is_some()
-                || tree.pending_orphan_clear.is_some()
-        })
+        find_tree(gpu_va_space).is_some_and(SysmemPageTree::rollback_pending)
     }
 
     fn flush_pending_external_rollback(
@@ -5670,9 +5688,7 @@ impl Backend for KernelUvmBackend {
                 && !gpu_can_service_eager_replayable_faults(tree.gpu_id);
             let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
             if keep_eager
-                && !tree.tlb_rollback_pending
-                && tree.pending_big_restore.is_none()
-                && tree.pending_orphan_clear.is_none()
+                && !tree.rollback_pending()
                 && range_span_fully_kept(table, eff_owner, base, end)
             {
                 return Ok(status::OK);
@@ -8631,6 +8647,8 @@ mod tests {
             pub(crate) fail_reads: bool,
             /// Reads from this one on (counted in `reads`) fail.
             pub(crate) fail_reads_from: Option<usize>,
+            /// Reads of the entry at this FB address fail.
+            pub(crate) fail_read_at: Option<u64>,
             pub(crate) scalar_writes: usize,
             pub(crate) batch_writes: usize,
             pub(crate) batch_zeros: usize,
@@ -8666,6 +8684,7 @@ mod tests {
                 fail_nth_batch_zero: None,
                 fail_reads: false,
                 fail_reads_from: None,
+                fail_read_at: None,
                 scalar_writes: 0,
                 batch_writes: 0,
                 batch_zeros: 0,
@@ -8796,7 +8815,10 @@ mod tests {
             on(window.gpu, |fake| {
                 let idx = fake.reads;
                 fake.reads += 1;
-                if fake.fail_reads || fake.fail_reads_from.is_some_and(|from| idx >= from) {
+                if fake.fail_reads
+                    || fake.fail_reads_from.is_some_and(|from| idx >= from)
+                    || fake.fail_read_at == Some(pa)
+                {
                     return None;
                 }
                 let word = usize::try_from(pa.checked_sub(BASE)? / 8)
@@ -12458,9 +12480,9 @@ mod tests {
         trees[0].pdb_detached = true;
         assert!(!eager_trees_ready_trylock(trees, OWNER));
         trees[0].pdb_detached = false;
-        trees[1].channel_unmap_failed = true;
+        trees[1].clear_refused = true;
         assert!(!eager_trees_ready_trylock(trees, OWNER));
-        trees[1].channel_unmap_failed = false;
+        trees[1].clear_refused = false;
         assert!(eager_trees_ready_trylock(trees, OWNER));
     }
 
@@ -13869,6 +13891,7 @@ mod tests {
         let tree = find_tree_mut(token).unwrap();
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
+        assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
     }
 
     #[test]
@@ -16343,7 +16366,7 @@ mod tests {
         }
 
         // 3. Channel-resource teardown across 2 windows with a fault on window C:
-        //    window D is still cleared best-effort AND the tree latches `channel_unmap_failed`
+        //    window D is still cleared best-effort AND the tree latches `clear_refused`
         //    (quarantined) so unresolved clears are never mistaken for clean teardown.
         let mut backend = KernelUvmBackend::default();
         let chan_res = ChannelResource {
@@ -16372,8 +16395,8 @@ mod tests {
         {
             let t = find_tree_mut(TOKEN).unwrap();
             assert!(
-                t.channel_unmap_failed && t.is_quarantined(),
-                "unresolved channel-resource clear must latch channel_unmap_failed quarantine"
+                t.clear_refused && t.is_quarantined(),
+                "unresolved channel-resource clear must latch clear_refused quarantine"
             );
             let (p0_d, i0_d) = t.pde0_of(chan_va + 2 * PAGE_4K).unwrap();
             let sp_d = t.find_child(p0_d, i0_d).unwrap();
@@ -16384,8 +16407,8 @@ mod tests {
             assert_eq!(locked(|| t.flush_tlb_checked()), Ok(()));
             assert!(locked(|| t.invalidate_for_split()));
             assert!(
-                t.channel_unmap_failed && t.is_quarantined(),
-                "TLB flush/split invalidate must not clear channel_unmap_failed"
+                t.clear_refused && t.is_quarantined(),
+                "TLB flush/split invalidate must not clear clear_refused"
             );
             assert_eq!(
                 locked(|| t.ensure_ready()),
@@ -16543,13 +16566,13 @@ mod tests {
                 assert!(!tree.split_64k_if_valid(p0, i0, va2, small_pt, false, SplitTlb::Locked));
                 assert!(tree.pending_big_restore.is_some());
                 // A disjoint channel range at `va` is cleared: `va2`'s pending restore keeps the tree
-                // quarantined, but must not latch the teardown-only `channel_unmap_failed`.
+                // quarantined, but must not latch the teardown-only `clear_refused`.
                 assert_eq!(live_ptes(&tree, va, 16), [true; 16]);
                 tree.clear_channel_range(va, PAGE_64K);
                 assert_eq!(live_ptes(&tree, va, 16), [false; 16]);
                 assert!(tree.pending_big_restore.is_some());
                 assert!(tree.is_quarantined());
-                assert!(!tree.channel_unmap_failed);
+                assert!(!tree.clear_refused);
                 // Best-effort unmap on `va2` zeroes `big_pt[1]` and retires `pending_big_restore`.
                 assert!(tree.unmap_range_best_effort(va2, PAGE_64K));
                 assert_eq!(tree.read64(big_pt, 8).unwrap(), 0);
@@ -16598,7 +16621,7 @@ mod tests {
                 });
                 assert!(!tree.split_64k_if_valid(p0, i0, va4, small_pt, false, SplitTlb::Locked));
                 assert!(tree.pending_big_restore.is_some());
-                assert!(!tree.channel_unmap_failed);
+                assert!(!tree.clear_refused);
                 // From here only the table of the pending restore refuses writes.
                 let big_table = tree.pages.as_slice()[big_pt].phys;
                 fake_vid_mem::with(|f| {
@@ -16608,10 +16631,10 @@ mod tests {
                 assert_eq!(live_ptes(&tree, va5, 1), [true]);
                 tree.clear_channel_range(va5, PAGE_4K);
                 assert_eq!(live_ptes(&tree, va5, 1), [false]);
-                assert!(!tree.channel_unmap_failed);
+                assert!(!tree.clear_refused);
                 assert!(tree.pending_big_restore.is_some());
                 tree.clear_channel_range(va4 + PAGE_4K, PAGE_4K);
-                assert!(tree.channel_unmap_failed);
+                assert!(tree.clear_refused);
                 assert!(tree.pending_big_restore.is_some());
                 fake_vid_mem::with(|f| f.fail_scalar_write_table = None);
 
@@ -16924,6 +16947,81 @@ mod tests {
         }
     }
 
+    /// The rollback of an external map whose clear is refused leaves PTEs that may be valid. With an unconfirmed channel
+    /// stop the page directory stays attached, so an invalidate that completes must not open the VA space again.
+    #[test]
+    fn a_refused_clear_in_an_external_rollback_keeps_the_va_space_closed() {
+        const GPU: u32 = 37;
+        const VA: u64 = 0x3_0000_0000;
+        for refused in [false, true] {
+            let _vid = fake_vid_mem::install(GPU, 1, 32);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            assert!(map_sysmem_from(&mut tree, VA, 16, false, |page| 0x4_0000_0000 + page * 2 * PAGE_4K).is_ok());
+            {
+                let _tlb = TlbInvalidateGuard::fails();
+                fake_vid_mem::with(|f| f.fail_nth_batch_zero = refused.then_some(f.batch_zeros));
+                assert_eq!(
+                    locked(|| finish_or_rollback_external_map(&mut tree, VA, 16 * PAGE_4K, None)),
+                    nv_rs_core::rmapi::status::TIMEOUT
+                );
+                fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
+            }
+            assert_eq!(sysmem_pte_at(&tree, VA) != 0, refused);
+            assert!(tree.rollback_pending(), "the caller quarantines the VA space and keeps the pin");
+            let outcome = quarantine_tree_with(&mut tree, false, |_, _, _| unreachable!("a channel may still run"));
+            assert_eq!((outcome, tree.hold), (QuarantineOutcome::Confirmed, TreeHold::Unstopped));
+
+            let _tlb = TlbInvalidateGuard::completes();
+            let want = if refused { Err(status::INVALID_STATE) } else { Ok(()) };
+            assert_eq!(locked(|| tree.ensure_ready()), want);
+            assert_eq!(tree.is_quarantined(), refused);
+            locked(|| tree.destroy(&mut pools));
+        }
+    }
+
+    /// The 64 KiB PTE over the second chunk cannot be read while the 4 KiB PTEs of the first one are still buffered: no
+    /// page was mapped, and the rollback keeps every old translation.
+    #[test]
+    fn external_sysmem_unreadable_64k_pte_does_not_count_the_buffered_ptes() {
+        const GPU: u32 = 36;
+        const VA: u64 = 0x3_0000_0000;
+        // A 64 KiB PTE for chunk 0, 4 KiB PTEs for the others.
+        let dma = |phys: u64, page: u64| phys + if page < 16 { page } else { page * 2 } * PAGE_4K;
+        let _tlb = TlbInvalidateGuard::completes();
+        // (first page of the map, unreadable chunk, pages mapped before it)
+        for (first, chunk, mapped) in [(16, 2, 0), (16, 1, 0), (20, 3, 0)] {
+            let _vid = fake_vid_mem::install(GPU, 1, 32);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            assert!(map_sysmem_from(&mut tree, VA, 64, false, |page| dma(0x4_0000_0000, page)).is_ok());
+            let ptes = |tree: &SysmemPageTree| {
+                (0..64).map(|page| sysmem_pte_at(tree, VA + page * PAGE_4K)).collect::<std::vec::Vec<_>>()
+            };
+            let before = ptes(&tree);
+            assert!(before.iter().all(|&pte| pte != 0));
+            let (p0, i0) = tree.pde0_of(VA).unwrap();
+            let big = tree.find_big_child(p0, i0).expect("64 KiB table");
+
+            let base = VA + first * PAGE_4K;
+            let at = tree.pages.as_slice()[big].phys + chunk * 8;
+            fake_vid_mem::with(|f| f.fail_read_at = Some(at));
+            let failure =
+                map_sysmem_from(&mut tree, base, 64 - first, false, |page| dma(0x8_0000_0000, first + page))
+                    .unwrap_err();
+            fake_vid_mem::with(|f| f.fail_read_at = None);
+            assert_eq!((failure.status, failure.mapped_bytes), (status::NO_MEMORY, mapped * PAGE_4K));
+            assert_eq!(ptes(&tree), before, "chunk {chunk}");
+            let rollback = locked(|| {
+                finish_or_rollback_external_map(&mut tree, base, failure.mapped_bytes, Some(failure.status))
+            });
+            assert_eq!(rollback, status::NO_MEMORY);
+            assert_eq!(ptes(&tree), before, "chunk {chunk}");
+            assert!(!tree.is_quarantined());
+            locked(|| tree.destroy(&mut pools));
+        }
+    }
+
     /// A 2 MiB PTE whose store fails after 4 KiB PTEs of the same map landed: the failure covers its window only when
     /// the PTE is in place or cannot be read back, and the rollback then clears it.
     #[test]
@@ -17076,7 +17174,7 @@ mod tests {
             );
 
             // A PTE left behind survives any TLB flush, so the flush must not make the tree usable again.
-            assert_eq!(tree.channel_unmap_failed, refused_clear.is_some());
+            assert_eq!(tree.clear_refused, refused_clear.is_some());
             assert_eq!(locked(|| tree.flush_tlb_checked()), Ok(()));
             if refused_clear.is_some() {
                 assert!(tree.is_quarantined());
@@ -17111,7 +17209,7 @@ mod tests {
         let tree = find_tree_mut(TOKEN).unwrap();
         assert_eq!(live_ptes(tree, va, 5), [false; 5]);
         assert_eq!(live_ptes(tree, VA, 8), [true; 8], "the rollback clears only its own range");
-        assert!(!tree.channel_unmap_failed);
+        assert!(!tree.clear_refused);
         locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
     }
 
@@ -17343,7 +17441,7 @@ mod tests {
             for i in 0..5u16 {
                 assert_ne!(table_word(tree, table, i) & mmu_v2::PTE_VALID_TRUE, 0);
             }
-            assert!(!tree.channel_unmap_failed);
+            assert!(!tree.clear_refused);
             assert!(tree.is_quarantined());
             assert!(backend.external_map_rollback_pending(TOKEN));
 
@@ -17443,7 +17541,7 @@ mod tests {
 
             let tree = find_tree_mut(TOKEN).unwrap();
             assert_eq!(live_ptes(tree, target_va, 5), [false; 5]);
-            assert!(!tree.channel_unmap_failed);
+            assert!(!tree.clear_refused);
             assert!(tree.tlb_rollback_pending && tree.is_quarantined());
             assert_eq!(
                 locked(|| tree.ensure_ready()),
@@ -17472,9 +17570,10 @@ mod tests {
     /// The TLB invalidate after an unmap or in the rollback of a prefetch does not complete: the GPU may still use what
     /// was cleared, so the next request repeats the invalidate and is refused until one completes.
     #[test]
-    fn a_failed_invalidate_after_an_unmap_or_prefetch_is_retried_before_the_next_request() {
+    fn a_failed_invalidate_after_an_unmap_prefetch_or_bind_is_retried_before_the_next_request() {
         const GPU: u32 = 34;
-        const TOKEN: u64 = 0x3401;
+        const CLIENT: u32 = 0xc1d0_3401;
+        const TOKEN: u64 = ((CLIENT as u64) << 32) | 0x3401;
         const VA: u64 = 0x3_0000_0000;
         let flushes = std::rc::Rc::new(core::cell::Cell::new(0usize));
         let counted = flushes.clone();
@@ -17486,7 +17585,7 @@ mod tests {
             alignment: PAGE_4K,
             page_size: PAGE_4K,
         };
-        for prefetch in [false, true] {
+        for request in ["unmap", "prefetch", "bind"] {
             let _ranges = RealFlushGuard;
             locked(|| {
                 let _vid = fake_vid_mem::install(GPU, 1, 16);
@@ -17502,7 +17601,11 @@ mod tests {
 
                 let tlb = TlbInvalidateGuard::fails();
                 flushes.set(0);
-                if prefetch {
+                if request == "bind" {
+                    // The bind itself needs a live channel; only its status and GPU come back from it.
+                    let bound = bind_and_invalidate(CLIENT, || (status::OK, GPU));
+                    assert_eq!(bound, status::OK, "the bind stands");
+                } else if request == "prefetch" {
                     // SAFETY: this test holds `PageTreesTestGuard` and the only reference to the ranges.
                     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
                     push_managed_page(ranges, 1, VA);
@@ -17516,13 +17619,13 @@ mod tests {
                 } else {
                     assert_eq!(backend.unmap_sked_reflected(TOKEN, VA, PAGE_4K), Ok(()));
                 }
-                assert_eq!(flushes.get(), 1, "prefetch {prefetch}");
+                assert_eq!(flushes.get(), 1, "{request}");
 
                 assert_eq!(next(&mut backend), nv_rs_core::rmapi::status::TIMEOUT);
-                assert_eq!(flushes.get(), 2, "prefetch {prefetch}");
+                assert_eq!(flushes.get(), 2, "{request}");
                 drop(tlb);
                 let _tlb = TlbInvalidateGuard::completes();
-                assert_eq!(next(&mut backend), status::OK, "prefetch {prefetch}");
+                assert_eq!(next(&mut backend), status::OK, "{request}");
                 assert!(!find_tree_mut(TOKEN).unwrap().is_quarantined());
             });
         }
