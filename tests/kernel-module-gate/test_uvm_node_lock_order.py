@@ -476,7 +476,6 @@ def uvm_vma_ops_hardening_errors(uvm_c):
         )
         remap_guard = (
             r"handle\s*&&\s*original\s*&&\s*original->vm_mm\s*&&\s*"
-            r"\(!group\s*\|\|\s*atomic_read\(&group->disabled\)\s*==\s*0\)\s*&&\s*"
             r"original->vm_ops\s*!=\s*&nv_rs_uvm_vm_ops_disabled"
         )
         remap_guard_pos = unconditional_c_statement_pos(
@@ -511,15 +510,14 @@ def uvm_vma_ops_hardening_errors(uvm_c):
                 )
                 closed = unconditional_c_statement_pos(
                     remap_err_if[2],
-                    r"\bnv_rs_uvm_close_vma_range_locked\s*\(\s*handle\s*,\s*original\s*,\s*NULL\s*,\s*false\s*\)\s*;",
+                    r"\bnv_rs_uvm_close_vma_range_locked\s*\(\s*handle\s*,\s*original\s*,\s*false\s*\)\s*;",
                     ignore_pp=False,
                 )
                 if dis_orig is None or closed is None or dis_orig >= closed:
                     errors.append("pre-6.9 remap error must disable original VMA before nv_rs_uvm_close_vma_range_locked")
 
-    # Shared close helper must atomically disable the shared VMA group (never walking/mutating
-    # sibling VMAs under a potentially downgraded read mmap_lock) and zap enclosing file span
-    # before infallible whole-span close on OOM fallback.
+    # Shared close helper must zap the enclosing file span before the infallible whole-span close on
+    # OOM fallback, and never walk/mutate other VMAs under a potentially downgraded read mmap_lock.
     close_helper = c_body(uvm_c, "nv_rs_uvm_close_vma_range_locked")
     if re.search(r"\bfind_vma\s*\(", close_helper):
         errors.append("nv_rs_uvm_close_vma_range_locked must not walk/mutate sibling VMAs under close")
@@ -527,10 +525,6 @@ def uvm_vma_ops_hardening_errors(uvm_c):
     if fallback_if is None:
         errors.append("nv_rs_uvm_close_vma_range_locked missing OOM enclosing-span fallback block")
     else:
-        mark_dis = re.search(
-            r"\bif\s*\(\s*group\s*\)\s*atomic_set\s*\(\s*&group->disabled\s*,\s*1\s*\)\s*;",
-            fallback_if[2],
-        )
         zap_enc = unconditional_c_statement_pos(
             fallback_if[2], r"\bnv_rs_uvm_zap_file_va_span\s*\(\s*vma\s*,\s*full_start\s*,\s*full_end\s*\)\s*;"
         )
@@ -538,11 +532,10 @@ def uvm_vma_ops_hardening_errors(uvm_c):
             fallback_if[2],
             r"\bnv_rs_uvm_file_vma_closed\s*\(\s*handle->state\s*,\s*full_start\s*,\s*full_end\s*,\s*false\s*,\s*NULL\s*,\s*NULL\s*\)\s*;",
         )
-        if mark_dis is None or zap_enc is None or retry_close is None or max(mark_dis.start(), zap_enc) >= retry_close:
-            errors.append("nv_rs_uvm_close_vma_range_locked fallback must atomically disable group and zap enclosing span before whole-span close")
+        if zap_enc is None or retry_close is None or zap_enc >= retry_close:
+            errors.append("nv_rs_uvm_close_vma_range_locked fallback must zap enclosing span before whole-span close")
 
-    # Shared .open prepare helper must handle fork via nv_rs_uvm_disable_forked_vma and
-    # detach already-disabled groups without touching Rust state.
+    # Shared .open prepare helper must handle fork via nv_rs_uvm_disable_forked_vma.
     prep_body = c_body(uvm_c, "nv_rs_uvm_vma_open_prepare")
     prep_fork = c_if_block(prep_body, r"is_fork")
     if prep_fork is None or (
@@ -550,18 +543,12 @@ def uvm_vma_ops_hardening_errors(uvm_c):
         or unconditional_c_statement_pos(prep_fork[2], r"\breturn\s+false\s*;") is None
     ):
         errors.append("nv_rs_uvm_vma_open_prepare must dispatch fork to nv_rs_uvm_disable_forked_vma and return false")
-    prep_dis = c_if_block(prep_body, r"atomic_read\(&group->disabled\)\s*!=\s*0")
-    if prep_dis is None or (
-        unconditional_c_statement_pos(prep_dis[2], r"\bnv_rs_uvm_detach_vma\s*\(\s*vma\s*\)\s*;") is None
-        or unconditional_c_statement_pos(prep_dis[2], r"\breturn\s+false\s*;") is None
-    ):
-        errors.append("nv_rs_uvm_vma_open_prepare must detach already-disabled groups and return false")
 
-    # Semaphore VMA .open: calls shared open_prepare; same-mm path disables group and revokes
-    # BOTH vma and original unconditionally before notifying Rust via nv_rs_uvm_close_vma_range_locked.
+    # Semaphore VMA .open: calls shared open_prepare; same-mm path revokes BOTH
+    # vma and original unconditionally before notifying Rust via nv_rs_uvm_close_vma_range_locked.
     sem_open = c_body(uvm_c, "nv_rs_uvm_vma_open_semaphore")
     sem_prep = re.search(
-        r"\bif\s*\(\s*!nv_rs_uvm_vma_open_prepare\s*\(\s*vma\s*,\s*&original\s*,\s*&group\s*,\s*&handle\s*\)\s*\)\s*return\s*;",
+        r"\bif\s*\(\s*!nv_rs_uvm_vma_open_prepare\s*\(\s*vma\s*,\s*&original\s*,\s*&handle\s*\)\s*\)\s*return\s*;",
         sem_open,
     )
     if sem_prep is None or first_unconditional_c_exit_pos(sem_open[:sem_prep.start()]) is not None:
@@ -571,7 +558,7 @@ def uvm_vma_ops_hardening_errors(uvm_c):
         dis_vma = unconditional_c_statement_pos(sem_tail, r"\bnv_rs_uvm_disable_vma\s*\(\s*vma\s*\)\s*;")
         dis_orig = unconditional_c_statement_pos(sem_tail, r"\bnv_rs_uvm_disable_vma\s*\(\s*original\s*\)\s*;")
         closed_pos = unconditional_c_statement_pos(
-            sem_tail, r"\bnv_rs_uvm_close_vma_range_locked\s*\(\s*handle\s*,\s*original\s*,\s*NULL\s*,\s*false\s*\)\s*;"
+            sem_tail, r"\bnv_rs_uvm_close_vma_range_locked\s*\(\s*handle\s*,\s*original\s*,\s*false\s*\)\s*;"
         )
         if dis_vma is None or dis_orig is None or closed_pos is None:
             errors.append("nv_rs_uvm_vma_open_semaphore must revoke both vma and original before nv_rs_uvm_close_vma_range_locked")
@@ -579,11 +566,11 @@ def uvm_vma_ops_hardening_errors(uvm_c):
             errors.append("nv_rs_uvm_vma_open_semaphore must revoke both split pieces before notifying Rust")
 
     # Eager VMA .open: calls shared open_prepare; non-split move detaches vma WITHOUT zapping
-    # original; split failure disables group and revokes BOTH original and vma before
+    # original; split failure revokes BOTH original and vma before
     # nv_rs_uvm_close_vma_range_locked and returns; success publishes new_ctx strictly AFTER split.
     eager_open = c_body(uvm_c, "nv_rs_uvm_vma_open_eager")
     eager_prep = re.search(
-        r"\bif\s*\(\s*!nv_rs_uvm_vma_open_prepare\s*\(\s*vma\s*,\s*&original\s*,\s*&group\s*,\s*&handle\s*\)\s*\)\s*return\s*;",
+        r"\bif\s*\(\s*!nv_rs_uvm_vma_open_prepare\s*\(\s*vma\s*,\s*&original\s*,\s*&handle\s*\)\s*\)\s*return\s*;",
         eager_open,
     )
     if eager_prep is None or first_unconditional_c_exit_pos(eager_open[:eager_prep.start()]) is not None:
@@ -619,16 +606,15 @@ def uvm_vma_ops_hardening_errors(uvm_c):
                 errors.append("nv_rs_uvm_vma_open_eager missing if (rc) error block after split")
             else:
                 _, err_end, err_body = err_if
-                dis_grp = unconditional_c_statement_pos(err_body, r"\batomic_set\s*\(\s*&group->disabled\s*,\s*1\s*\)\s*;")
                 dis_orig = unconditional_c_statement_pos(err_body, r"\bnv_rs_uvm_disable_vma\s*\(\s*original\s*\)\s*;")
                 dis_vma = unconditional_c_statement_pos(err_body, r"\bnv_rs_uvm_disable_vma\s*\(\s*vma\s*\)\s*;")
                 closed = unconditional_c_statement_pos(
-                    err_body, r"\bnv_rs_uvm_close_vma_range_locked\s*\(\s*handle\s*,\s*original\s*,\s*NULL\s*,\s*false\s*\)\s*;"
+                    err_body, r"\bnv_rs_uvm_close_vma_range_locked\s*\(\s*handle\s*,\s*original\s*,\s*false\s*\)\s*;"
                 )
                 ret = unconditional_c_statement_pos(err_body, r"\breturn\s*;")
-                if (dis_grp is None or dis_orig is None or dis_vma is None or closed is None or ret is None
-                        or max(dis_grp, dis_orig, dis_vma) >= closed or closed >= ret):
-                    errors.append("nv_rs_uvm_vma_open_eager split error must disable group and revoke both original and vma before nv_rs_uvm_close_vma_range_locked and return")
+                if (dis_orig is None or dis_vma is None or closed is None or ret is None
+                        or max(dis_orig, dis_vma) >= closed or closed >= ret):
+                    errors.append("nv_rs_uvm_vma_open_eager split error must revoke both original and vma before nv_rs_uvm_close_vma_range_locked and return")
                 after_err = eager_tail[err_end:]
                 if unconditional_c_statement_pos(after_err, r"\bvma->vm_private_data\s*=\s*new_ctx\s*;") is None:
                     errors.append("nv_rs_uvm_vma_open_eager must unconditionally publish vma->vm_private_data = new_ctx after split succeeds")
@@ -638,10 +624,8 @@ def uvm_vma_ops_hardening_errors(uvm_c):
     eager_mremap = c_body(uvm_c, "nv_rs_uvm_vma_mremap_eager")
     if unconditional_c_statement_pos(eager_mremap, r"\bnv_rs_uvm_zap_vma_file_range\s*\(\s*new_vma\s*\)\s*;") is None:
         errors.append("nv_rs_uvm_vma_mremap_eager must unconditionally zap new_vma file range")
-    # The one exception: a source of a disabled group had no PTEs, and its offsets may be reused.
-    mremap_exits = re.findall(r"\bif\s*\(([^;{]*)\)\s*return\b", eager_mremap)
-    if [e.strip() for e in mremap_exits] != ["new_vma->vm_private_data == NV_RS_UVM_VMA_SOURCE_DISABLED"]:
-        errors.append("nv_rs_uvm_vma_mremap_eager may skip the zap only for a source of a disabled group")
+    if re.search(r"\bif\b", eager_mremap):
+        errors.append("nv_rs_uvm_vma_mremap_eager must zap every moved VMA, without a condition")
 
     # Empty-VMA close must not pass length 0 to unmap_mapping_range() (which zaps to EOF).
     zap_span_body = c_body(uvm_c, "nv_rs_uvm_zap_file_va_span")
@@ -1575,7 +1559,6 @@ class TestNodeLockOrder(unittest.TestCase):
         )
         remap_guard_src = (
             "if (handle && original && original->vm_mm &&\n"
-            "            (!group || atomic_read(&group->disabled) == 0) &&\n"
             "            original->vm_ops != &nv_rs_uvm_vm_ops_disabled)"
         )
         for bad_guard in (remap_guard_src.replace("&&", "&& 0 &&", 1), f"if (0) {remap_guard_src}"):
@@ -1600,8 +1583,6 @@ class TestNodeLockOrder(unittest.TestCase):
             )
         legacy_err_disable = (
             "if (rc) {\n"
-            "                if (group)\n"
-            "                    atomic_set(&group->disabled, 1);\n"
             "                nv_rs_uvm_disable_vma(original);"
         )
         reject_vma_ops(
@@ -1619,7 +1600,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 "nv_rs_uvm_vma_open_semaphore must revoke both vma and original before"
                 " nv_rs_uvm_close_vma_range_locked",
             )
-        sem_close = "nv_rs_uvm_close_vma_range_locked(handle, original, NULL, false);"
+        sem_close = "nv_rs_uvm_close_vma_range_locked(handle, original, false);"
         reject_vma_ops(
             f"{sem_pair}\n    {sem_close}",
             f"{sem_close}\n    {sem_pair}",
@@ -1638,22 +1619,25 @@ class TestNodeLockOrder(unittest.TestCase):
             "    return 0;",
             "nv_rs_uvm_vma_mremap_eager must unconditionally zap new_vma file range",
         )
-        # Skipping that zap for every detached destination (NULL), not only for a disabled source, must fail.
+        # So must any early exit in front of that zap.
         reject_vma_ops(
-            "new_vma->vm_private_data == NV_RS_UVM_VMA_SOURCE_DISABLED",
-            "new_vma->vm_private_data == NULL",
-            "nv_rs_uvm_vma_mremap_eager may skip the zap only for a source of a disabled group",
+            "    nv_rs_uvm_zap_vma_file_range(new_vma);\n    return 0;",
+            "    if (!new_vma->vm_private_data)\n        return 0;\n"
+            "    nv_rs_uvm_zap_vma_file_range(new_vma);\n    return 0;",
+            "nv_rs_uvm_vma_mremap_eager must zap every moved VMA, without a condition",
         )
-        # Close fallback: skipping atomic group disable or enclosing-span zap before whole-span close must fail.
-        for dropped in (
-            "        if (group)\n            atomic_set(&group->disabled, 1);",
-            "        nv_rs_uvm_zap_file_va_span(vma, full_start, full_end);",
-        ):
+        # Close fallback: skipping the enclosing-span zap or doing it after the whole-span close must fail.
+        fallback_zap = "        nv_rs_uvm_zap_file_va_span(vma, full_start, full_end);\n"
+        fallback_close = (
+            "        mutex_lock(&nv_rs_uvm_lock);\n"
+            "        nv_rs_uvm_file_vma_closed(handle->state, full_start, full_end, false, NULL, NULL);\n"
+            "        mutex_unlock(&nv_rs_uvm_lock);\n"
+        )
+        for bad_fallback in (fallback_close, fallback_close + fallback_zap):
             reject_vma_ops(
-                dropped,
-                "",
-                "nv_rs_uvm_close_vma_range_locked fallback must atomically disable group and zap"
-                " enclosing span before whole-span close",
+                fallback_zap + fallback_close,
+                bad_fallback,
+                "nv_rs_uvm_close_vma_range_locked fallback must zap enclosing span before whole-span close",
             )
 
         # Eager split: moving vma->vm_private_data = new_ctx before split or wrapping in if (0) must fail,
@@ -1674,7 +1658,7 @@ class TestNodeLockOrder(unittest.TestCase):
             reject_vma_ops(
                 "nv_rs_uvm_disable_vma(original);\n        nv_rs_uvm_disable_vma(vma);",
                 remaining,
-                "nv_rs_uvm_vma_open_eager split error must disable group and revoke both original and vma"
+                "nv_rs_uvm_vma_open_eager split error must revoke both original and vma"
                 " before nv_rs_uvm_close_vma_range_locked and return",
             )
 
@@ -1775,16 +1759,12 @@ struct file {
     int f_count; /* counted only where a test sets it */
 };
 typedef struct { int v; } atomic_t;
-struct mm_struct { int id; int mmap_lock_read_only; atomic_t mm_users; int mm_count; };
+struct mm_struct { int id; atomic_t mm_users; int mm_count; };
 struct task_struct { struct mm_struct *mm; };
 static struct task_struct g_task;
 static struct task_struct *current = &g_task;
-typedef struct { unsigned int refs; } refcount_t;
 static void atomic_set(atomic_t *a, int v) { a->v = v; }
 static int atomic_read(const atomic_t *a) { return a->v; }
-static void refcount_set(refcount_t *r, unsigned int n) { r->refs = n; }
-static void refcount_inc(refcount_t *r) { assert(r->refs > 0); r->refs++; }
-static bool refcount_dec_and_test(refcount_t *r) { assert(r->refs > 0); return --r->refs == 0; }
 struct vm_fault { int dummy; };
 struct vm_area_struct;
 struct vm_operations_struct {
@@ -1948,9 +1928,9 @@ static int g_exiting_close_calls;
 static u64 g_last_close_start;
 static u64 g_last_close_end;
 static int g_close_saw_zaps;
-static bool g_close_inject_oom_once;
-static u64 g_close_oom_enc_start;
-static u64 g_close_oom_enc_end;
+static int g_partial_close_calls;
+static bool g_partial_close_expected; /* no .close may cut through a range, except in the forced case 9 */
+static bool g_split_noop; /* a split reports success and does nothing: only to force a partial close */
 static int g_remap_calls;
 static int g_remap_rc;
 static void *g_last_remap_vma;
@@ -2015,9 +1995,8 @@ static void reset_trace(void) {
     g_last_close_start = 0;
     g_last_close_end = 0;
     g_close_saw_zaps = 0;
-    g_close_inject_oom_once = false;
-    g_close_oom_enc_start = 0;
-    g_close_oom_enc_end = 0;
+    g_partial_close_calls = 0;
+    g_split_noop = false;
     g_remap_calls = 0;
     g_remap_rc = 0;
     g_last_remap_vma = NULL;
@@ -2056,6 +2035,27 @@ static void unmap_mapping_range(struct address_space *m, loff_t off, loff_t len,
     }
 }
 
+/* The managed ranges of the Rust tables. */
+struct managed_range { void *file; u64 start, end; };
+static struct managed_range g_ranges[32];
+static void range_add(void *file, u64 start, u64 end) {
+    struct managed_range *free_slot = NULL;
+    for (int i = 0; i < 32; ++i) {
+        struct managed_range *r = &g_ranges[i];
+        if (!r->file)
+            free_slot = r;
+        assert(r->file != file || r->end <= start || end <= r->start);
+    }
+    assert(free_slot);
+    *free_slot = (struct managed_range) { file, start, end };
+}
+static bool range_exists(void *file, u64 start, u64 end) {
+    for (int i = 0; i < 32; ++i)
+        if (g_ranges[i].file == file && g_ranges[i].start == start && g_ranges[i].end == end)
+            return true;
+    return false;
+}
+
 static const unsigned char g_uvm_file_template[64] = { 0 };
 static size_t nv_rs_uvm_file_size(void) { return sizeof(g_uvm_file_template); }
 static size_t nv_rs_uvm_file_align(void) { return 8; }
@@ -2064,6 +2064,9 @@ static int g_file_init_rc;
 static int nv_rs_uvm_file_init(void *state) { assert(g_rmapi_lock && state); return g_file_init_rc; }
 static void nv_rs_uvm_file_release(void *state) {
     assert(g_rmapi_lock && nv_rs_uvm_lock.locked && state);
+    for (int i = 0; i < 32; ++i)
+        if (g_ranges[i].file == state)
+            g_ranges[i].file = NULL;
     g_release_calls++;
 }
 static void nv_rs_uvm_file_mm_shutdown(void *state) {
@@ -2072,17 +2075,20 @@ static void nv_rs_uvm_file_mm_shutdown(void *state) {
 }
 static int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end, u64 off,
                                bool shared_rw, bool same_mm, u8 *kind_out) {
-    (void)file; (void)vma; (void)start; (void)end; (void)off; (void)shared_rw;
+    (void)vma; (void)off; (void)shared_rw;
     assert(nv_rs_uvm_lock.locked);
     g_mmap_same_mm = same_mm;
+    if (g_mmap_rc == 0 && g_mmap_kind == NV_RS_UVM_VMA_EAGER)
+        range_add(file, start, end);
     if (g_mmap_rc == 0 && kind_out)
         *kind_out = g_mmap_kind;
     return g_mmap_rc;
 }
-/* As in Rust: a close of a dying process frees nothing and always completes. */
+/* As in Rust when it is out of memory: whole ranges close, a close that cuts through a range changes
+ * nothing and answers the span around it. A close of a dying process frees nothing and completes. */
 static bool nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool exiting,
                                       u64 *enclosing_start, u64 *enclosing_end) {
-    (void)file;
+    u64 full_start = start, full_end = end;
     assert(nv_rs_uvm_lock.locked);
     if (exiting) {
         assert(start < end && enclosing_start && enclosing_end);
@@ -2095,33 +2101,63 @@ static bool nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool exiti
     g_close_saw_zaps = g_zap_count;
     if (g_close_saw_live_ptes_for_vma_idx >= 0 && g_close_saw_live_ptes_for_vma_idx < g_pte_count)
         g_close_observed_target_pte_live = g_ptes[g_close_saw_live_ptes_for_vma_idx].live;
-    if (g_close_inject_oom_once && enclosing_start && enclosing_end) {
-        g_close_inject_oom_once = false;
-        *enclosing_start = g_close_oom_enc_start;
-        *enclosing_end = g_close_oom_enc_end;
+    for (int i = 0; i < 32; ++i) {
+        struct managed_range *r = &g_ranges[i];
+        if (r->file != file || r->end <= start || end <= r->start)
+            continue;
+        full_start = r->start < full_start ? r->start : full_start;
+        full_end = r->end > full_end ? r->end : full_end;
+    }
+    if (full_start != start || full_end != end) {
+        assert(g_partial_close_expected && enclosing_start && enclosing_end);
+        g_partial_close_calls++;
+        *enclosing_start = full_start;
+        *enclosing_end = full_end;
         return false;
     }
+    for (int i = 0; i < 32; ++i)
+        if (g_ranges[i].file == file && g_ranges[i].start < end && g_ranges[i].end > start)
+            g_ranges[i].file = NULL;
     return true;
 }
 /* A split takes one of the few free range slots until it is undone, as in the Rust table. */
 static int nv_rs_uvm_file_vma_split(void *file, u64 boundary) {
-    (void)file;
     assert(nv_rs_uvm_lock.locked);
     g_split_calls++;
     g_last_split_boundary = boundary;
     if (g_split_rc == 0 && g_live_splits == MAX_LIVE_SPLITS)
         return -ENOMEM;
-    if (g_split_rc == 0)
-        g_live_splits++;
-    return g_split_rc;
+    if (g_split_rc || g_split_noop)
+        return g_split_rc;
+    g_live_splits++;
+    for (int i = 0; i < 32; ++i) {
+        struct managed_range *r = &g_ranges[i];
+        if (r->file == file && r->start < boundary && boundary < r->end) {
+            u64 end = r->end;
+            r->end = boundary;
+            range_add(file, boundary, end);
+            break;
+        }
+    }
+    return 0;
 }
 static void nv_rs_uvm_file_vma_unsplit(void *file, u64 boundary) {
-    (void)file;
+    struct managed_range *lower = NULL, *upper = NULL;
     assert(nv_rs_uvm_lock.locked);
     g_unsplit_calls++;
     g_last_unsplit_boundary = boundary;
-    if (boundary)
-        g_live_splits--;
+    if (!boundary)
+        return;
+    g_live_splits--;
+    for (int i = 0; i < 32; ++i) {
+        if (g_ranges[i].file == file && g_ranges[i].end == boundary)
+            lower = &g_ranges[i];
+        if (g_ranges[i].file == file && g_ranges[i].start == boundary)
+            upper = &g_ranges[i];
+    }
+    assert(lower && upper);
+    lower->end = upper->end;
+    upper->file = NULL;
 }
 /* As in Rust: a success has inserted the pages of [start, end) into `vma`, and only there. */
 __attribute__((unused))
@@ -2229,7 +2265,7 @@ int main(void) {
     reset_trace();
     struct vm_area_struct v_empty = v2;
     v_empty.vm_end = v_empty.vm_start;
-    v_empty.vm_private_data = nv_rs_uvm_vma_ctx_alloc(&v_empty, v2.vm_mm);
+    v_empty.vm_private_data = nv_rs_uvm_vma_ctx_alloc(&v_empty);
     assert(v_empty.vm_private_data != NULL);
     v_empty.vm_ops->close(&v_empty);
     nv_rs_uvm_zap_vma_file_range(&v_empty);
@@ -2292,8 +2328,7 @@ int main(void) {
         }
     }
 
-    /* 4. Eager split success: calls Rust split at boundary and gives the split piece its own
-     *    independent nv_rs_uvm_vma_group (1-to-1 with its new Rust range). */
+    /* 4. Eager split success: calls Rust split at boundary and gives the split piece its own ctx. */
     reset_trace();
     struct nv_rs_uvm_vma_ctx *v2_ctx = v2.vm_private_data;
     assert(v2_ctx != NULL && v2_ctx->vma == &v2);
@@ -2307,14 +2342,15 @@ int main(void) {
     assert(v_split_new.vm_ops == &nv_rs_uvm_vm_ops_eager);
     struct nv_rs_uvm_vma_ctx *split_ctx = v_split_new.vm_private_data;
     assert(split_ctx != NULL && split_ctx != v2_ctx);
-    assert(split_ctx->vma == &v_split_new && split_ctx->group != v2_ctx->group);
-    assert(split_ctx->group->refs.refs == 1 && v2_ctx->group->refs.refs == 1);
+    assert(split_ctx->vma == &v_split_new);
     assert(v2.vm_ops == &nv_rs_uvm_vm_ops_eager);
 
-    /* 4b. Failing a LATER split of piece A (v2) disables ONLY A's group and retires ONLY A;
-     *     previously split sibling B (v_split_new) keeps its independent active group and
-     *     cleanly runs Rust teardown when closed so its VA reservation can be re-mmap'd. */
+    /* 4b. Failing a LATER split of piece A (v2) disables and retires ONLY A; previously split
+     *     sibling B (v_split_new) keeps its CPU PTEs and range, and cleanly runs Rust teardown when
+     *     closed so its VA reservation can be re-mmap'd. */
     reset_trace();
+    pte_register(&v2, true);
+    pte_register(&v_split_new, true);
     g_split_rc = -ENOMEM;
     struct vm_area_struct v2_sub_fail = v2;
     v2_sub_fail.vm_start = 0x11000;
@@ -2323,7 +2359,8 @@ int main(void) {
     assert(v2.vm_ops == &nv_rs_uvm_vm_ops_disabled && v2.vm_private_data == NULL);
     assert(v2_sub_fail.vm_ops == &nv_rs_uvm_vm_ops_disabled && v2_sub_fail.vm_private_data == NULL);
     assert(g_close_calls == 1 && g_last_close_start == 0x10000 && g_last_close_end == 0x12000);
-    assert(atomic_read(&split_ctx->group->disabled) == 0);
+    assert(!pte_is_live(&v2) && pte_is_live(&v_split_new));
+    assert(!range_exists(h2->state, 0x10000, 0x12000) && range_exists(h2->state, 0x12000, 0x14000));
     assert(v_split_new.vm_ops == &nv_rs_uvm_vm_ops_eager && v_split_new.vm_private_data == split_ctx);
     reset_trace();
     v_split_new.vm_ops->close(&v_split_new);
@@ -2495,165 +2532,106 @@ int main(void) {
     assert(g_close_calls == 0);
     v_src_part.vm_ops->close(&v_src_part);
 
-    /* 9. Unsplit partial .close() OOM fallback under DOWNGRADED READ mmap_lock:
-     *    - NEVER mutates surviving sibling VMAs' vm_ops or vm_private_data (safe under read lock).
-     *    - Marks only the retired unsplit range's group disabled atomically and zaps its span
-     *      BEFORE whole-span close, leaving any previously split sibling (own group) active!
-     *    - Surviving siblings of the retired range become inert (zero zaps/closes on later
-     *      .open()/.close()), cannot disturb a re-mmap'd range, and free group on last close. */
-    reset_trace();
-    struct vm_area_struct v_sib_l = {
-        .vm_start = 0x60000, .vm_end = 0x66000, .vm_pgoff = 0x60,
-        .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_parent, .vm_file = &f2
-    };
-    assert(nv_rs_uvm_mmap(&f2, &v_sib_l) == 0);
-    /* First perform a normal split carving out an independent sibling [0x64000, 0x66000) with
-     * its own Rust range and independent group. */
-    struct vm_area_struct v_indep = v_sib_l;
-    v_indep.vm_start = 0x64000;
-    v_indep.vm_end = 0x66000;
-    v_indep.vm_pgoff = 0x64;
-    v_indep.vm_ops->open(&v_indep);
-    v_sib_l.vm_end = 0x64000;
-    struct nv_rs_uvm_vma_ctx *indep_ctx = v_indep.vm_private_data;
-    struct nv_rs_uvm_vma_ctx *sib_l_ctx = v_sib_l.vm_private_data;
-    assert(indep_ctx && sib_l_ctx && indep_ctx->group != sib_l_ctx->group);
+    /* 9. munmap() of the middle of a mapping, mmap_lock downgraded to read before .close, and Rust has no
+     *    memory left (nv_rs_uvm_file_vma_closed above cannot split). The real .open made both edges of
+     *    the middle VMA range edges, so its .close retires its own range and its siblings keep their
+     *    CPU PTEs and ranges.
+     *    forced: the ranges are not split although .open believes it, to reach the fallback of
+     *    nv_rs_uvm_close_vma_range_locked(). The siblings then lose the CPU PTEs of the shared range
+     *    before Rust frees it, are not changed under the read lock.
+     *    In both, a new mapping of the hole survives a later split and .close of the siblings, and
+     *    a mapping split off before stays whole. */
+    for (int forced = 0; forced < 2; ++forced) {
+        int munmap_kalloc_live = g_kalloc_live;
+        reset_trace();
+        struct vm_area_struct v_sib_l = {
+            .vm_start = 0x5f000, .vm_end = 0x66000, .vm_pgoff = 0x5f,
+            .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_parent, .vm_file = &f2
+        };
+        assert(nv_rs_uvm_mmap(&f2, &v_sib_l) == 0);
+        struct vm_area_struct v_indep = v_sib_l;
+        v_indep.vm_start = 0x64000;
+        v_indep.vm_pgoff = 0x64;
+        v_indep.vm_ops->open(&v_indep);
+        v_sib_l.vm_end = 0x64000;
 
-    /* Now model three unsplit sub-VMAs sharing the single unsplit Rust range [0x60000, 0x64000)
-     * and its single group (v_sib_l [0x60000, 0x61000), v_mid [0x61000, 0x63000),
-     * v_sib_r [0x63000, 0x64000)). */
-    v_sib_l.vm_end = 0x61000;
-    struct vm_area_struct v_mid = v_sib_l;
-    v_mid.vm_start = 0x61000;
-    v_mid.vm_end = 0x63000;
-    v_mid.vm_pgoff = 0x61;
-    struct nv_rs_uvm_vma_ctx *mid_ctx = kzalloc(sizeof(*mid_ctx), GFP_KERNEL_ACCOUNT);
-    assert(mid_ctx != NULL);
-    refcount_inc(&sib_l_ctx->group->refs);
-    mid_ctx->group = sib_l_ctx->group;
-    mid_ctx->vma = &v_mid;
-    v_mid.vm_private_data = mid_ctx;
+        /* __split_vma() at both ends of [0x61000, 0x63000). */
+        g_split_noop = forced;
+        struct vm_area_struct v_mid = v_sib_l;
+        v_mid.vm_start = 0x61000;
+        v_mid.vm_pgoff = 0x61;
+        v_mid.vm_ops->open(&v_mid);
+        v_sib_l.vm_end = 0x61000;
+        struct vm_area_struct v_sib_r = v_mid;
+        v_sib_r.vm_start = 0x63000;
+        v_sib_r.vm_pgoff = 0x63;
+        v_sib_r.vm_ops->open(&v_sib_r);
+        v_mid.vm_end = 0x63000;
+        g_split_noop = false;
+        assert(g_split_calls == 3 && range_exists(h2->state, 0x5f000, 0x64000) == forced);
+        struct vm_area_struct *pieces[] = { &v_sib_l, &v_mid, &v_sib_r, &v_indep };
+        for (int i = 0; i < 4; ++i) {
+            assert(pieces[i]->vm_ops == &nv_rs_uvm_vm_ops_eager);
+            assert(((struct nv_rs_uvm_vma_ctx *)pieces[i]->vm_private_data)->vma == pieces[i]);
+        }
+        assert(g_kalloc_live == munmap_kalloc_live + 4);
 
-    struct vm_area_struct v_sib_r = v_sib_l;
-    v_sib_r.vm_start = 0x63000;
-    v_sib_r.vm_end = 0x64000;
-    v_sib_r.vm_pgoff = 0x63;
-    struct nv_rs_uvm_vma_ctx *sib_r_ctx = kzalloc(sizeof(*sib_r_ctx), GFP_KERNEL_ACCOUNT);
-    assert(sib_r_ctx != NULL);
-    refcount_inc(&sib_l_ctx->group->refs);
-    sib_r_ctx->group = sib_l_ctx->group;
-    sib_r_ctx->vma = &v_sib_r;
-    v_sib_r.vm_private_data = sib_r_ctx;
-    assert(sib_l_ctx->group->refs.refs == 3);
+        reset_trace();
+        g_close_saw_live_ptes_for_vma_idx = pte_register(&v_sib_l, true);
+        pte_register(&v_mid, true);
+        pte_register(&v_sib_r, true);
+        pte_register(&v_indep, true);
+        struct vm_area_struct sib_l_before = v_sib_l, sib_r_before = v_sib_r;
+        g_partial_close_expected = forced;
+        v_mid.vm_ops->close(&v_mid);
+        g_partial_close_expected = false;
+        assert(g_zap_offs[0] == 0x61000 && g_zap_lens[0] == 0x2000 && !pte_is_live(&v_mid));
+        assert(memcmp(&v_sib_l, &sib_l_before, sizeof(v_sib_l)) == 0);
+        assert(memcmp(&v_sib_r, &sib_r_before, sizeof(v_sib_r)) == 0);
+        assert(pte_is_live(&v_indep) && range_exists(h2->state, 0x64000, 0x66000));
+        if (forced) {
+            assert(g_partial_close_calls == 1 && g_close_calls == 2 && g_zap_count == 2 && g_close_saw_zaps == 2);
+            assert(g_zap_offs[1] == 0x5f000 && g_zap_lens[1] == 0x5000);
+            assert(g_last_close_start == 0x5f000 && g_last_close_end == 0x64000);
+            assert(!pte_is_live(&v_sib_l) && !pte_is_live(&v_sib_r) && !g_close_observed_target_pte_live);
+            assert(!range_exists(h2->state, 0x5f000, 0x64000));
+            assert(v_sib_l.vm_ops->fault(&dummy_vmf) == VM_FAULT_SIGBUS);
+        } else {
+            assert(g_partial_close_calls == 0 && g_close_calls == 1 && g_zap_count == 1);
+            assert(g_last_close_start == 0x61000 && g_last_close_end == 0x63000);
+            assert(pte_is_live(&v_sib_l) && pte_is_live(&v_sib_r));
+            assert(range_exists(h2->state, 0x5f000, 0x61000) && range_exists(h2->state, 0x63000, 0x64000));
+        }
 
-    struct vm_area_struct v_other = {
-        .vm_start = 0x70000, .vm_end = 0x72000, .vm_pgoff = 0x70,
-        .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_parent, .vm_file = &f2
-    };
-    assert(nv_rs_uvm_mmap(&f2, &v_other) == 0);
-    struct nv_rs_uvm_vma_ctx *other_ctx = v_other.vm_private_data;
-
-    reset_trace();
-    int sib_l_idx = pte_register(&v_sib_l, true);
-    pte_register(&v_mid, true);
-    pte_register(&v_sib_r, true);
-    pte_register(&v_indep, true);
-    pte_register(&v_other, true);
-
-    /* Simulate munmap() downgrading mmap_lock to read mode before invoking v_mid->close(). */
-    mm_parent.mmap_lock_read_only = 1;
-    const struct vm_operations_struct *sib_l_ops_before = v_sib_l.vm_ops;
-    void *sib_l_priv_before = v_sib_l.vm_private_data;
-    const struct vm_operations_struct *sib_r_ops_before = v_sib_r.vm_ops;
-    void *sib_r_priv_before = v_sib_r.vm_private_data;
-    g_close_inject_oom_once = true;
-    g_close_oom_enc_start = 0x60000;
-    g_close_oom_enc_end = 0x64000;
-    g_close_saw_live_ptes_for_vma_idx = sib_l_idx;
-    v_mid.vm_ops->close(&v_mid);
-    mm_parent.mmap_lock_read_only = 0;
-
-    assert(g_close_calls == 2 && g_zap_count == 2 && g_close_saw_zaps == 2);
-    assert(g_zap_offs[0] == 0x61000 && g_zap_lens[0] == 0x2000);
-    assert(g_zap_offs[1] == 0x60000 && g_zap_lens[1] == 0x4000);
-    assert(g_last_close_start == 0x60000 && g_last_close_end == 0x64000);
-    assert(!pte_is_live(&v_sib_l) && !pte_is_live(&v_sib_r) && !g_close_observed_target_pte_live);
-    assert(pte_is_live(&v_indep) && pte_is_live(&v_other));
-    /* Surviving sibling VMAs were NOT mutated under the downgraded read mmap_lock! */
-    assert(v_sib_l.vm_ops == sib_l_ops_before && v_sib_l.vm_private_data == sib_l_priv_before);
-    assert(v_sib_r.vm_ops == sib_r_ops_before && v_sib_r.vm_private_data == sib_r_priv_before);
-    assert(atomic_read(&sib_l_ctx->group->disabled) == 1);
-    assert(sib_l_ctx->group->refs.refs == 2);
-    assert(v_sib_l.vm_ops->fault(&dummy_vmf) == VM_FAULT_SIGBUS);
-    assert(v_sib_r.vm_ops->fault(&dummy_vmf) == VM_FAULT_SIGBUS);
-
-    /* Re-mmap [0x61000, 0x63000) into a brand-new live VMA at the same VA/file offset. */
-    struct vm_area_struct v_reused = {
-        .vm_start = 0x61000, .vm_end = 0x63000, .vm_pgoff = 0x61,
-        .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_parent, .vm_file = &f2
-    };
-    assert(nv_rs_uvm_mmap(&f2, &v_reused) == 0);
-    pte_register(&v_reused, true);
-
-    /* Later .open() split and .close() on disabled siblings must be completely inert (zero
-     * zaps, zero Rust splits/closes, leaving v_reused live and reclaiming group on last close). */
-    g_zap_count = 0;
-    g_split_calls = 0;
-    g_close_calls = 0;
-    struct vm_area_struct v_sib_l_split = v_sib_l;
-    v_sib_l_split.vm_start = 0x60800;
-    v_sib_l_split.vm_ops->open(&v_sib_l_split);
-    assert(v_sib_l_split.vm_ops == &nv_rs_uvm_vm_ops_disabled);
-    assert(v_sib_l_split.vm_private_data == NV_RS_UVM_VMA_SOURCE_DISABLED);
-    assert(g_split_calls == 0 && g_zap_count == 0 && g_close_calls == 0);
-    /* Another mm maps the retired offsets of v_sib_l. A fork of v_sib_l after MADV_DOFORK and
-     * MADV_KEEPONFORK must not take that mapping's PTEs: the child inherited none. */
-    struct vm_area_struct v_foreign = {
-        .vm_start = 0x60000, .vm_end = 0x61000, .vm_pgoff = 0x60,
-        .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_child, .vm_file = &f2
-    };
-    assert(nv_rs_uvm_mmap(&f2, &v_foreign) == 0);
-    pte_register(&v_foreign, true);
-    g_remap_calls = 0;
-    struct vm_area_struct v_sib_l_child = v_sib_l;
-    v_sib_l_child.vm_mm = &mm_child;
-    v_sib_l_child.vm_flags &= ~VM_WIPEONFORK;
-    v_sib_l_child.vm_ops->open(&v_sib_l_child);
-    assert(v_sib_l_child.vm_ops == &nv_rs_uvm_vm_ops_disabled && v_sib_l_child.vm_private_data == NULL);
-    assert(g_zap_count == 0 && g_remap_calls == 0 && g_close_calls == 0 && pte_is_live(&v_foreign));
-    /* Nor must a committed move of v_sib_l, whole or in part: no PTE moves with it. */
-    for (int part = 0; part < 2; ++part) {
-        struct vm_area_struct v_sib_l_moved = v_sib_l;
-        v_sib_l_moved.vm_start = 0xc0000;
-        v_sib_l_moved.vm_end = part ? 0xc0800 : 0xc1000;
-        v_sib_l_moved.vm_ops->open(&v_sib_l_moved);
-        assert(v_sib_l_moved.vm_ops == &nv_rs_uvm_vm_ops_disabled);
-        assert(v_sib_l.vm_ops->mremap(&v_sib_l_moved) == 0);
-        assert(g_zap_count == 0 && g_split_calls == 0 && g_close_calls == 0);
-        assert(pte_is_live(&v_foreign) && pte_is_live(&v_reused));
-        assert(v_sib_l_moved.vm_ops->fault(&dummy_vmf) == VM_FAULT_SIGBUS);
+        /* The hole can be mapped again, and the siblings leave that mapping alone. */
+        struct vm_area_struct v_reused = {
+            .vm_start = 0x61000, .vm_end = 0x63000, .vm_pgoff = 0x61,
+            .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_parent, .vm_file = &f2
+        };
+        assert(nv_rs_uvm_mmap(&f2, &v_reused) == 0);
+        pte_register(&v_reused, true);
+        g_zap_count = g_close_calls = 0;
+        struct vm_area_struct v_sib_l_hi = v_sib_l;
+        v_sib_l_hi.vm_start = 0x60000;
+        v_sib_l_hi.vm_pgoff = 0x60;
+        v_sib_l_hi.vm_ops->open(&v_sib_l_hi);
+        v_sib_l.vm_end = 0x60000;
+        assert(v_sib_l_hi.vm_ops == &nv_rs_uvm_vm_ops_eager && g_last_split_boundary == 0x60000);
+        assert(g_zap_count == 0 && g_close_calls == 0);
+        v_sib_l_hi.vm_ops->close(&v_sib_l_hi);
+        v_sib_l.vm_ops->close(&v_sib_l);
+        v_sib_r.vm_ops->close(&v_sib_r);
+        assert(g_partial_close_calls == forced);
+        assert(!range_exists(h2->state, 0x5f000, 0x60000) && !range_exists(h2->state, 0x60000, 0x61000));
+        assert(!range_exists(h2->state, 0x63000, 0x64000));
+        assert(pte_is_live(&v_reused) && range_exists(h2->state, 0x61000, 0x63000));
+        assert(pte_is_live(&v_indep) && range_exists(h2->state, 0x64000, 0x66000));
+        v_reused.vm_ops->close(&v_reused);
+        v_indep.vm_ops->close(&v_indep);
+        assert(g_last_close_start == 0x64000 && g_last_close_end == 0x66000 && !pte_is_live(&v_indep));
+        assert(!range_exists(h2->state, 0x61000, 0x63000) && !range_exists(h2->state, 0x64000, 0x66000));
+        assert(g_kalloc_live == munmap_kalloc_live);
     }
-    v_sib_l.vm_ops->close(&v_sib_l);
-    v_sib_r.vm_ops->close(&v_sib_r);
-    assert(g_zap_count == 0 && g_close_calls == 0);
-    assert(pte_is_live(&v_reused));
-
-    /* Previously split sibling v_indep [0x64000, 0x66000) AND unrelated v_other remain live
-     * and still execute Rust teardown on close! */
-    assert(pte_is_live(&v_indep));
-    assert(atomic_read(&indep_ctx->group->disabled) == 0);
-    assert(v_indep.vm_ops == &nv_rs_uvm_vm_ops_eager && v_indep.vm_private_data == indep_ctx);
-    g_close_calls = 0;
-    g_last_close_start = 0;
-    g_last_close_end = 0;
-    v_indep.vm_ops->close(&v_indep);
-    assert(g_close_calls == 1 && g_last_close_start == 0x64000 && g_last_close_end == 0x66000);
-    assert(!pte_is_live(&v_indep));
-    assert(pte_is_live(&v_other));
-    assert(v_other.vm_ops == &nv_rs_uvm_vm_ops_eager && v_other.vm_private_data == other_ctx);
-    v_reused.vm_ops->close(&v_reused);
-    v_foreign.vm_ops->close(&v_foreign);
-    v_other.vm_ops->close(&v_other);
 
     /* 10. Linux 6.1/6.2 __split_vma() rollback: .open(new) succeeds, vma_adjust() fails, and the
      *     new VMA is emptied (vm_start = vm_end, vm_pgoff = 0) and closed while the original keeps
@@ -2704,13 +2682,13 @@ int main(void) {
     assert(g_unsplit_calls == 30 && g_live_splits == 1);
 
     /* 11. A process dies (exit_mmap(), mm_users == 0) while mm_child uses the same file: no .close
-     *     zaps or frees a range, whatever kind of VMA it closes, and every ctx and group goes. */
+     *     zaps or frees a range, whatever kind of VMA it closes, and every ctx goes. */
     reset_trace();
     int dying_kalloc_live = g_kalloc_live;
     /* v_dying[0]: whole. [1] and [2]: split halves. [3]: the source a partly failed mremap() left.
-     * [4]: a sibling of a disabled group. [5]: a semaphore pool. */
-    struct vm_area_struct v_dying[6];
-    for (int i = 0; i < 6; ++i) {
+     * [4]: a semaphore pool. */
+    struct vm_area_struct v_dying[5];
+    for (int i = 0; i < 5; ++i) {
         v_dying[i] = (struct vm_area_struct) {
             .vm_start = 0xc0000 + (unsigned long)i * 0x10000,
             .vm_end = 0xc4000 + (unsigned long)i * 0x10000,
@@ -2719,7 +2697,7 @@ int main(void) {
         };
         if (i == 2)
             continue;
-        g_mmap_kind = i == 5 ? NV_RS_UVM_VMA_SEMAPHORE : NV_RS_UVM_VMA_EAGER;
+        g_mmap_kind = i == 4 ? NV_RS_UVM_VMA_SEMAPHORE : NV_RS_UVM_VMA_EAGER;
         assert(nv_rs_uvm_mmap(&f2, &v_dying[i]) == 0);
     }
     v_dying[2] = v_dying[1];
@@ -2733,40 +2711,37 @@ int main(void) {
     v_dying_moved.vm_ops->open(&v_dying_moved);
     assert(v_dying[3].vm_ops->mremap(&v_dying_moved) == 0);
     assert(v_dying_moved.vm_ops->close == NULL && v_dying_moved.vm_private_data == NULL);
-    atomic_set(&((struct nv_rs_uvm_vma_ctx *)v_dying[4].vm_private_data)->group->disabled, 1);
-    /* The other process took over the offsets of the disabled group and has a mapping of its own. */
+    /* The other process has a mapping of its own. */
     g_mmap_kind = NV_RS_UVM_VMA_EAGER;
     int other_kalloc_live = g_kalloc_live;
-    struct vm_area_struct v_heir = v_dying[4], v_own = v_dying[4];
-    v_heir.vm_mm = v_own.vm_mm = &mm_child;
+    struct vm_area_struct v_own = v_dying[0];
+    v_own.vm_mm = &mm_child;
     v_own.vm_start = 0x210000;
     v_own.vm_end = 0x214000;
     v_own.vm_pgoff = 0x210;
-    assert(nv_rs_uvm_mmap(&f2, &v_heir) == 0 && nv_rs_uvm_mmap(&f2, &v_own) == 0);
+    assert(nv_rs_uvm_mmap(&f2, &v_own) == 0);
     other_kalloc_live = g_kalloc_live - other_kalloc_live;
-    pte_register(&v_heir, true);
     pte_register(&v_own, true);
 
     g_zap_count = 0;
     atomic_set(&mm_dying.mm_users, 0);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 5; ++i) {
         v_dying[i].vm_ops->close(&v_dying[i]);
         assert(v_dying[i].vm_private_data == NULL);
     }
-    assert(g_exiting_close_calls == 5); /* all but the disabled one */
+    assert(g_exiting_close_calls == 5);
     assert(g_close_calls == 0 && g_unsplit_calls == 0 && g_zap_count == 0);
-    assert(pte_is_live(&v_heir) && pte_is_live(&v_own));
+    assert(pte_is_live(&v_own));
     assert(g_kalloc_live == dying_kalloc_live + other_kalloc_live);
 
     /* The pool may be mapped again, and a munmap() in the living process still closes its range. */
-    struct vm_area_struct v_pool_again = v_dying[5];
+    struct vm_area_struct v_pool_again = v_dying[4];
     v_pool_again.vm_mm = &mm_child;
     g_mmap_kind = NV_RS_UVM_VMA_SEMAPHORE;
     assert(nv_rs_uvm_mmap(&f2, &v_pool_again) == 0);
     v_pool_again.vm_ops->close(&v_pool_again);
     v_own.vm_ops->close(&v_own);
-    v_heir.vm_ops->close(&v_heir);
-    assert(g_close_calls == 3 && g_zap_count == 3 && g_exiting_close_calls == 5);
+    assert(g_close_calls == 2 && g_zap_count == 2 && g_exiting_close_calls == 5);
     assert(g_kalloc_live == dying_kalloc_live);
 
     /* 12. A VA space with an mm (UVM_INITIALIZE keeps it, UVM_MM_INITIALIZE binds it to a second file): the mm

@@ -13706,6 +13706,59 @@ mod tests {
         }
     }
 
+    /// `munmap` of the middle of a mapping without any memory left for `.close`. Split at both VMA edges as `.open`
+    /// does, the middle piece closes alone and its siblings keep their pages. Unsplit, C first gets the whole span to
+    /// zap; the siblings' own closes then find nothing. Each page is freed once in both cases.
+    #[test]
+    fn eager_uvm_middle_vma_closes_under_oom_without_harm_to_its_siblings() {
+        let _page_trees = PageTreesTestGuard::lock();
+        let base = 0x5900_0000u64;
+        let at = |page: u64| base + page * PAGE_4K;
+        for split in [true, false] {
+            let file = eager_vma_fixture();
+            let owner = file as usize;
+            let pages = mmap_eager(file, base, 4);
+            if split {
+                for boundary in [at(1), at(3)] {
+                    // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+                    assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, boundary) }, 0);
+                }
+            }
+            // SAFETY: `file` is exclusively owned by this test.
+            let covered = unsafe { &*file }.enclosing_managed_span(at(1), at(3));
+            assert_eq!(covered, Some(if split { (at(1), at(3)) } else { (at(0), at(4)) }));
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            let close = |start: u64, end: u64| {
+                let mut span = (0u64, 0u64);
+                // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`, and the
+                // out-pointers are valid local pointers.
+                let closed = unsafe {
+                    nv_rs_uvm_file_vma_closed(file, start, end, false, &mut span.0, &mut span.1)
+                };
+                (closed, span)
+            };
+            if split {
+                assert_eq!(close(at(1), at(3)), (true, (0, 0)));
+                assert_eq!(backing_pages(owner, base, 4), [pages[0], pages[3]]);
+                assert_eq!(frees_of(&pages), [0, 1, 1, 0]);
+            } else {
+                assert_eq!(close(at(1), at(3)), (false, (at(0), at(4))));
+                assert_eq!(frees_of(&pages), [0; 4]);
+                assert_eq!(close(at(0), at(4)), (true, (0, 0)));
+                assert_eq!(frees_of(&pages), [1; 4]);
+            }
+            assert_eq!(close(at(0), at(1)), (true, (0, 0)));
+            assert_eq!(close(at(3), at(4)), (true, (0, 0)));
+            assert_eq!(frees_of(&pages), [1; 4]);
+            assert!(live_managed_ranges_for(owner).is_empty());
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            unsafe {
+                nv_rs_uvm_file_release(file);
+                (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+            }
+        }
+    }
+
     #[test]
     fn eager_uvm_vma_split_and_partial_close_keeps_surviving_pages() {
         let _page_trees = PageTreesTestGuard::lock();

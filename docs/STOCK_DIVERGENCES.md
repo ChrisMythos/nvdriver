@@ -282,8 +282,10 @@ a new entry starts at SD-26.
   and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`
   (only in a VA space without an mm; with one, stock refuses other processes too), until the last reference to the file
   is closed. Memory that stays longer than that points to an unconfirmed channel stop
-  (`src/nvidia/src/uvm/channel_stop.rs`) or, also without one, to a TLB invalidate that keeps failing. That the whole
-  address space of a dead process stays while another process holds its mm file is stock behaviour, not this entry.
+  (`src/nvidia/src/uvm/channel_stop.rs`) or, also without one, to a TLB invalidate that keeps failing. If they no longer
+  fail, the flush worker may have used up its retries before: the pages then stay until something else starts a drain,
+  such as a UVM ioctl or the close of a UVM file. That the whole address space of a dead process stays while another
+  process holds its mm file is stock behaviour, not this entry.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
   (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-81`.
 - **Status**: Open.

@@ -954,6 +954,18 @@ pub struct Range {
     pub kind: RangeKind,
 }
 
+impl Range {
+    /// Shares at least one byte with `[first, last]` (inclusive).
+    const fn overlaps(&self, first: u64, last: u64) -> bool {
+        self.start <= last && first <= self.end
+    }
+
+    /// A managed range that [`Self::overlaps`] `[first, last]`.
+    const fn overlaps_managed(&self, first: u64, last: u64) -> bool {
+        matches!(self.kind, RangeKind::Managed { .. }) && self.overlaps(first, last)
+    }
+}
+
 /// `uvm_ext_gpu_map_t`: one GPU mapping inside an external range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExternalMap {
@@ -1625,7 +1637,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // already have a preferred location (uvm_range_group.c:330-340).
         if !migratable {
             for range in self.ranges[..self.range_count].iter().flatten() {
-                if range.start <= end && base <= range.end {
+                if range.overlaps(base, end) {
                     let RangeKind::Managed { policy, .. } = &range.kind else {
                         return Ok(status::INVALID_ADDRESS);
                     };
@@ -3435,7 +3447,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let has_overlap = self.ranges[..self.range_count]
             .iter()
             .flatten()
-            .any(|r| r.start <= last && base <= r.end);
+            .any(|r| r.overlaps(base, last));
         if !has_overlap && ats_enabled {
             ApiRangeType::Ats
         } else {
@@ -3697,20 +3709,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut full_start = start;
         let mut full_end = end;
         let mut found = false;
-        for entry in self.ranges.iter().take(self.range_count) {
-            if let Some(Range {
-                start: rs,
-                end: re,
-                kind: RangeKind::Managed { .. },
-            }) = *entry
-                && rs <= last
-                && re >= start
-            {
+        for range in self.ranges[..self.range_count].iter().flatten() {
+            if range.overlaps_managed(start, last) {
                 found = true;
-                if rs < full_start {
-                    full_start = rs;
+                if range.start < full_start {
+                    full_start = range.start;
                 }
-                let range_end = re.saturating_add(1);
+                let range_end = range.end.saturating_add(1);
                 if range_end > full_end {
                     full_end = range_end;
                 }
@@ -3742,16 +3747,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut overlaps_any = false;
         let mut interior_split_idx: Option<usize> = None;
         for (slot, entry) in self.ranges.iter().enumerate().take(self.range_count) {
-            if let Some(Range {
-                start: rs,
-                end: re,
-                kind: RangeKind::Managed { .. },
-            }) = *entry
-                && rs <= last
-                && re >= start
+            if let Some(range) = entry
+                && range.overlaps_managed(start, last)
             {
                 overlaps_any = true;
-                if rs < start && re > last {
+                if range.start < start && range.end > last {
                     interior_split_idx = Some(slot);
                 }
             }
@@ -3788,29 +3788,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let Some(range) = self.ranges[slot] else {
                 continue;
             };
-            let next = match range {
-                Range {
-                    start: rs,
-                    end: re,
-                    kind: RangeKind::Managed { vma_base, policy },
-                } if rs <= last && re >= start => {
-                    if rs >= start && re <= last {
-                        None
-                    } else if rs < start {
-                        Some(Range {
-                            start: rs,
-                            end: start - 1,
-                            kind: RangeKind::Managed { vma_base, policy },
-                        })
-                    } else {
-                        Some(Range {
-                            start: end,
-                            end: re,
-                            kind: RangeKind::Managed { vma_base, policy },
-                        })
-                    }
-                }
-                other => Some(other),
+            let next = if !range.overlaps_managed(start, last) {
+                Some(range)
+            } else if range.start >= start && range.end <= last {
+                None
+            } else if range.start < start {
+                Some(Range {
+                    end: start - 1,
+                    ..range
+                })
+            } else {
+                Some(Range {
+                    start: end,
+                    ..range
+                })
             };
             if let Some(kept_range) = next {
                 // `black_box` keeps compaction a scalar copy loop rather than a `memmove` libcall.
@@ -4126,7 +4117,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             for range in self.ranges[..self.range_count].iter_mut().flatten() {
-                if range.start <= end && base <= range.end {
+                if range.overlaps(base, end) {
                     if let RangeKind::Managed { policy, .. } = &mut range.kind {
                         policy.last_prefetch = Some(dest_proc);
                     }
