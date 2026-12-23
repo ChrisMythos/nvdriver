@@ -21940,7 +21940,7 @@ mod tests {
                 assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
                 assert_eq!(g_end.mem.int_used, 0);
                 assert_eq!(g_end.mem.test_tracked_vas_count(), 0);
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g_end.mem.test_pool_bitmap().iter().all(|&w| w == 0));
 
                 objs::test_set_tlb_inval_ok(None);
                 g_end.mem.test_set_ram_backing(
@@ -21970,7 +21970,7 @@ mod tests {
         let (gpu, client, vas, space_id) = (0x0007_007au32, 0xc1d0_6001u32, 0x6001_0001u32, 9301u64);
         // `ga10x_unmap_root` with sparse entries put back, or the RM API's unmap
         for restore_sparse in [false, true] {
-            objs::tests::with_ram_backed_test_gpu(gpu, 0x940_0000, 64, false, |g, _, _| {
+            objs::tests::with_ram_backed_test_gpu(gpu, 0x940_0000, 64, false, |g| {
                 let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
                 objs::seed_test_vas(g, 0, client, 0, vas, root, space_id);
                 let mapped = [VA, CUT - HUGE, CUT];

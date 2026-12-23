@@ -461,6 +461,15 @@ impl Ga10xMem {
         self.test_configure_pool(floor, pages, map, ram, true);
     }
 
+    /// A copy of the allocation bitmap. A test reads it through this, not through the buffer behind the pool's raw
+    /// pointer.
+    #[cfg(test)]
+    pub(crate) fn test_pool_bitmap(&self) -> std::vec::Vec<u64> {
+        // SAFETY: a test pool's map has a word per 64 pages and stays allocated until the pool is reset
+        // (`test_configure_pool`).
+        (0..self.int_pages / 64).map(|i| unsafe { *self.map.add(i) }).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_vas_pages_len(&self) -> usize {
         self.vas_pages.len()
@@ -2842,6 +2851,10 @@ impl Ga10xMem {
         pages_n: u64,
         restore_sparse: bool,
     ) -> Result<(), i32> {
+        // An empty range has no end to split at.
+        if pages_n == 0 {
+            return Ok(());
+        }
         if self.v3 {
             let fill = if restore_sparse {
                 mmu_v3::make_sparse_pte()

@@ -1464,15 +1464,7 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
         }
         if root == 0 || entry.root == root {
             g.objs.unretired_gr_backing.as_mut_slice()[i].root = 0;
-            release_ctx_pages(
-                g,
-                &[
-                    (entry.pages[0], entry.sizes[0]),
-                    (entry.pages[1], entry.sizes[1]),
-                    (entry.pages[2], entry.sizes[2]),
-                ],
-                true,
-            );
+            release_gr_pages(g, entry.pages, entry.sizes, true);
         } else {
             remaining = true;
         }
@@ -1495,15 +1487,7 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
             g.objs.tsg[i].clear_gr_mapping();
         } else {
             g.objs.tsg[i].clear_gr_backing();
-            release_ctx_pages(
-                g,
-                &[
-                    (t.ctx[0], t.ctx_size[0]),
-                    (t.ctx[1], t.ctx_size[1]),
-                    (t.ctx[2], t.ctx_size[2]),
-                ],
-                true,
-            );
+            release_gr_pages(g, t.ctx, t.ctx_size, true);
             drained_dead_tsg = true;
         }
     }
@@ -1709,13 +1693,20 @@ fn release_ctx_pages(
     }
 }
 
+/// [`release_ctx_pages`] for the three GR context buffers of a TSG. By value: a reference into a caller's copy of the
+/// whole slot would make that copy a `memcpy` call, which the kernel object must not have.
+#[inline(never)]
+fn release_gr_pages(g: &mut Ga10xGpu, pa: [u64; 3], sizes: [u64; 3], published: bool) {
+    release_ctx_pages(g, &[(pa[0], sizes[0]), (pa[1], sizes[1]), (pa[2], sizes[2])], published);
+}
+
 #[inline(never)]
 fn release_gr_backing(
     g: &mut Ga10xGpu, pa: &[u64; 3], sizes: &[u64; 3], root: u64,
     va: &[u64; 3], len: &[u64; 3], published: bool,
 ) -> bool {
     if unmap_ctx_bufs(g, root, va, len, 0) {
-        release_ctx_pages(g, &[(pa[0], sizes[0]), (pa[1], sizes[1]), (pa[2], sizes[2])], published);
+        release_gr_pages(g, *pa, *sizes, published);
         true
     } else {
         false
@@ -5892,10 +5883,11 @@ pub(crate) mod tests {
                 assert!(has_retired_vas(g, root, space_id));
                 assert_eq!(g.mem.int_used, 0);
                 assert_eq!(g.mem.test_tracked_vas_count(), 0);
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
 
                 // 3. Reverse FD close order (`fd=13` before `fd=3`).
                 bitmap.fill(u64::MAX);
+                g.mem.test_set_pool(base, TOTAL_PAGES, bitmap.as_mut_ptr());
                 g.mem.int_used = (TOTAL_PAGES as u64) * 0x1000;
                 g.mem.test_register_vas_pages(root, &pages).unwrap();
                 seed_test_vas_auto(g, client_fd3_a, 0xfade_0001, vas_src, root, space_id + 1);
@@ -5927,13 +5919,14 @@ pub(crate) mod tests {
 
     /// Shared RAM-backed test GPU fixture owning the allocation bitmap and backing RAM for
     /// the duration of `body` and unconditionally resetting TLB overrides and pool pointers
-    /// before releasing backing storage.
+    /// before releasing backing storage. `g.mem` writes both through raw pointers, so `body` gets no reference to
+    /// them (`test_pool_bitmap`).
     pub(crate) fn with_ram_backed_test_gpu(
         gpu_id: u32,
         base: u64,
         pool_pages: usize,
         v3: bool,
-        body: impl FnOnce(&mut Ga10xGpu, &mut [u64], &mut [u8]),
+        body: impl FnOnce(&mut Ga10xGpu),
     ) {
         assert_eq!(pool_pages % 64, 0, "pool_pages must be a multiple of 64");
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
@@ -5964,7 +5957,7 @@ pub(crate) mod tests {
                     v3,
                 );
                 let guard = ResetOnDrop { g };
-                body(guard.g, &mut bitmap, &mut ram);
+                body(guard.g);
             });
         });
     }
@@ -5973,7 +5966,7 @@ pub(crate) mod tests {
     #[test]
     fn freeing_a_root_without_a_table_list_leaves_the_pool_alone() {
         for v3 in [false, true] {
-            with_ram_backed_test_gpu(0x0007_0074, 0x400_0000, 64, v3, |g, _, _| {
+            with_ram_backed_test_gpu(0x0007_0074, 0x400_0000, 64, v3, |g| {
                 let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
                 free_space(g, root);
                 assert_eq!(g.mem.int_used, 0);
@@ -5991,7 +5984,7 @@ pub(crate) mod tests {
     fn a_new_table_under_a_root_without_a_table_list_is_refused() {
         const VA: u64 = 0x1_0000_0000;
         for v3 in [false, true] {
-            with_ram_backed_test_gpu(0x0007_0079, 0x900_0000, 64, v3, |g, bitmap, _| {
+            with_ram_backed_test_gpu(0x0007_0079, 0x900_0000, 64, v3, |g| {
                 assert_eq!(g.mem.test_register_vas_pages(0, &[]), Err(EINVAL), "0 marks a free slot");
                 let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
                 g.mem.map4k_range_vram(root, VA, 0x2000_0000, 512, 0).expect("map 2 MiB");
@@ -6029,7 +6022,7 @@ pub(crate) mod tests {
                 assert_eq!(g.mem.int_used, used);
                 assert!(g.mem.free_tracked_vas_pages(other));
                 assert_eq!(g.mem.int_used, 0);
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
     }
@@ -6050,7 +6043,7 @@ pub(crate) mod tests {
             let vas_dup_h = 0xbeef_2002u32;
             let space_id = if v3 { 9102u64 } else { 9101u64 };
 
-            with_ram_backed_test_gpu(gpu_id, 0x400_0000, 256, v3, |g, bitmap, _| {
+            with_ram_backed_test_gpu(gpu_id, 0x400_0000, 256, v3, |g| {
                 let mut params = [0u8; 0xb8];
                 let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
                 let init_pages = if v3 { 5usize } else { 4usize };
@@ -6146,7 +6139,7 @@ pub(crate) mod tests {
                 assert_eq!(g.mem.test_tracked_vas_count(), 0);
                 assert_eq!(crate::ga10x_mem::test_free_calls(), allocated_pages as u64);
                 assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
     }
@@ -6163,7 +6156,7 @@ pub(crate) mod tests {
     ///    until a later `retry_unretired_vas()` succeeds and retires them with zero PT reads.
     #[test]
     fn vas_tracking_oom_unwinds_newly_allocated_tables_and_quarantine_retains_tracked_pages() {
-        with_ram_backed_test_gpu(0x0007_0066, 0x500_0000, 256, false, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_0066, 0x500_0000, 256, false, |g| {
             // Part 1a: Inner page-list registration OOM in `vas_server_pdes()` returns `ENOMEM`
             // and unwinds all 4 newly allocated PD pages cleanly.
             let mut params = [0u8; 0xb8];
@@ -6173,7 +6166,7 @@ pub(crate) mod tests {
             }
             assert_eq!(g.mem.int_used, 0, "registration OOM must unwind all PD pages");
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
 
             // Part 1b: Second-allocation OOM (`self.vas_pages.reserve_one()` fails AFTER inner
             // `pages` list succeeds and is populated) frees the inner host list AND reclaims all
@@ -6199,7 +6192,7 @@ pub(crate) mod tests {
             assert_eq!(crate::ga10x_mem::test_free_calls(), 4);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
 
             // Part 2: Growth OOM in `record_vas_page()` after recording real child tables.
             let root1 = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
@@ -6304,7 +6297,7 @@ pub(crate) mod tests {
                 0,
                 "tracked teardown must reclaim every page exactly once"
             );
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
 
             // Part 3: Failed TLB invalidation quarantines VAS and keeps tracked pages live
             // until `retry_unretired_vas()` succeeds.
@@ -6347,7 +6340,7 @@ pub(crate) mod tests {
             assert_eq!(crate::ga10x_mem::test_free_calls(), total_pages_2 as u64);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
@@ -6359,7 +6352,7 @@ pub(crate) mod tests {
     ///    table exactly once.
     #[test]
     fn mmu_v3_tracking_growth_and_registration_oom_unwind_cleanly() {
-        with_ram_backed_test_gpu(0x0007_006au32, 0x560_0000, 256, true, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_006au32, 0x560_0000, 256, true, |g| {
             let mut params = [0u8; 0xb8];
 
             // 1. Outer `vas_pages.reserve_one()` OOM on MMU v3 cleans up inner host list + 5 PD pages.
@@ -6375,7 +6368,7 @@ pub(crate) mod tests {
             assert_eq!(g.mem.int_used, 0);
             assert_eq!(crate::ga10x_mem::test_free_calls(), 5);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
 
             // 2. Establish an existing v3 mapping + a 512 MiB sparse PD1 range.
             let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes v3");
@@ -6492,13 +6485,13 @@ pub(crate) mod tests {
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.int_used, 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
     #[test]
     fn duplicate_active_vas_registration_is_rejected_and_preserves_existing_ownership() {
-        with_ram_backed_test_gpu(0x0007_0068, 0x520_0000, 64, false, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_0068, 0x520_0000, 64, false, |g| {
             let mut params = [0u8; 0xb8];
             let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
             g.mem
@@ -6529,7 +6522,7 @@ pub(crate) mod tests {
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.int_used, 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
@@ -6541,7 +6534,7 @@ pub(crate) mod tests {
         // (page size, whole pages before the cut one)
         for (page, whole) in [(0x20_0000u64, 1u64), (0x1_0000, 3)] {
             for heap in [true, false] {
-                with_ram_backed_test_gpu(0x0007_0078, 0x8c0_0000, 128, false, |g, _, _| {
+                with_ram_backed_test_gpu(0x0007_0078, 0x8c0_0000, 128, false, |g| {
                     let mut params = [0u8; 0xb8];
                     let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
                     let mapped = page * (whole + 1);
@@ -6572,6 +6565,10 @@ pub(crate) mod tests {
                     let pages = (end - VA) >> 12;
                     {
                         let _oom = heap.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
+                        // No page to unmap inside a large page: nothing to split either.
+                        for restore_sparse in [false, true] {
+                            assert_eq!(g.mem.unmap4k_range_opt(root, end, 0, restore_sparse), Ok(()));
+                        }
                         assert_eq!(g.mem.unmap4k_range(root, VA, pages), Err(ENOMEM));
                     }
                     assert_eq!((entries(g), g.mem.int_used), (before, used), "page {page:#x}, heap {heap}");
@@ -6596,7 +6593,7 @@ pub(crate) mod tests {
 
     #[test]
     fn demote_2m_to_64k_tracking_oom_preserves_2m_leaf_and_releases_big_pt() {
-        with_ram_backed_test_gpu(0x0007_0069, 0x540_0000, 128, false, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_0069, 0x540_0000, 128, false, |g| {
             let mut params = [0u8; 0xb8];
             let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
             let va_2m = 0x1_0000_0000u64;
@@ -6678,7 +6675,7 @@ pub(crate) mod tests {
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.int_used, 0);
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
@@ -6691,7 +6688,7 @@ pub(crate) mod tests {
     ///   gate reclamation on `unmap_ctx_bufs()`.
     #[test]
     fn unmap_ctx_bufs_handles_unaligned_lengths_and_propagates_demotion_and_partial_failures() {
-        with_ram_backed_test_gpu(0x0007_0067, 0x600_0000, 64, false, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_0067, 0x600_0000, 64, false, |g| {
             let mut params = [0u8; 0xb8];
             let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
 
@@ -6833,13 +6830,13 @@ pub(crate) mod tests {
 
             assert!(g.mem.free_tracked_vas_pages(root));
             assert_eq!(g.mem.int_used, 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
 
         // 3. MMU v3 (`V3RootTables`) `unmap_ctx_bufs()` coverage: unaligned VA +
         //    non-page-multiple lengths succeed on valid TLB flush and report failure on
         //    failed TLB invalidation, with tracked v3 teardown reclaiming all tables.
-        with_ram_backed_test_gpu(0x0007_006b, 0x600_0000, 64, true, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_006b, 0x600_0000, 64, true, |g| {
             let mut params = [0u8; 0xb8];
             let root_v3 = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes v3");
             let v3_va = 0x1_0000_0000u64;
@@ -6889,7 +6886,7 @@ pub(crate) mod tests {
             assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.int_used, 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
@@ -6916,7 +6913,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unreclaimed_gr_rollback_retains_backing_blocks_retry_and_reclaims_on_tsg_release() {
-        with_ram_backed_test_gpu(0x0007_0067, 0x800_0000, 128, false, |g, bitmap, _| {
+        with_ram_backed_test_gpu(0x0007_0067, 0x800_0000, 128, false, |g| {
             g.golden_done = true;
             g.golden_held.held = false;
             g.gr_global_init = true;
@@ -7027,7 +7024,7 @@ pub(crate) mod tests {
             assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
             assert!(g.objs.unretired_gr_backing.is_empty());
             assert_eq!(g.mem.int_used, 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
@@ -7048,7 +7045,7 @@ pub(crate) mod tests {
     #[test]
     fn unreclaimed_gr_backing_of_a_kept_root_is_freed_at_stop() {
         for (gpu, oom) in [(0x0007_006f, false), (0x0007_0070, true)] {
-            with_ram_backed_test_gpu(gpu, 0x840_0000, 128, false, |g, bitmap, _| {
+            with_ram_backed_test_gpu(gpu, 0x840_0000, 128, false, |g| {
                 let _regs = TestGspRegsGuard::enable();
                 g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
                 let client = 0xc1d0_5003u32;
@@ -7082,7 +7079,7 @@ pub(crate) mod tests {
                 assert_eq!((g.objs.tsg[0].ctx[0], g.objs.tsg_end), (0, 0));
                 assert_eq!(g.mem.int_used, kept_tables, "only the kept root's tables go with `mem.fini`");
                 assert!(g.mem.free_tracked_vas_pages(root));
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
     }
@@ -7094,7 +7091,7 @@ pub(crate) mod tests {
     fn tsg_outliving_its_vas_does_not_touch_the_retired_page_tables() {
         for (gpu, quarantined) in [(0x0007_0076, false), (0x0007_0077, true)] {
             // The base makes the eighth page, the one of the GR buffer's page table, the first 32 KiB-aligned one.
-            with_ram_backed_test_gpu(gpu, 0x880_1000, 64, false, |g, bitmap, _| {
+            with_ram_backed_test_gpu(gpu, 0x880_1000, 64, false, |g| {
                 let _regs = TestGspRegsGuard::enable();
                 g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
                 let client = 0xc1d0_5004u32;
@@ -7125,7 +7122,7 @@ pub(crate) mod tests {
                 assert_eq!((g.objs.tsg_end, g.mem.int_used), (0, 0x1000), "the group's buffer is freed");
                 g.mem.free(reused, 0x1000);
                 assert!(g.objs.unretired_gr_backing.is_empty());
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
     }
@@ -7146,7 +7143,7 @@ pub(crate) mod tests {
     }
 
     fn unreclaimed_gr_backing_waits_for_vas_root(gpu: u32, retained: bool, oom: bool) {
-        with_ram_backed_test_gpu(gpu, 0x800_0000, 128, false, |g, bitmap, _| {
+        with_ram_backed_test_gpu(gpu, 0x800_0000, 128, false, |g| {
             let _regs = TestGspRegsGuard::enable();
             g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
 
@@ -7186,7 +7183,7 @@ pub(crate) mod tests {
             assert_eq!(g.objs.free_tsg_slot(), Some(0));
             assert_eq!(g.objs.tsg_end, 0);
             assert_eq!(g.mem.int_used, 0);
-            assert!(bitmap.iter().all(|&w| w == 0));
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
     }
 
@@ -7206,7 +7203,7 @@ pub(crate) mod tests {
             let client_b = 0xc1d0_7002u32;
             let client_c = 0xc1d0_7003u32;
 
-            with_ram_backed_test_gpu(gpu_id, 0x500_0000, 128, v3, |g, bitmap, _| {
+            with_ram_backed_test_gpu(gpu_id, 0x500_0000, 128, v3, |g| {
                 let mut params = [0u8; 0xb8];
                 let root_a = g.mem.vas_server_pdes(&mut params).expect("vas A");
                 let root_b = g.mem.vas_server_pdes(&mut params).expect("vas B");
@@ -7244,7 +7241,7 @@ pub(crate) mod tests {
                 seed_test_vas_auto(g, client_a, 0xfa01, 0xfa11, root_a, 9701);
                 seed_test_vas_auto(g, client_b, 0xfb01, 0xfb11, root_b, 9702);
 
-                let bitmap_before = bitmap.to_vec();
+                let bitmap_before = g.mem.test_pool_bitmap();
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
                 TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
                 crate::ga10x_mem::test_reset_pt_counters();
@@ -7258,9 +7255,10 @@ pub(crate) mod tests {
                 assert_eq!(g.mem.test_vas_page_count(root_a), None);
                 assert_eq!(g.mem.test_vas_page_count(root_b), Some(pages_b));
                 assert_eq!(g.mem.int_used, (pages_b as u64) * 0x1000);
-                let remaining_bits: u32 = bitmap.iter().map(|w| w.count_ones()).sum();
+                let bitmap_after = g.mem.test_pool_bitmap();
+                let remaining_bits: u32 = bitmap_after.iter().map(|w| w.count_ones()).sum();
                 assert_eq!(remaining_bits as usize, pages_b);
-                for (after, before) in bitmap.iter().zip(bitmap_before.iter()) {
+                for (after, before) in bitmap_after.iter().zip(bitmap_before.iter()) {
                     assert_eq!(after & !before, 0, "retiring A must not set new bitmap bits");
                 }
                 assert_ne!(g.mem.probe4k(root_b, va1).1 & 1, 0);
@@ -7307,7 +7305,7 @@ pub(crate) mod tests {
                 assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
                 assert_eq!(g.mem.int_used, 0);
                 assert_eq!(g.mem.test_tracked_vas_count(), 0);
-                assert!(bitmap.iter().all(|&w| w == 0));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
     }
