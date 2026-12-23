@@ -5586,6 +5586,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     u64 local_claim = 0;
     u64 index, ho_pooled = 0, o0_pooled = 0;
     u64 pat_o9 = 0, fresh_o9 = 0, pat_sub = 0;
+    u64 leaked = 0;
     u64 pool, map_pages;
     u64 tok = 0;
     bool ok;
@@ -5841,8 +5842,6 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                              : nv_rs_sysmem_make_uncached(&alloc->pages[fresh_b_start], fresh_b_len);
         }
         if (pat_rc < 0) {
-            u64 leaked;
-
             if (!a_is_wc && fresh_a_len > 0) {
                 /* `fresh_a` leaked; release `fresh_b` (still WB) and both WC pooled slices. */
                 leaked = fresh_a_len +
@@ -5853,54 +5852,43 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 leaked = fresh_b_len +
                          nv_rs_rmapi_free_or_leak_pages(alloc->pages, fresh_b_start, true);
             }
-            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
-                                leaked);
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-            return NV_RS_STATUS_NO_MEMORY;
-        }
-        if (pat_rc == 0) {
+        } else if (pat_rc == 0) {
             alloc->kernel_uc = true;
             alloc->kernel_wc = want_wc;
         } else {
             /* Fresh slice fell back to WB (`pat_rc > 0`): restore WB on every already-WC
              * slice so all pages match WB; on failure, free every known-WB slice and leak
              * only unrestorable WC pages. */
-            if (a_is_wc) {
-                if (!nv_rs_sysmem_may_release(alloc->pages, fresh_b_start, true)) {
-                    if (fresh_b_len > 0)
-                        nv_rs_rmapi_free_page_array(&alloc->pages[fresh_b_start], fresh_b_len);
-                    pr_warn_ratelimited("nvidia_rs: leaking %llu WC pages whose WB attribute could not be restored\n",
-                                        fresh_b_start);
-                    kvfree(alloc);
-                    nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-                    return NV_RS_STATUS_NO_MEMORY;
-                }
-            } else {
-                bool o9_ok = !pat_o9 || nv_rs_sysmem_may_release(alloc->pages, pat_o9, true);
-                bool sub_ok = !pat_sub ||
-                              nv_rs_sysmem_may_release(&alloc->pages[pat_o9 + fresh_o9],
-                                                       pat_sub, true);
+            struct page **sub_pages = &alloc->pages[pat_o9 + fresh_o9];
+            bool o9_ok, sub_ok;
 
-                if (!o9_ok || !sub_ok) {
-                    u64 leaked = (o9_ok ? 0 : pat_o9) + (sub_ok ? 0 : pat_sub);
-                    if (pat_o9 > 0 && o9_ok)
-                        nv_rs_rmapi_free_page_array(alloc->pages, pat_o9);
-                    if (fresh_a_len > 0)
-                        nv_rs_rmapi_free_page_array(&alloc->pages[fresh_a_start], fresh_a_len);
-                    if (pat_sub > 0 && sub_ok)
-                        nv_rs_rmapi_free_page_array(&alloc->pages[pat_o9 + fresh_o9], pat_sub);
-                    if (fresh_b_len > 0)
-                        nv_rs_rmapi_free_page_array(&alloc->pages[fresh_b_start], fresh_b_len);
-                    pr_warn_ratelimited("nvidia_rs: leaking %llu PAT-pooled pages whose WB attribute could not be restored\n",
-                                        leaked);
-                    kvfree(alloc);
-                    nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-                    return NV_RS_STATUS_NO_MEMORY;
-                }
+            if (a_is_wc) {
+                /* `[0 .. fresh_b_start)` is WC throughout: one restore decides for all of it. */
+                o9_ok = nv_rs_sysmem_may_release(alloc->pages, fresh_b_start, true);
+                sub_ok = o9_ok;
+            } else {
+                o9_ok = !pat_o9 || nv_rs_sysmem_may_release(alloc->pages, pat_o9, true);
+                sub_ok = !pat_sub || nv_rs_sysmem_may_release(sub_pages, pat_sub, true);
             }
-            alloc->kernel_uc = false;
-            alloc->kernel_wc = false;
+            if (!o9_ok || !sub_ok) {
+                leaked = (o9_ok ? 0 : pat_o9) + (a_is_wc ? fresh_a_len : 0) +
+                         (sub_ok ? 0 : pat_sub);
+                if (o9_ok)
+                    nv_rs_rmapi_free_page_array(alloc->pages, pat_o9);
+                if (!a_is_wc)
+                    nv_rs_rmapi_free_page_array(&alloc->pages[fresh_a_start], fresh_a_len);
+                if (sub_ok)
+                    nv_rs_rmapi_free_page_array(sub_pages, pat_sub);
+                nv_rs_rmapi_free_page_array(&alloc->pages[fresh_b_start], fresh_b_len);
+            }
+        }
+        /* Every failure above leaks at least one slice and has already freed the others. */
+        if (leaked > 0) {
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                                leaked);
+            kvfree(alloc);
+            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
+            return NV_RS_STATUS_NO_MEMORY;
         }
     }
     {
