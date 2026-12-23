@@ -4271,23 +4271,25 @@ static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr
 static u32 pwr_off_dpy_log[16];
 static u32 pwr_off_log_n = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
-static struct {{ u32 m, d; }} win_log[32];
+static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
 static u32 win_log_n = 0;
 static u32 win_room; /* what is left of the last reservation in the window ring */
 static struct nv_rs_modeset_dma_buf *core_pb_watch;
 static struct {{ u32 n, d; }} core_log[0x8000 / 4]; /* by method: how often it was sent, and the last value */
 static const void *kick_log[8];
 static u32 kick_log_n;
+static const void *win_ctrl_watch;
+static u32 win_kick_put; /* the last PUT sent to the window */
 static void clear_logs(void) {{
-    win_log_n = kick_log_n = poll_sleeps = warnings = 0U;
+    win_log_n = kick_log_n = win_kick_put = poll_sleeps = warnings = 0U;
     memset(core_log, 0, sizeof(core_log));
 }}
-/* The window was sent exactly a window-off. */
+/* The window was sent exactly a window-off, up to its UPDATE. */
 static bool win_log_is_off(bool addr) {{
     return win_log_n == 3U &&
            win_log[0].m == (addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0) && win_log[0].d == 0U &&
            win_log[1].m == (addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0) && win_log[1].d == 0U &&
-           win_log[2].m == NVDISP_WIN_UPDATE && win_log[2].d == 1U;
+           win_log[2].m == NVDISP_WIN_UPDATE && win_log[2].d == 1U && win_kick_put == win_log[2].put;
 }}
 
 struct nv_rs_kms_dp_sink {{ u32 unused; }};
@@ -4329,6 +4331,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         win_room -= 8U;
         if (win_log_n < 32U) {{
             win_log[win_log_n].m = m;
+            win_log[win_log_n].put = *put + 8U;
             win_log[win_log_n++].d = d;
         }}
     }} else if (pb == core_pb_watch) {{
@@ -4338,8 +4341,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     *put += 8U;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
-    (void)put;
     detach_kickoff_calls++;
+    if (c == win_ctrl_watch)
+        win_kick_put = put;
     if (kick_log_n < 8U)
         kick_log[kick_log_n++] = c;
 }}
@@ -4729,6 +4733,7 @@ int main(void) {{
             dev.win_ready[0] = true;
             dev.win_pb[0].cpu_va = &pb;
             win_pb_watch = &dev.win_pb[0];
+            win_ctrl_watch = bar0 + 0x10000U;
             c.head = 0U; c.enable = 1U;
             /* modeset without, 8 bpc flip, without, 10 bpc flip (a modeset, the depth changes), without,
              * 10 bpc flip, without: losing the framebuffer or getting it back is no modeset of its own */
@@ -4744,7 +4749,7 @@ int main(void) {{
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
                 assert(link_train_calls - trained == (step == 0U || step == 3U));
                 assert(win_log_n != 0U && win_log[win_log_n - 1U].m == NVDISP_WIN_UPDATE &&
-                       win_log[win_log_n - 1U].d == 1U);
+                       win_log[win_log_n - 1U].d == 1U && win_kick_put == win_log[win_log_n - 1U].put);
                 if (shown)
                     continue;
                 assert(win_log_is_off(addr));

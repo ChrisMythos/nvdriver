@@ -5018,7 +5018,7 @@ static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, vo
  * nvEvoDetachConnector -> BlankHeadEvo). DRM frees the framebuffer after a disable, and the window would keep it armed.
  * The window keeps its owner: stock writes it only in EvoInitWindowMapping3 (nvkms-evo3.c:1268), because a window must
  * not change heads while its head is active (nvkms-modeset.c:3471).
- * stock divergence SD-86: two updates where stock interlocks them. The head is detached even when the window does not
+ * stock divergence SD-89: two updates where stock interlocks them. The head is detached even when the window does not
  * go off in time, because that is what ends its scanout. */
 static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
 {
@@ -7017,7 +7017,8 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
 
-	/* ca_restore_boot() can give the firmware's window its owner back, but not its surface. */
+	/* ca_restore_boot() can give the firmware's window its owner back, but not its surface. The window goes off before
+	 * the core is asked for room: DRM frees the old framebuffer after a refused commit too. */
 	firmware_head = ca_firmware_head(dev, head);
 	if (!firmware_head)
 		kms_hw_detach_window(dev, head);
