@@ -448,7 +448,8 @@ static void nv_rs_rusd_work_fn(struct work_struct *work)
 }
 
 /* Bounded background retry for clients retained after an unconfirmed GSP-RM root FREE so an open
- * idle GPU can reclaim them once its retry cooldown expires without blocking unrelated closes. */
+ * idle GPU can reclaim them once its retry cooldown expires without blocking unrelated closes
+ * (stock divergence SD-73). */
 extern u32 nv_rs_rmapi_retry_retained(void *node);
 static DEFINE_SPINLOCK(nv_rs_retained_retry_lock);
 static bool nv_rs_retained_retry_armed;

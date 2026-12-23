@@ -242,6 +242,44 @@ a new entry starts at SD-26.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
 
+### SD-73: a client whose GSP-RM teardown is not confirmed keeps its memory and is freed later
+
+- **Stock:** 580.178.04 frees the CPU side whatever GSP-RM answered. `clientFreeResource_IMPL`
+  (`src/nvidia/src/libraries/resserv/src/rs_client.c:843`) runs `status = serverFreeResourceRpcUnderLock(pServer,
+  pParams);`, asserts the status, and goes on with `objDelete(pResource);` (`:849`). `kchannelDestruct_IMPL`
+  (`src/nvidia/src/kernel/gpu/fifo/kernel_channel.c:1254`) sends a channel's free and does not look at the status before
+  it frees the host side. A reply that does not come is treated the same way: "Today, we will soldier on if GSP times
+  out. This can cause future issues if the action requested never actually occurs."
+  (`src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:2474`). At the third timeout
+  (`src/nvidia/inc/kernel/gpu/rpc/objrpc.h:53`) the GPU is marked for reset and later RPCs are skipped with
+  `NV_ERR_RESET_REQUIRED` (`kernel_gsp.c:283`, `:2493`). A freed client is gone: nothing is retried.
+- **nvdriver:** the host side of a client goes only after GSP-RM confirmed the free, the GPU was removed, or GSP-RM was
+  confirmed stopped.
+  - *Retained:* when a file or the last file of a GPU closes and GSP-RM does not confirm the free of a client, the client
+    moves to `RETAINED_UNCONFIRMED_OWNER` with its DMA mappings and memory.
+  - *Quarantined:* when the stop of GSP-RM itself is not confirmed, the clients that depend on the GPU move to
+    `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed.
+  - *Teardown-only:* `NV_ESC_RM_FREE` returns GSP-RM's refusal instead of freeing the object anyway. A client left with a
+    partial teardown accepts only the free of the client itself and the close of its file; every other call on it answers
+    `NV_ERR_INVALID_STATE`.
+  - *Cooldown:* after a timed out or failed RPC, retained clients of that GPU get no free for 30 s
+    (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
+  - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
+    without waiting for the reply under the RM API lock, and frees the client when GSP-RM confirms.
+- **Why:** a channel that GSP-RM did not stop can still write through its page tables and to its USERD and notifiers.
+  Unmapping them gives an IOMMU fault, and reusing the pages is memory corruption. The cooldown keeps one GPU that does
+  not answer from holding the shared RM API lock for 10 s in every close.
+- **Stock's likely reason:** Guess: a refused free is a bug in stock's own object tracking, hence the assertion, and a
+  GSP-RM that times out needs a GPU reset, which stops DMA anyway.
+- **Suspect it when:** memory of a program that has exited stays allocated, a GPU stays pinned after its last user, a
+  program gets `NV_ERR_INVALID_STATE` (`0x40`) on a client after a failed free, or a close takes 10 s once and later
+  closes on the same GPU do not.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`, `close`,
+  `step_retained_clients_async`), `src/nvidia/kernel/rmapi_node.rs` (`RETAINED_UNCONFIRMED_OWNER`,
+  `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`), `kernel-open/nvidia/rmapi_node.c`
+  (`nv_rs_retained_retry_work_fn`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK

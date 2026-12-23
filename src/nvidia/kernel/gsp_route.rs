@@ -1222,7 +1222,7 @@ static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
 
 /// Cooldown before retrying retained-client `rm_free` on a GPU whose GSP-RM RPC recently failed,
 /// bounding unrelated `nv_rs_rmapi_close` / `nv_rs_rmapi_gpu_release` calls to zero RPC wait
-/// during the cooldown and at most one probe per GPU when the cooldown elapses.
+/// during the cooldown and at most one probe per GPU when the cooldown elapses (stock divergence SD-73).
 const RETRY_COOLDOWN_NS: u64 = 30_000_000_000;
 const MAX_RETRY_BACKOFF_GPUS: usize = 8;
 
@@ -3663,7 +3663,7 @@ fn teardown_only_client_status(
 }
 
 /// Rejects an escape targeting a teardown-only (unconfirmed or DMA-quarantined) client by writing
-/// `ST_INVALID_STATE` into `top` and returning `true`. Fast-paths to `false` when no unconfirmed
+/// `ST_INVALID_STATE` into `top` and returning `true` (stock divergence SD-73). Fast-paths to `false` when no unconfirmed
 /// root or host teardown-only client exists.
 #[inline(never)]
 pub(crate) fn reject_teardown_only(
@@ -3739,7 +3739,8 @@ fn pre_free_owned_client_root(
 /// HW_FREE): channels are stopped while everything they use is still mapped. As in stock 580.178.04, the channel
 /// groups and channels of a device or client go first ([`free_channel_groups_first`]), then the object itself.
 /// `parent` is only used for a mirror without one (NVOS32 names the device there, not the parent).
-/// `Some(status)`: the free ends here with it and nothing is freed natively.
+/// `Some(status)`: the free ends here with it and nothing is freed natively, unlike stock, which frees the object
+/// whatever GSP-RM answered (stock divergence SD-73).
 #[inline(never)]
 fn pre_free_in_gsp(
     node: &mut Node,

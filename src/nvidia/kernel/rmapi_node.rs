@@ -41,11 +41,12 @@ const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 /// Synthetic `owner` onto which clients with unconfirmed GSP-RM teardown are parked during
 /// `nv_rs_rmapi_close`, and clients whose pending channels still hold host DMA (#1793), keeping
 /// their local DMA mappings and sysmem backings pinned until GSP-RM confirms teardown on retry or
-/// the GPU is cleanly removed.
+/// the GPU is cleanly removed (stock divergence SD-73).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const RETAINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 1;
 /// Synthetic `owner` for clients whose GPU was removed with unresolved `dma_quarantined`:
-/// permanently skipped by reclamation so DMA pages are never freed while hardware may write them.
+/// permanently skipped by reclamation so DMA pages are never freed while hardware may write them
+/// (stock divergence SD-73).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const QUARANTINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 2;
 
