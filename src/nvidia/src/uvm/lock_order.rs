@@ -480,7 +480,8 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "RM free of a channel or of its client (gsp_route / r620_freed -> ga10x_objects::obj_free / client_free \
+        name: "RM free of a channel or of its client (gsp_route / r620_freed -> ga10x_objects::obj_free / \
+               client_free_with_budget \
                -> uvm_r620::rm_freed: the table entry and its kills go; the flush is left owed to the next \
                UVM_REGISTER_CHANNEL or channel release)",
         servicer: false,

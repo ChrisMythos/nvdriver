@@ -185,6 +185,10 @@ struct Chan {
     own_mthd_size: u32,
     /// Kernel-allocated Falcon engine context buffer for NVDEC/NVENC/NVJPG/OFA (`kflcnAllocContext`).
     flcn_ctx_pa: u64,
+    /// The root of the VA space the buffer is mapped in at `flcn_ctx_va`; 0: not mapped, or the root has retired. Not
+    /// looked up by the client's handle: another client's duplicate can hold the space, and with it the mapping, after
+    /// the handle is gone.
+    flcn_ctx_root: u64,
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
     /// Bytes already unmapped from `flcn_ctx_va` during bounded teardown.
@@ -219,7 +223,7 @@ struct Chan {
     /// process its Xid lines name.
     process: ChannelProcess,
     /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
-    /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
+    /// backing memory stays retained until `client_free_with_budget`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
     host_retired: bool,
     /// ALLOC was ambiguous and FREE did not confirm removal. Reserve the ChID
@@ -305,12 +309,14 @@ impl UnretiredVas {
 }
 
 /// Context backing of a released channel or channel group that the GPU may still reach, so its pages stay allocated: the
-/// TLB invalidation after its unmap failed, or the unmap itself did (stock divergence SD-93).
+/// TLB invalidation after its unmap failed, or the unmap itself did (stock divergence SD-93), or the L2 eviction that a
+/// GPU without video memory needs before the pages get a new owner.
 #[derive(Clone, Copy)]
 struct UnretiredCtx {
     /// Owning RM client handle, or `0` when global/unowned.
     client: u32,
-    /// VA root the backing was mapped into, or `0` when a global TLB invalidation is required.
+    /// VA root the backing was mapped into. `0`: not known, so only an invalidation of everything counts, unless
+    /// `tlb_invalidated` is set already.
     root: u64,
     pa: u64,
     size: u64,
@@ -359,7 +365,7 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     /// Context backings whose unmap, FB flush or TLB invalidation failed or timed out, retained so `g.mem` cannot
-    /// reuse pages the GPU may still reach (stock divergence SD-93). `root == 0` requires a global TLB invalidation.
+    /// reuse pages the GPU may still reach (stock divergence SD-93).
     unretired_ctx: KernelVec<UnretiredCtx>,
     /// Defensive fallback set only if kernel-heap growth fails when quarantining context backing;
     /// forces global TLB invalidation on retry (the untracked pages stay leaked until GPU reset).
@@ -2042,9 +2048,9 @@ pub(crate) fn vas_dup(
 /// The caller has invalidated the TLB entries of `root` and nothing uses it any more. A backing whose L2 eviction fails
 /// or finds no time (`deadline_ns`) stays recorded for the next retry, which needs `root` no more.
 ///
-/// A live channel group can outlive its VA space: freeing the space destroys the groups in it, but their handles, and so
-/// their slots, stay until the client frees them. Such a group keeps its buffers and loses the mapping, which goes with
-/// the tables: [`tsg_release_until`] must not walk them once they belong to someone else.
+/// A live channel group or channel can outlive its VA space: freeing the space destroys what is in it, but the handles,
+/// and so the slots, stay until the client frees them. Such a slot keeps its buffers and loses the mapping, which goes
+/// with the tables: [`tsg_release_until`] and [`chan_release_until`] must not walk them once they belong to someone else.
 #[inline(never)]
 fn retire_mapped_ctx_of_root(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u64>) {
     for i in 0..g.objs.unretired_ctx.len() {
@@ -2056,12 +2062,20 @@ fn retire_mapped_ctx_of_root(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u6
         g.objs.unretired_ctx.as_mut_slice()[i] = if done {
             UnretiredCtx::EMPTY
         } else {
-            UnretiredCtx { root: 0, tlb_invalidated: true, mapped: false, ..u }
+            // its own client is done with it: whichever is retried next frees it
+            UnretiredCtx { client: 0, root: 0, tlb_invalidated: true, mapped: false, ..u }
         };
     }
     for i in 0..g.objs.tsg_end {
         if g.objs.tsg[i].ctx_map_root == root {
             g.objs.tsg[i].clear_gr_mapping();
+        }
+    }
+    for c in &mut g.objs.chan[..g.objs.chan_end] {
+        if c.flcn_ctx_root == root {
+            c.flcn_ctx_root = 0;
+            c.flcn_ctx_va = 0;
+            c.flcn_ctx_unmapped = 0;
         }
     }
 }
@@ -2230,11 +2244,7 @@ fn chan_release_until<T: FnMut() -> u64>(
     now_fn: &mut T,
 ) -> bool {
     let c = g.objs.chan[i];
-    let flcn_root = if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 && c.flcn_ctx_va != 0 {
-        vas_root(g, c.client, c.vas)
-    } else {
-        None
-    };
+    let flcn_root = (c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 && c.flcn_ctx_root != 0).then_some(c.flcn_ctx_root);
     let mut flcn_mapped = false;
     if let Some(root) = flcn_root {
         let mut unmapped = c.flcn_ctx_unmapped;
@@ -2266,29 +2276,17 @@ fn chan_release_until<T: FnMut() -> u64>(
     }
     let mut falcon = (0u64, 0u64);
     let mut ctx_retired = true;
-    if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        if c.flcn_ctx_va != 0 {
-            if let Some(root) = flcn_root {
-                if flcn_mapped {
-                    let (pa, size) = (c.flcn_ctx_pa, c.flcn_ctx_size);
-                    record_unretired_ctx_state(g, c.client, root, pa, size, false, true);
-                } else if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
-                    falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
-                } else {
-                    record_unretired_ctx(g, c.client, root, c.flcn_ctx_pa, c.flcn_ctx_size);
-                    ctx_retired = false;
-                }
-            } else if is_vas_space_unretired(g, 0, 0) {
-                // VAS was already removed from `g.objs.vas` with pending TLB invalidation; keep
-                // context backing quarantined until the pending invalidation succeeds.
-                record_unretired_ctx(g, c.client, 0, c.flcn_ctx_pa, c.flcn_ctx_size);
-                ctx_retired = false;
-            } else {
-                falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
-            }
-        } else {
+    if let Some(root) = flcn_root {
+        if flcn_mapped {
+            record_unretired_ctx_state(g, c.client, root, c.flcn_ctx_pa, c.flcn_ctx_size, false, true);
+        } else if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
             falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
+        } else {
+            record_unretired_ctx(g, c.client, root, c.flcn_ctx_pa, c.flcn_ctx_size);
+            ctx_retired = false;
         }
+    } else if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
+        falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
     }
     let pages = [(c.inst, 0x1000), falcon];
     let old_client = c.client;
@@ -2305,6 +2303,7 @@ fn chan_release_until<T: FnMut() -> u64>(
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.flcn_ctx_pa = 0;
+    c.flcn_ctx_root = 0;
     c.flcn_ctx_va = 0;
     c.flcn_ctx_size = 0;
     c.flcn_ctx_unmapped = 0;
@@ -2891,6 +2890,7 @@ pub(crate) fn channel_alloc(
         c.own_mthd = own_mthd;
         c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
         c.flcn_ctx_pa = 0;
+        c.flcn_ctx_root = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
         c.flcn_ctx_unmapped = 0;
@@ -3791,9 +3791,9 @@ pub(crate) fn media_object_alloc(
         }
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
         let retrying_retained = has_ctx_backing;
-        let (pa, va, sz) = if retrying_retained {
+        let (pa, root, va, sz) = if retrying_retained {
             let ch = &g.objs.chan[c];
-            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
+            (ch.flcn_ctx_pa, ch.flcn_ctx_root, ch.flcn_ctx_va, ch.flcn_ctx_size)
         } else {
             if vas_root != 0 || g.mem.zero_fb {
                 reserve_unretired_ctx(g, 1)?;
@@ -3814,7 +3814,7 @@ pub(crate) fn media_object_alloc(
                 }
                 let _ = g.mem.tlb_invalidate(vas_root);
             }
-            (pa, va, sz)
+            (pa, vas_root, va, sz)
         };
         let discard_fresh = |g: &mut Ga10xGpu, published| {
             if !retrying_retained {
@@ -3846,6 +3846,7 @@ pub(crate) fn media_object_alloc(
         if promotion_may_own_backing(reply) {
             let ch = &mut g.objs.chan[c];
             ch.flcn_ctx_pa = pa;
+            ch.flcn_ctx_root = root;
             ch.flcn_ctx_va = va;
             ch.flcn_ctx_size = sz;
             ch.flcn_ctx_unmapped = 0;
@@ -3957,7 +3958,7 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
 
 /// Marks channel slot(s) whose host mirror was dropped after an unconfirmed GSP-RM free as
 /// ineligible for host-side control lookup and TSG error-notifier fan-out, while retaining
-/// firmware-owned backing resources until `client_free`/`release_all`.
+/// firmware-owned backing resources until `client_free_with_budget`/`release_all`.
 /// An RC still queued for such a channel keeps what its handler needs of it, as when the channel is freed
 /// ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
 #[inline(never)]
@@ -5469,8 +5470,18 @@ pub(crate) mod tests {
             assert!(!g.objs.tsg[0].ctx_promoted);
             assert_eq!(gr_object_alloc(g, 1, 7, 2, 6, 0xc597, &mut []), Err(EBUSY));
             seed_falcon(g);
+            let root = g.mem.vas_server_pdes(&mut [0; 0xb8]).unwrap();
+            seed_test_vas(g, 0, 1, 9, 8, root, 1);
+            g.objs.chan[0].vas = 8;
+            // the mapping ends with a TLB invalidation
+            let _regs = TestGspRegsGuard::enable();
+            // SAFETY: a switch of the test adapter; the guard takes it back before the handle is closed
+            unsafe { fixture_gsp_regs_of(g.mem.regs.0) };
             assert_eq!(media_object_alloc(g, 1, 7, 2, 6, 0xc5b7, &mut []), Ok(status));
             assert_ne!(g.objs.chan[0].flcn_ctx_pa, 0);
+            // the free of the channel unmaps the buffer from this root, whoever holds it by then
+            assert_eq!(g.objs.chan[0].flcn_ctx_root, root);
+            assert_ne!(g.objs.chan[0].flcn_ctx_va, 0);
             assert!(!g.objs.chan[0].flcn_ctx_promoted);
         });
     }
@@ -5983,6 +5994,7 @@ pub(crate) mod tests {
                 g.objs.chan[0].vas = vas_handle;
                 g.objs.chan[0].inst = inst_pa;
                 g.objs.chan[0].flcn_ctx_pa = flcn_pa;
+                g.objs.chan[0].flcn_ctx_root = root;
                 g.objs.chan[0].flcn_ctx_va = 0x1_0000_0000;
                 g.objs.chan[0].flcn_ctx_size = 0x1000;
                 g.objs.note_chan_used(0);
@@ -6253,6 +6265,7 @@ pub(crate) mod tests {
                     g.objs.chan[idx].vas = vas_handle;
                     g.objs.chan[idx].inst = inst_pa;
                     g.objs.chan[idx].flcn_ctx_pa = ctx_pa;
+                    g.objs.chan[idx].flcn_ctx_root = root;
                     g.objs.chan[idx].flcn_ctx_va = 0x1_0000_0000 + (idx as u64) * 0x1_0000;
                     g.objs.chan[idx].flcn_ctx_size = 0x1000;
                     g.objs.note_chan_used(idx);
@@ -6815,6 +6828,7 @@ pub(crate) mod tests {
                 g.objs.chan[0].vas = vas_handle;
                 g.objs.chan[0].inst = after_flcn;
                 g.objs.chan[0].flcn_ctx_pa = base;
+                g.objs.chan[0].flcn_ctx_root = root;
                 g.objs.chan[0].flcn_ctx_va = 0x1_0000_0000;
                 g.objs.chan[0].flcn_ctx_size = 4 * STEP;
                 g.objs.chan[0].flcn_ctx_unmapped = 0;
@@ -8919,13 +8933,12 @@ pub(crate) mod tests {
         release_gr_backing(g, 0, &[0; 3], &[0; 3], root, &pad(vas), &pad(lens), false)
     }
 
-    /// Regression test for batched `unmap_ctx_bufs()`:
+    /// Regression test for the unmap and invalidation in [`release_gr_backing`] and [`tsg_release_until`]:
     /// - Non-page-multiple lengths and unaligned VA starts unmap all covering 4 KiB pages.
     /// - Large-leaf (2 MiB) partial-unmap demotion failure (`ENOMEM`) propagates `false` instead
     ///   of reporting success, while still issuing TLB invalidation.
     /// - Partial-range failure across multiple buffers returns `false`, still invalidates TLB for
-    ///   the sibling buffers whose PTEs were cleared, and leaves backing unreclaimed when callers
-    ///   gate reclamation on `unmap_ctx_bufs()`.
+    ///   the sibling buffers whose PTEs were cleared, and frees none of them.
     #[test]
     fn unmap_ctx_bufs_handles_unaligned_lengths_and_propagates_demotion_and_partial_failures() {
         with_ram_backed_test_gpu(0x0007_0067, 0x600_0000, 64, false, |g| {
@@ -9023,8 +9036,7 @@ pub(crate) mod tests {
             assert_eq!(g.mem.probe4k(root, va_post).1 & 1, 0);
 
             // Release filler + verify failed TLB invalidation after successful PTE clearing
-            // causes `unmap_ctx_bufs` to return `false` and caller (`tsg_release`) to retain
-            // context backing instead of freeing it.
+            // makes `tsg_release` record the context backing instead of freeing it.
             for p in filler {
                 g.mem.free(p, 0x1000);
             }
@@ -9124,6 +9136,7 @@ pub(crate) mod tests {
 
     unsafe extern "C" {
         fn fixture_gsp_regs(on: bool);
+        fn fixture_gsp_regs_of(pci: *mut c_void);
     }
 
     pub(crate) struct TestGspRegsGuard;
@@ -9378,7 +9391,7 @@ pub(crate) mod tests {
             seed_test_channel(g, client, 0x5005_0003, 0, 0);
             let c = &mut g.objs.chan[0];
             c.vas = vas_h;
-            (c.flcn_ctx_pa, c.flcn_ctx_va, c.flcn_ctx_size) = (flcn, flcn_va, 0x1000);
+            (c.flcn_ctx_pa, c.flcn_ctx_root, c.flcn_ctx_va, c.flcn_ctx_size) = (flcn, root, flcn_va, 0x1000);
             reserve_unretired_ctx(g, 0).unwrap();
 
             let mut filler = Vec::new();
@@ -9414,6 +9427,73 @@ pub(crate) mod tests {
             assert_eq!(g.mem.int_used, 0);
             assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
+    }
+
+    /// A video channel outlives the handle of the VA space its context buffer is mapped in.
+    /// - Another client's duplicate still holds the root: the free of the channel takes the mapping back before the page
+    ///   gets a new owner, and keeps the page while the TLB may hold it.
+    /// - The root has retired: the free of the channel leaves alone what the pages of its tables hold now.
+    #[test]
+    fn falcon_context_backing_follows_the_root_and_not_the_vas_handle() {
+        for (gpu, shared) in [(0x0007_0079, true), (0x0007_007a, false)] {
+            with_ram_backed_test_gpu(gpu, 0x8c0_0000, 64, false, |g| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                let (client, other, vas_h) = (0xc1d0_5007u32, 0xc1d0_5008u32, 0x5007_0001u32);
+                let mut params = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+                seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+                if shared {
+                    seed_test_vas(g, 1, other, 0, vas_h, root, 0);
+                }
+                let flcn = g.mem.alloc(0x1000, 0x1000).unwrap();
+                g.mem.map4k(root, FLCN_CTX_VA_BASE, flcn, false).expect("map falcon context");
+                let pd0 = g.mem.test_find_pd0(root, FLCN_CTX_VA_BASE).expect("PD0");
+                let pt = g.mem.pde_target(g.mem.rd64(pd0 + 8)).expect("small page table");
+                let pte = pt + ((FLCN_CTX_VA_BASE >> 12) & 0x1ff) * 8;
+                assert_ne!(g.mem.rd64(pte), 0);
+                seed_test_channel(g, client, 0x5007_0002, 0, 0);
+                let c = &mut g.objs.chan[0];
+                c.vas = vas_h;
+                (c.flcn_ctx_pa, c.flcn_ctx_root, c.flcn_ctx_va, c.flcn_ctx_size) =
+                    (flcn, root, FLCN_CTX_VA_BASE, 0x1000);
+                reserve_unretired_ctx(g, 0).unwrap();
+
+                assert!(vas_release(g, 0));
+                assert_eq!(vas_root(g, client, vas_h), None);
+                if shared {
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                    chan_release(g, 0);
+                    assert_eq!(g.mem.rd64(pte), 0, "the mapping is gone");
+                    let kept = g.objs.unretired_ctx.iter().find(|u| u.pa != 0).expect("the buffer waits");
+                    assert_eq!((kept.pa, kept.root, kept.mapped), (flcn, root, false));
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                    assert_eq!(retry_unretired_vas(g, 0, 0), Some(true));
+                    assert!(g.objs.unretired_ctx.iter().all(|u| u.pa == 0), "the buffer is free");
+                    assert!(vas_root_held(g, root));
+                    client_free(g, other);
+                } else {
+                    let c = &g.objs.chan[0];
+                    assert_eq!((c.flcn_ctx_pa, c.flcn_ctx_root, c.flcn_ctx_va), (flcn, 0, 0));
+                    assert_eq!(g.mem.int_used, 0x1000, "only the buffer is left");
+                    let mut reused = std::vec::Vec::new();
+                    while let Some(p) = g.mem.alloc(0x1000, 0x1000) {
+                        reused.push(p);
+                    }
+                    assert!(reused.contains(&pt));
+                    g.mem.wr64(pte, 0x5a5a_5a5a_5a5a_5a5a);
+                    chan_release(g, 0);
+                    assert_eq!(g.mem.rd64(pte), 0x5a5a_5a5a_5a5a_5a5a, "the page has a new owner");
+                    for p in reused {
+                        g.mem.free(p, 0x1000);
+                    }
+                }
+                assert_eq!(g.objs.chan_end, 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
     }
 
     /// Puts a channel group with one mapped page of GR backing into TSG slot 0 and returns the page.

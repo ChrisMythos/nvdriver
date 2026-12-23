@@ -2420,7 +2420,7 @@ fn free_obj_fw(g: Option<&mut Ga10xGpu>, client: u32, obj: u32, _class: u32) {
 
 /// Drops `object` of `client` on `gpu` and every mirror below it in strict bottom-up resource
 /// order: channels -> context shares (`0x9067`) -> TSGs (`0xa06c`) -> VA spaces (`0x90f1` and
-/// implicit device default VAS `0x0080`), matching `objs::client_free` so `chan_release` and
+/// implicit device default VAS `0x0080`), matching `objs::client_free_with_budget` so `chan_release` and
 /// `tsg_release` unmap their context buffers while the VA-space page tables are still live.
 /// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
 /// present; firmware-owned kernel-side state goes via `on_release_fw` only when `release_fw` is
@@ -12019,7 +12019,8 @@ fn clear_gpu_client_host_state(g: &mut Ga10xGpu, client: u32) {
 
 /// Aggregate retirement time budget (us) for async retained-root retirement under
 /// `nv_rs_rmapi_lock`, shared as one absolute deadline across FB flush, both pre- and
-/// post-trigger TLB invalidate waits, and bounded page-table reclamation.
+/// post-trigger TLB invalidate waits, the unmap of context buffers and L2 evictions. The page
+/// tables of a root are freed in one step, without a read and without looking at the deadline.
 const ASYNC_RETAINED_TLB_TIMEOUT_US: u64 = 500;
 
 /// Cancels host-side callbacks/state and unbinds display instance-memory entries for a newly

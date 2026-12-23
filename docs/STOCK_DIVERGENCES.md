@@ -888,7 +888,8 @@ a new entry starts at SD-26.
   context buffer.
 - **nvdriver:** a released channel group's main, PM and patch buffer, and the falcon context buffer of a video channel, are
   freed only when the unmap and the TLB invalidation succeeded. Otherwise they are recorded with the root of their VA
-  space, in room reserved before they were mapped. After a failed invalidation they wait for a later one that
+  space, in room reserved before they were mapped. That root is noted when the buffer is mapped, so it is also found
+  when only another client's duplicate of the space is left. After a failed invalidation they wait for a later one that
   succeeds, with the retries of SD-73. After a failed unmap (no memory for the page table that a split needs) the
   tables still map them, so they wait for the root itself: `retire_vas` frees them after a confirmed invalidation of the
   root and before the root's tables. Their client does not wait for that. Buffers of a root that never retires go in
