@@ -876,6 +876,34 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
+### SD-93: context buffers whose unmap or TLB invalidation failed are kept
+- **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
+  goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
+  `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
+  (`kernel_channel.c`). Both end in `dmaUnmapBuffer_GM107` (`virt_mem_allocator_gm107.c:2904`), which drops the status
+  of `vaspaceFree`. Below it `gvaspaceUnmap_IMPL` only asserts on a failed `mmuWalkUnmap` (`gpu_vaspace.c:2252`), and
+  the void `kgmmuInvalidateTlb_GM107` gives up silently when the invalidation times out (`kern_gmmu_gm107.c:103`).
+  `kgrctxFreeAssociatedCtxBuffers_IMPL` frees the main, PM and patch buffers with `memdescFree` once the context has no
+  objects left, whatever became of the unmap. `kflcnFreeContext_IMPL` (`kernel_falcon.c:332`) does the same with a falcon
+  context buffer.
+- **nvdriver:** a released channel group's main, PM and patch buffer, and the falcon context buffer of a video channel, are
+  freed only when the unmap and the TLB invalidation succeeded. Otherwise they are recorded with the root of their VA
+  space, in room reserved before they were mapped. After a failed invalidation they wait for a later one that
+  succeeds, with the retries of SD-73. After a failed unmap (no memory for the page table that a split needs) the
+  tables still map them, so they wait for the root itself: `retire_vas` frees them after a confirmed invalidation of the
+  root and before the root's tables. Their client does not wait for that. Buffers of a root that never retires go in
+  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
+  group keeps the buffers, and the next GR object in it gets `EBUSY`.
+- **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
+  go to the next allocation.
+- **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
+  GPU whose TLB invalidation times out is expected to be reset.
+- **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
+  clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredCtx`, `reserve_unretired_ctx`, `retire_mapped_ctx_of_root`,
+  `Tsg::retain_gr_backing`, comments `stock divergence SD-93`).
+- **Status:** open. Tested on the host only.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
@@ -886,6 +914,18 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
 - **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Status**: Open.
+
+## VBIOS thermal channel admission
+
+### SD-91 — Thermal ROM selection requires disjoint, complete table rows
+
+- **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
+- **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
+- **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
+- **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
+- **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::thermal_rows`).
 - **Status**: Open.
 
 ## PMGR power policy
@@ -931,3 +971,4 @@ a new entry starts at SD-26.
 
 - **Stock**: `_nv037435rm` chooses an unpack format by token size. `_nv000068rm` checks the packed size of that format against the image end.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
+- **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
