@@ -2606,7 +2606,13 @@ fn gpu_can_service_eager_replayable_faults(gpu_id: u32) -> bool {
     unsafe { rmapi_node::gpu_replayable_fault_buffer_enabled(gpu_id) }
 }
 
+/// A tree the `.mmap` of a managed range goes into. Not one on a GPU whose GSP-RM is not confirmed stopped (stock
+/// divergence SD-73): the GPU may still walk it. It is left out, so that the mapping still works for the other GPUs.
 fn takes_eager_managed_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    if rmapi_node::is_gpu_dma_quarantined(tree.gpu_id) {
+        return false;
+    }
     takes_owner_mappings(tree, owner) && !gpu_can_service_eager_replayable_faults(tree.gpu_id)
 }
 
@@ -11093,6 +11099,64 @@ pub(crate) mod tests {
 
         unsafe {
             test_uvm_insert_fail_call = 0;
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = prev_file;
+            *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = prev_vma;
+            (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
+        }
+    }
+
+    /// SD-73: `.mmap` leaves out the tree of a GPU whose GSP-RM is not confirmed stopped, also when that tree waits for
+    /// an invalidate that can never complete, and still maps for the program's other GPU.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn managed_map_leaves_out_a_gpu_whose_gsp_rm_stop_is_not_confirmed() {
+        use crate::gsp_bringup::{mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock};
+        const OWNER: usize = 0x77b;
+        const GPUS: [u32; 2] = [0x2905, 0x2906];
+        const PAGES: u64 = 2;
+        let base = 0x0000_7fd5_8900_0000u64;
+        let _quarantine = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        let page_trees = PageTreesTestGuard::lock();
+        let _fb = GPUS.map(|gpu| EagerFaultBufferGuard::set(gpu, false));
+        for gpu in GPUS {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.gpu_id = gpu;
+            tree.owner = OWNER;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            page_trees.push(tree);
+        }
+        let mut dummy_vma = 0u8;
+        // SAFETY: the kernel unit tests run on one thread, and `PageTreesTestGuard` serializes the page trees; the two
+        // values are put back below.
+        let (prev_file, prev_vma) = unsafe {
+            (
+                ptr::replace(ptr::addr_of_mut!(CURRENT_UVM_FILE), OWNER),
+                ptr::replace(ptr::addr_of_mut!(CURRENT_MMAP_VMA), (&mut dummy_vma as *mut u8).cast()),
+            )
+        };
+        let mut backend = KernelUvmBackend::default();
+        mark_native_quarantine_for_test(GPUS[0]);
+
+        for rollback_pending in [false, true] {
+            // SAFETY: as above; the borrow ends with the statement.
+            unsafe { (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[0].tlb_rollback_pending = rollback_pending };
+            TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
+            assert_eq!(backend.managed_map_cpu_gpu(base, PAGES * PAGE_4K), Ok(status::OK));
+            // SAFETY: as above; nothing changes the trees while `trees` is used.
+            let trees = unsafe { (&*ptr::addr_of!(PAGE_TREES)).as_slice() };
+            assert_eq!(trees[0].pages.len(), 1, "the quarantined GPU's tree still has only its root");
+            for page in 0..PAGES {
+                assert_ne!(read_pte(&trees[1], base + page * PAGE_4K) & mmu_v2::PTE_VALID_TRUE, 0);
+            }
+            assert_eq!(TLB_FLUSHES.with(|flushes| flushes.borrow().clone()), [(GPUS[1], false)]);
+            assert_eq!(backend.managed_unmap(base), Ok(()));
+        }
+
+        reset_native_quarantine_for_test();
+        // SAFETY: as above.
+        unsafe {
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = prev_file;
             *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = prev_vma;
             (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
