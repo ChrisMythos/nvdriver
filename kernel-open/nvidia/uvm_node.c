@@ -1640,8 +1640,11 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     } else if (handle) {
         /*
          * mm_users is 0 only in exit_mmap() (process exit, or the old mm of an exec), which has
-         * already unmapped every CPU page of the mm. The GPU may still use the managed ranges: they
-         * stay until the file closes.
+         * already unmapped every CPU page of the mm. An mm file (UVM_MM_INITIALIZE) holds a
+         * user reference until nv_rs_uvm_release() has shut the VA space down; that release may run
+         * in another process, so current->mm says nothing here. Without an mm file, or after a stop
+         * that was not confirmed, the GPU may still use the managed ranges: they stay until the
+         * VA-space file closes, in every case.
          * stock divergence SD-72.
          */
         exiting = atomic_read(&vma->vm_mm->mm_users) == 0;

@@ -261,21 +261,28 @@ a new entry starts at SD-26.
   `current->mm == NULL`. With `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` it makes the ranges zombies
   (`uvm_va_range_zombify`): they stay until `UVM_CLEAN_UP_ZOMBIE_RESOURCES` or the file close. Without that flag it stops
   all user channels of the VA space first and then destroys the ranges. `uvm_destroy_vma_semaphore_pool` only unmaps the
-  pool from the CPU.
+  pool from the CPU. 620.73.04 `uvm.c` [A]: when the VA space has an mm (`UVM_MM_INITIALIZE`), the mm file holds a user
+  reference on it. `exit_mmap()` then runs from the `mmput()` in `uvm_release_mm`, after `uvm_va_space_mm_shutdown` has
+  stopped and detached the channels, and the ranges are destroyed there as well.
 - **nvdriver**: `nv_rs_uvm_vma_close` takes `mm_users == 0` as `exit_mmap()` (process exit, or the old mm of an
   `exec`) and never stops channels there. The managed ranges and their pages stay in both modes, split halves included.
+  With an mm file (6xx profile) `exit_mmap()` runs after `VaSpace::mm_shutdown` has stopped the channels, as in stock,
+  but the ranges still stay until the VA-space file closes.
   `nv_rs_uvm_file_release` stops the channels first and then frees each range once. Pages that a page tree with an
   unconfirmed channel stop maps (`TreeHold::Kept`) stay until that tree goes, at GPU removal or module unload.
   `UVM_CLEAN_UP_ZOMBIE_RESOURCES` frees nothing. Semaphore pools are as in stock.
-- **Why**: the files of a killed process are still open in `exit_mmap()` and its channels may still run, so unmapping its
-  managed pages there logged an Xid 31. Stopping channels needs the RM node lock, which is taken before
-  `nv_rs_uvm_lock` and not under `mmap_lock`.
+- **Why**: without an mm file (580 behaviour, or `UVM_MM_INITIALIZE` never called) the files of a killed process are
+  still open in `exit_mmap()` and its channels may still run, so unmapping its managed pages there logged an Xid 31.
+  Stopping channels needs the RM node lock, which is taken before `nv_rs_uvm_lock` and not under `mmap_lock`. With an mm
+  file the channels are stopped by then, unless a stop was not confirmed; the same rule covers both cases.
 - **Stock's likely reason**: the comment in `uvm_vm_close_managed` says the channels are stopped "to avoid spurious MMU
   faults in the system log". Guess: the ranges then go at once because nothing can use them any more.
 - **Suspect it when**: a process shares its `/dev/nvidia-uvm` file and dies (or calls `exec` with the file still open),
-  and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`,
-  until the last reference to the file is closed. Memory that stays longer than that points to an unconfirmed channel
-  stop instead (`src/nvidia/src/uvm/channel_stop.rs`).
+  and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`
+  (only in a VA space without an mm; with one, stock refuses other processes too), until the last reference to the file
+  is closed. Memory that stays longer than that points to an unconfirmed channel stop instead
+  (`src/nvidia/src/uvm/channel_stop.rs`). That the whole address space of a dead process stays while another process
+  holds its mm file is stock behaviour, not this entry.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
   (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-72`.
 - **Status**: Open.

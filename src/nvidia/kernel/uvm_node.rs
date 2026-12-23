@@ -13554,6 +13554,94 @@ mod tests {
         unsafe { (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free() };
     }
 
+    /// The VA space's mm file closes ([`nv_rs_uvm_file_mm_shutdown`]) while a split mapping exists: the managed pages
+    /// stay. After it an mmap is refused without a trace, a munmap still frees its pages unless a channel stop was not
+    /// confirmed, the closes of the dying mm free nothing, and the rest goes once at the release, or with the kept tree.
+    #[test]
+    fn eager_uvm_ranges_outlive_the_mm_shutdown() {
+        const GPU: u32 = 3;
+        for confirmed in [true, false] {
+            let page_trees = PageTreesTestGuard::lock();
+            let file = eager_vma_fixture();
+            let owner = file as usize;
+            let base = 0x5e00_0000u64;
+            let at = |page: u64| base + page * PAGE_4K;
+            let pages = mmap_eager(file, base, 6);
+            push_tree_with_2m_pte(&page_trees, GPU, owner, base);
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, at(4)) }, 0);
+            let live = || {
+                live_managed_ranges_for(owner)
+                    .iter()
+                    .map(|slot| (slot.0, slot.1))
+                    .collect::<std::vec::Vec<_>>()
+            };
+            let close = |start: u64, end: u64, exiting: bool| {
+                // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+                assert!(unsafe {
+                    nv_rs_uvm_file_vma_closed(file, start, end, exiting, ptr::null_mut(), ptr::null_mut())
+                });
+            };
+            let _tlb = TlbInvalidateGuard::completes();
+
+            // A VA space with an mm, as `nv_rs_uvm_ioctl` sees it under a 6xx profile.
+            nv_rs_core::profile::select(Some(0));
+            nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            assert!(unsafe { nv_rs_uvm_file_mm_enabled(file) });
+            if !confirmed {
+                // what the shutdown makes of the tree of a channel with an unconfirmed stop; the fixture has none
+                hold_tree(u64::from(GPU), TreeHold::Unstopped);
+            }
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            unsafe { nv_rs_uvm_file_mm_shutdown(file) };
+            assert_eq!(live(), [(base, 4), (at(4), 2)]);
+            assert_eq!(small_ptes_of_gpu::<6>(GPU, base), None);
+            assert_eq!(frees_of(&pages), [0; 6]);
+
+            // The C side has no mm to compare any more.
+            let (mut dummy_vma, mut kind) = (0u64, 0xffu8);
+            // SAFETY: `file` is the initialized fixture and `dummy_vma` / `kind` are valid local pointers.
+            let rc = unsafe {
+                nv_rs_uvm_file_mmap(
+                    file,
+                    (&mut dummy_vma as *mut u64).cast::<c_void>(),
+                    at(8),
+                    at(9),
+                    at(8),
+                    true,
+                    false,
+                    &mut kind,
+                )
+            };
+            nv_rs_uvm_set_module_config(0);
+            nv_rs_core::profile::select(None);
+            assert_eq!((rc, kind), (EOPNOTSUPP, 0xff));
+            assert_eq!(live(), [(base, 4), (at(4), 2)]);
+
+            close(at(5), at(6), false);
+            assert_eq!(live(), [(base, 4), (at(4), 1)]);
+            assert_eq!(frees_of(&pages), [0, 0, 0, 0, 0, u32::from(confirmed)]);
+            close(base, at(4), true);
+            close(at(4), at(5), true);
+            assert_eq!(live(), [(base, 4), (at(4), 1)]);
+            assert_eq!(frees_of(&pages[..5]), [0; 5]);
+
+            if !confirmed {
+                // the release finds the GPU VA space unstopped and keeps it whole (`VaSpace::destroy`)
+                hold_tree(u64::from(GPU), TreeHold::Kept);
+            }
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            unsafe { nv_rs_uvm_file_release(file) };
+            assert_eq!(frees_of(&pages), [u32::from(confirmed); 6]);
+            // SAFETY: the test holds `PageTreesTestGuard`; the null device matches the one tree of the test.
+            unsafe { nv_rs_uvm_retire_gpu_page_trees(ptr::null_mut()) };
+            assert_eq!(frees_of(&pages), [1; 6]);
+            // SAFETY: the test holds `PageTreesTestGuard`, which serializes `MANAGED_RANGES`.
+            unsafe { (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free() };
+        }
+    }
+
     /// Closing part of a window a 2 MiB PTE maps frees the closed pages only once that PTE is split. While the split's
     /// TLB invalidate does not complete, the pages stay pending, and a later drain splits and frees them.
     #[test]

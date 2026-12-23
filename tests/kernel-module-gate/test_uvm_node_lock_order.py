@@ -1875,15 +1875,17 @@ static void fput(struct file *file) {
 }
 
 static int g_kalloc_live;
+static int g_kalloc_fail_in; /* the allocation that fails from here, 1-based; 0 none */
+static bool kalloc_fails(void) { return g_kalloc_fail_in && --g_kalloc_fail_in == 0; }
 static void *kzalloc(size_t sz, int gfp) {
     (void)gfp;
-    void *p = calloc(1, sz);
+    void *p = kalloc_fails() ? NULL : calloc(1, sz);
     if (p) g_kalloc_live++;
     return p;
 }
 static void *kvmalloc(size_t sz, int gfp) {
     (void)gfp;
-    void *p = malloc(sz);
+    void *p = kalloc_fails() ? NULL : malloc(sz);
     if (p) g_kalloc_live++;
     return p;
 }
@@ -2058,7 +2060,8 @@ static const unsigned char g_uvm_file_template[64] = { 0 };
 static size_t nv_rs_uvm_file_size(void) { return sizeof(g_uvm_file_template); }
 static size_t nv_rs_uvm_file_align(void) { return 8; }
 static const void *nv_rs_uvm_file_template(void) { assert(!g_rmapi_lock); return g_uvm_file_template; }
-static int nv_rs_uvm_file_init(void *state) { assert(g_rmapi_lock && state); return 0; }
+static int g_file_init_rc;
+static int nv_rs_uvm_file_init(void *state) { assert(g_rmapi_lock && state); return g_file_init_rc; }
 static void nv_rs_uvm_file_release(void *state) {
     assert(g_rmapi_lock && nv_rs_uvm_lock.locked && state);
     g_release_calls++;
@@ -2167,6 +2170,25 @@ static int vm_insert_pages(struct vm_area_struct *vma, unsigned long addr, struc
     return 0;
 }
 #endif
+
+/* The VMAs exit_mmap() closes in section 12, in the mm it is called for. */
+static struct vm_area_struct *g_exit_vmas[4];
+static int g_exit_mmap_calls;
+static void exit_mmap_closes_vmas(struct mm_struct *mm) {
+    g_exit_mmap_calls++;
+    for (int i = 0; i < 4; ++i) {
+        struct vm_area_struct *vma = g_exit_vmas[i];
+        if (!vma)
+            continue;
+        assert(vma->vm_mm == mm && vma->vm_file->private_data != NULL);
+        pte_set_live(vma, false); /* unmap_vmas() */
+        if (vma->vm_ops && vma->vm_ops->close)
+            vma->vm_ops->close(vma);
+        assert(vma->vm_private_data == NULL);
+        fput(vma->vm_file);
+        g_exit_vmas[i] = NULL;
+    }
+}
 
 int main(void) {
     struct address_space_operations aops = { 0 };
@@ -2747,6 +2769,148 @@ int main(void) {
     assert(g_close_calls == 3 && g_zap_count == 3 && g_exiting_close_calls == 5);
     assert(g_kalloc_live == dying_kalloc_live);
 
+    /* 12. A VA space with an mm (UVM_INITIALIZE keeps it, UVM_MM_INITIALIZE binds it to a second file): the mm
+     *     file's user reference keeps exit_mmap() away until that file closes, and .close must then see a
+     *     dying mm although the closing process, which got the file by fork or SCM_RIGHTS, has a live one.
+     *     way 0: another process closes the mm file after the owner died; its VA-space file is still open.
+     *     way 1: the same, with the VA-space file closed before: the mm file holds its last references.
+     *     way 2: the living owner closes the mm file; its mappings stay until it exits.
+     *     way 3: the owner never bound the mm. */
+    g_exit_mmap = exit_mmap_closes_vmas;
+    for (int way = 0; way < 4; ++way) {
+        bool bound = way != 3;
+        struct mm_struct mm_owner = { .id = 4, .mm_users = { 1 }, .mm_count = 1 };
+        struct file f_va = { .f_count = 1 }, f_mm = { .f_count = 1 };
+        reset_trace();
+        int assoc_kalloc_live = g_kalloc_live;
+        g_exit_mmap_calls = 0;
+        assert(nv_rs_uvm_open(&inode, &f_va) == 0 && nv_rs_uvm_open(&inode, &f_mm) == 0);
+        struct nv_rs_uvm_handle *va = f_va.private_data, *mm_handle = f_mm.private_data;
+        assert(va->mm == NULL && va->mm_uvm_file == NULL && va->vma_prot_lock.inited);
+        /* What nv_rs_uvm_ioctl() leaves after UVM_INITIALIZE and UVM_MM_INITIALIZE. */
+        va->mm = &mm_owner;
+        mm_owner.mm_count++;
+        if (bound) {
+            mm_owner.mm_users.v++;
+            mm_handle->mm_uvm_file = &f_va;
+            f_va.f_count++;
+        }
+
+        /* Only the owner maps: [0] whole, [1] and [2] split halves, [3] a semaphore pool. */
+        struct vm_area_struct v[4];
+        for (int i = 0; i < 4; ++i) {
+            v[i] = (struct vm_area_struct) {
+                .vm_start = 0x300000 + (unsigned long)i * 0x10000, .vm_end = 0x304000 + (unsigned long)i * 0x10000,
+                .vm_pgoff = 0x300 + (unsigned long)i * 0x10,
+                .vm_flags = VM_SHARED | VM_READ | VM_WRITE, .vm_mm = &mm_owner, .vm_file = &f_va
+            };
+            if (i == 2)
+                continue;
+            g_mmap_kind = i == 3 ? NV_RS_UVM_VMA_SEMAPHORE : NV_RS_UVM_VMA_EAGER;
+            current->mm = &mm_owner;
+            assert(nv_rs_uvm_mmap(&f_va, &v[i]) == 0 && g_mmap_same_mm);
+            pte_set_live(&v[i], true);
+        }
+        struct vm_area_struct v_other_mm = v[0];
+        v_other_mm.vm_mm = &mm_child;
+        v_other_mm.vm_ops = NULL;
+        v_other_mm.vm_private_data = NULL;
+        g_mmap_rc = -95; /* what Rust answers without same_mm */
+        current->mm = &mm_child;
+        int refused_kalloc_live = g_kalloc_live;
+        assert(nv_rs_uvm_mmap(&f_va, &v_other_mm) == -95 && !g_mmap_same_mm);
+        assert(v_other_mm.vm_ops == NULL && v_other_mm.vm_private_data == NULL);
+        assert(g_kalloc_live == refused_kalloc_live);
+        g_mmap_rc = 0;
+        v[2] = v[1];
+        v[2].vm_start += 0x2000;
+        v[2].vm_pgoff += 2;
+        v[2].vm_ops->open(&v[2]);
+        v[1].vm_end = v[2].vm_start;
+        pte_set_live(&v[2], true);
+        assert(g_split_calls == 1);
+        for (int i = 0; i < 4; ++i) {
+            g_exit_vmas[i] = &v[i];
+            f_va.f_count++;
+        }
+
+        /* A child forked after MADV_DOFORK is still told apart by its mm; it takes nothing from the owner. */
+        struct vm_area_struct v_forked = v[0];
+        v_forked.vm_mm = &mm_child;
+        v_forked.vm_ops->open(&v_forked);
+        assert(v_forked.vm_ops == &nv_rs_uvm_vm_ops_disabled && v_forked.vm_private_data == NULL);
+        assert(pte_is_live(&v[0]) && g_zap_count == 0 && g_remap_calls == 0);
+
+        if (way == 2) {
+            /* The owner lives on: the VA space is shut down, nothing is closed, and no new mapping is taken. */
+            current->mm = &mm_owner;
+            fput(&f_mm);
+            assert(g_mm_shutdown_calls == 1 && g_release_calls == 1 && g_exit_mmap_calls == 0);
+            assert(va->mm == NULL && mm_owner.mm_count == 1 && atomic_read(&mm_owner.mm_users) == 1);
+            assert(pte_is_live(&v[0]) && pte_is_live(&v[2]));
+            g_mmap_rc = -95;
+            v_other_mm.vm_mm = &mm_owner;
+            assert(nv_rs_uvm_mmap(&f_va, &v_other_mm) == -95 && !g_mmap_same_mm);
+            g_mmap_rc = 0;
+            /* A split and a munmap() still work as before the shutdown. */
+            struct vm_area_struct v_tail = v[0];
+            v_tail.vm_start += 0x1000;
+            v_tail.vm_pgoff++;
+            v_tail.vm_ops->open(&v_tail);
+            v[0].vm_end = v_tail.vm_start;
+            assert(g_split_calls == 2 && g_last_split_boundary == v_tail.vm_start);
+            v_tail.vm_ops->close(&v_tail);
+            assert(g_close_calls == 1 && g_last_close_start == v_tail.vm_start && g_zap_count == 1);
+            assert(g_exiting_close_calls == 0);
+        }
+        g_zap_count = 0;
+        g_close_calls = 0;
+
+        /* The owner exits: exit_mm() drops its user reference, then exit_files() closes its files. */
+        current->mm = NULL;
+        mmput(&mm_owner);
+        if (way < 2) {
+            assert(g_exit_mmap_calls == 0 && atomic_read(&mm_owner.mm_users) == 1);
+            assert(pte_is_live(&v[0]) && v[0].vm_private_data != NULL);
+            if (way == 1)
+                fput(&f_va);
+            assert(g_release_calls == 0 && g_mm_shutdown_calls == 0);
+            current->mm = &mm_child;
+            fput(&f_mm);
+            assert(g_mm_shutdown_calls == 1);
+        } else if (way == 3) {
+            fput(&f_mm);
+            assert(g_mm_shutdown_calls == 0);
+        }
+        /* The mm is gone: every range was closed as one of a dying process, once, and none was freed. */
+        assert(g_exit_mmap_calls == 1 && atomic_read(&mm_owner.mm_users) == 0);
+        assert(g_exiting_close_calls == 4 && g_close_calls == 0 && g_zap_count == 0);
+        if (way != 1) {
+            /* The VA-space file still holds them. Only a never bound mm is still grabbed. */
+            assert(g_release_calls == 1 && f_va.f_count == 1 && va->mm == (bound ? NULL : &mm_owner));
+            assert(mm_owner.mm_count == (bound ? 1 : 2));
+            fput(&f_va);
+        }
+        assert(g_release_calls == 2 && f_va.f_count == 0 && mm_owner.mm_count == 1);
+        assert(!nv_rs_uvm_lock.locked && !g_rmapi_lock);
+        assert(g_kalloc_live == assoc_kalloc_live);
+    }
+    g_exit_mmap = NULL;
+    current->mm = NULL;
+
+    /* 13. Every failure of .open frees what it took and leaves the file without a handle. */
+    for (int fail = 1; fail <= 4; ++fail) {
+        struct file f_fail = { 0 };
+        int open_kalloc_live = g_kalloc_live;
+        g_kalloc_fail_in = fail < 4 ? fail : 0;
+        g_file_init_rc = fail == 4 ? -EINVAL : 0;
+        assert(nv_rs_uvm_open(&inode, &f_fail) == (fail < 4 ? -ENOMEM : -EINVAL));
+        assert(g_kalloc_fail_in == 0 && g_kalloc_live == open_kalloc_live);
+        assert(f_fail.private_data == NULL && f_fail.f_mapping == NULL && !g_rmapi_lock);
+    }
+    g_file_init_rc = 0;
+
+    reset_trace();
     assert(nv_rs_uvm_release(&inode, &f1) == 0);
     assert(nv_rs_uvm_release(&inode, &f2) == 0);
     assert(g_release_calls == 2);
