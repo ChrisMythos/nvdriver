@@ -2583,8 +2583,9 @@ impl Ga10xGsp {
         !self.pci.is_null() && unsafe { crate::ga10x_mem::pci_gone(self.pci) }
     }
 
-    /// `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c`), before a request and while one waits for its reply: nothing is
-    /// sent to a GSP-RM that is not running or marked fatal, or on a GPU that is gone.
+    /// `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c`): nothing is sent to a GSP-RM that is not running or marked
+    /// fatal, or on a GPU that is gone. A wait for a reply ends on it too, in a round that found the awaited message not
+    /// in the status queue: as in `_kgspRpcRecvPoll`, the queue is read first, so a reply already there is taken.
     fn rpc_refused(&self) -> bool {
         !self.running || self.fatal || self.gpu_gone()
     }
@@ -2840,11 +2841,6 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         let start = now_ns();
         loop {
-            // `_kgspRpcRecvPoll`: no reply comes from a GPU that went away meanwhile
-            if self.gpu_gone() {
-                self.mark_stale(function, seq);
-                return Err(ENODEV);
-            }
             let now = now_ns();
             let left = end.saturating_sub(now) / 1000;
             if (quiet_timeout && now >= end) || (!quiet_timeout && left == 0) {
@@ -2872,29 +2868,15 @@ impl Ga10xGsp {
             // so `recv` never enters its 1 s partial-message `poll_sleep` or drops a valid
             // in-flight multi-page message on budget expiry.
             let poll_us = if quiet_timeout { 0 } else { left.min(GONE_CHECK_US) };
-            // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
-            match self.posted_room_for_read(function, seq, poll_us, quiet_timeout) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if quiet_timeout {
-                        let now = now_ns();
-                        if now < end {
-                            rpc_poll_pause(now, start);
-                        }
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    self.mark_stale(function, seq);
-                    return Err(e);
-                }
-            }
             // Under a short budget (`quiet_timeout`), defer `RUN_CPU_SEQUENCER` (whose `RegPoll`
             // can block for seconds) and full-queue `RC_TRIGGERED` growth to the engine-event
             // worker, matching GMC `wait_gmc_record_inner` and `poll_async_rm_free`.
-            let m = match self.recv_with_defer(poll_us, quiet_timeout) {
+            let read = self
+                .posted_room_for_read(function, seq, poll_us, quiet_timeout)
+                .and_then(|room| if room { self.recv_with_defer(poll_us, quiet_timeout) } else { Ok(None) });
+            let m = match read {
                 Ok(Some(m)) => m,
-                Ok(None) => {
+                Ok(None) if !self.rpc_refused() => {
                     if quiet_timeout {
                         let now = now_ns();
                         if now < end {
@@ -2903,9 +2885,10 @@ impl Ga10xGsp {
                     }
                     continue;
                 }
-                Err(e) => {
+                // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
+                ended => {
                     self.mark_stale(function, seq);
-                    return Err(e);
+                    return Err(ended.err().unwrap_or(ENODEV));
                 }
             };
             let n = m.payload_len();
@@ -4511,7 +4494,6 @@ impl Ga10xGsp {
     /// [`Self::poll_async_rm_free`] without the event pass for what it leaves.
     #[inline(never)]
     fn read_async_rm_free(&mut self, seq: u32) -> AsyncFreePoll {
-        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         if self.async_free_done_valid && self.async_free_seq == seq {
             self.async_free_done_valid = false;
             self.async_free_active = false;
@@ -4524,11 +4506,21 @@ impl Ga10xGsp {
         if !self.async_free_active || self.async_free_seq != seq {
             return AsyncFreePoll::Ready(Err(ENODEV));
         }
-        if self.rpc_refused() {
+        // the queue first, as a wait does ([`Self::rpc_refused`]); that of a stopped transport is not read. What is
+        // `Deferred` stays so: the event pass takes the reply if it is behind those records.
+        let poll = if self.running { self.take_async_rm_free(seq) } else { AsyncFreePoll::Pending };
+        if poll == AsyncFreePoll::Pending && self.rpc_refused() {
             self.async_free_active = false;
             self.mark_stale(function::FREE, seq);
             return AsyncFreePoll::Ready(Err(ENODEV));
         }
+        poll
+    }
+
+    /// Reads the status queue for the reply to the `FREE` with sequence `seq`, without sleeping.
+    #[inline(never)]
+    fn take_async_rm_free(&mut self, seq: u32) -> AsyncFreePoll {
+        use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
             let mut out = DrainOut::default();
@@ -7977,6 +7969,46 @@ impl Drop for TestDmaRevoked {
     }
 }
 
+/// A PCI handle of the test adapter for `run`, closed afterwards. A register access through it aborts.
+#[cfg(test)]
+fn with_test_pci(run: impl FnOnce(*mut c_void)) {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+    // SAFETY: the handle is owned here until it is closed below, and `run` leaves nothing that holds it
+    unsafe {
+        let pci = fixture_pci_create();
+        run(pci);
+        assert_eq!(fixture_pci_close(pci), 0);
+    }
+}
+
+/// The GPU of `pci`, a live handle of the test adapter, is removed.
+#[cfg(test)]
+fn test_pci_remove(pci: *mut c_void) {
+    unsafe extern "C" {
+        fn fixture_pci_remove(pci: *mut c_void);
+    }
+    // SAFETY: the callers pass a handle of [`with_test_pci`]
+    unsafe { fixture_pci_remove(pci) };
+}
+
+/// [`with_test_gmc_status`] on the PCI handle `pci`, which reaches the register fixture.
+#[cfg(test)]
+fn with_test_gmc_pci(pci: *mut c_void, records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)) {
+    unsafe extern "C" {
+        fn fixture_gsp_regs_of(pci: *mut c_void);
+    }
+    with_test_gmc_status(records, |gsp| {
+        // SAFETY: the fixture's registers are this handle's too until they are switched off
+        unsafe { fixture_gsp_regs_of(pci) };
+        gsp.pci = pci;
+        run(gsp);
+        gsp.pci = ptr::null_mut();
+    });
+}
+
 /// A GPU that is gone gets no RPC, and a wait for a reply ends as soon as the GPU goes, not after the RPC timeout
 /// (`_kgspRpcSanityCheck` in `kgspSendRpc` and `_kgspRpcRecvPoll`).
 #[cfg(test)]
@@ -8028,6 +8060,53 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
     });
     // SAFETY: as above
     assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+}
+
+/// A reply that GSP-RM wrote before the GPU went is taken, also from behind an event; only then does the wait end
+/// (`_kgspRpcRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`).
+#[cfg(test)]
+#[test]
+fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
+    use nv_rs_core::gpu::gsp_rpc::{RpcHeader, NVDM_TYPE_RM_RPC as RM_RPC};
+    let post = test_post_event_payload(2, 0x100);
+    let freed = [0u8; 16];
+    let records: [(u32, &[u8]); 3] =
+        [(function::EVENT_POST_EVENT, &post), (function::FREE, &freed), (function::FREE, &freed)];
+    with_test_pci(|pci| {
+        test_pci_remove(pci);
+        with_test_rm_replies(&records, |gsp| {
+            gsp.pci = pci;
+            assert_eq!(gsp.wait(function::FREE, 1, &mut [], 1000), Ok((0, 16)));
+            assert_eq!(gsp.take_posted_event().map(|ev| ev.event), Some(0x100));
+            (gsp.async_free_active, gsp.async_free_seq) = (true, 2);
+            assert_eq!(gsp.read_async_rm_free(2), AsyncFreePoll::Ready(Ok(0)));
+            assert_eq!(gsp.wait(function::FREE, 3, &mut [], 1000), Err(ENODEV));
+            gsp.pci = ptr::null_mut();
+        });
+        let gmc: std::vec::Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(seq, (function, payload))| {
+                let mut p = [0u8; 32].to_vec();
+                RpcHeader::request(*function, payload.len() as u32, seq as u32, 0).encode(&mut p).unwrap();
+                fw::wr32(&mut p, 16, 0).unwrap(); // rpc_result = 0 (reply)
+                p.extend_from_slice(payload);
+                p
+            })
+            .collect();
+        with_test_gmc_pci(pci, &[(RM_RPC, &gmc[0]), (RM_RPC, &gmc[1]), (RM_RPC, &gmc[2])], |gsp| {
+            let wait = |gsp: &mut Ga10xGsp, seq| {
+                let end = now_ns() + 1_000_000_000;
+                gsp.wait_gmc_record(function::FREE, seq, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|(_, n)| n)
+            };
+            assert_eq!(wait(gsp, 1), Ok(16));
+            // the poll reads no record while the ring is full
+            while gsp.take_posted_event().is_some() {}
+            (gsp.async_free_active, gsp.async_free_seq) = (true, 2);
+            assert_eq!(gsp.read_async_rm_free(2), AsyncFreePoll::Ready(Ok(0)));
+            assert_eq!(wait(gsp, 3), Err(ENODEV));
+        });
+    });
 }
 
 /// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.
