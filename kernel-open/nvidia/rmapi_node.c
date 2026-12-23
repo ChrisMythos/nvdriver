@@ -5517,6 +5517,31 @@ static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page *
     return index;
 }
 
+/* Makes room for the chunks `pool` still holds after a fresh tail ran out of memory. The fill took fresh order-9
+ * chunks that end at `fresh_end`, and the pooled chunks left over are larger than the remainder behind `tail_start`;
+ * direct reclaim normally frees them, but nv_rs_ho_shrinker_scan() gives up while nv_rs_rmapi_alloc_lock is taken.
+ * Frees the tail `pages[tail_start..filled)` and the last fresh order-9 chunk, pops pooled chunks of every order into
+ * the place of that chunk and moves `pages[fresh_end..tail_start)` down behind them. One chunk is enough: a pooled
+ * chunk that did not fit the remainder replaces more pages than the remainder needs. Returns the new start of the
+ * fresh tail; `*popped` pooled pages now precede the slice that followed the fresh order-9 chunks. */
+static u64 nv_rs_ho_pool_replace_fresh_o9(struct nv_rs_ho_pool *pool, struct page **pages,
+                                          u64 fresh_end, u64 tail_start, u64 filled,
+                                          enum nv_rs_pool_kind claim_kind,
+                                          u64 *local_claim, u64 *popped)
+{
+    const u64 span = 1ULL << NV_RS_HO_MAX_ORDER;
+    u64 k, index = fresh_end - span;
+
+    nv_rs_rmapi_free_page_array(&pages[tail_start], filled - tail_start);
+    nv_rs_rmapi_free_page_array(&pages[index], span);
+    *popped = nv_rs_ho_pool_pop_pages(pool, &pages[index], span, pool->cfg->min_order,
+                                      NV_RS_HO_MAX_ORDER, claim_kind, local_claim);
+    index += *popped;
+    for (k = fresh_end; k < tail_start; k++)
+        pages[index++] = pages[k];
+    return index;
+}
+
 /* Restores WB on the `count` pages at `pages` if they may be uncached (`kernel_uc`) and frees them. As on free, pages
  * that may still be uncached afterwards are leaked. Returns the count of leaked pages. */
 static u64 nv_rs_rmapi_free_or_leak_pages(struct page **pages, u64 count, bool kernel_uc)
@@ -5532,7 +5557,7 @@ static u64 nv_rs_rmapi_free_or_leak_pages(struct page **pages, u64 count, bool k
 /* Releases partially populated `os_alloc_pages` slices laid out as:
  *   [0 .. pat_o9)                      = PAT-pooled order-9 (WC)
  *   [pat_o9 .. pat_o9 + fresh_o9)      = fresh order-9 (WB; freed iff `free_fresh_o9`)
- *   [pat_o9 + fresh_o9 .. tail_start)  = PAT-pooled < order-9 (WC)
+ *   [pat_o9 + fresh_o9 .. tail_start)  = the other PAT-pooled chunks (WC)
  *   [tail_start .. filled)             = fresh tail (WB)
  * Returns the count of PAT-pooled WC pages whose WB attribute could not be
  * restored (and were therefore leaked). */
@@ -5559,7 +5584,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     struct nv_rs_rmapi_alloc *alloc;
     enum nv_rs_pool_kind claim_kind = NV_RS_POOL_NONE;
     u64 local_claim = 0;
-    u64 index, pat_pooled = 0, ho_pooled = 0, o0_pooled = 0;
+    u64 index, ho_pooled = 0, o0_pooled = 0;
     u64 pat_o9 = 0, fresh_o9 = 0, pat_sub = 0;
     u64 pool, map_pages;
     u64 tok = 0;
@@ -5681,6 +5706,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         for (; index < total_order_pages; index++)
             __free_page(head + index);
     } else {
+        struct nv_rs_ho_pool *ho_pool = want_wc ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+        u64 fresh_o9_end = 0; /* end of the fill's fresh order-9 run, 0 without one */
+        u64 tail_start;
         bool allow_o9 = true;
 
         index = 0;
@@ -5694,10 +5722,12 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             if (index < count) {
                 u64 wb_o9 = 0, wb_fresh_o9 = 0, wb_sub = 0;
 
-                index = nv_rs_ho_pool_fill_o9_first(&nv_rs_wb_ho_pool, alloc->pages, index,
+                index = nv_rs_ho_pool_fill_o9_first(ho_pool, alloc->pages, index,
                                                     count, claim_kind, &local_claim, &allow_o9,
                                                     &wb_o9, &wb_fresh_o9, &wb_sub);
-                ho_pooled += wb_o9 + wb_sub;
+                ho_pooled = wb_o9 + wb_sub;
+                if (wb_fresh_o9)
+                    fresh_o9_end = index - wb_sub;
             }
             if (index < count && nv_rs_sysmem_pool_len() > 0) {
                 u32 limit = (u32)min_t(u64, count - index, UINT_MAX);
@@ -5707,10 +5737,12 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 index += popped_o0;
             }
         } else if (want_wc) {
-            index = nv_rs_ho_pool_fill_o9_first(&nv_rs_pat_pool, alloc->pages, 0, count,
+            index = nv_rs_ho_pool_fill_o9_first(ho_pool, alloc->pages, 0, count,
                                                 claim_kind, &local_claim, &allow_o9,
                                                 &pat_o9, &fresh_o9, &pat_sub);
-            pat_pooled = pat_o9 + pat_sub;
+            ho_pooled = pat_o9 + pat_sub;
+            if (fresh_o9)
+                fresh_o9_end = pat_o9 + fresh_o9;
         }
         if (local_claim > 0) {
             /* Admission counted pooled pages as reuse, but pop returned fewer pages (e.g.,
@@ -5750,7 +5782,21 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 return NV_RS_STATUS_NO_MEMORY;
             }
         }
-        index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
+        tail_start = index;
+        index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, tail_start, count, &allow_o9);
+        if (index < count && fresh_o9_end && nv_rs_ho_pool_total_pages(ho_pool) > 0) {
+            u64 popped;
+
+            index = nv_rs_ho_pool_replace_fresh_o9(ho_pool, alloc->pages, fresh_o9_end,
+                                                   tail_start, index, claim_kind,
+                                                   &local_claim, &popped);
+            ho_pooled += popped;
+            if (want_wc) {
+                fresh_o9 -= 1ULL << NV_RS_HO_MAX_ORDER;
+                pat_sub += popped;
+            }
+            index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
+        }
         if (index < count) {
             (void)nv_rs_rmapi_free_partial_alloc(alloc->pages, index,
                                                  pat_o9, fresh_o9, true, pat_sub);
@@ -5768,7 +5814,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
      *   `set_pages_array_wc()`, matching PAT-pooled slices (`pat_o9` / `pat_sub`),
      *   kernel `vmap`, and userspace `pgprot_writecombine` with zero aliasing.
      * - `cache == 1` (or `cache == 2` without PAT): `_PAGE_CACHE_MODE_UC_MINUS` via
-     *   `set_pages_array_uc()`, matching Stock `nv-vm.c:121,1058` (`pat_pooled == 0`). */
+     *   `set_pages_array_uc()`, matching Stock `nv-vm.c:121,1058` (`ho_pooled == 0`). */
     if (cache != 0) {
         u64 fresh_a_start = pat_o9;
         u64 fresh_a_len = 0;
@@ -5878,8 +5924,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     *token = tok;
     pr_debug("nvidia_rs: os_alloc_pages count=%llu cache=%u contig=%u ho_pooled=%llu o0_pooled=%llu fresh=%llu\n",
              count, cache, (unsigned int)alloc->contiguous,
-             ho_pooled + pat_pooled, o0_pooled,
-             count - (ho_pooled + pat_pooled + o0_pooled));
+             ho_pooled, o0_pooled, count - (ho_pooled + o0_pooled));
     return 0;
 }
 

@@ -35,6 +35,7 @@ SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
 HARNESS = r"""
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -99,7 +100,19 @@ static inline void nv_rs_test_no_printk(const char *fmt, ...)
 {
     (void)fmt;
 }
-#define pr_warn_ratelimited(fmt, ...) nv_rs_test_no_printk(fmt, ##__VA_ARGS__)
+/* Page count of the last "nvidia_rs: leaking N pages" warning. */
+static unsigned long long g_leak_warned;
+static void capture_leak_warning(const char *fmt, ...)
+{
+    char line[256];
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    (void)sscanf(line, "nvidia_rs: leaking %llu ", &g_leak_warned);
+}
+#define pr_warn_ratelimited(fmt, ...) capture_leak_warning(fmt, ##__VA_ARGS__)
 #define pr_warn(fmt, ...) nv_rs_test_no_printk(fmt, ##__VA_ARGS__)
 #define pr_info(fmt, ...) nv_rs_test_no_printk(fmt, ##__VA_ARGS__)
 #define container_of(ptr, type, member) \
@@ -484,8 +497,14 @@ static int set_pages_wb(struct page *p, int nr)
     return g_set_pages_wb_rc;
 }
 #endif
+/* Free memory for the fresh page arena ends at `g_fresh_limit`. Every page given back to the kernel, by a free or
+ * by direct reclaim, moves the end by one, never past the arena. */
+#define FRESH_ARENA_PAGES 4096
+static size_t g_fresh_limit = FRESH_ARENA_PAGES;
 static void __free_page(struct page *p)
 {
+    if (g_fresh_limit < FRESH_ARENA_PAGES)
+        g_fresh_limit++;
     p->free_calls++;
     g_free_page_calls++;
     if (g_trace_len == 0 || g_trace[g_trace_len - 1] != EV_FREE_PAGE)
@@ -556,12 +575,10 @@ static void *kvmalloc(size_t sz, gfp_t gfp)
 static void kvfree(const void *p) { free((void *)p); }
 
 /* Fresh page arena for real os_alloc_pages integration tests (aligned PFNs). */
-#define FRESH_ARENA_PAGES 4096
 static u8 g_fresh_mem[FRESH_ARENA_PAGES * PAGE_SIZE];
 static struct page g_fresh_pages[FRESH_ARENA_PAGES];
 static size_t g_fresh_next;
-/* Free memory ends here. Direct reclaim (`mock_direct_reclaim`) moves the end by the pages it freed. */
-static size_t g_fresh_limit = FRESH_ARENA_PAGES;
+static bool g_reclaim_stalled;
 static size_t mock_direct_reclaim(gfp_t gfp);
 static int g_fail_o9_after = -1;
 static int g_o9_alloc_calls;
@@ -603,12 +620,8 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
     aligned = (g_fresh_next + span - 1) & ~(span - 1);
     /* An order-0 GFP_KERNEL request runs the shrinkers before it fails. The higher orders pass
      * __GFP_NORETRY or __GFP_RETRY_MAYFAIL and are taken to fail at once. */
-    while (order == 0 && aligned + span > g_fresh_limit) {
-        size_t freed = mock_direct_reclaim(base_gfp);
-        if (freed == 0)
-            break;
-        g_fresh_limit += freed;
-    }
+    while (order == 0 && aligned + span > g_fresh_limit && mock_direct_reclaim(base_gfp) > 0)
+        ;
     if (aligned + span > g_fresh_limit)
         return NULL;
     g_fresh_next = aligned + span;
@@ -1034,14 +1047,15 @@ static struct shrinker *pool_shrinker_ptr(struct nv_rs_ho_pool *pool)
 #endif
 }
 
-/* shrink_slab() on both pools' registered shrinkers. Returns the pages they freed. */
+/* shrink_slab() on both pools' registered shrinkers. Returns the pages they freed, 0 when `g_reclaim_stalled`
+ * (another thread holds nv_rs_rmapi_alloc_lock, so every scan returns SHRINK_STOP). */
 static size_t mock_direct_reclaim(gfp_t gfp)
 {
     struct nv_rs_ho_pool *pools[] = { &nv_rs_wb_ho_pool, &nv_rs_pat_pool };
     struct shrink_control sc = { .gfp_mask = gfp, .nr_to_scan = 512 };
     size_t freed = 0;
 
-    for (size_t i = 0; i < ARRAY_SIZE(pools); i++) {
+    for (size_t i = 0; !g_reclaim_stalled && i < ARRAY_SIZE(pools); i++) {
         struct shrinker *shr = pool_shrinker_ptr(pools[i]);
         unsigned long got = shr ? shr->scan_objects(shr, &sc) : SHRINK_STOP;
 
@@ -1113,6 +1127,8 @@ static void reset_all(void)
     memset(g_fresh_pages, 0, sizeof(g_fresh_pages));
     g_fresh_next = 0;
     g_fresh_limit = FRESH_ARENA_PAGES;
+    g_reclaim_stalled = false;
+    g_leak_warned = 0;
     g_fail_o9_after = -1;
     g_o9_alloc_calls = 0;
     g_o9_attempts = 0;
@@ -2552,6 +2568,166 @@ int main(void)
         CHECK(check_invariants("sc12g alloc") == 0, "sc12g alloc invariants");
         nv_rs_rmapi_alloc_destroy(a, 528);
         CHECK(g_ledger_live == 0 && check_invariants("sc12g done") == 0, "sc12g invariants");
+    }
+
+    /* 12h. As 12g, but direct reclaim frees nothing. The request gives its last fresh order-9 chunk back and
+     * fills that span from the pool. Without pooled chunks there is nothing to exchange and it fails cleanly. */
+    for (unsigned int c = 0; c < 4; c++) {
+        const u32 cache = (c & 1) ? 2 : 0;
+        const bool pooled = c < 2;
+        struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+        struct nv_rs_rmapi_alloc *a;
+        u64 tok = 0;
+        u32 st;
+
+#ifndef CONFIG_X86
+        if (cache)
+            continue;
+#endif
+        reset_all();
+        g_ledger_memory_max = 1040; /* 528 fresh + 512 pooled pages: the pooled ones may not be counted twice */
+        if (pooled) {
+            push_chunk(pool, 0, 256);
+            push_chunk(pool, 256, 256);
+        }
+        g_fresh_limit = 512;
+        g_reclaim_stalled = true;
+        st = nv_rs_rmapi_os_alloc_pages(528, PAGE_SIZE, false, cache, &tok);
+        CHECK(g_o9_alloc_calls == 1, "sc12h: the fresh order-9 chunk is not taken a second time");
+        CHECK(g_ledger_reserved == 0 && g_ledger_pool_claim == 0, "sc12h: no reservation or claim left");
+        CHECK(nv_rs_rmapi_total_pool_pages() == 0, "sc12h: no chunk is stranded in the pool");
+        CHECK(freed_times(&g_fresh_pages[0], 512, 1) &&
+              freed_times(&g_fresh_pages[512], FRESH_ARENA_PAGES - 512, 0) &&
+              freed_times(&g_pages[0], ARRAY_SIZE(g_pages), 0),
+              "sc12h: freed exactly the fresh order-9 chunk, once");
+        CHECK(check_invariants("sc12h alloc") == 0, "sc12h alloc invariants");
+        if (!pooled) {
+            CHECK(st == NV_RS_STATUS_NO_MEMORY && g_ledger_live == 0, "sc12h: empty pool, NO_MEMORY");
+            continue;
+        }
+        CHECK(st == 0, "sc12h: 528p succeed without direct reclaim");
+        a = g_reg_allocs[tok];
+        CHECK(g_ledger_live == 528, "sc12h: exactly 528 live pages");
+        for (u32 i = 0; i < 528; i++)
+            CHECK(a->pages[i] == (i < 512 ? &g_pages[(i + 256) % 512] : &g_fresh_pages[i]),
+                  "sc12h: both pooled chunks (LIFO), then 16 fresh pages");
+        CHECK(g_last_telem.ho_pooled == 512 && g_last_telem.o0_pooled == 0 && g_last_telem.fresh == 16,
+              "sc12h: exact telemetry");
+        CHECK(a->kernel_wc == (cache == 2) && a->kernel_uc == (cache == 2) &&
+              g_make_wc_calls == (cache ? 1 : 0) && g_may_release_calls == 0,
+              "sc12h: only the fresh tail changes its attribute");
+        if (cache)
+            CHECK(g_make_wc_first[0] == &g_fresh_pages[512] && g_make_wc_counts[0] == 16,
+                  "sc12h: WC set on exactly the fresh tail");
+        nv_rs_rmapi_alloc_destroy(a, 528);
+        CHECK(nv_rs_ho_pool_total_pages(pool) >= 512, "sc12h: the pooled chunks return to the pool");
+        CHECK(g_ledger_live == 0 && check_invariants("sc12h done") == 0, "sc12h invariants");
+    }
+
+    /* 12i. The exchange inside a full layout: pooled order-9, two fresh order-9 chunks, pooled order-5, for WB
+     * also 8 order-0 pooled pages, then a tail of 16 that stops after 8 pages while an order-8 chunk is still
+     * pooled. Only the second fresh chunk is given back, and every later exit must see the new layout:
+     *   [pool 0..512) [fresh 0..512) [pool 512..768) [pool 768..800) [order-0 pool] [fresh tail 272] */
+    {
+        enum { DONE, TAIL_OOM, FRESH_A_LEAK, FRESH_A_WB_PAT_STUCK, FRESH_B_WB_STUCK };
+        static const struct {
+            u32 cache;
+            int exit;
+            int wc_rc[2];
+            unsigned int wc_calls;
+            u64 rel[2]; /* lengths of the write-back restores, in order */
+            bool rel_rc[2];
+            bool o9_freed, fresh_a_freed, sub_freed;
+        } cases[] = {
+            { 0, DONE, { 0, 0 }, 0, { 0, 0 }, { true, true }, false, false, false },
+            { 0, TAIL_OOM, { 0, 0 }, 0, { 0, 0 }, { true, true }, true, true, true },
+#ifdef CONFIG_X86
+            { 2, DONE, { 0, 0 }, 2, { 0, 0 }, { true, true }, false, false, false },
+            { 2, TAIL_OOM, { 0, 0 }, 0, { 288, 512 }, { true, false }, false, true, true },
+            { 2, FRESH_A_LEAK, { -1, 0 }, 1, { 288, 512 }, { true, true }, true, false, true },
+            { 2, FRESH_A_WB_PAT_STUCK, { 1, 0 }, 1, { 512, 288 }, { true, false }, true, true, false },
+            { 2, FRESH_B_WB_STUCK, { 0, 1 }, 2, { 1312, 0 }, { false, true }, false, false, false },
+#endif
+        };
+
+        for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
+            const u32 cache = cases[c].cache;
+            const bool oom = cases[c].exit == TAIL_OOM;
+            const u64 o0 = cache ? 0 : 8, count = 1584 + o0;
+            const u64 tail = 512 + 512 + 288 + o0;
+            struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+            struct nv_rs_rmapi_alloc *a;
+            u64 tok = 0, i;
+            u32 st;
+
+            reset_all();
+            g_ledger_memory_max = count + 800 + o0;
+            push_chunk(pool, 0, 512);
+            push_chunk(pool, 512, 256);
+            push_chunk(pool, 768, 32);
+            for (i = 0; i < o0; i++)
+                g_wb_o0_stack[g_wb_o0_pages++] = &g_o0_pages[i];
+            g_fresh_limit = 1024 + 8;
+            g_reclaim_stalled = true;
+            g_fail_sub_orders = true;
+            if (oom)
+                g_fail_o0_after = 9 + 3; /* 8 pages and a miss, then 3 pages of the second tail */
+            g_make_wc_script = cases[c].wc_rc;
+            g_make_wc_script_len = 2;
+            g_may_release_script = cases[c].rel_rc;
+            g_may_release_script_len = 2;
+
+            st = nv_rs_rmapi_os_alloc_pages(count, PAGE_SIZE, false, cache, &tok);
+            CHECK(st == (cases[c].exit == DONE ? 0 : NV_RS_STATUS_NO_MEMORY), "sc12i: status");
+            CHECK(g_o9_alloc_calls == 2, "sc12i: two fresh order-9 chunks, none after the exchange");
+            CHECK(nv_rs_rmapi_total_pool_pages() == 0, "sc12i: no chunk is stranded in the pool");
+            CHECK(g_ledger_reserved == 0 && g_ledger_live == (st ? 0 : count), "sc12i: reservation settled");
+            CHECK(check_invariants("sc12i alloc") == 0, "sc12i alloc invariants");
+            CHECK(g_make_wc_calls == cases[c].wc_calls, "sc12i: attribute calls");
+            if (cases[c].wc_calls > 0)
+                CHECK(g_make_wc_first[0] == &g_fresh_pages[0] && g_make_wc_counts[0] == 512,
+                      "sc12i: WC on the fresh order-9 chunk that was kept");
+            if (cases[c].wc_calls > 1)
+                CHECK(g_make_wc_first[1] == &g_fresh_pages[1032] && g_make_wc_counts[1] == 272,
+                      "sc12i: WC on the second fresh tail");
+            for (i = 0; i < 2; i++) {
+                CHECK((i < g_may_release_calls) == (cases[c].rel[i] != 0) &&
+                      g_may_release_counts[i] == cases[c].rel[i], "sc12i: write-back restores");
+                if (cases[c].rel[i])
+                    CHECK(g_may_release_first[i] == (cases[c].rel[i] == 288 ? &g_pages[512] : &g_pages[0]),
+                          "sc12i: write-back restored on the pooled slices");
+            }
+            /* The exchanged chunk and the 8 pages of the first tail are freed once in every case. */
+            CHECK(freed_times(&g_fresh_pages[512], 520, 1), "sc12i: exchanged pages freed once");
+            CHECK(freed_times(&g_pages[0], 512, cases[c].o9_freed) &&
+                  freed_times(&g_pages[512], 288, cases[c].sub_freed) &&
+                  freed_times(&g_o0_pages[0], o0, oom) &&
+                  freed_times(&g_fresh_pages[0], 512, cases[c].fresh_a_freed) &&
+                  freed_times(&g_fresh_pages[1032], oom ? 3 : 272, st != 0) &&
+                  freed_times(&g_fresh_pages[1032 + 272], FRESH_ARENA_PAGES - 1032 - 272, 0),
+                  "sc12i: each slice freed or kept as a whole");
+            CHECK(g_leak_warned == (st == 0 || oom ? 0
+                                                   : (cases[c].o9_freed ? 0U : 512U) +
+                                                         (cases[c].fresh_a_freed ? 0U : 512U) +
+                                                         (cases[c].sub_freed ? 0U : 288U)),
+                  "sc12i: the warning counts exactly the leaked pages");
+            if (st)
+                continue;
+            a = g_reg_allocs[tok];
+            for (i = 0; i < count; i++) {
+                const struct page *want = i < 512    ? &g_pages[i]
+                                          : i < 1024 ? &g_fresh_pages[i - 512]
+                                          : i < 1312 ? &g_pages[512 + (i - 1024)]
+                                          : i < tail ? &g_o0_pages[o0 - 1 - (i - 1312)]
+                                                     : &g_fresh_pages[1032 + (i - tail)];
+                CHECK(a->pages[i] == want, "sc12i: exact page order");
+            }
+            CHECK(g_last_telem.ho_pooled == 800 && g_last_telem.o0_pooled == o0 &&
+                  g_last_telem.fresh == count - 800 - o0, "sc12i: exact telemetry");
+            CHECK(a->kernel_wc == (cache == 2) && a->kernel_uc == (cache == 2), "sc12i: attributes");
+            nv_rs_rmapi_alloc_destroy(a, count);
+            CHECK(g_ledger_live == 0 && check_invariants("sc12i done") == 0, "sc12i invariants");
+        }
     }
 
     /* =========================================================================
