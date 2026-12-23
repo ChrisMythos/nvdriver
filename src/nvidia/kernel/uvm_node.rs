@@ -1911,8 +1911,7 @@ impl SysmemPageTree {
         if self.find_big_child(p0, i0).is_some() {
             return HugeMapResult::HasSubtable;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        let pte = self.convert_leaf_pte(pte);
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
         match pde0_split::write_2m(&mut entry, pte) {
             Write2m::HasTable => HugeMapResult::HasSubtable,
@@ -1960,8 +1959,7 @@ impl SysmemPageTree {
         if !self.active || self.vid_lost {
             return false;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        let pte = self.convert_leaf_pte(pte);
         self.write_pte_4k_in(va, pte, SplitTlb::Locked)
     }
 
@@ -1993,7 +1991,7 @@ impl SysmemPageTree {
         ) && entry.landed
     }
 
-    /// Writes `ptes` (already converted via `ga10x_kind` if applicable) into contiguous 4 KiB
+    /// Writes `ptes` (already converted, [`Self::convert_leaf_pte`]) into contiguous 4 KiB
     /// PTE slots starting at `va`, all within the same 2 MiB PDE0 window.
     ///
     /// Fast paths batch all writes into ONE [`Self::write64_batch`] call:
@@ -2090,6 +2088,7 @@ impl SysmemPageTree {
         Ok(())
     }
 
+    /// `raw` in the form this tree's GPU takes for a leaf PTE ([`Self::ga10x_leaf`]).
     #[inline]
     fn convert_leaf_pte(&self, raw: u64) -> u64 {
         #[cfg(not(nv_rs_edu_guest))]
