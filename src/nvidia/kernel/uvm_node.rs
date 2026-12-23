@@ -2978,8 +2978,12 @@ fn fetch_window_dmas(
     Ok(())
 }
 
+/// Where the DMA addresses of an external sysmem mapping come from.
 enum SysmemDmaSource<F> {
+    /// One DMA segment holds the whole mapping and starts at this address. It was looked up before the first window, so
+    /// no later lookup can fail, and the window buffer holds no addresses.
     Contiguous(u64),
+    /// One lookup per 2 MiB window, into the window buffer.
     Batched(F),
 }
 
@@ -3012,6 +3016,9 @@ const fn host_pte_no_mem(mapped_bytes: u64) -> ExternalHostMapFailure {
     }
 }
 
+/// Maps the `n` pages of the window of `va` with 64 KiB and 4 KiB PTEs. `win_contig_dma` and `dma_buf` give their DMA
+/// addresses ([`window_page_dma`]); the 4 KiB PTEs are staged in `dma_buf`. A failure counts from the window's mapping
+/// offset `cur`, so the caller has written every earlier window.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn map_external_sysmem_window_sub2m(
@@ -3178,10 +3185,12 @@ where
             SysmemDmaSource::Contiguous(dma_base) => Some(dma_base + cur),
             SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
                 let page = start_page + cur / PAGE_4K;
-                // Up to 15 earlier windows can be staged here: a batch is looked up window by window and then written, where
-                // stock queries up to 96 KiB of PTEs in one call and then writes them (stock divergence SD-74).
+                // Up to 15 earlier windows can be staged here: a batch is looked up window by window and then
+                // written, where stock queries up to 96 KiB of PTEs in one call and then writes them (stock
+                // divergence SD-74, also for the single segment above).
                 if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
-                    // The staged windows precede this one, so they are written first and a failure of that write is reported.
+                    // The staged windows precede this one, so they are written first and a failure of that write is
+                    // reported.
                     if !batch_2m.flush(tree) {
                         return Err(host_pte_no_mem(committed));
                     }
@@ -14337,6 +14346,156 @@ mod tests {
         assert_ne!(tree.read64(next_p0, 3 * 16).unwrap(), 0);
 
         rmapi_locked(|| tree.destroy(&mut pools));
+    }
+
+    /// The 2 MiB batch behaves the same for both DMA sources ([`SysmemDmaSource`]): the same writes in the same order,
+    /// the same published prefix for a failure at every one of them, and a rollback that clears exactly that prefix.
+    #[test]
+    fn pde0_2m_batch_is_the_same_for_a_single_segment_and_for_batched_lookups() {
+        const GPU: u32 = 32;
+        const DMA: u64 = 0xa_0000_0000;
+        const BASE: u64 = 0x6_0000_0000;
+        let _tlb = TlbInvalidateGuard::completes();
+        // the outcome of a map of `length` bytes at `va` to the DMA addresses from `dma`, whose write number `fail`
+        // fails, and the number of batched writes it made
+        let map = |tree: &mut SysmemPageTree, single, va, length: u64, dma: u64, fail| {
+            let mut dma_buf = [0u64; 512];
+            let (mut probes, mut lookups) = (0u64, 0u64);
+            fake_vid_mem::with(|f| {
+                f.batch_writes = 0;
+                f.fail_on_batch_write = fail;
+            });
+            let result = rmapi_locked(|| {
+                map_external_sysmem_runs_with(
+                    tree,
+                    &mut dma_buf,
+                    va,
+                    length,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |page, count| {
+                        probes += 1;
+                        assert_eq!((page, count), (0, length / PAGE_4K));
+                        if single { Ok(dma) } else { Err(status::NOT_SUPPORTED) }
+                    },
+                    |page, out| {
+                        lookups += 1;
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = dma + (page + i as u64) * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+            });
+            assert_eq!(probes, 1);
+            assert_eq!(lookups == 0, single, "a single segment needs no lookup per window");
+            let writes = fake_vid_mem::with(|f| {
+                f.fail_on_batch_write = None;
+                f.batch_writes
+            });
+            (result, writes)
+        };
+        let roll_back = |tree: &mut SysmemPageTree, va, failure: ExternalHostMapFailure| {
+            let st = rmapi_locked(|| {
+                finish_or_rollback_external_map_with(
+                    tree,
+                    va,
+                    failure.mapped_bytes,
+                    Some(failure.status),
+                    |_| Ok(()),
+                )
+            });
+            assert_eq!(st, failure.status);
+        };
+        // both halves of the PDE0 entry of `va`
+        let entry = |tree: &SysmemPageTree, va| {
+            let (p0, i0) = tree.pde0_of(va).unwrap();
+            [0, 8].map(|half| tree.read64(p0, u32::from(i0) * 16 + half).unwrap())
+        };
+
+        for single in [true, false] {
+            let _vid = fake_vid_mem::install(GPU, 1, 32);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+
+            // 1. 40 windows from slot 236: slots 236..252 and 252..256, then 0..16 and 16..20 of the next directory.
+            let va = BASE + 236 * PAGE_2M;
+            let window = |w: u64| va + w * PAGE_2M;
+            let pte = |w: u64| [expected_sysmem_pte(DMA + w * PAGE_2M, false), 0];
+            for (fail, published) in [(None, 40), (Some(1), 0), (Some(2), 16), (Some(3), 20), (Some(4), 36)] {
+                let (result, writes) = map(&mut tree, single, va, 40 * PAGE_2M, DMA, fail);
+                let want = if fail.is_none() { Ok(()) } else { Err(host_pte_no_mem(published * PAGE_2M)) };
+                assert_eq!((result, writes), (want, fail.unwrap_or(4)), "single {single}, failure {fail:?}");
+                for w in 0..40 {
+                    let want = if w < published { pte(w) } else { [0; 2] };
+                    assert_eq!(entry(&tree, window(w)), want, "single {single}, failure {fail:?}, window {w}");
+                }
+                roll_back(&mut tree, va, host_pte_no_mem(published * PAGE_2M));
+                assert!((0..40).all(|w| entry(&tree, window(w)) == [0; 2]));
+            }
+
+            // 2. Window 1 has a 2 MiB PTE with an unmapped page on record. As with `pde0_split::write_2m`, the record is
+            //    dropped with the write that maps the page again, and kept with the old PTE when that write fails.
+            let (result, _) = map(&mut tree, single, BASE + PAGE_2M, PAGE_2M, 0xb_0000_0000, None);
+            assert_eq!(result, Ok(()));
+            rmapi_locked(|| assert!(tree.unmap_range(BASE + PAGE_2M + 4 * PAGE_4K, PAGE_4K)));
+            let (p0, _) = tree.pde0_of(BASE).unwrap();
+            assert!(tree.unmapped_record(p0, 1).is_some());
+            let (result, writes) = map(&mut tree, single, BASE, 3 * PAGE_2M, DMA, Some(1));
+            assert_eq!((result, writes), (Err(host_pte_no_mem(0)), 1));
+            assert!(tree.unmapped_record(p0, 1).is_some());
+            assert_eq!(entry(&tree, BASE + PAGE_2M), [expected_sysmem_pte(0xb_0000_0000, false), 0]);
+            let (result, writes) = map(&mut tree, single, BASE, 3 * PAGE_2M, DMA, None);
+            assert_eq!((result, writes), (Ok(()), 1));
+            assert_eq!(tree.unmapped_record(p0, 1), None);
+            assert!((0..3).all(|w| entry(&tree, BASE + w * PAGE_2M) == pte(w)));
+
+            // 3. Window 2 of 5 has a full 4 KiB table: windows 0 and 1 are written before its 512 PTEs, windows 3 and 4
+            //    after them.
+            let va = BASE + 8 * PAGE_2M;
+            let old = 0xc_0000_1000u64;
+            for (fail, published) in [(Some(1), 0), (Some(2), 2), (Some(3), 3), (None, 5)] {
+                let (result, _) = map(&mut tree, single, va + 2 * PAGE_2M, PAGE_2M, old, None);
+                assert_eq!(result, Ok(()));
+                let (p0, i0) = tree.pde0_of(va + 2 * PAGE_2M).unwrap();
+                let table = tree.find_child(p0, i0).unwrap();
+                let (result, writes) = map(&mut tree, single, va, 5 * PAGE_2M, DMA, fail);
+                let want = if fail.is_none() { Ok(()) } else { Err(host_pte_no_mem(published * PAGE_2M)) };
+                assert_eq!((result, writes), (want, fail.unwrap_or(3)), "single {single}, failure {fail:?}");
+                for w in [0, 1, 3, 4] {
+                    let want = if w < published { pte(w) } else { [0; 2] };
+                    assert_eq!(entry(&tree, va + w * PAGE_2M), want, "single {single}, failure {fail:?}, window {w}");
+                }
+                let table_dma = if published > 2 { DMA + 2 * PAGE_2M } else { old };
+                for page in [0u32, 15, 16, 511] {
+                    let want = expected_sysmem_pte(table_dma + u64::from(page) * PAGE_4K, false);
+                    assert_eq!(tree.read64(table, page * 8), Some(want), "failure {fail:?}, page {page}");
+                }
+                roll_back(&mut tree, va, host_pte_no_mem(published * PAGE_2M));
+                assert!([0, 1, 3, 4].iter().all(|w| entry(&tree, va + w * PAGE_2M) == [0; 2]));
+                assert_eq!(tree.read64(table, 0) == Some(0), published > 2);
+            }
+
+            // 4. The address of the window decides, not the start of the mapping: from the last 64 KiB of a window on, a
+            //    start that is 64 KiB below 2 MiB alignment gives 2 MiB PTEs, and a 2 MiB-aligned start does not.
+            for (slot, dma, huge) in [(16, DMA + PAGE_2M - PAGE_64K, true), (20, DMA, false)] {
+                let next = BASE + (slot + 1) * PAGE_2M;
+                let (result, _) =
+                    map(&mut tree, single, next - PAGE_64K, PAGE_64K + 2 * PAGE_2M, dma, None);
+                assert_eq!(result, Ok(()));
+                for w in 0..2 {
+                    let (p0, i0) = tree.pde0_of(next + w * PAGE_2M).unwrap();
+                    assert_eq!(tree.find_big_child(p0, i0).is_none(), huge, "single {single}, window {w}");
+                    assert!(tree.find_child(p0, i0).is_none());
+                    if huge {
+                        assert_eq!(entry(&tree, next + w * PAGE_2M), pte(w + 1));
+                    }
+                }
+            }
+            rmapi_locked(|| tree.destroy(&mut pools));
+        }
     }
 
     #[test]
