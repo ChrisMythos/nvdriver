@@ -3943,6 +3943,11 @@ fn pre_free_in_gsp(
         return Some(ST_INVALID_STATE);
     }
     let m = find(client, object)?;
+    // The context DMAs that name mirrored memory go with it in the native free, as those of native memory do
+    // (`pre_free`): their display bindings go before GSP-RM frees the memory, and it stays without a confirmed flush.
+    if let Some(st) = pre_unbind_native_disp_object_with(node, owner, client, object, unbind_ctxdmas_of_memory) {
+        return Some(st);
+    }
     let groups_freed = free_channel_groups_first(
         node,
         engine,
@@ -6579,8 +6584,8 @@ pub(crate) fn post(
                     }
                 }
                 // The native free also took the context DMAs below `object`: their display bindings go
-                // with them. Those of context DMAs that name it as their memory went in `pre_free` already,
-                // unless the memory is mirrored.
+                // with them. Those of context DMAs that name it as their memory went before the free already
+                // (`pre_free`, `pre_free_in_gsp`).
                 if disp_bind_may_have_client(root) {
                     let node = &*node;
                     ga10x::each_active(|g| {
@@ -23682,6 +23687,7 @@ mod tests {
 
     #[test]
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
+        let _mirror = lock_mirror();
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use core::sync::atomic::Ordering;
         use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
@@ -24334,7 +24340,9 @@ mod tests {
         let (gpu, owner) = (0xd08u32, 0x9997u64);
         let (client, mem, other_mem) = (0xc1d0_0080u32, 0x5c00_0d01u32, 0x5c00_0d02u32);
         let (ctxdma, other_ctxdma) = (0x5c00_0c11u32, 0x5c00_0c12u32);
-        for (escape, flushed) in [(0x29, true), (0x29, false), (0x4a, true), (0x4a, false)] {
+        let cases = [(0x29, true), (0x29, false), (0x4a, true), (0x4a, false)];
+        // Memory of this driver alone, and memory GSP-RM has too: that one is freed there only after the flush.
+        for (mirrored, (escape, flushed)) in [false, true].into_iter().flat_map(|m| cases.map(|case| (m, case))) {
             clear_all_mirrors_for_test();
             let mut node = Node::new();
             let caller = Caller {
@@ -24356,6 +24364,9 @@ mod tests {
                 status::OK
             );
             assert!(add(teardown_root(gpu, owner, client)));
+            if mirrored {
+                assert!(add(Mirror { parent: client, object: mem, class: 0x40, ..teardown_root(gpu, owner, client) }));
+            }
             for (memory, handle) in [(mem, ctxdma), (other_mem, other_ctxdma)] {
                 for (mut new, class) in [(memory, 0x40), (handle, 0x0002)] {
                     assert!(node
@@ -24399,8 +24410,9 @@ mod tests {
             };
             let mut flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
             wr(&mut flush, 12, if flushed { 0 } else { ST_TIMEOUT });
+            let replies = [(fw::function::GSP_RM_CONTROL, &flush[..]), (fw::function::FREE, &[0u8; 16][..])];
             let (answered, bound) = crate::ga10x_gsp::with_test_rm_replies(
-                &[(fw::function::GSP_RM_CONTROL, &flush)],
+                &replies[..if mirrored && flushed { 2 } else { 1 }],
                 |gsp| {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         let g = ga10x::get(gpu).unwrap();
@@ -24435,11 +24447,12 @@ mod tests {
                     })
                 },
             );
-            assert_eq!(bound, [false, true], "{escape:#x} {flushed}");
+            assert_eq!(bound, [false, true], "{escape:#x} {flushed} {mirrored}");
             let answer = answered.map(|_| rd(&top, status_at));
-            assert_eq!(answer, (!flushed).then_some(ST_INVALID_STATE), "{escape:#x} {flushed}");
+            assert_eq!(answer, (!flushed).then_some(ST_INVALID_STATE), "{escape:#x} {flushed} {mirrored}");
             assert_eq!(is_client_teardown_only(&node, client), !flushed);
             assert_eq!(is_client_disp_fb_flush_pending(gpu, client), !flushed);
+            assert_eq!(find(client, mem).is_some(), mirrored && !flushed);
             // nothing native is gone yet either way: the walk follows only after a confirmed flush
             assert!(node.server.object(client, mem).is_some());
             assert_eq!(node.classes.context_dma_memory(client, ctxdma), Some(mem));
