@@ -509,20 +509,20 @@ a new entry starts at SD-26.
 - **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 
-### SD-86: a head is detached with two updates, the window first
-
 ### SD-89: a head is detached with two updates, the window first
 - **Stock:** `nvEvoDetachConnector` (580.178.04 `nvkms-evo.c:302-347`) turns the layers of the head off (`BlankHeadEvo`,
   `:255-300`) and detaches the head in one update. `nvEvoUpdateC3` (`nvkms-evo3.c:3121`) interlocks the channels with
   `SET_INTERLOCK_FLAGS` and `SET_WINDOW_INTERLOCK_FLAGS`, so both take effect together.
 - **nvdriver:** turns the window off, waits until the armed surface is zero, and then sends the core update. If there
   is no room for the window-off, or it does not take effect in time, it logs a warning and tries to detach the head all
-  the same. A core channel without room still refuses that: the window is off then, the head stays, and the commit
-  fails. The first takeover of a firmware head (`ca_sst`) does not touch the window and takes its owner away instead,
-  so that a failed takeover can show the firmware's picture again. The wait runs with the commit lock held, because it
-  has to end before the core update: no other head can flip meanwhile, normally for up to a frame. With a stuck window
-  it takes roughly 40 to 100 ms per try if the channel does not read its methods, and roughly 100 to 350 ms if it reads
-  them but the surface stays armed.
+  the same. A core channel without room still refuses that: the head stays and the commit fails. The window is off then,
+  unless its own channel had no room or the window-off was not confirmed. The first takeover of a firmware head
+  (`ca_sst`) does not touch the window and takes its owner away instead, so that a failed takeover can show the
+  firmware's picture again. The wait has to end before the core update. In a commit it runs with the commit lock held:
+  no other head can flip meanwhile, normally for up to a frame. With a stuck window it takes roughly 40 to 100 ms per
+  try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
+  The last close of the device (`kms_put_device_locked`) detaches its heads without that lock, when no commit can come
+  any more.
 - **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
   frees the framebuffer after the disable.
 - **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
