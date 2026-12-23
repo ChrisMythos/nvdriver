@@ -269,7 +269,8 @@ a new entry starts at SD-26.
   With an mm file (6xx profile) `exit_mmap()` runs after `VaSpace::mm_shutdown` has stopped the channels, as in stock,
   but the ranges still stay until the VA-space file closes.
   `nv_rs_uvm_file_release` stops the channels first and then frees each range once. Pages that a page tree with an
-  unconfirmed channel stop maps (`TreeHold::Kept`) stay until that tree goes, at GPU removal or module unload.
+  unconfirmed channel stop maps (`TreeHold::Kept`) stay until that tree goes, at GPU removal or module unload. Pages
+  whose TLB invalidate was not confirmed stay until a later one of the drain succeeds (`drain_deferred_tlb_and_frees`).
   `UVM_CLEAN_UP_ZOMBIE_RESOURCES` frees nothing. Semaphore pools are as in stock.
 - **Why**: without an mm file (580 behaviour, or `UVM_MM_INITIALIZE` never called) the files of a killed process are
   still open in `exit_mmap()` and its channels may still run, so unmapping its managed pages there logged an Xid 31.
@@ -280,9 +281,9 @@ a new entry starts at SD-26.
 - **Suspect it when**: a process shares its `/dev/nvidia-uvm` file and dies (or calls `exec` with the file still open),
   and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`
   (only in a VA space without an mm; with one, stock refuses other processes too), until the last reference to the file
-  is closed. Memory that stays longer than that points to an unconfirmed channel stop instead
-  (`src/nvidia/src/uvm/channel_stop.rs`). That the whole address space of a dead process stays while another process
-  holds its mm file is stock behaviour, not this entry.
+  is closed. Memory that stays longer than that points to an unconfirmed channel stop
+  (`src/nvidia/src/uvm/channel_stop.rs`) or, also without one, to a TLB invalidate that keeps failing. That the whole
+  address space of a dead process stays while another process holds its mm file is stock behaviour, not this entry.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
   (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-72`.
 - **Status**: Open.
@@ -307,12 +308,15 @@ a new entry starts at SD-26.
   (`:835`). `VM_WIPEONFORK` is added only in the `.open` callbacks (`:607`, `:697`). A child that inherits the mapping
   after `madvise(MADV_DOFORK)` has it disabled there, which also unmaps the parent's pages; the parent maps them again.
 - **nvdriver**: `nv_rs_uvm_mmap` sets `VM_WIPEONFORK` as well. The kernel then copies no page table entries to the child,
-  and the parent's stay in place.
+  and the parent's stay in place. The exception is a program that clears the flag with `madvise(MADV_KEEPONFORK)`, and
+  `VM_DONTCOPY` with `MADV_DOFORK`, on a kernel before 6.9, which copies the entries before it calls `.open`: they are
+  removed from both, as in stock, and the driver maps the parent's pages again at once. If that fails, the parent's
+  mapping is disabled and its managed range closed.
 - **Why**: managed memory here is populated when it is mapped, not by CPU faults, so entries that a fork removes from the
   parent do not come back by themselves.
 - **Stock's likely reason**: its CPU fault handler maps the parent's pages again on the next access.
-- **Suspect it when**: `/proc/<pid>/smaps` shows the flag `wf` on a UVM mapping, or `madvise` on it behaves differently
-  from stock.
+- **Suspect it when**: `/proc/<pid>/smaps` shows the flag `wf` on a UVM mapping, `madvise` on it behaves differently
+  from stock, or, before 6.9, a parent gets `SIGBUS` on managed memory after a fork with both flags cleared.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_mmap`, comment `stock divergence SD-77`;
   `nv_rs_uvm_disable_forked_vma`).
 - **Status**: Open.
