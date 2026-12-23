@@ -14,6 +14,19 @@ struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_live_fan_lock_acquire(void)
+{
+    if (pthread_mutex_lock(&live_fan_lock))
+        abort();
+}
+
+void nv_rs_live_fan_lock_release(void)
+{
+    if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
 
 size_t nv_rs_gpu_registry_lock(void)
 {
@@ -161,6 +174,39 @@ u32 fixture_kernel_write_take(u32 i, u64 *at, uint8_t *bytes)
         memcpy(bytes, kernel_write_bytes[i], 16);
     }
     return kernel_write_count;
+}
+/* Semaphore memory of the deferred event pass: one value for every read on this thread, writes accepted. */
+static _Thread_local bool fake_sem_on;
+static _Thread_local u64 fake_sem_value;
+void nv_rs_test_fake_sem_memory(bool on, u64 value)
+{
+    fake_sem_on = on;
+    fake_sem_value = value;
+}
+static void need_fake_sem(const char *name)
+{
+    if (!fake_sem_on) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u32_status");
+    *value = (u32)fake_sem_value;
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
+    *value = fake_sem_value;
+    return 0;
 }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
@@ -624,9 +670,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_register, u32, u64, u64, u
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_va, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read, u32, u64, u64, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u32_status, u32, u64, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64_status, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_video, u64)
@@ -656,6 +700,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out
     for (u64 i = 0; i < count; i++)
         out[i] = token + (start + i) * 0x1000;
     return 0;
+}
+/* The same contiguous addresses as the batch above, in one answer. */
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
+{
+    (void)count;
+    return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)

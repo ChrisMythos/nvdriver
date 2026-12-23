@@ -803,8 +803,14 @@ def ensure_all_vfio_bound(
     The plans are rebuilt here, under the caller's locks; if they differ from `expect_plans` (the
     ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
     signal before PCI writes stops the switch at the next check, including after module loading.
-    Once PCI writes start, the current device is finished before the next device's signal check. `record` receives {bdf, before, after} per device (appended before the switch, `after`
-    filled when it ends), which the report publishes. Nothing is ever rebound to the old driver."""
+    Once PCI writes start, the current device is finished before the next device's signal check. A device
+    still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, which
+    narrows but does not close the race: a client that opens `/dev/nvidia*` after that `fuser` recheck
+    and before the unbind write is still missed (`force_unbind` skips the recheck, as it skips the
+    validation scan); the signal flag and the host taint are read again after that
+    scan, so a cancel or an oops during it also blocks the write. `record` receives {bdf, before,
+    after} per device (appended before the switch, `after` filled when it ends), which the report
+    publishes. Nothing is ever rebound to the old driver."""
     plans = validate_vfio_targets(bdfs, force_unbind=force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs)
     separate_audio = {aud for bdf, aud in (audio_bdfs or {}).items()
                       if not (sys_root / "bus/pci/devices" / bdf / "iommu_group/devices" / aud).exists()}
@@ -846,6 +852,18 @@ def ensure_all_vfio_bound(
                         raise RuntimeError(
                             f"refusing to unbind separately grouped audio {dev} from host driver '{drv}' "
                             f"(acquired after preflight); bind {dev} to vfio-pci manually first or omit --pass-audio")
+                    if drv == "nvidia" and not force_unbind:
+                        # The validation scan is not enough: a client can open the target GPU nodes
+                        # after it and before this write, and stock nv_pci_remove() then waits
+                        # forever on the host. Recheck immediately before the unbind (#1691).
+                        check_no_active_gpu_clients(dev, sys_root=sys_root)
+                        # The recheck walks /proc and can take a while, so a cancel or an oops that
+                        # happens during it must still stop the switch before the first device write;
+                        # the checks above it are already stale by then (#1691 review).
+                        if flag is not None:
+                            flag.check()
+                        if taint_file is not None:
+                            check_oops_taint(taint_file, f"unbinding {dev}", record)
                     sh(f"echo {dev} > /sys/bus/pci/drivers/{drv}/unbind")
                     if taint_file is not None:  # the unbind itself may have oopsed: no further write to this device
                         check_oops_taint(taint_file, f"writing driver_override of {dev}", record)
@@ -1453,11 +1471,12 @@ def path_stat(path: Optional[str]) -> Optional[Dict[str, int]]:
     except OSError:
         return None
 
-def root_refusal() -> Optional[str]:
+def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--self-check") -> Optional[str]:
+    """Why a live run may not start, or None for root. `tool` is the script the user started and `rootless`
+    its option that needs no root, so the message names a command that exists."""
     if os.geteuid() == 0:
         return None
-    return ("the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
-            "(--self-check works without root)")
+    return f"the live run must be root: sudo python3 {tool} ... ({rootless} works without root)"
 
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
 
@@ -2876,7 +2895,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         "--require-uvm",
         action="store_true",
         help="--driver stock: refuse a stock module source without nvidia-uvm.ko (always required for an "
-        "automatically selected source; set by the parity tool for its default UVM suite)",
+        "automatically selected source and for the default workload; set by the parity tool for its default "
+        "UVM suite)",
     )
     ap.add_argument(
         "--stock-kmods-dir",
