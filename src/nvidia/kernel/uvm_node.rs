@@ -7745,6 +7745,8 @@ mod tests {
             pub(crate) fail_writes: bool,
             pub(crate) fail_on_batch_write: Option<usize>,
             pub(crate) fail_reads: bool,
+            pub(crate) fail_on_read: Option<usize>,
+            pub(crate) reads: usize,
             pub(crate) scalar_writes: usize,
             pub(crate) batch_writes: usize,
             pub(crate) batch_zeros: usize,
@@ -7773,6 +7775,8 @@ mod tests {
                 fail_writes: false,
                 fail_on_batch_write: None,
                 fail_reads: false,
+                fail_on_read: None,
+                reads: 0,
                 scalar_writes: 0,
                 batch_writes: 0,
                 batch_zeros: 0,
@@ -7881,11 +7885,13 @@ mod tests {
             .is_some()
         }
 
-        /// [`super::super::vid_pt_rd64`]: the word [`uvm_pt_wr64`] stored, or `None` when [`Fake::fail_reads`] is set
-        /// or `pa` is not a word of this allocator. `None` is not a zero word.
+        /// [`super::super::vid_pt_rd64`]: the word [`uvm_pt_wr64`] stored, or `None` when [`Fake::fail_reads`] is
+        /// set, this is read number [`Fake::fail_on_read`], or `pa` is not a word of this allocator. `None` is not a
+        /// zero word.
         pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
             on(window.gpu, |fake| {
-                if fake.fail_reads {
+                fake.reads += 1;
+                if fake.fail_reads || fake.fail_on_read == Some(fake.reads) {
                     return None;
                 }
                 let word = usize::try_from(pa.checked_sub(BASE)? / 8)
@@ -14439,30 +14445,42 @@ mod tests {
             assert_eq!(tree.unmapped_record(p0, 1), None);
             assert!((0..3).all(|w| entry(&tree, BASE + w * PAGE_2M) == pte(w)));
 
-            // 3. Window 2 of 5 has a full 4 KiB table: windows 0 and 1 are written before its 512 PTEs, windows 3 and 4
-            //    after them.
-            let va = BASE + 8 * PAGE_2M;
-            let old = 0xc_0000_1000u64;
-            for (fail, published) in [(Some(1), 0), (Some(2), 2), (Some(3), 3), (None, 5)] {
-                let (result, _) = map(&mut tree, single, va + 2 * PAGE_2M, PAGE_2M, old, None);
-                assert_eq!(result, Ok(()));
-                let (p0, i0) = tree.pde0_of(va + 2 * PAGE_2M).unwrap();
-                let table = tree.find_child(p0, i0).unwrap();
-                let (result, writes) = map(&mut tree, single, va, 5 * PAGE_2M, DMA, fail);
-                let want = if fail.is_none() { Ok(()) } else { Err(host_pte_no_mem(published * PAGE_2M)) };
-                assert_eq!((result, writes), (want, fail.unwrap_or(3)), "single {single}, failure {fail:?}");
-                for w in [0, 1, 3, 4] {
-                    let want = if w < published { pte(w) } else { [0; 2] };
-                    assert_eq!(entry(&tree, va + w * PAGE_2M), want, "single {single}, failure {fail:?}, window {w}");
+            // 3. Window 2 of 5 has a full table of 4 KiB or of 64 KiB PTEs, and its PDE0 entry must keep pointing at it:
+            //    windows 0 and 1 are written before its PTEs, windows 3 and 4 after them. The 512 small PTEs are one
+            //    batched write too, the 32 big ones are scalar writes.
+            let small: &[_] = &[(Some(1), 0), (Some(2), 2), (Some(3), 3), (None, 5)];
+            let big: &[_] = &[(Some(1), 0), (Some(2), 3), (None, 5)];
+            for (slot, old, pte_pages, failures) in [(8, 0xc_0000_1000u64, 1u32, small), (32, 0xc_0001_0000, 16, big)] {
+                let va = BASE + slot * PAGE_2M;
+                for &(fail, published) in failures {
+                    let case = std::format!("single {single}, {pte_pages} pages per PTE, failure {fail:?}");
+                    let (result, _) = map(&mut tree, single, va + 2 * PAGE_2M, PAGE_2M, old, None);
+                    assert_eq!(result, Ok(()));
+                    let (p0, i0) = tree.pde0_of(va + 2 * PAGE_2M).unwrap();
+                    let tables = |tree: &SysmemPageTree| (tree.find_child(p0, i0), tree.find_big_child(p0, i0));
+                    let linked = (tables(&tree), entry(&tree, va + 2 * PAGE_2M));
+                    let table = match linked.0 {
+                        (Some(table), None) if pte_pages == 1 => table,
+                        (None, Some(table)) if pte_pages == 16 => table,
+                        other => panic!("{case}: {other:?}"),
+                    };
+                    let (result, writes) = map(&mut tree, single, va, 5 * PAGE_2M, DMA, fail);
+                    let want = if fail.is_none() { Ok(()) } else { Err(host_pte_no_mem(published * PAGE_2M)) };
+                    assert_eq!((result, writes), (want, fail.unwrap_or(failures.len() - 1)), "{case}");
+                    for w in [0, 1, 3, 4] {
+                        let want = if w < published { pte(w) } else { [0; 2] };
+                        assert_eq!(entry(&tree, va + w * PAGE_2M), want, "{case}, window {w}");
+                    }
+                    assert_eq!((tables(&tree), entry(&tree, va + 2 * PAGE_2M)), linked, "{case}");
+                    let table_dma = if published > 2 { DMA + 2 * PAGE_2M } else { old };
+                    for i in 0..512 / pte_pages {
+                        let want = expected_sysmem_pte(table_dma + u64::from(i * pte_pages) * PAGE_4K, false);
+                        assert_eq!(tree.read64(table, i * 8), Some(want), "{case}, PTE {i}");
+                    }
+                    roll_back(&mut tree, va, host_pte_no_mem(published * PAGE_2M));
+                    assert!([0, 1, 3, 4].iter().all(|w| entry(&tree, va + w * PAGE_2M) == [0; 2]));
+                    assert_eq!(tree.read64(table, 0) == Some(0), published > 2);
                 }
-                let table_dma = if published > 2 { DMA + 2 * PAGE_2M } else { old };
-                for page in [0u32, 15, 16, 511] {
-                    let want = expected_sysmem_pte(table_dma + u64::from(page) * PAGE_4K, false);
-                    assert_eq!(tree.read64(table, page * 8), Some(want), "failure {fail:?}, page {page}");
-                }
-                roll_back(&mut tree, va, host_pte_no_mem(published * PAGE_2M));
-                assert!([0, 1, 3, 4].iter().all(|w| entry(&tree, va + w * PAGE_2M) == [0; 2]));
-                assert_eq!(tree.read64(table, 0) == Some(0), published > 2);
             }
 
             // 4. The address of the window decides, not the start of the mapping: from the last 64 KiB of a window on, a
@@ -14481,6 +14499,44 @@ mod tests {
                     }
                 }
             }
+
+            // 5. Staged 4 KiB PTEs do not count as mapped either. The window at `next` has a 64 KiB table, and the 4
+            //    pages before it and its first 32 get 4 KiB PTEs. The last read of that map is the 64 KiB PTE over
+            //    pages 16..32, while pages 0..16 are staged: when it fails, only the 4 pages before are mapped.
+            let next = BASE + 41 * PAGE_2M;
+            let va = next - 4 * PAGE_4K;
+            let (result, _) = map(&mut tree, single, next + 2 * PAGE_64K, PAGE_64K, DMA, None);
+            assert_eq!(result, Ok(()));
+            let map_36 = |tree: &mut SysmemPageTree, fail_on_read| {
+                fake_vid_mem::with(|f| {
+                    f.reads = 0;
+                    f.fail_on_read = fail_on_read;
+                });
+                let outcome = map(tree, single, va, 36 * PAGE_4K, DMA + PAGE_4K, None);
+                let reads = fake_vid_mem::with(|f| {
+                    f.fail_on_read = None;
+                    f.reads
+                });
+                (outcome, reads)
+            };
+            // The first map attaches the 4 KiB tables, so only the second one makes the same reads as the third.
+            let [_, reads] = [0; 2].map(|_| {
+                let (outcome, reads) = map_36(&mut tree, None);
+                assert_eq!(outcome.0, Ok(()));
+                rmapi_locked(|| assert!(tree.unmap_range(va, 36 * PAGE_4K)));
+                reads
+            });
+            let (outcome, _) = map_36(&mut tree, Some(reads));
+            assert_eq!(outcome, (Err(host_pte_no_mem(4 * PAGE_4K)), 1), "single {single}");
+            let (p0, i0) = tree.pde0_of(next).unwrap();
+            let big = tree.find_big_child(p0, i0).unwrap();
+            assert!(tree.pages.as_slice()[big].vid(), "the failing read must go through the fake");
+            let table = tree.find_child(p0, i0).unwrap();
+            assert!((0..32u32).all(|page| tree.read64(table, page * 8) == Some(0)));
+            let before = tree.find_child(p0, i0 - 1).unwrap();
+            assert!((508..512u32).all(|page| tree.read64(before, page * 8) != Some(0)));
+            roll_back(&mut tree, va, host_pte_no_mem(4 * PAGE_4K));
+            assert!((508..512u32).all(|page| tree.read64(before, page * 8) == Some(0)));
             rmapi_locked(|| tree.destroy(&mut pools));
         }
     }
