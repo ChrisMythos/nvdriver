@@ -74,7 +74,7 @@ const CLASS_KERNEL_PRIVILEGED: u32 = 0x400;
 const CLASS_INTERNAL_ONLY: u32 = 0x80;
 const ALLOC_FLAG_SERIALIZED: u32 = 1;
 const CONTROL_FLAGS_REJECTED: u32 = 3;
-pub(crate) const CONTROL_FLAG_SERIALIZED: u32 = 4;
+pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
 
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;

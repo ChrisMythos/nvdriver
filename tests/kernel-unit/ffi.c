@@ -63,7 +63,29 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *
     *coherent = false;
     return nv_rs_uvm_alloc_pt_page(dma, cpu);
 }
-void nv_rs_uvm_free_pt_page(void *cpu) { free(cpu); }
+/* The pages freed since nv_rs_test_uvm_mmap_reset(), as far as they fit. */
+static void *test_uvm_freed_pages[64];
+static u32 test_uvm_freed_count;
+
+void nv_rs_uvm_free_pt_page(void *cpu)
+{
+    if (test_uvm_freed_count < 64)
+        test_uvm_freed_pages[test_uvm_freed_count] = cpu;
+    test_uvm_freed_count++;
+    free(cpu);
+}
+
+/* How often `cpu` was freed. Aborts when the log overflowed. */
+u32 nv_rs_test_uvm_frees_of(const void *cpu)
+{
+    u32 found = 0;
+
+    if (test_uvm_freed_count > 64)
+        abort();
+    for (u32 i = 0; i < test_uvm_freed_count; ++i)
+        found += test_uvm_freed_pages[i] == cpu;
+    return found;
+}
 bool nv_rs_uvm_pt_location_vid(void) { return true; }
 void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
 {
@@ -106,7 +128,10 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coh
     (void)coherent;
     nv_rs_uvm_free_pt_page(cpu);
 }
-void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
+/* While set, every allocation of the RM tables fails, as kvzalloc does without memory. */
+static bool rmapi_alloc_fails;
+void nv_rs_test_rmapi_alloc_fails(bool fails) { rmapi_alloc_fails = fails; }
+void *nv_rs_rmapi_kvzalloc(size_t bytes) { return rmapi_alloc_fails ? NULL : calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
@@ -174,6 +199,39 @@ u32 fixture_kernel_write_take(u32 i, u64 *at, uint8_t *bytes)
         memcpy(bytes, kernel_write_bytes[i], 16);
     }
     return kernel_write_count;
+}
+/* Semaphore memory of the deferred event pass: one value for every read on this thread, writes accepted. */
+static _Thread_local bool fake_sem_on;
+static _Thread_local u64 fake_sem_value;
+void nv_rs_test_fake_sem_memory(bool on, u64 value)
+{
+    fake_sem_on = on;
+    fake_sem_value = value;
+}
+static void need_fake_sem(const char *name)
+{
+    if (!fake_sem_on) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u32_status");
+    *value = (u32)fake_sem_value;
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
+    *value = fake_sem_value;
+    return 0;
 }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
@@ -637,9 +695,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_register, u32, u64, u64, u
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_va, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read, u32, u64, u64, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u32_status, u32, u64, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64_status, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_video, u64)
@@ -695,26 +751,57 @@ bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_res
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+static u32 test_uvm_inserted_pages;
+static int test_uvm_insert_page_rc;
+static u64 test_uvm_eager_budget = 16ULL * 1024 * 1024;
 u32 test_uvm_insert_calls;
 u32 test_uvm_insert_fail_call; /* 1-based, 0 never */
+
+void nv_rs_test_uvm_mmap_reset(int insert_rc, u64 budget_bytes)
+{
+    test_uvm_inserted_pages = 0;
+    test_uvm_insert_page_rc = insert_rc;
+    test_uvm_eager_budget = budget_bytes;
+    test_uvm_freed_count = 0;
+}
+
+u32 nv_rs_test_uvm_inserted_pages(void)
+{
+    return test_uvm_inserted_pages;
+}
+
 int nv_rs_uvm_alloc_insert_pages(void *vma, u64 addr, void **cpu_out, u32 count)
 {
     bool fail = ++test_uvm_insert_calls == test_uvm_insert_fail_call;
     u32 i, n = fail ? count / 2 : count;
 
-    (void)addr;
-    if (!vma || !count || count > 64)
+    if (!vma || (addr & 0xfffULL) || !count || count > 64)
         abort();
     for (i = 0; i < n; i++) {
         if (cpu_out[i] || !(cpu_out[i] = aligned_alloc(4096, 4096)))
             abort();
         memset(cpu_out[i], 0, 4096);
     }
-    return fail ? -ENOMEM : 0;
+    if (fail)
+        return -ENOMEM;
+    test_uvm_inserted_pages += count;
+    return 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
+
+int nv_rs_uvm_insert_page(void *vma, u64 va, void *cpu)
+{
+    if (!vma || !cpu || (va & 0xfffULL))
+        return -22;
+    test_uvm_inserted_pages++;
+    return test_uvm_insert_page_rc;
+}
+
 void nv_rs_uvm_cond_resched(void) {}
-u64 nv_rs_uvm_eager_budget_bytes(void) { return 1ull << 30; }
+
+u64 nv_rs_uvm_eager_budget_bytes(void)
+{
+    return test_uvm_eager_budget;
+}
 
 static u32 test_os_pages_uc_calls;
 static u32 test_os_pages_wc_calls;

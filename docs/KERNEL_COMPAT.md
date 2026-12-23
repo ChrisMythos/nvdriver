@@ -34,7 +34,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 | Symbol | Boundary | Site |
 |---|---|---|
-| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `rmapi_node.c` ×4, `uvm_node.c` ×1, `nvidia_rs_drm.c` ×2 |
+| `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `nvidia/nv_rs_vm_flags.h` (`nv_rs_vm_flags_set` / `nv_rs_vm_flags_clear`), used by `rmapi_node.c`, `uvm_node.c`; `dmabuf_p2p.c` ×1, `nvidia_rs_drm.c` ×4 |
 | `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c`, `nvidia_rs_drm.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
@@ -55,6 +55,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `drm_plane_helper_funcs.atomic_async_check` `bool flip` parameter | declaration in `drm_modeset_helper_vtables.h` (seen in **7.0+**) | `nvidia-drm/nvidia_rs_drm.c` (`nv_rs_cursor_atomic_async_check`, via `NV_RS_HAVE_DRM_ATOMIC_ASYNC_CHECK_FLIP` from `kernel-open/compat_probes.mk`) |
 | `drm_edid_read_custom` / `drm_edid_connector_add_modes` | **6.3** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_EDID_READ_CUSTOM`) |
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
+| `pm_runtime_get_if_active(dev, ign_usage_count)` → `(dev)` | declaration in `pm_runtime.h` (**6.9**; Ubuntu 6.8 backports it) | `pci_adapter.c` (via `NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE` from `kernel-open/compat_probes.mk`) |
 | `migrate_device_range()` (part of stock UVM's `UVM_IS_CONFIG_HMM()`, conftest `NV_MIGRATE_DEVICE_RANGE_PRESENT`) | declaration in `linux/migrate.h` (**6.1**) | `uvm_node.c` (`nv_rs_uvm_module_config`, via `NV_RS_HAVE_MIGRATE_DEVICE_RANGE` from `kernel-open/compat_probes.mk`) |
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
