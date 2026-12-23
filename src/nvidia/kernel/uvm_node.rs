@@ -14805,7 +14805,7 @@ mod tests {
         let file = eager_vma_fixture();
         let owner = file as usize;
         let base = 0x5900_0000u64;
-        mmap_eager(file, base, 6);
+        let pages = mmap_eager(file, base, 6);
         let mut tree = tree_with_root(3);
         tree.owner = owner;
         tree.vid_lost = true;
@@ -14823,6 +14823,9 @@ mod tests {
             ranges().iter().filter(|slot| slot.pending_free).map(|slot| slot.pages).collect();
         assert_eq!(waiting.iter().sum::<u32>(), 3, "{waiting:?}");
         assert!(ranges().iter().filter(|slot| slot.active).all(|slot| slot.vid_losses < lost));
+        // SAFETY: as above.
+        assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
+        assert_eq!(frees_of(&pages), [0; 6]);
 
         // SAFETY: as above.
         unsafe {
@@ -14831,8 +14834,10 @@ mod tests {
             }
             // Without the lost tree the closed pieces go; the release would keep the tree, and their pages with it.
             assert!(!nv_rs_uvm_drain_deferred_frees());
+            assert_eq!(frees_of(&pages), [0, 1, 0, 0, 1, 1]);
             assert!(ranges().iter().all(|slot| !slot.pending_free && (slot.active || slot.cpu_pages.is_null())));
             nv_rs_uvm_file_release(file);
+            assert_eq!(frees_of(&pages), [1; 6]);
             assert!(ranges().iter().all(|slot| slot.cpu_pages.is_null()));
             (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
         }
