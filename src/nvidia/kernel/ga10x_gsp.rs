@@ -2939,9 +2939,12 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         let start = now_ns();
         loop {
+            // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
+            // with ENODEV and counts no timeout, after a read of the queue that does not sleep
+            let refused = self.rpc_refused();
             let now = now_ns();
             let left = end.saturating_sub(now) / 1000;
-            if (quiet_timeout && now >= end) || (!quiet_timeout && left == 0) {
+            if !refused && ((quiet_timeout && now >= end) || (!quiet_timeout && left == 0)) {
                 if !quiet_timeout {
                     // which side stalled: GSP-RM not consuming commands, or replies not arriving
                     let q = self.queues;
@@ -2966,7 +2969,7 @@ impl Ga10xGsp {
             // For short-budget waits (`quiet_timeout`), poll non-blockingly (`timeout_us = 0`)
             // so `recv` never enters its 1 s partial-message `poll_sleep` or drops a valid
             // in-flight multi-page message on budget expiry.
-            let poll_us = if quiet_timeout { 0 } else { left.min(GONE_CHECK_US) };
+            let poll_us = if quiet_timeout || refused { 0 } else { left.min(GONE_CHECK_US) };
             // Under a short budget (`quiet_timeout`), defer `RUN_CPU_SEQUENCER` (whose `RegPoll`
             // can block for seconds) and full-queue `RC_TRIGGERED` growth to the engine-event
             // worker, matching GMC `wait_gmc_record_inner` and `poll_async_rm_free`.
@@ -4607,8 +4610,7 @@ impl Ga10xGsp {
     }
 
     /// Schedules an event pass for what a non-sleeping read of the status queue took from it and did not finish:
-    /// queued posts, and `ECC_NOTIFIER_WRITE_ACK`s owed ([`Self::flush_async`] could wait for queue space, and it
-    /// overwrites the element scratch).
+    /// queued posts, and `ECC_NOTIFIER_WRITE_ACK`s still owed (no room in the command queue, or held behind queued RCs).
     fn schedule_async_leftovers(&self) {
         if self.posted_count > 0 || self.ecc_ack_owed() {
             // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
@@ -4711,6 +4713,8 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return AsyncFreePoll::Ready(Err(e));
             }
+            // as in `wait`
+            self.flush_ecc_acks_in_poll();
         }
         if self.has_pending_msgq() && !self.msgq_head_partial() {
             AsyncFreePoll::Deferred
@@ -8224,6 +8228,17 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
         }
         gsp.fatal = false;
     };
+    // a wait whose time is over when GSP-RM is found dead: no timeout is reported or counted
+    let not_a_timeout = |gsp: &mut Ga10xGsp, wait: &dyn Fn(&mut Ga10xGsp, u64) -> Result<(), i32>| {
+        let counted = gsp.rpc_timeouts;
+        gsp.fatal = true;
+        assert_eq!(wait(gsp, 0), Err(ENODEV));
+        let start = now_ns();
+        assert_eq!(wait(gsp, start + 10_000_000_000), Err(ENODEV));
+        assert!(now_ns() - start < 50_000_000, "the last read does not sleep");
+        assert_eq!(gsp.rpc_timeouts, counted);
+        gsp.fatal = false;
+    };
     // nothing below may ring GSP-RM's doorbell: that aborts
     with_test_pci(|pci| {
         // the head record of the 580 queue is not there whole
@@ -8246,6 +8261,9 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
         with_test_running_no_send_transport(|gsp| {
             gsp.pci = pci;
             ends(gsp, "580 reply", &|gsp| gsp.wait(function::FREE, 1, &mut [], RPC_TIMEOUT_MS).map(|_| ()));
+            for quiet in [false, true] {
+                not_a_timeout(gsp, &|gsp, end| gsp.wait_until(function::FREE, 1, &mut [], end, quiet).map(|_| ()));
+            }
             gsp.async_free_active = true;
             test_pci_remove(pci);
             assert_eq!(gsp.read_async_rm_free(0), AsyncFreePoll::Ready(Err(ENODEV)));
@@ -8280,6 +8298,9 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
     with_test_gmc_pci(&[], |gsp| {
         ends(gsp, "615 reply", &|gsp| {
             let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+            gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
+        });
+        not_a_timeout(gsp, &|gsp, end| {
             gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
         });
         ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
@@ -8780,29 +8801,46 @@ fn test_ecc_fast_path_payload() -> [u8; 0x30] {
     p
 }
 
-/// A non-sleeping reader of the FREE reply takes an ECC fast-path record: the ack is left to an event pass, which it
-/// schedules although no post is queued.
+/// A record that asks for an ECC ack comes before the awaited reply. The ack goes from within the read, on both
+/// framings, waiting or not. Without room in the command queue the read does not wait for it: an event pass sends it.
 #[cfg(test)]
 #[test]
-fn async_free_poll_schedules_an_event_pass_for_an_owed_ecc_ack() {
+fn an_ecc_ack_goes_from_within_every_read_of_the_status_queue() {
     let rc_fn = nv_rs_core::gpu::gsp_event::active().event("RC_TRIGGERED").unwrap();
     let rc = test_ecc_fast_path_payload();
     let free = [0u8; 16];
-    with_test_rm_replies(&[(rc_fn, &rc), (function::FREE, &free)], |gsp| {
-        assert!(gsp.rc_notify.0.reserve_one());
-        gsp.rpc_seq = 1;
-        let seq = gsp.start_async_rm_free(1, 0, 1).unwrap();
-        nv_rs_test_events_later();
-        assert_eq!(gsp.poll_async_rm_free(seq), AsyncFreePoll::Ready(Ok(0)));
-        assert_eq!(gsp.posted_count, 0);
-        assert!(gsp.ecc_ack_owed());
-        assert_eq!(gsp.test_cmdq_writes(), 1, "the poll itself sends nothing");
-        assert_eq!(nv_rs_test_events_later(), 1);
-        // the pass sends the ack
-        gsp.flush_async();
-        assert_eq!(gsp.test_cmdq_writes(), 2);
-        assert!(!gsp.ecc_ack_owed());
-    });
+    let reads: [fn(&mut Ga10xGsp, u32); 3] = [
+        |gsp, seq| assert_eq!(gsp.poll_async_rm_free(seq), AsyncFreePoll::Ready(Ok(0))),
+        |gsp, seq| {
+            gsp.async_free_active = false;
+            assert!(gsp.wait(function::FREE, seq, &mut [0u8; 16], 5_000).is_ok());
+        },
+        |gsp, seq| {
+            gsp.async_free_active = false;
+            let end = now_ns() + 5_000_000_000;
+            assert!(gsp.wait_until(function::FREE, seq, &mut [0u8; 16], end, true).is_ok());
+        },
+    ];
+    for read in reads {
+        for full in [false, true] {
+            with_test_rm_replies(&[(rc_fn, &rc), (function::FREE, &free)], |gsp| {
+                assert!(gsp.rc_notify.0.reserve_one());
+                gsp.rpc_seq = 1;
+                let seq = gsp.start_async_rm_free(1, 0, 1).unwrap();
+                gsp.test_set_cmdq_full(full);
+                nv_rs_test_events_later();
+                let start = now_ns();
+                read(gsp, seq);
+                assert!(now_ns() - start < 500_000_000, "no wait for room");
+                assert_eq!(gsp.posted_count, 0);
+                assert_eq!((gsp.ecc_ack_owed(), gsp.test_cmdq_writes()), (full, 2 - u32::from(full)));
+                assert_eq!(nv_rs_test_events_later() != 0, full);
+                gsp.test_set_cmdq_full(false);
+                gsp.flush_async();
+                assert_eq!((gsp.ecc_ack_owed(), gsp.test_cmdq_writes()), (false, 2));
+            });
+        }
+    }
     // nothing left behind: nothing scheduled
     with_test_rm_replies(&[(function::FREE, &free)], |gsp| {
         let seq = gsp.start_async_rm_free(1, 0, 1).unwrap();
