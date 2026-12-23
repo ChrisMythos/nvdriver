@@ -3031,10 +3031,12 @@ static bool nv_rs_pool_claim_finish_locked(enum nv_rs_pool_kind claim_kind,
  * Iterates strictly in descending order (clean before dirty at each order,
  * matching `nv_rs_ho_pool_can_reuse()`) so higher-order chunks always precede
  * smaller ones in `out_pages[]`. Clean chunks are returned with zero scrubbing;
- * dirty chunks are scrubbed inline before returning. */
+ * dirty chunks are scrubbed inline before returning.
+ * `fresh_o9_next`: the caller puts fresh order-9 chunks behind the pooled ones, so the smaller chunks are left when
+ * another 2 MiB is still missing after order 9. */
 static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out_pages,
                                    u64 count, unsigned int min_order,
-                                   unsigned int max_order,
+                                   unsigned int max_order, bool fresh_o9_next,
                                    enum nv_rs_pool_kind claim_kind,
                                    u64 *local_claim)
 {
@@ -3061,6 +3063,9 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
         u64 span = 1ULL << (pool->cfg->min_order + (unsigned int)oi);
         unsigned int dirty_pass;
 
+        if (fresh_o9_next && span < (1ULL << NV_RS_HO_MAX_ORDER) &&
+            remain >= (1ULL << NV_RS_HO_MAX_ORDER))
+            break;
         for (dirty_pass = 0; dirty_pass < 2; dirty_pass++) {
             struct list_head *head = dirty_pass == 0 ? &pool->clean_list[oi]
                                                      : &pool->dirty_list[oi];
@@ -3493,6 +3498,32 @@ static void nv_rs_rmapi_trim_wb_order0_for_target(u64 target, bool preserve_clai
     wb_target = target > ho_pages ? target - ho_pages : 0;
     if (nv_rs_sysmem_pool_len() > wb_target)
         nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, preserve_claims);
+}
+
+/* Frees pooled chunks of `need` pages or more that no request has a claim on, and all unclaimed order-0 pages if those
+ * are not enough. Unlike the shrinkers it waits for nv_rs_rmapi_alloc_lock, and unlike nv_rs_rmapi_trim_pools_to() it
+ * counts what it frees itself, so a pool that shrinks for another reason meanwhile changes nothing, and it leaves the
+ * claimed chunks to their requests. Returns whether anything was freed. Runs outside all locks. */
+static bool nv_rs_rmapi_free_idle_pooled(u64 need)
+{
+    struct nv_rs_ho_pool *pools[] = { &nv_rs_wb_ho_pool, &nv_rs_pat_pool };
+    u64 before, freed = 0;
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(pools) && freed < need; i++) {
+        LIST_HEAD(reclaim);
+
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        (void)nv_rs_ho_pool_detach_locked(pools[i], &reclaim, need - freed,
+                                          nv_rs_pool_claims[pools[i]->cfg->kind], NULL);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        freed += nv_rs_ho_chunk_free_list(pools[i], &reclaim);
+    }
+    if (freed >= need)
+        return true;
+    before = nv_rs_sysmem_pool_len();
+    nv_rs_rmapi_trim_page_pools_impl(0, true);
+    return freed > 0 || nv_rs_sysmem_pool_len() < before;
 }
 
 /* Trims idle/unclaimed order-0 WB pages first, then idle/unclaimed WB high-order
@@ -5479,14 +5510,17 @@ static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start,
 /* Two-pass high-order pool + fresh order-9 fill of `pages[start..count)`, keeping every
  * order-9 (2 MiB) chunk at a 2 MiB-aligned index so no chunk is downgraded to AMD-Vi
  * 128 KiB NextLevel=7 by a sub-2 MiB prefix:
- * 1. Pop order-9 chunks from `pool`. When `start` is not 2 MiB-aligned (the order-0 WB
- *    pool returned fewer pages than its admission counted), the chunks trade places with
- *    the `start & 511` prefix pages below them. Waiting for the next aligned index
+ * 1. Pop order-9 chunks from `pool`, and in the same pop the smaller ones, unless step 2 may follow. When `start`
+ *    is not 2 MiB-aligned (the order-0 WB pool returned fewer pages than its admission counted), the popped run
+ *    trades places with the `start & 511` prefix pages below it. Waiting for the next aligned index
  *    instead would strand pooled chunks behind fresh pages the system may not have.
  * 2. When the index reached is 2 MiB-aligned, `*local_claim == 0`, and >= 2 MiB remain,
  *    allocate fresh order-9 chunks immediately after the pooled ones.
- * 3. Pop `< order-9` pooled chunks into the tail for remaining `< 2 MiB` pages,
- *    unaligned indices, or fallback when fresh order-9 fails or `*local_claim > 0`.
+ * 3. Pop `< order-9` pooled chunks into the tail behind them, also when fresh order-9 failed.
+ * Step 2 can only follow for a 2 MiB-aligned `start` without a claim that has 2 MiB or more left after the pooled
+ * order-9 chunks. Every other request takes its chunks of all orders under one hold of the locks. With separate pops
+ * another allocation could take the smaller chunks in between, and a request that the pool had covered would fail for
+ * want of fresh memory. `*o9_pop_out` counts all pages of the first pop, `*sub_pop_out` those of step 3.
  * `pages[0..start)` must be interchangeable order-0 pages. Returns the index reached. */
 static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page **pages,
                                        u64 start, u64 count,
@@ -5502,13 +5536,13 @@ static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page *
         u64 prefix = start & o9_mask;
 
         o9_pop = nv_rs_ho_pool_pop_pages(pool, &pages[index], count - index,
-                                         NV_RS_HO_MAX_ORDER, NV_RS_HO_MAX_ORDER,
+                                         pool->cfg->min_order, NV_RS_HO_MAX_ORDER,
+                                         prefix == 0 && *local_claim == 0,
                                          claim_kind, local_claim);
         if (prefix) {
             u64 k;
 
-            /* Ascending swaps move the popped run down in order; the prefix pages end up
-             * behind it (a non-empty run is at least 512 pages, so longer than `prefix`). */
+            /* Ascending swaps move the popped run down in order. The prefix pages it replaces end up behind it. */
             for (k = start - prefix; k < start - prefix + o9_pop; k++)
                 swap(pages[k], pages[k + prefix]);
         }
@@ -5520,7 +5554,7 @@ static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page *
         if (index < count) {
             sub_pop = nv_rs_ho_pool_pop_pages(pool, &pages[index], count - index,
                                               pool->cfg->min_order,
-                                              NV_RS_HO_MAX_ORDER - 1,
+                                              NV_RS_HO_MAX_ORDER - 1, false,
                                               claim_kind, local_claim);
             index += sub_pop;
         }
@@ -5550,7 +5584,7 @@ static u64 nv_rs_ho_pool_replace_fresh_o9(struct nv_rs_ho_pool *pool, struct pag
     nv_rs_rmapi_free_page_array(&pages[tail_start], filled - tail_start);
     nv_rs_rmapi_free_page_array(&pages[index], span);
     *popped = nv_rs_ho_pool_pop_pages(pool, &pages[index], span, pool->cfg->min_order,
-                                      NV_RS_HO_MAX_ORDER, claim_kind, local_claim);
+                                      NV_RS_HO_MAX_ORDER, false, claim_kind, local_claim);
     index += *popped;
     for (k = fresh_end; k < tail_start; k++)
         pages[index++] = pages[k];
@@ -5570,9 +5604,9 @@ static u64 nv_rs_rmapi_free_or_leak_pages(struct page **pages, u64 count, bool k
 }
 
 /* Releases partially populated `os_alloc_pages` slices laid out as:
- *   [0 .. pat_o9)                      = PAT-pooled order-9 (WC)
+ *   [0 .. pat_o9)                      = PAT-pooled chunks of the first pop (WC), order-9 first
  *   [pat_o9 .. pat_o9 + fresh_o9)      = fresh order-9 (WB; freed iff `free_fresh_o9`)
- *   [pat_o9 + fresh_o9 .. tail_start)  = the other PAT-pooled chunks (WC)
+ *   [pat_o9 + fresh_o9 .. tail_start)  = PAT-pooled chunks behind the fresh ones (WC)
  *   [tail_start .. filled)             = fresh tail (WB)
  * Returns the count of PAT-pooled WC pages whose WB attribute could not be
  * restored (and were therefore leaked). */
@@ -5803,6 +5837,12 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 pat_sub += popped;
             }
             index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
+        }
+        if (index < count) {
+            /* Direct reclaim gets nothing from the pools while another thread holds nv_rs_rmapi_alloc_lock, and with
+             * __GFP_RETRY_MAYFAIL the tail gives up then. Free what is missing here, waiting for the lock. */
+            if (nv_rs_rmapi_total_pool_pages() > 0 && nv_rs_rmapi_free_idle_pooled(count - index))
+                index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
         }
         if (index < count) {
             leaked = nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
