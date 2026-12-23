@@ -127,6 +127,10 @@ fn timeout_on_full_queue_keeps_cmdq_seq() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
     assert_eq!(g.push(1, &[], 0), Err(ETIMEDOUT));
+    // `no_wait` gives up at the first look. The clock moves 400 ms per reading.
+    let start = now_ns();
+    assert_eq!(g.push_until(1, &[], 0, None, true), Err(ETIMEDOUT));
+    assert!(now_ns() - start <= 800_000_000);
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
 }
@@ -209,13 +213,13 @@ fn deadline_that_passes_before_the_copy_publishes_nothing() {
     for ms in [400, 1200, 1600] {
         CLOCK.with(|clock| clock.set(0));
         let mut g = G::new();
-        assert_eq!(g.push_until(1, &[], 0, Some(ms * 1_000_000)), Err(ETIMEDOUT), "{ms} ms");
+        assert_eq!(g.push_until(1, &[], 0, Some(ms * 1_000_000), false), Err(ETIMEDOUT), "{ms} ms");
         g.assert_publication(0, 0);
         assert_eq!(g.cmdq_seq, 7);
     }
     CLOCK.with(|clock| clock.set(0));
     let mut g = G::new();
-    g.push_until(1, &[], 0, Some(1_601_000_000)).unwrap();
+    g.push_until(1, &[], 0, Some(1_601_000_000), false).unwrap();
     g.assert_publication(1, 1);
     assert_eq!(g.cmdq_seq, 8);
 }

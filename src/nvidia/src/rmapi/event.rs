@@ -576,6 +576,7 @@ mod tests {
                 callback_arg: 0,
                 nonstall: true,
                 gpu_id,
+                host_trigger_pending: false,
             });
         }
         let gen0 = table.generation;
