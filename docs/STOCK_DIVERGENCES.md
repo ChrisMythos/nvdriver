@@ -252,7 +252,9 @@ a new entry starts at SD-26.
   out. This can cause future issues if the action requested never actually occurs."
   (`src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c:2474`). At the third timeout
   (`src/nvidia/inc/kernel/gpu/rpc/objrpc.h:53`) the GPU is marked for reset and later RPCs are skipped with
-  `NV_ERR_RESET_REQUIRED` (`kernel_gsp.c:283`, `:2493`). A freed client is gone: nothing is retried.
+  `NV_ERR_RESET_REQUIRED` (`kernel_gsp.c:283`, `:2493`). A freed client is gone: nothing is retried. The display unbind
+  of a context DMA that is freed returns nothing (`instmemUnbindContextDmaFromAllChannels_IMPL`,
+  `src/nvidia/src/kernel/gpu/disp/inst_mem/disp_inst_mem.c:913`), so it cannot stop the free either.
 - **nvdriver:** the host side of a client goes only after GSP-RM confirmed the free, the GPU was removed, or GSP-RM was
   confirmed stopped.
   - *Retained:* when a file or the last file of a GPU closes and GSP-RM does not confirm the free of a client, the client
@@ -262,6 +264,9 @@ a new entry starts at SD-26.
   - *Teardown-only:* `NV_ESC_RM_FREE` returns GSP-RM's refusal instead of freeing the object anyway. A client left with a
     partial teardown accepts only the free of the client itself and the close of its file; every other call on it answers
     `NV_ERR_INVALID_STATE`.
+  - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
+    first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
+    client accepts only its teardown as above. GSP-RM need not have refused anything.
   - *Cooldown:* after a timed out or failed RPC, retained clients of that GPU get no free for 30 s
     (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
@@ -277,10 +282,11 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** Guess: a refused free is a bug in stock's own object tracking, hence the assertion, and a
   GSP-RM that times out needs a GPU reset, which stops DMA anyway.
 - **Suspect it when:** memory of a program that has exited stays allocated, a GPU stays pinned after its last user, a
-  program gets `NV_ERR_INVALID_STATE` (`0x40`) on a client after a failed free, or a close takes 10 s once and later
-  closes on the same GPU do not.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`, `close`,
-  `step_retained_clients_async`, `free_firmware_clients`), `src/nvidia/kernel/rmapi_node.rs`
+  program gets `NV_ERR_INVALID_STATE` (`0x40`) on a client after a failed free or a failed FB flush of the display's
+  instance memory, or a close takes 10 s once and later closes on the same GPU do not.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`,
+  `pre_unbind_native_disp_object_with`, `close`, `step_retained_clients_async`, `free_firmware_clients`),
+  `src/nvidia/kernel/rmapi_node.rs`
   (`RETAINED_UNCONFIRMED_OWNER`, `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_retained_retry_work_fn`).
 - **Status:** open.

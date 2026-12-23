@@ -6410,8 +6410,9 @@ pub(crate) fn post(
                         }
                     }
                 }
-                // The native free also took the context DMAs that depended on `object` (its
-                // memory): their display bindings go with them.
+                // The native free also took the context DMAs below `object`: their display bindings go
+                // with them. Those of context DMAs that name it as their memory went in `pre_free` already,
+                // unless the memory is mirrored.
                 if disp_bind_may_have_client(root) {
                     let node = &*node;
                     ga10x::each_active(|g| {
@@ -7178,11 +7179,15 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
         return Some(st);
     }
     // For a validated native (non-mirrored) object such as a host-side `0x0002`
-    // ContextDma or backing memory, unbind and flush display instance-memory entries
-    // BEFORE `Node::execute_full` destroys the handle. If the FB flush fails, latch
-    // `disp_fb_flush_pending` + teardown-only and abort the native FREE without
-    // destroying the handle; if it succeeds, let the same FREE destroy the handle cleanly.
-    pre_unbind_native_disp_object_with(node, owner, client, object, unbind_non_mirrored_disp_object)
+    // ContextDma or backing memory (with the context DMAs that name it, which go with it),
+    // unbind and flush display instance-memory entries BEFORE `Node::execute_full` destroys
+    // the handle. If the FB flush fails, latch `disp_fb_flush_pending` + teardown-only and
+    // abort the native FREE without destroying the handle; if it succeeds, let the same FREE
+    // destroy the handle cleanly.
+    pre_unbind_native_disp_object_with(node, owner, client, object, |node, client, object| {
+        let own_pending = unbind_non_mirrored_disp_object(client, object);
+        unbind_ctxdmas_of_memory(node, client, object) || own_pending
+    })
 }
 
 #[inline(never)]
@@ -9100,19 +9105,39 @@ fn unbind_non_mirrored_disp_object(client: u32, object: u32) -> bool {
     flush_pending
 }
 
+/// Unbinds the display bindings of the context DMAs that name `client`'s memory `memory`, before the native free takes
+/// them with it (`ctxdmaConstruct`'s `refAddDependant`; stock's `_ctxdmaDestruct` starts with the same unbind). Returns
+/// whether a cleared binding has no confirmed FB flush, latched as in [`unbind_non_mirrored_disp_object`].
+fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> bool {
+    let mut flush_pending = false;
+    if disp_bind_may_have_client(client) {
+        ga10x::each_active(|g| {
+            let outcome = disp_instmem_unbind_ctxdmas(g, client, |h_ctxdma| {
+                node.classes.context_dma_memory(client, h_ctxdma) == Some(memory)
+            });
+            if outcome == DispUnbindOutcome::FlushPending {
+                record_client_disp_fb_flush_pending(g.gpu_id, client);
+                flush_pending = true;
+            }
+        });
+    }
+    flush_pending
+}
+
 /// Validates that `(owner, client, object)` names a live native object owned by `owner` and runs
 /// `unbind_flush_pending` BEFORE native destruction; if the display FB flush failed, marks the
-/// host client teardown-only and returns `Some(ST_INVALID_STATE)` to abort native destruction.
+/// host client teardown-only and returns `Some(ST_INVALID_STATE)` to abort native destruction (stock divergence SD-73:
+/// stock frees the object whatever became of the unbind).
 fn pre_unbind_native_disp_object_with(
     node: &mut Node,
     owner: u64,
     client: u32,
     object: u32,
-    mut unbind_flush_pending: impl FnMut(u32, u32) -> bool,
+    mut unbind_flush_pending: impl FnMut(&Node, u32, u32) -> bool,
 ) -> Option<u32> {
     if node.server.client_owner(client) == Some(owner)
         && node.server.object(client, object).is_some()
-        && unbind_flush_pending(client, object)
+        && unbind_flush_pending(node, client, object)
     {
         let _ = node.server.mark_client_teardown_only(client);
         return Some(ST_INVALID_STATE);
@@ -11278,17 +11303,26 @@ fn disp_instmem_unbind_object(
 /// are keyed by those handles, not by the one the free named.
 #[inline(never)]
 fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) -> DispUnbindOutcome {
+    let gpu = g.gpu_id;
+    disp_instmem_unbind_ctxdmas(g, client, |h_ctxdma| {
+        node.classes.find(client, h_ctxdma).is_none()
+            && lookup_modeset_ctxdma(gpu, client, h_ctxdma).is_none()
+    })
+}
+
+/// Unbinds the display bindings of `client`'s context DMAs that `goes` selects by handle, with one FB flush.
+fn disp_instmem_unbind_ctxdmas(
+    g: &mut Ga10xGpu,
+    client: u32,
+    goes: impl Fn(u32) -> bool,
+) -> DispUnbindOutcome {
     if g.disp_instmem_pa == 0 || g.disp_binds_hi == 0 {
         return DispUnbindOutcome::NoFlush;
     }
     let mut cleared = false;
     for i in 0..usize::from(g.disp_binds_hi) {
         let b = g.disp_binds[i];
-        if b.used
-            && b.client == client
-            && node.classes.find(client, b.ctxdma).is_none()
-            && lookup_modeset_ctxdma(g.gpu_id, client, b.ctxdma).is_none()
-        {
+        if b.used && b.client == client && goes(b.ctxdma) {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -19035,7 +19069,7 @@ mod tests {
         let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
         let mut node = Node::new();
         // the program listens for the loss of its GPU on its subdevice
-        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         let mut esc = [0u8; 16];
         (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
         node.classes.events.alloc_os_event(file, &mut esc).unwrap();
@@ -23781,13 +23815,154 @@ mod tests {
         assert_eq!(bound, [true, false, true]);
     }
 
+    /// A free of memory unbinds the context DMAs that name it from the display before the native walk takes both. If the
+    /// FB flush for that fails, the free stops there: memory and context DMA stay, and the client accepts only its
+    /// teardown. A context DMA of other memory keeps its binding.
+    #[test]
+    fn free_of_memory_unbinds_its_context_dmas_before_the_native_free() {
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            memory::{Backing, Object},
+            server::{Alloc, Caller, NoObjects},
+            status,
+        };
+        let _guard = lock_mirror();
+        let (gpu, owner) = (0xd08u32, 0x9997u64);
+        let (client, mem, other_mem) = (0xc1d0_0080u32, 0x5c00_0d01u32, 0x5c00_0d02u32);
+        let (ctxdma, other_ctxdma) = (0x5c00_0c11u32, 0x5c00_0c12u32);
+        for (escape, flushed) in [(0x29, true), (0x29, false), (0x4a, true), (0x4a, false)] {
+            clear_all_mirrors_for_test();
+            let mut node = Node::new();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 1,
+                pinned: false,
+            };
+            let mut root = Alloc {
+                root: client,
+                parent: 0,
+                new: client,
+                class: 0x41,
+                flags: 0,
+            };
+            assert_eq!(
+                node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects),
+                status::OK
+            );
+            assert!(add(teardown_root(gpu, owner, client)));
+            for (memory, handle) in [(mem, ctxdma), (other_mem, other_ctxdma)] {
+                for (mut new, class) in [(memory, 0x40), (handle, 0x0002)] {
+                    assert!(node
+                        .server
+                        .alloc_internal_resource(client, client, &mut new, class)
+                        .is_ok());
+                }
+                node.classes
+                    .memory
+                    .insert(Object {
+                        client,
+                        handle: memory,
+                        gpu,
+                        size: 0x1000,
+                        backing: Backing::Video {
+                            offset: 0,
+                            bytes: 0x1000,
+                            page: 0x1000,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+                insert_test_ctxdma_of(&mut node.classes, client, gpu, handle, memory);
+                assert_eq!(node.classes.context_dma_memory(client, handle), Some(memory));
+            }
+            let mut top = [0u8; 0xb8];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, client);
+            let (len, status_at) = if escape == 0x29 {
+                wr(&mut top, 8, mem);
+                (0x10, 12)
+            } else {
+                // NVOS32 HW_FREE of `hResourceHandle`
+                wr(&mut top, 8, 20);
+                wr(&mut top, 0x28, mem);
+                (0xb8, 0x14)
+            };
+            let mut flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+            wr(&mut flush, 12, if flushed { 0 } else { ST_TIMEOUT });
+            let (answered, bound) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &flush)],
+                |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        let g = ga10x::get(gpu).unwrap();
+                        g.mem.zero_fb = true;
+                        g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                        g.disp_instmem_pa = 0x10_0000;
+                        for (i, h) in [ctxdma, other_ctxdma].into_iter().enumerate() {
+                            g.disp_binds[i] = crate::ga10x::DispInstBind {
+                                used: true,
+                                client,
+                                device: 0,
+                                ctxdma: h,
+                                chn_num: 1,
+                                hash_slot: i as u16,
+                                inst_32b_idx: i as u16,
+                            };
+                        }
+                        g.disp_binds_hi = 2;
+                        disp_bind_track_mark(gpu, client);
+                        let answered = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            escape,
+                            &mut top[..len],
+                            &mut [],
+                            &mut [],
+                        );
+                        disp_bind_track_remove_gpu(gpu);
+                        (answered, [g.disp_binds[0].used, g.disp_binds[1].used])
+                    })
+                },
+            );
+            assert_eq!(bound, [false, true], "{escape:#x} {flushed}");
+            let answer = answered.map(|_| rd(&top, status_at));
+            assert_eq!(answer, (!flushed).then_some(ST_INVALID_STATE), "{escape:#x} {flushed}");
+            assert_eq!(is_client_teardown_only(&node, client), !flushed);
+            assert_eq!(is_client_disp_fb_flush_pending(gpu, client), !flushed);
+            // nothing native is gone yet either way: the walk follows only after a confirmed flush
+            assert!(node.server.object(client, mem).is_some());
+            assert_eq!(node.classes.context_dma_memory(client, ctxdma), Some(mem));
+        }
+        clear_all_mirrors_for_test();
+    }
+
     fn insert_test_ctxdma<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
         client: u32,
         gpu: u32,
         handle: u32,
     ) -> u64 {
-        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma);
+        insert_test_ctxdma_of(classes, client, gpu, handle, 0)
+    }
+
+    /// `memory`: the client's memory object the context DMA names, 0 for none.
+    fn insert_test_ctxdma_of<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        handle: u32,
+        memory: u32,
+    ) -> u64 {
+        let kind = nv_rs_core::rmapi::gpu::Kind::ContextDma;
+        insert_test_entry(classes, client, gpu, handle, kind, memory);
+        classes.rebind_copied_context_dma(client, handle);
         classes.context_dma_object_id(client, handle).unwrap()
     }
 
@@ -23797,6 +23972,7 @@ mod tests {
         gpu: u32,
         handle: u32,
         kind: nv_rs_core::rmapi::gpu::Kind,
+        instance: u32,
     ) {
         classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
@@ -23805,7 +23981,7 @@ mod tests {
                 parent: client,
                 kind,
                 gpu_id: gpu,
-                instance: 0,
+                instance,
                 cache_instance: None,
                 watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
                 va_mode: 0,
@@ -23818,7 +23994,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
-                ctxdma_memory_id: 0,
+                ctxdma_memory_id: u32::from(instance != 0),
                 is_notifier: false,
                 resource_locks: [0; 3],
             })
@@ -23837,7 +24013,7 @@ mod tests {
         let mut node = Node::new();
         // the armed sources are subdevices of the GPU ([`notify_subdevices`] posts only those)
         for (c, h) in [(client, sub), (other, other_sub)] {
-            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         }
         for (c, fd, f) in [(client, 20u32, file), (other, 21, other_file)] {
             let mut esc = [0u8; 16];
@@ -30976,14 +31152,14 @@ mod tests {
         // 1. Unauthorized caller or unknown handle must NOT invoke display unbind.
         let mut unbind_calls = 0usize;
         assert_eq!(
-            pre_unbind_native_disp_object_with(&mut node, other_owner, client, ctx_fail, |_, _| {
+            pre_unbind_native_disp_object_with(&mut node, other_owner, client, ctx_fail, |_, _, _| {
                 unbind_calls += 1;
                 true
             }),
             None
         );
         assert_eq!(
-            pre_unbind_native_disp_object_with(&mut node, owner, client, 0x0002_9999, |_, _| {
+            pre_unbind_native_disp_object_with(&mut node, owner, client, 0x0002_9999, |_, _, _| {
                 unbind_calls += 1;
                 true
             }),
@@ -30994,7 +31170,7 @@ mod tests {
         // 2. When display unbind + FB flush succeeds (`false`), pre-FREE returns `None` and the
         //    same native FREE proceeds to destroy `ctx_ok` cleanly without latching teardown-only.
         assert_eq!(
-            pre_unbind_native_disp_object_with(&mut node, owner, client, ctx_ok, |cl, obj| {
+            pre_unbind_native_disp_object_with(&mut node, owner, client, ctx_ok, |_, cl, obj| {
                 assert_eq!((cl, obj), (client, ctx_ok));
                 unbind_calls += 1;
                 false
@@ -31015,7 +31191,7 @@ mod tests {
         //    and returns `Some(ST_INVALID_STATE)` BEFORE native destruction runs so `ctx_fail`
         //    stays intact instead of being destroyed behind an error status.
         assert_eq!(
-            pre_unbind_native_disp_object_with(&mut node, owner, client, ctx_fail, |cl, obj| {
+            pre_unbind_native_disp_object_with(&mut node, owner, client, ctx_fail, |_, cl, obj| {
                 assert_eq!((cl, obj), (client, ctx_fail));
                 unbind_calls += 1;
                 record_client_disp_fb_flush_pending(gpu, cl);
