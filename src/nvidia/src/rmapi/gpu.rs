@@ -2759,6 +2759,8 @@ pub struct GpuFacts {
     pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    /// Tesla P40 only ([`GpuFacts::refresh_tesla_clocks`]).
+    pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
     /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
@@ -3140,6 +3142,7 @@ impl GpuFacts {
             bios_oem_version: 0x03,
             bios_version_read: false,
             vbios_clocks: None,
+            vbios_tesla_clocks: None,
             thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
@@ -3373,6 +3376,62 @@ impl GpuFacts {
         let p0 = if rating != 0 { rating } else { default };
         p0.max(self.live_mclk_khz)
     }
+
+    /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`), the only other board
+    /// with stock captures of the whole reply set. A Tesla P4 has no capture of `0x20809001` or
+    /// `0x2080a026`, and a GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
+    pub fn is_tesla_p40(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+    }
+
+    /// Activation: reads the VBIOS tables [`GpuFacts::tesla_clocks`] needs into `slot`, the
+    /// record kept for this GPU, or clears the reference on another board.
+    #[inline(never)]
+    pub fn refresh_tesla_clocks(
+        &mut self,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosTeslaClocks,
+    ) {
+        self.vbios_tesla_clocks = None;
+        if self.is_tesla_p40() {
+            crate::rmapi::nvml_ctrl::read_prom_vbios_tesla_clocks(try_rd32, slot);
+            self.vbios_tesla_clocks = Some(slot);
+        }
+    }
+
+    /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
+    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
+    /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
+    /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
+    /// others.
+    #[inline(never)]
+    pub fn tesla_clocks(&self) -> Option<&crate::rmapi::nvml_ctrl::VbiosTeslaClocks> {
+        let tables = self.vbios_tesla_clocks?;
+        if !self.is_tesla_p40() || !tables.read {
+            return None;
+        }
+        let clocks = self.vbios_clocks?;
+        // GPC2CLK MHz of the selected entry, as GPCCLK kHz. The reader bounded the selectors.
+        let gpc_khz = |selector: usize| {
+            let index = usize::from(tables.vpstate_selectors[selector]);
+            tables
+                .vpstates
+                .get(index)
+                .map_or(0, |v| u32::from(v[0]) * 500)
+        };
+        (clocks.base_gpc_khz == gpc_khz(0)
+            && clocks.boost_gpc_khz == gpc_khz(1)
+            && clocks.cuda_max_gpc_khz == gpc_khz(5)
+            // 0x2080a026 gives the P0 memory clock with each of the three; an entry with 0 names none.
+            && [0, 1, 5].into_iter().all(|selector| {
+                let index = usize::from(tables.vpstate_selectors[selector]);
+                let mclk = tables.vpstates.get(index).map_or(0, |v| u32::from(v[2]) * 1000);
+                mclk == 0 || mclk == clocks.p0_mclk_khz
+            }))
+        .then_some(tables)
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -3589,6 +3648,39 @@ impl Default for SystemProps {
 fn put(params: &mut [u8], offset: usize, value: u32) {
     params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
+
+/// Serializes the InfoROM `PBL` entries as stock `_nv057676rm` answers
+/// `NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES` (`0x2080_1322`) into the 0x808-byte
+/// `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS`: the buffer is zeroed first, then each
+/// `offlined[]` entry gets its ECC-on page number (`+0`), ECC-off page number (`+8`), RBC
+/// address (`+16`), source (`+20`) and v3.00 timestamp (`+28`), and `validEntries` goes to
+/// `+0x800`. Stock writes `bRetirementPending` (`+0x804`) and `retirementPending` (`+0x805`)
+/// from its live retirement state; nvdriver keeps none, so they stay zero (as does the
+/// `+0x806` padding stock never writes).
+fn fb_get_offlined_pages(
+    entries: &crate::gpu::vbios_devinit::PblEntries,
+    params: &mut [u8],
+) -> NvStatus {
+    clear(params);
+    if params.len() < 0x808 {
+        return status::OK;
+    }
+    let count = entries
+        .count
+        .min(crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
+    let mut i = 0usize;
+    while i < count {
+        let base = i * 32;
+        put(params, base, entries.ecc_on[i]);
+        put(params, base + 8, entries.ecc_off[i]);
+        put(params, base + 16, entries.rbc[i]);
+        put(params, base + 20, u32::from(entries.sources[i]));
+        put(params, base + 28, entries.timestamps[i]);
+        i += 1;
+    }
+    put(params, 0x800, count as u32);
+    status::OK
+}
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
 }
@@ -3670,6 +3762,37 @@ const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
 /// map: nvidia-smi shows half of every GPC2CLK / SYS2CLK value it reads [O].
 const GP100_GPC2CLK: u32 = 0x1000;
 const GP100_SYS2CLK: u32 = 0x8000;
+
+/// GP100, and the Tesla P40 when [`GpuFacts::tesla_clocks`] holds: the same public map and
+/// doubled rates.
+fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() || gpu.tesla_clocks().is_some()
+}
+
+/// `0x20809001` on a Tesla P40, as stock answers [O].
+const fn tesla_clock_domains(dom_type: u32) -> u32 {
+    match dom_type {
+        0 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_ALL,
+        1 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_PROGRAMMABLE,
+        _ => 0,
+    }
+}
+
+/// The clock table controls of a board in [`GpuFacts::tesla_clocks`]; `None` for another command.
+#[inline(never)]
+fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
+    use crate::rmapi::nvml_ctrl as nvml;
+    let clocks = gpu.tesla_clocks()?;
+    Some(match cmd {
+        CMD_CLK_DOMAINS_GET_INFO => nvml::clk_domains_info_tesla(clocks, params),
+        CMD_PERF_VPSTATES_GET_INFO => nvml::perf_vpstates_info_tesla(clocks, params),
+        CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
+        CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
+        CMD_PERF_PSTATES_GET_STATUS => nvml::perf_pstates_status_tesla(clocks, params),
+        CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
+        _ => return None,
+    })
+}
 
 /// `0x20809064` on GP100: (clock domain, flags, percent) for a public domain, as stock
 /// answers on a Tesla P100 [O]. Memory is MCLK, 1, 100 as on every chip.
@@ -13488,7 +13611,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
             }
-            CMD_FB_GET_OFFLINED_PAGES | CMD_NVLINK_GET_PLATFORM_INFO => {
+            CMD_FB_GET_OFFLINED_PAGES => {
+                // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
+                // the method table); GSP-RM GPUs keep their GSP route. A GPU whose PBL was
+                // not read keeps the previous zero reply.
+                let gsp = gpu.uses_gsp_rm();
+                if !gsp {
+                    if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
+                        return fb_get_offlined_pages(entries, params);
+                    }
+                }
+                clear(params);
+                status::OK
+            }
+            CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
             }
@@ -13535,6 +13671,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
             CMD_THERMAL_EVENT_TEMP => {
                 crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
+            }
+            // Tesla P40: the same set from the board's VBIOS.
+            CMD_CLK_DOMAINS_GET_INFO
+            | CMD_PERF_VPSTATES_GET_INFO
+            | CMD_PERF_VPSTATES_GET_CONTROL
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_PSTATES_GET_STATUS
+            | CMD_PERF_GET_PSTATES20_BOOST
+                if gpu.tesla_clocks().is_some() =>
+            {
+                tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
             }
             // GP100: stock's clock domain list and the tables NVML reads by its order (the
             // doubled domains of `0x20809064`), `nvml_ctrl::clk_domains_info_gp100` [O].
@@ -13867,6 +14014,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
                     _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
+                    _ if gpu.tesla_clocks().is_some() => tesla_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -13891,11 +14039,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
-                    let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
+                    let doubled =
+                        gp100_doubled_clock_khz(gpu, dom).filter(|_| uses_2x_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
-                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
-                    // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
+                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). Before
+                    // Pascal, libnvidia-ml (`0x10fd93..0x10fde7`) computes
                     // `(targetFreq * resultFreq) / actualFreq`, so leaving +0x14 zero yields 0 MHz.
+                    // From Pascal on it prints targetFreq alone (`0x10fcb4..0x10fce9`).
+                    // Stock's resultFreq is not always the target: on a Tesla P40 at P8 it answers
+                    // GPC2CLK 1088000, 1088000 and 25777 kHz [O]. Its source is not known.
                     let (flags, freq, src) = match dom {
                         _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00),
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
@@ -13947,7 +14099,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let gp100 = gp100_public_clock_domain(pub_dom).filter(|_| gpu.is_gp100());
+                    let gp100 =
+                        gp100_public_clock_domain(pub_dom).filter(|_| uses_2x_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
@@ -14037,7 +14190,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // graphics (GPC2CLK) and reports half of it as the clock rate (stock:
                     // 2657000 kHz, clock rate 1328500) [O]; twice GPCCLK keeps that rate.
                     let freq = match dom {
-                        GP100_GPC2CLK if gpu.is_gp100() => gpc_khz.saturating_mul(2),
+                        GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,

@@ -106,7 +106,10 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coh
     (void)coherent;
     nv_rs_uvm_free_pt_page(cpu);
 }
-void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
+/* While set, every allocation of the RM tables fails, as kvzalloc does without memory. */
+static bool rmapi_alloc_fails;
+void nv_rs_test_rmapi_alloc_fails(bool fails) { rmapi_alloc_fails = fails; }
+void *nv_rs_rmapi_kvzalloc(size_t bytes) { return rmapi_alloc_fails ? NULL : calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}

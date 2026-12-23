@@ -2035,6 +2035,139 @@ fn volt_rail_status_rpc() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD
     )
 }
 
+fn rail_set_request() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD] {
+    use crate::gpu::pmu_volt as volt;
+    volt::build_volt_boardobjgrp_set_rpc(volt::CLASS_VOLT_RAIL)
+}
+
+fn timeout_rail_set(io: &mut Model, transport: &mut Transport) {
+    io.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            io,
+            Queue::Low,
+            &mut rail_set_request(),
+            crate::gpu::pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+            FixedSurface::VoltRailSet,
+        ),
+        Ok(TIMEOUT)
+    );
+}
+
+#[test]
+fn rail_set_refuses_unexpected_reply_numbers_before_completion_or_release() {
+    use crate::gpu::pmu_volt::{VOLT_RAIL_ENTRY_BYTES, VOLT_RAIL_STATUS_ENTRY_BYTES};
+
+    let (mut io, mut transport) = EventModel::gated();
+    let rail = FixedSurface::VoltRailSet;
+    let status = FixedSurface::VoltRailStatus;
+    let before = command_free(&transport);
+    io.inner.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut io.inner,
+            Queue::Low,
+            &mut volt_rail_status_rpc(),
+            VOLT_RAIL_STATUS_ENTRY_BYTES,
+            status,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(status), Some(1));
+    let status_held = command_free(&transport);
+
+    transport.irregular_messages = u32::MAX;
+    let mut request = rail_set_request();
+    let mut published = request;
+    published[4] = STATUS_PRESET;
+    io.inner.replies = vec![(io.inner.passes + 1, 1, 9, 0, 0, 0, 4)];
+    assert_eq!(
+        transport.execute_with_scratch_outcome(
+            &mut io,
+            Queue::Low,
+            &mut request,
+            VOLT_RAIL_ENTRY_BYTES,
+            Some(rail),
+        ),
+        outcome_of(Err(INVALID_STATE), true, ReplyCopy::None, true)
+    );
+    assert_eq!(request, published);
+    assert_eq!(transport.fixed_surface_owner(rail), Some(2));
+    assert_eq!(transport.fixed_surface_owner(status), Some(1));
+    let held = command_free(&transport);
+    assert!(held < status_held);
+    enqueue_raw(&mut io.inner, &reply_message(2, (0, 0, 11, 0, 0, 0, 4)));
+    io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, rail),
+        Err(INVALID_STATE)
+    );
+    assert!(io.irqsclr_writes.is_empty());
+    assert_eq!(transport.fixed_surface_owner(rail), Some(2));
+    assert_eq!(transport.cancelled_mask, (1 << 1) | (1 << 2));
+    assert_eq!(command_free(&transport), held);
+    // Even while rail SET is busy, the raw FAN_LOAD admission check runs first.
+    let trace_len = io.inner.trace.len();
+    let original = build_pmu_fan_load_rpc(true);
+    let mut fan = original;
+    assert_eq!(
+        transport.execute_with_scratch_outcome(&mut io, Queue::Low, &mut fan, 0x40, Some(rail)),
+        outcome_of(Err(NOT_SUPPORTED), false, ReplyCopy::None, false)
+    );
+    assert_eq!(fan, original);
+    assert_eq!(io.inner.trace.len(), trace_len);
+    inject_reply(&mut io.inner, 2, 12);
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, rail),
+        Ok(NvStatus::OK)
+    );
+    assert!(!transport.is_fixed_surface_held(rail));
+    assert_eq!(transport.fixed_surface_owner(status), Some(1));
+    assert_eq!(command_free(&transport), status_held);
+    inject_reply(&mut io.inner, 1, 13);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(command_free(&transport), before);
+}
+
+#[test]
+fn detach_wait_drains_corrupt_late_rail_set_at_expiry() {
+    let (mut io, mut transport) = EventModel::gated();
+    let rail = FixedSurface::VoltRailSet;
+    timeout_rail_set(&mut io.inner, &mut transport);
+    transport.detach_pending = true;
+    // Hide DETACHED until the final pass publishes the preceding corrupt frame.
+    io.inner.registers.insert(MSGQ_HEAD, 2);
+    enqueue_raw(&mut io.inner, &reply_message(0, (0, 0, 2, 0, 0, 0, 1)));
+    io.inner.registers.insert(MSGQ_HEAD, 1);
+    io.inner.trailing = 1;
+    io.inner.reply_sequence = Some(1);
+    io.inner.replies = vec![(io.inner.passes + 2, 1, 1, 0, 0, 1, 4)];
+    io.inner.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.wait(&mut io, REPLY_CHECK_LINE, &mut [], |t| !t.detach_pending),
+        Ok(NvStatus::OK)
+    );
+    assert!(io.inner.checks.is_empty());
+    assert_eq!(io.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE]);
+    assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+    io.inner.checks = vec![NOT_SUPPORTED.0];
+    assert_eq!(
+        transport.wait(&mut io, REPLY_CHECK_LINE, &mut [], |_| false),
+        Err(NOT_SUPPORTED)
+    );
+    enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 3, 0, 0, 1, 4)));
+    assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+    assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+
+    io.inner.fail_head_after_successful_copy = true;
+    io.inner.reply_copy_succeeded = true;
+    inject_reply(&mut io.inner, 1, 4);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert!(transport.sequence_in_use(1));
+    assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+}
+
 /// Fixed-surface ownership attaches strictly at `cancel_published`: answered
 /// firmware errors (including 4/0x13 mapped to 0x65), pre-publication failures
 /// (queue/heap full, doorbell/flush/copy errors), and post-reply errors
@@ -2800,6 +2933,63 @@ fn fixed_surface_all_four_variants_retire_independently_and_clear_on_shut_down()
 }
 
 #[test]
+fn late_retirement_error_preserves_only_the_rail_status_owner() {
+    use FixedSurface as Fs;
+    let (mut io, mut transport) = roomy_transport();
+    let before = command_free(&transport);
+    let surfaces = [
+        Fs::VoltRailStatus,
+        Fs::FanCoolerStatus,
+        Fs::ThermDeviceSet,
+        Fs::ThermChannelSet,
+    ];
+    for surface in surfaces {
+        io.checks = vec![TIMEOUT.0];
+        let mut rpc = if surface == Fs::VoltRailStatus {
+            volt_rail_status_rpc()
+        } else {
+            fan_cooler_status_rpc()
+        };
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut io,
+                Queue::Low,
+                &mut rpc,
+                0x20,
+                surface
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(transport.is_fixed_surface_held(surface));
+    }
+    io.fail_head_after_successful_copy = true;
+    io.reply_copy_succeeded = true;
+    for (index, surface) in surfaces.into_iter().enumerate() {
+        let seq = index as u8 + 1;
+        let keep = surface == Fs::VoltRailStatus;
+        inject_reply(&mut io, seq, u16::from(seq));
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+        assert_eq!(transport.cancelled_offset(seq), None);
+        assert_eq!(transport.is_fixed_surface_held(surface), keep);
+        assert_eq!(transport.sequence_in_use(seq), keep);
+    }
+    assert_eq!(command_free(&transport), before);
+    io.fail_head_after_successful_copy = false;
+    inject_reply(&mut io, 1, 5);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, Fs::VoltRailStatus),
+        Ok(STATE_IN_USE)
+    );
+    transport.last_sequence = 63;
+    assert_eq!(transport.next_sequence(), Some(0));
+    transport.last_sequence = 0;
+    assert_eq!(transport.next_sequence(), Some(2));
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(Fs::VoltRailStatus));
+}
+
+#[test]
 fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     use FixedSurface as Fs;
     use PmuFanLoadReply as Fan;
@@ -3141,7 +3331,7 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
     let (mut gated, mut transport) = EventModel::gated();
     enqueue_raw(
         &mut gated.inner,
-        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 1),
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 9, 1),
     );
     enqueue_raw(
         &mut gated.inner,
@@ -3152,6 +3342,7 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
         run_checked(&mut transport, &mut gated, &mut hshub_update()),
         (ok_irreg, unc_ok)
     );
+    assert_eq!(transport.irregular_messages, 1);
 
     // Gated trailing MSGQ frame after clean matched reply: clean control vs
     // checksum-valid rejected forms (`size > 0x30`, `unit >= 0x22`,
@@ -3192,8 +3383,17 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             msg_irq,
         ),
     ] {
-        let (mut gated, mut transport) =
-            gated_with_trailing(message_element(unit, size, len, 3, 0, 0, 0, 2, bad));
+        let (mut gated, mut transport) = gated_with_trailing(message_element(
+            unit,
+            size,
+            len,
+            3,
+            0,
+            0,
+            0,
+            if bad == 0 { 2 } else { 9 },
+            bad,
+        ));
         transport.rejected_messages = init_rej;
         assert_eq!(
             run_checked(&mut transport, &mut gated, &mut hshub_update()),
@@ -3209,7 +3409,21 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             ),
             (exp_rej, exp_irreg, tail, 3, irq)
         );
-        gated.inner.registers.insert(MSGQ_TAIL, 3);
+        if bad != 0 {
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+            assert_eq!(
+                (gated.inner.registers[&MSGQ_TAIL], transport.next_number),
+                (tail, 2)
+            );
+            gated.inner.registers.insert(MSGQ_HEAD, tail);
+            enqueue_raw(
+                &mut gated.inner,
+                &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 2, 0),
+            );
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+        } else {
+            gated.inner.registers.insert(MSGQ_TAIL, 3);
+        }
         enqueue_raw(
             &mut gated.inner,
             &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 3, 0),

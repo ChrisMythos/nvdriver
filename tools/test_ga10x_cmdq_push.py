@@ -127,12 +127,28 @@ fn timeout_on_full_queue_keeps_cmdq_seq() {
     let mut g = G::new();
     g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
     assert_eq!(g.push(1, &[], 0), Err(ETIMEDOUT));
-    // `no_wait` gives up at the first look. The clock moves 400 ms per reading.
-    let start = now_ns();
-    assert_eq!(g.push_until(1, &[], 0, None, true), Err(ETIMEDOUT));
-    assert!(now_ns() - start <= 800_000_000);
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
+}
+
+#[test]
+fn no_wait_on_full_queue_returns_at_once() {
+    let mut g = G::new();
+    g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
+    let start = now_ns();
+    assert_eq!(g.push_until(1, &[], 0, None, true), Err(ETIMEDOUT));
+    // two clock reads: the one that sets the deadline and this one, none from a wait
+    assert_eq!(now_ns() - start, 800_000_000);
+    g.assert_publication(0, 0);
+    assert_eq!(g.cmdq_seq, 7);
+}
+
+#[test]
+fn no_wait_with_room_publishes() {
+    let mut g = G::new();
+    g.push_until(1, &[], 0, None, true).unwrap();
+    g.assert_publication(1, 1);
+    assert_eq!(g.cmdq_seq, 8);
 }
 
 #[test]

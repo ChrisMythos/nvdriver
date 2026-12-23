@@ -1380,6 +1380,13 @@ pub enum EngineArchMode {
 }
 
 impl EngineArchMode {
+    const fn fixed_pbdma_count(self) -> Option<u32> {
+        match self {
+            Self::Maxwell(chip) => nv_rs_core::fifo::init::fixed_pbdma_count(chip),
+            _ => None,
+        }
+    }
+
     pub const fn is_legacy_8b_runlist(self) -> bool {
         matches!(self, Self::Maxwell(_) | Self::Pascal(_))
     }
@@ -1809,6 +1816,9 @@ impl nv_rs_core::gpu::gv100_ce_scrub::ScrubCeHw for LiveScrubCeIo<'_> {
     }
     fn wr32_checked(&mut self, offset: u64, value: u32) -> bool {
         self.engine.pci_write32_checked(offset, value).is_ok()
+    }
+    fn fixed_pbdma_count(&self) -> Option<u32> {
+        self.engine.arch_mode.fixed_pbdma_count()
     }
     fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
         Some((
@@ -6216,6 +6226,16 @@ impl LiveEngine {
         self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal());
     }
 
+    /// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), or `None` when a Maxwell chip reads a
+    /// PRI-fault word there.
+    ///
+    /// GM107 has no `0x100e60`: it reads `0xbadf1100`, whose bit 31 belongs to the PRI error
+    /// code and not to a latched `VALID` fault [O]. Pascal and Volta keep the word as read.
+    fn hub_mmu_fault_status(&self) -> Option<u32> {
+        let status = self.rd32(0x10_0e60);
+        (!(self.arch_mode.is_maxwell() && is_pri_fault_word(status))).then_some(status)
+    }
+
     /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults unreported: for teardown,
     /// where no channel is left to notify.
     #[inline(never)]
@@ -6228,21 +6248,17 @@ impl LiveEngine {
         if self.pci.is_null() {
             return;
         }
-        for p in 0..14u64 {
-            let i0 = self.rd32(0x4_0108 + p * 0x2000);
-            if i0 == u32::MAX {
-                return;
-            }
-            if i0 != 0 {
-                self.wr32(0x4_0108 + p * 0x2000, i0);
-            }
-            let i1 = self.rd32(0x4_0148 + p * 0x2000);
-            if i1 == u32::MAX {
-                return;
-            }
-            if i1 != 0 {
-                self.wr32(0x4_0148 + p * 0x2000, i1);
-            }
+        if nv_rs_core::fifo::init::clear_pending_pbdma_interrupts(
+            &mut &*self,
+            self.arch_mode.fixed_pbdma_count(),
+            // `rd32` gives 0 for a failed read, which here would be a count of no PBDMAs. All ones
+            // ends the walk, and the summary bits in 0x2100 then stay unacknowledged.
+            |eng, offset| eng.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX),
+            |eng, offset, value| eng.wr32(u64::from(offset), value),
+        )
+        .is_err()
+        {
+            return;
         }
         let intr = self.rd32(0x2100);
         if intr == u32::MAX {
@@ -6255,8 +6271,10 @@ impl LiveEngine {
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
         }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
+        if self
+            .hub_mmu_fault_status()
+            .is_some_and(|fstat| fstat != 0 && fstat != u32::MAX)
+        {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         if !capture_mmu_faults {
@@ -7756,9 +7774,9 @@ impl LiveEngine {
             // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            let fstat = self.rd32(0x10_0e60);
+            let fstat = self.hub_mmu_fault_status();
             let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
-            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
+            if fstat.is_some_and(|fstat| fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
                 || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
             {
                 recovery_ran = true;
@@ -9124,8 +9142,10 @@ impl LiveEngine {
                     }
                 }
             }
-            let fstat = self.rd32(0x10_0e60);
-            if fstat != 0 && fstat != u32::MAX {
+            if self
+                .hub_mmu_fault_status()
+                .is_some_and(|fstat| fstat != 0 && fstat != u32::MAX)
+            {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
         }
@@ -9226,7 +9246,7 @@ impl LiveEngine {
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
         self.wr32(MMU_INVALIDATE_UPPER_REG, 0);
         if cancel_mmu_faults {
-            if self.rd32(0x10_0e60) != 0 {
+            if self.hub_mmu_fault_status().is_some_and(|fstat| fstat != 0) {
                 self.wr32(0x10_0e60, 0x8000_0000);
             }
             // Global HUB + GPC TLB invalidate + REPLAY_START_ACK_ALL so replayable faults
@@ -23608,6 +23628,135 @@ mod tests {
         assert_eq!(eng3.gpu_id, 49);
         eng3.clear_and_free();
         mock.with(|m| m.gr_busy_forever = false);
+    }
+
+    /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).
+    fn pbdma_reg(index: u64, intr: u64) -> u64 {
+        0x4_0000 + index * 0x2000 + intr
+    }
+
+    /// The PCI layer fails the read of the count only (the pramin mock gives all ones for a failed
+    /// read, so this test uses the C fixture). The walk must end there and leave the summary bits
+    /// in `0x2100`; a count of no PBDMAs would go on and acknowledge them.
+    #[test]
+    fn a_failed_pbdma_count_read_acknowledges_nothing() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+            fn fixture_mmio_fail_read(offset: u64);
+            fn fixture_mmio_writes() -> u32;
+        }
+        let writes = |fails: bool| {
+            // SAFETY: the unit tests run one at a time; this closure owns the fixture device and
+            // disables the register map before it returns.
+            unsafe {
+                fixture_mmio_enable();
+                fixture_mmio_set(0x2004, 14);
+                fixture_mmio_set(0x2100, 0x100);
+                if fails {
+                    fixture_mmio_fail_read(0x2004);
+                }
+                let mut eng = LiveEngine::new();
+                eng.pci = fixture_pci_create();
+                eng.arch_mode = EngineArchMode::VoltaGv100;
+                eng.clear_pfifo_pbdma_intrs();
+                let writes = fixture_mmio_writes();
+                let pci = core::mem::replace(&mut eng.pci, core::ptr::null_mut());
+                fixture_mmio_disable();
+                assert_eq!(fixture_pci_close(pci), 0);
+                writes
+            }
+        };
+        assert_ne!(writes(false), 0);
+        assert_eq!(writes(true), 0);
+    }
+
+    #[test]
+    fn pbdma_interrupt_clear_addresses_only_the_pbdmas_the_count_names() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        mock.with(|m| {
+            // GM107 has two PBDMAs; PBDMA 2 is absent and reads a PRI error.
+            // Stock never reads the count register on this chip, so it must not matter here.
+            m.plain_regs.insert(0x2004, 0xbad0_0100);
+            m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0100_0000);
+            m.plain_regs.insert(pbdma_reg(1, 0x148), 0x0000_0010);
+            m.plain_regs.insert(pbdma_reg(2, 0x108), 0xbad0_0100);
+            m.plain_regs.insert(pbdma_reg(2, 0x148), 0xbad0_0100);
+            m.reg_writes.clear();
+        });
+        eng.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(
+            writes
+                .iter()
+                .any(|&(reg, value)| reg == pbdma_reg(0, 0x108) && value == 0x0100_0000),
+            "PBDMA 0's pending word must still be cleared: {writes:x?}"
+        );
+        assert!(
+            writes.contains(&(pbdma_reg(1, 0x148), 0x10)),
+            "PBDMA 1's pending word must still be cleared: {writes:x?}"
+        );
+        assert!(
+            !writes.iter().any(|&(reg, _)| {
+                (0x4_0000..0x6_0000).contains(&reg) && (reg - 0x4_0000) / 0x2000 >= 2
+            }),
+            "wrote to a PBDMA above the chip's count: {writes:x?}"
+        );
+    }
+
+    #[test]
+    fn deactivate_does_not_take_a_maxwell_pri_error_hub_fault_word_for_a_latched_fault() {
+        // GM107 has no 0x100e60: it reads 0xbadf1100, whose bit 31 is set. That word must not
+        // start the CE reset recovery, so a stuck CE runlist preempt still fails deactivate.
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 50;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 3;
+            m.clear_runlist_preempt_on_ce_reset = true;
+            m.hub_fault_status = 0xbadf_1100;
+            m.gr_busy_forever = false;
+        });
+        assert!(!eng.deactivate());
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 3);
+        eng.clear_and_free();
+
+        // The same word on Volta keeps its old meaning: it triggers the CE reset recovery,
+        // which clears the stuck preempt, so deactivate reports a clean stop.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 52;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::VoltaGv100;
+        eng2.vram_floor = floor;
+        eng2.vram_cursor = cursor;
+        eng2.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 3;
+            m.clear_runlist_preempt_on_ce_reset = true;
+            m.hub_fault_status = 0xbadf_1100;
+            m.gr_busy_forever = false;
+        });
+        assert!(
+            eng2.deactivate(),
+            "Volta must keep taking a bit-31 word as a latched HUB MMU fault"
+        );
+        assert!(!eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 0);
     }
 
     #[test]
