@@ -39,13 +39,11 @@ const EBUSY: i32 = -16;
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 /// Synthetic `owner` onto which clients with unconfirmed GSP-RM teardown are parked during
-/// `nv_rs_rmapi_close`, keeping their local DMA mappings and sysmem backings pinned until
-/// GSP-RM confirms teardown on retry or the GPU is cleanly removed.
+/// `nv_rs_rmapi_close`, and clients whose pending channels still hold host DMA (#1793), keeping
+/// their local DMA mappings and sysmem backings pinned until GSP-RM confirms teardown on retry or
+/// the GPU is cleanly removed.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const RETAINED_UNCONFIRMED_OWNER: u64 = u64::MAX - 1;
-/// Alias for upstream `#1793` callers retaining clients whose pending channels hold host DMA.
-#[cfg(not(nv_rs_edu_guest))]
-const RETAINED_GSP_CLOSE_OWNER: u64 = RETAINED_UNCONFIRMED_OWNER;
 /// Synthetic `owner` for clients whose GPU was removed with unresolved `dma_quarantined`:
 /// permanently skipped by reclamation so DMA pages are never freed while hardware may write them.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2459,7 +2457,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
             node.classes.remove_gpu_except(gpu_id, |client| {
                 client_device_pinned(gpu_id, client, server.client_owner(client))
             });
-            reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
+            reconcile_gsp_clients(node, RETAINED_UNCONFIRMED_OWNER);
         }
     }
 }
@@ -7055,7 +7053,7 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     crate::gsp_bringup::mark_native_quarantine_for_test(gpu_id);
     reconcile_gsp_clients(node, OWNER);
     crate::gsp_bringup::reset_native_quarantine_for_test();
-    assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    assert!(node.client_owned_by(CLIENT, RETAINED_UNCONFIRMED_OWNER));
     assert!(node.server.set_client_owner(CLIENT, OWNER));
     drop(_guard);
 
@@ -7069,8 +7067,8 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
             assert!(!client_device_pinned(gpu_id, CLIENT + 1, Some(OWNER)));
             // SAFETY: this fixture serializes node access with the test engine lock.
             let freed = unsafe { nv_rs_rmapi_close(node, OWNER) };
-            reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
-            assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+            reconcile_gsp_clients(node, RETAINED_UNCONFIRMED_OWNER);
+            assert!(node.client_owned_by(CLIENT, RETAINED_UNCONFIRMED_OWNER));
             // SAFETY: the same live test node and engine lock cover device release.
             assert_eq!(unsafe { nv_rs_rmapi_gpu_release(node, 0) }, 0);
             assert!(node.classes.find(CLIENT, DEV).is_some());
@@ -7078,16 +7076,16 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
         })
     });
     assert_eq!(freed, 0, "client with live channel USERD must stay retained across failed GSP close");
-    assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    assert!(node.client_owned_by(CLIENT, RETAINED_UNCONFIRMED_OWNER));
 
     // The fixture has now unpublished the last GPU slot. While the unconfirmed GSP-RM root mirror
     // still exists, reconciliation keeps `CLIENT` retained; once clean GPU teardown forgets the
     // GPU's mirrors, reconciliation reclaims `CLIENT`.
-    reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
-    assert!(node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    reconcile_gsp_clients(node, RETAINED_UNCONFIRMED_OWNER);
+    assert!(node.client_owned_by(CLIENT, RETAINED_UNCONFIRMED_OWNER));
     crate::gsp_route::forget_gpu(gpu_id, None);
-    reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
-    assert!(!node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
+    reconcile_gsp_clients(node, RETAINED_UNCONFIRMED_OWNER);
+    assert!(!node.client_owned_by(CLIENT, RETAINED_UNCONFIRMED_OWNER));
     // SAFETY: the fixture holds the test engine lock across the reset.
     unsafe { nv_rs_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();
@@ -7308,7 +7306,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                     false,
                 );
             }
-            reconcile_gsp_clients(&mut *node, RETAINED_GSP_CLOSE_OWNER);
+            reconcile_gsp_clients(&mut *node, RETAINED_UNCONFIRMED_OWNER);
         }
         // Retire internal modeset VRAM objects bound to this GPU instance (already revoked
         // and drained by `nv_rs_modeset_unregister_gpu` above) so surviving GEM objects cannot
@@ -10101,45 +10099,75 @@ fn channel_dma_live(client: u32) -> bool {
     live
 }
 
+/// Frees every `RETAINED_UNCONFIRMED_OWNER` client that is `ready` (its client root, remaining devices and non-device
+/// pinned sysmem), without a GSP-RM teardown RPC. Returns whether any went.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn reclaim_retained_clients(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+    ready: fn(&Node, u32) -> bool,
+) -> bool {
+    let mut reclaimed_any = false;
+    while let Some(client) = first_client_of_owner(node, RETAINED_UNCONFIRMED_OWNER, ready) {
+        crate::gsp_route::finish_reclaimed_client(&mut node.gpu_nice, client);
+        crate::gsp_bringup::remove_client_tracking(client);
+        if !node.close_client_full(os, engine, client) {
+            break;
+        }
+        reclaimed_any = true;
+    }
+    reclaimed_any
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn first_client_of_owner(node: &Node, owner: u64, wanted: fn(&Node, u32) -> bool) -> Option<u32> {
+    let mut found = None;
+    node.for_each_client_of_owner(owner, |client| {
+        if found.is_none() && wanted(node, client) {
+            found = Some(client);
+        }
+    });
+    found
+}
+
+/// No firmware root and no pending channel DMA backing of `client` is left.
+#[cfg(not(nv_rs_edu_guest))]
+fn client_teardown_confirmed(_: &Node, client: u32) -> bool {
+    !crate::gsp_route::has_client_root(client) && !channel_dma_live(client)
+}
+
+/// [`client_teardown_confirmed`], and no GPU `client` depends on is DMA-quarantined.
+#[cfg(not(nv_rs_edu_guest))]
+fn client_dma_settled(node: &Node, client: u32) -> bool {
+    client_teardown_confirmed(node, client)
+        && !crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| {
+            gpu == 0 || node.client_has_gpu_dependency(client, gpu)
+        })
+}
+
 // Only the node lock holder may inspect the active slots or retire clients.
 // A different GPU may still reach the same client's USERD or notifier.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn reconcile_gsp_clients(node: &mut Node, owner: u64) {
-    let reclaim = owner == RETAINED_GSP_CLOSE_OWNER;
-    loop {
-        let mut pending = None;
-        node.for_each_client_of_owner(owner, |client| {
-            if pending.is_some() {
-                return;
-            }
-            let busy = channel_dma_live(client)
-                || crate::gsp_route::has_client_root(client)
-                || crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| {
-                    gpu == 0 || node.client_has_gpu_dependency(client, gpu)
-                });
-            if busy != reclaim {
-                pending = Some(client);
-            }
-        });
-        let Some(client) = pending else { break };
-        if reclaim {
-            crate::gsp_route::finish_reclaimed_client(&mut node.gpu_nice, client);
-            crate::gsp_bringup::remove_client_tracking(client);
-            // SAFETY: the caller holds the node lock and no engine borrow spans reconciliation.
-            let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-            if !node.close_client_full(&mut KernelOs, engines, client) {
-                break;
-            }
-        } else if !node.retain_client_owner(client, RETAINED_GSP_CLOSE_OWNER) {
+    if owner == RETAINED_UNCONFIRMED_OWNER {
+        // SAFETY: the caller holds the node lock and no engine borrow spans reconciliation.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        let _ = reclaim_retained_clients(node, &mut KernelOs, engines, client_dma_settled);
+        return;
+    }
+    let unsettled = |node: &Node, client: u32| !client_dma_settled(node, client);
+    while let Some(client) = first_client_of_owner(node, owner, unsettled) {
+        if !node.retain_client_owner(client, RETAINED_UNCONFIRMED_OWNER) {
             break;
         }
     }
 }
 
 /// Reclaims every non-quarantined `RETAINED_UNCONFIRMED_OWNER` client whose GSP-RM roots and
-/// pending channel DMA backings are already gone (freeing its client root, remaining devices, and
-/// non-device pinned sysmem) without issuing new GSP-RM teardown RPCs. Pass
+/// pending channel DMA backings are already gone, without issuing new GSP-RM teardown RPCs. Pass
 /// `reconcile_rusd = false` on stop-time paths that must not issue firmware RPCs to other GPUs.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -10150,31 +10178,7 @@ fn reclaim_confirmed_retained_clients(
     reconcile_rusd: bool,
 ) {
     promote_quarantined_retained_clients(node);
-    let mut reclaimed_any = false;
-    loop {
-        let mut ready = [0u32; 32];
-        let mut count = 0usize;
-        node.server
-            .for_each_client_of_owner(RETAINED_UNCONFIRMED_OWNER, |client| {
-                if count < ready.len()
-                    && !crate::gsp_route::has_client_root(client)
-                    && !channel_dma_live(client)
-                {
-                    ready[count] = client;
-                    count += 1;
-                }
-            });
-        if count == 0 {
-            break;
-        }
-        for &client in &ready[..count] {
-            crate::gsp_route::finish_reclaimed_client(&mut node.gpu_nice, client);
-            crate::gsp_bringup::remove_client_tracking(client);
-            let _ = node.close_client_full(os, engine, client);
-            reclaimed_any = true;
-        }
-    }
-    if reclaimed_any && reconcile_rusd {
+    if reclaim_retained_clients(node, os, engine, client_teardown_confirmed) && reconcile_rusd {
         crate::gsp_route::rusd_reconcile(node);
     }
 }
@@ -10281,7 +10285,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 let _ = (&mut *node).close_full(
                     &mut KernelOs,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                    RETAINED_GSP_CLOSE_OWNER,
+                    RETAINED_UNCONFIRMED_OWNER,
                 );
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
                 build_versions::clear();
