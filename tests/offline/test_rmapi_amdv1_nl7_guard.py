@@ -28,7 +28,7 @@ RMAPI_NODE_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
 
 def extract_c_function(source: str, name: str) -> str:
     pattern = re.compile(
-        rf"(?m)^static[^\n;]*\b{re.escape(name)}\s*\([^;]*?\)\s*\n\{{",
+        rf"(?m)^(?:static|u32)[^\n;]*\b{re.escape(name)}\s*\([^;]*?\)\s*\n\{{",
         re.DOTALL,
     )
     match = pattern.search(source)
@@ -116,6 +116,7 @@ typedef uint64_t phys_addr_t;
 
 #define ALIGN(x, a)      (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1ULL))
+#define struct_size(p, member, n) (sizeof(*(p)) + sizeof((p)->member[0]) * (size_t)(n))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 static inline int no_printk(const char *fmt, ...) { (void)fmt; return 0; }
 #define pr_debug(fmt, ...) no_printk(fmt, __VA_ARGS__)
@@ -153,6 +154,9 @@ struct device {
 
 #ifdef CONFIG_IOMMU_API
 static inline const char *dev_name(const struct device *dev) { return dev->name; }
+/* linux/dma-mapping.h: 4 GiB unless a driver sets another one */
+static unsigned long g_seg_boundary = 0xffffffffUL;
+static inline unsigned long dma_get_seg_boundary(struct device *dev) { (void)dev; return g_seg_boundary; }
 static inline size_t str_has_prefix(const char *str, const char *prefix)
 {
     size_t len = strlen(prefix);
@@ -279,6 +283,14 @@ static void nv_rs_alloc_reg_uncharge_extra(u64 pages, bool user_pinned)
 static void nv_rs_rmapi_uncharge_extra(u64 pages, bool user_pinned)
 {
     nv_rs_alloc_reg_uncharge_extra(pages, user_pinned);
+}
+
+static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool user_pinned)
+{
+    (void)token;
+    (void)user_pinned;
+    assert(pages != 0);
+    g_returned_reserved += pages;
 }
 
 static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned)
@@ -510,6 +522,7 @@ struct nv_rs_rmapi_dma_map {
 struct sync_rec {
     dma_addr_t addr;
     size_t size;
+    bool for_device;
 };
 struct check_rec {
     dma_addr_t addr;
@@ -524,9 +537,9 @@ static u64 g_check_calls;
 static dma_addr_t g_first_check_addr;
 static u64 g_first_check_pfn;
 static struct check_rec g_check_log[16];
+static dma_addr_t g_bounced_addr; /* the one page that needs a sync, 0 for none */
 
-static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
-                                       size_t size, enum dma_data_direction dir)
+static void log_sync(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir, bool for_device)
 {
     (void)dev;
     (void)dir;
@@ -535,14 +548,21 @@ static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
     if (g_sync_calls < 16) {
         g_sync_log[g_sync_calls].addr = addr;
         g_sync_log[g_sync_calls].size = size;
+        g_sync_log[g_sync_calls].for_device = for_device;
     }
     g_sync_calls++;
+}
+
+static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
+                                       size_t size, enum dma_data_direction dir)
+{
+    log_sync(dev, addr, size, dir, true);
 }
 
 static void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
                                     size_t size, enum dma_data_direction dir)
 {
-    dma_sync_single_for_device(dev, addr, size, dir);
+    log_sync(dev, addr, size, dir, false);
 }
 
 static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
@@ -559,7 +579,7 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
         g_check_log[g_check_calls].in_page_off = in_page_off;
     }
     g_check_calls++;
-    return false;
+    return g_bounced_addr != 0 && addr == g_bounced_addr;
 }
 """
 
@@ -915,6 +935,8 @@ int main(void)
             g_sync_calls = 0;
             nv_rs_dma_sync_range(dm, &sctx, pass == 0);
             assert(g_sync_calls == 4);
+            for (int i = 0; i < 4; i++)
+                assert(g_sync_log[i].for_device == (pass == 0));
             assert(g_sync_log[0].addr == seg0_base + 3 * PAGE_SIZE + 0x200ULL &&
                    g_sync_log[0].size == PAGE_SIZE - 0x200ULL);
             assert(g_sync_log[1].addr == seg1_base && g_sync_log[1].size == PAGE_SIZE);
@@ -934,6 +956,20 @@ int main(void)
                g_check_log[2].pfn == 0x100002ULL + 4 && g_check_log[2].in_page_off == 0);
         assert(g_check_log[3].addr == seg1_base + 2 * PAGE_SIZE &&
                g_check_log[3].pfn == 0x100002ULL + 5 && g_check_log[3].in_page_off == 0);
+
+        /* A bounced page is reported, and the check stops there. */
+        g_bounced_addr = seg1_base;
+        g_check_calls = 0;
+        nv_rs_dma_check_needs_sync(dm, &cctx);
+        assert(cctx.needs_sync == true && g_check_calls == 2);
+        g_bounced_addr = 0;
+
+        /* A request past the allocation's pages fails closed, without looking at a page that does not exist. */
+        alloc.count = 4;
+        cctx.needs_sync = false;
+        g_check_calls = 0;
+        nv_rs_dma_check_needs_sync(dm, &cctx);
+        assert(cctx.needs_sync == true && g_check_calls == 2);
     }
     nv_rs_rmapi_dma_unmap_whole_discard(dm);
     free(dm);
@@ -1155,14 +1191,15 @@ int main(void)
             free(dm);
         }
 
-        /* 12b. A fragmented 4 GiB allocation: 4,096 two-page NL7 runs (32 MiB, the threshold) and 1,040,384 single
+        /* 12b. A fragmented allocation of 4 GiB less one page, which with the guard page just fits in one DMA segment
+         *      boundary window: 4,096 two-page NL7 runs (32 MiB, the threshold) and 1,040,384 single
          *      pages. What the map paid for its table (nv_rs_rmapi_dma_sg_pages(count)) covers the live one when the
          *      padding is refused and when it is admitted; without the link entries it would not. */
         {
-            const u64 n_4g = 1048576ULL;
+            const u64 n = (1ULL << 20) - 1;
             const unsigned int nl7_runs = 4096U;
-            const unsigned int orig_nents = (unsigned int)n_4g - nl7_runs;
-            const u64 paid = nv_rs_rmapi_dma_sg_pages(n_4g);
+            const unsigned int orig_nents = (unsigned int)n - nl7_runs;
+            const u64 paid = nv_rs_rmapi_dma_map_pages(n) - nv_rs_rmapi_dma_array_pages(n);
             const u64 peak = 2ULL + nv_rs_rmapi_dma_sg_pages((u64)orig_nents + 1ULL);
             u64 sum_bytes = 0;
 
@@ -1170,20 +1207,28 @@ int main(void)
             assert(dm != NULL);
             dm->dev = &dev_amd;
             dm->dir = DMA_BIDIRECTIONAL;
-            dm->count = n_4g;
+            dm->count = n;
             assert(sg_alloc_table(&dm->sgt, orig_nents, GFP_KERNEL) == 0);
             for_each_sgtable_sg(&dm->sgt, sg, i) {
                 sg_set_page(sg, &syn_pg, (i < nl7_runs ? 2U : 1U) * (unsigned int)PAGE_SIZE, 0);
                 sum_bytes += sg->length;
             }
-            assert(sum_bytes == (n_4g << PAGE_SHIFT));
+            assert(sum_bytes == (n << PAGE_SHIFT));
+
+            /* A window one page smaller would be crossed: no guard page, and nothing is charged for trying. */
+            g_budget_limit = 100000;
+            g_seg_boundary -= PAGE_SIZE;
+            g_alloc_page_calls = 0;
+            assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
+            assert(g_alloc_page_calls == 0 && dm->sg_pad_page == NULL && g_extra_charged == 0);
+            g_seg_boundary += PAGE_SIZE;
 
             /* One page short of the peak refuses padding without allocating a guard page. */
             g_budget_limit = peak - 1;
             g_alloc_page_calls = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
             assert(g_alloc_page_calls == 0 && dm->sg_pad_page == NULL && g_extra_charged == 0);
-            assert(g_live_sg_chunks <= paid && g_live_sg_chunks > n_4g / ppsg);
+            assert(g_live_sg_chunks <= paid && g_live_sg_chunks > n / ppsg);
 
             /* The exact peak admits it, and only the guard page stays charged. */
             g_budget_limit = peak;
@@ -1240,6 +1285,29 @@ int main(void)
            g_returned_reserved == 10);
 #endif
 
+    /* 13. A new map that got no scatterlist gives back what it paid for the table: first what the record had reserved,
+     *     then the fresh part. A map of one page never paid for one. */
+    for (int c = 0; c < 4; c++) {
+        static const u64 counts[4] = { N_32M, N_32M, N_32M, 1 };
+        const u64 count = counts[c], array = nv_rs_rmapi_dma_array_pages(count);
+        const u64 paid = nv_rs_rmapi_dma_map_pages(count), table = paid - array;
+        const u64 reserved = c == 0 ? paid : c == 1 ? table - 1 : 0;
+        const u64 back = table < reserved ? table : reserved;
+
+        assert(table == (count > 1 ? 65 : 0));
+        dm = alloc_dm(&dev_vtd, count);
+        dm->charge = paid;
+        dm->reserved = reserved;
+        dm->encoded[count - 1] = 1;
+        g_extra_charged = paid - reserved;
+        g_returned_reserved = 0;
+        nv_rs_rmapi_dma_map_without_sgt_locked(dm);
+        assert(all_encoded_clear(dm) && dm->charge == array && dm->reserved == reserved - back);
+        assert(g_returned_reserved == back && g_extra_charged == dm->charge - dm->reserved);
+        g_extra_charged = 0;
+        free(dm);
+    }
+
     free(ptrs);
     free(backing);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0);
@@ -1253,6 +1321,9 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
     def _run_c_harness(self, extra_cflags: list[str]) -> None:
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         fns = [
+            "nv_rs_rmapi_dma_array_pages",
+            "nv_rs_rmapi_dma_sg_pages",
+            "nv_rs_rmapi_dma_map_pages",
             "nv_rs_rmapi_dma_free_sg_pad",
             "nv_rs_rmapi_dma_sg_lead_bytes",
             "nv_rs_dma_sg_walk_start",
@@ -1260,7 +1331,6 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_map_free_unmapped",
         ]
         if "-DCONFIG_IOMMU_API=1" in extra_cflags:
-            fns.insert(0, "nv_rs_rmapi_dma_sg_pages")
             fns.extend([
                 "nv_rs_dev_translating_domain",
                 "nv_rs_dev_iommu_is_amd_vi",
@@ -1273,6 +1343,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_load_segments",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
+            "nv_rs_rmapi_dma_map_without_sgt_locked",
             "nv_rs_rmapi_dma_unmap_whole_discard",
             "nv_rs_dma_sync_range",
             "nv_rs_dma_check_needs_sync",
@@ -1302,6 +1373,22 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
 
     def test_without_iommu_api(self) -> None:
         self._run_c_harness([])
+
+    def test_both_lookups_pay_for_the_scatterlist_they_build(self) -> None:
+        source = RMAPI_NODE_C.read_text(encoding="utf-8")
+        for name in ("nv_rs_rmapi_os_page_dma", "nv_rs_rmapi_os_page_dma_batch"):
+            with self.subTest(function=name):
+                body = extract_c_function(source, name)
+                steps = [
+                    "map_pages = nv_rs_rmapi_dma_map_pages(alloc->count);",
+                    "nv_rs_alloc_reg_charge_map(alloc->token, map_pages,",
+                    "nv_rs_rmapi_dma_map_whole(dm, alloc->pages)",
+                    "if (!dm->sg_mapped)\n            nv_rs_rmapi_dma_map_without_sgt_locked(dm);",
+                    "nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync)",
+                ]
+                self.assertEqual([body.count(step) for step in steps], [1] * len(steps))
+                at = [body.index(step) for step in steps]
+                self.assertEqual(at, sorted(at))
 
 
 if __name__ == "__main__":
