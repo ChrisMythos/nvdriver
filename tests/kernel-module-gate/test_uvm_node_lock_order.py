@@ -483,8 +483,10 @@ def uvm_vma_ops_hardening_errors(uvm_c):
             legacy_body, rf"\bif\s*\(\s*{remap_guard}\s*\)", ignore_pp=False
         )
         remap_if = c_if_block(legacy_body, remap_guard)
-        if zap_pos is None or remap_guard_pos is None or remap_if is None or zap_pos >= remap_guard_pos:
+        if zap_pos is None or (remap_guard_pos is not None and zap_pos >= remap_guard_pos):
             errors.append("pre-6.9 fork fallback must unconditionally zap child range before parent remap guard")
+        elif remap_guard_pos is None or remap_if is None:
+            errors.append("pre-6.9 fork fallback must remap whenever the parent VMA is still enabled")
         else:
             remap_body = remap_if[2]
             remap_pos = unconditional_c_statement_pos(
@@ -1391,8 +1393,25 @@ class TestNodeLockOrder(unittest.TestCase):
             self.assertIn(old, src, f"Mutation anchor missing: {old!r}")
             return src.replace(old, new, 1)
 
+        def assert_rejected(check, src, old, new, expected):
+            """`check` must report exactly `expected` for the mutant, not some unrelated error."""
+            self.assertEqual(check(mutate_once(src, old, new)), [expected], f"mutation {old!r} -> {new!r}")
+
+        def kind_errors_c(src):
+            return uvm_mmap_kind_abi_errors(src, uvm_rs, va_space_rs)
+
+        def kind_errors_rs(src):
+            return uvm_mmap_kind_abi_errors(uvm_c, uvm_rs, src)
+
+        def reject_insert(old, new, expected):
+            assert_rejected(uvm_insert_page_errors, uvm_c, old, new, f"nv_rs_uvm_insert_page must {expected}")
+
+        def reject_vma_ops(old, new, expected):
+            assert_rejected(uvm_vma_ops_hardening_errors, uvm_c, old, new, expected)
+
         # Mapping-kind constant drift (replacement, arithmetic suffix, or active mismatch with an
         # inactive `#if 0` decoy) on C or Rust side must fail.
+        c_kind_err = "uvm_node.c must have a single unconditional #define "
         for bad_c_eager in (
             "#define NV_RS_UVM_VMA_EAGER     1u",
             "#define NV_RS_UVM_VMA_EAGER     2u + 1u",
@@ -1400,12 +1419,9 @@ class TestNodeLockOrder(unittest.TestCase):
             "#if 0\n#define NV_RS_UVM_VMA_EAGER     2u\n#endif",
             "#define NV_RS_UVM_VMA_EAGER     2u\n#undef NV_RS_UVM_VMA_EAGER",
         ):
-            self.assertTrue(
-                uvm_mmap_kind_abi_errors(
-                    mutate_once(uvm_c, "#define NV_RS_UVM_VMA_EAGER     2u", bad_c_eager),
-                    uvm_rs,
-                    va_space_rs,
-                )
+            assert_rejected(
+                kind_errors_c, uvm_c, "#define NV_RS_UVM_VMA_EAGER     2u", bad_c_eager,
+                c_kind_err + "NV_RS_UVM_VMA_EAGER 2u",
             )
         for bad_c_sem in (
             "#define NV_RS_UVM_VMA_SEMAPHORE 1u",
@@ -1413,78 +1429,38 @@ class TestNodeLockOrder(unittest.TestCase):
             "#define NV_RS_UVM_VMA_SEMAPHORE 1u\n#if 0\n#define NV_RS_UVM_VMA_SEMAPHORE 0u\n#endif",
             "#define NV_RS_UVM_VMA_SEMAPHORE 0u\n#undef NV_RS_UVM_VMA_SEMAPHORE",
         ):
-            self.assertTrue(
-                uvm_mmap_kind_abi_errors(
-                    mutate_once(uvm_c, "#define NV_RS_UVM_VMA_SEMAPHORE 0u", bad_c_sem),
-                    uvm_rs,
-                    va_space_rs,
-                )
+            assert_rejected(
+                kind_errors_c, uvm_c, "#define NV_RS_UVM_VMA_SEMAPHORE 0u", bad_c_sem,
+                c_kind_err + "NV_RS_UVM_VMA_SEMAPHORE 0u",
             )
         for bad_rs_managed in ("}) if s == start => 1,", "}) if s == start => 2 + 1,"):
-            self.assertTrue(
-                uvm_mmap_kind_abi_errors(
-                    uvm_c,
-                    uvm_rs,
-                    mutate_once(va_space_rs, "}) if s == start => 2,", bad_rs_managed),
-                )
+            assert_rejected(
+                kind_errors_rs, va_space_rs, "}) if s == start => 2,", bad_rs_managed,
+                "managed_range_kind_at must return exact literal 2 for RangeKind::Managed",
             )
-        self.assertTrue(
-            uvm_mmap_kind_abi_errors(
-                uvm_c,
-                uvm_rs,
-                mutate_once(va_space_rs, "_ => 0,", "_ => 0 + 1,"),
-            )
+        assert_rejected(
+            kind_errors_rs, va_space_rs, "_ => 0,", "_ => 0 + 1,",
+            "managed_range_kind_at must return exact literal 0 for non-managed ranges",
         )
 
         # Moving up_read(prot_lock) before vm_insert_page() must fail.
-        insert_locked = (
-            "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
-            "    if (prot_lock)\n"
-            "        up_read(prot_lock);"
+        insert_call = "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
+        insert_unlock = "    if (prot_lock)\n        up_read(prot_lock);"
+        insert_locked = insert_call + insert_unlock
+        reject_insert(
+            insert_locked,
+            f"{insert_unlock}\n{insert_call}",
+            "call vm_insert_page strictly between prot_lock acquire and up_read(prot_lock)",
         )
-        insert_unlocked_early = (
-            "    if (prot_lock)\n"
-            "        up_read(prot_lock);\n"
-            "    rc = vm_insert_page(vma, (unsigned long)addr, page);"
-        )
-        self.assertTrue(uvm_insert_page_errors(mutate_once(uvm_c, insert_locked, insert_unlocked_early)))
         # Conditional exit (return or goto) between vm_insert_page() and up_read(prot_lock) leaks
         # the read lock and must fail; an extra vm_insert_page() after up_read(prot_lock) must fail.
-        self.assertTrue(
-            uvm_insert_page_errors(
-                mutate_once(
-                    uvm_c,
-                    insert_locked,
-                    "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
-                    "    if (rc)\n"
-                    "        return rc;\n"
-                    "    if (prot_lock)\n"
-                    "        up_read(prot_lock);",
-                )
-            )
-        )
-        self.assertTrue(
-            uvm_insert_page_errors(
-                mutate_once(
-                    uvm_c,
-                    insert_locked,
-                    "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
-                    "    if (rc)\n"
-                    "        goto out;\n"
-                    "    if (prot_lock)\n"
-                    "        up_read(prot_lock);\n"
-                    "out:",
-                )
-            )
-        )
-        self.assertTrue(
-            uvm_insert_page_errors(
-                mutate_once(
-                    uvm_c,
-                    insert_locked,
-                    insert_locked + "\n    rc = vm_insert_page(vma, (unsigned long)addr, page);",
-                )
-            )
+        exit_err = "not return or goto between prot_lock acquire and up_read(prot_lock)"
+        reject_insert(insert_locked, f"{insert_call}    if (rc)\n        return rc;\n{insert_unlock}", exit_err)
+        reject_insert(insert_locked, f"{insert_call}    if (rc)\n        goto out;\n{insert_unlock}\nout:", exit_err)
+        assert_rejected(
+            uvm_insert_page_errors, uvm_c, insert_locked, f"{insert_locked}\n{insert_call}",
+            "every vm_insert_page() call in nv_rs_uvm_insert_page must lie strictly between"
+            " prot_lock acquire and release",
         )
         for bad_stmt in (
             "prot_lock = NULL;",
@@ -1498,18 +1474,10 @@ class TestNodeLockOrder(unittest.TestCase):
             "(void)&prot_lock;",
             "(void)&(prot_lock);",
         ):
-            self.assertTrue(
-                uvm_insert_page_errors(
-                    mutate_once(
-                        uvm_c,
-                        insert_locked,
-                        "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
-                        f"    {bad_stmt}\n"
-                        "    if (prot_lock)\n"
-                        "        up_read(prot_lock);",
-                    )
-                ),
-                f"expected uvm_insert_page_errors to reject: {bad_stmt}",
+            reject_insert(
+                insert_locked,
+                f"{insert_call}    {bad_stmt}\n{insert_unlock}",
+                "not reassign prot_lock between acquire and up_read(prot_lock)",
             )
         for ok_stmt in (
             "if (prot_lock == NULL) {}",
@@ -1517,87 +1485,36 @@ class TestNodeLockOrder(unittest.TestCase):
         ):
             self.assertEqual(
                 uvm_insert_page_errors(
-                    mutate_once(
-                        uvm_c,
-                        insert_locked,
-                        "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
-                        f"    {ok_stmt}\n"
-                        "    if (prot_lock)\n"
-                        "        up_read(prot_lock);",
-                    )
+                    mutate_once(uvm_c, insert_locked, f"{insert_call}    {ok_stmt}\n{insert_unlock}")
                 ),
                 [],
                 f"expected uvm_insert_page_errors to allow: {ok_stmt}",
             )
         # Nested decoy unlock (or decoy acquire) must never narrow `crit` to hide an early exit.
-        self.assertTrue(
-            uvm_insert_page_errors(
-                mutate_once(
-                    uvm_c,
-                    insert_locked,
-                    "    rc = vm_insert_page(vma, (unsigned long)addr, page);\n"
-                    "    if (0) { if (prot_lock) up_read(prot_lock); }\n"
-                    "    if (rc) return rc;\n"
-                    "    if (prot_lock)\n"
-                    "        up_read(prot_lock);",
-                )
-            )
+        reject_insert(
+            insert_locked,
+            f"{insert_call}    if (0) {{ if (prot_lock) up_read(prot_lock); }}\n    if (rc) return rc;\n{insert_unlock}",
+            "contain exactly one up_read(prot_lock) release",
         )
-        self.assertTrue(
-            uvm_insert_page_errors(
-                mutate_once(
-                    uvm_c,
-                    "prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-                    "if (0) { prot_lock = nv_rs_uvm_vma_prot_read_lock(vma); }\n"
-                    "    prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-                )
-            )
+        acquire = "prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);"
+        reject_insert(
+            acquire, f"if (0) {{ {acquire} }}\n    {acquire}", "contain exactly one prot_lock acquire"
         )
         # Member-access acquire (other->prot_lock / other.prot_lock) must not satisfy local lock_pat.
-        for bad_acquire in (
-            "other->prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-            "other -> prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-            "other.prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
+        acquire_err = "acquire prot_lock, call vm_insert_page, and release prot_lock"
+        for member, expected in (
+            ("other->", acquire_err),
+            ("other -> ", "assign local prot_lock directly (not a member/expression)"),
+            ("other.", acquire_err),
         ):
-            self.assertTrue(
-                uvm_insert_page_errors(
-                    mutate_once(
-                        uvm_c,
-                        "prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-                        bad_acquire,
-                    )
-                ),
-                f"expected uvm_insert_page_errors to reject member acquire: {bad_acquire}",
-            )
+            reject_insert(acquire, member + acquire, expected)
         # Unconditional early exit before prot_lock acquire or before split must fail,
         # while guarded exits such as unbraced `if (!nv_rs_uvm_vma_open_prepare(...)) return;` pass.
-        self.assertTrue(
-            uvm_insert_page_errors(
-                mutate_once(
-                    uvm_c,
-                    "prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-                    "return 0;\n    prot_lock = nv_rs_uvm_vma_prot_read_lock(vma);",
-                )
+        reject_insert(acquire, f"return 0;\n    {acquire}", acquire_err)
+        for stmt in ("rc = nv_rs_uvm_file_vma_split(", "new_ctx = nv_rs_uvm_vma_ctx_alloc("):
+            reject_vma_ops(
+                stmt, f"return;\n        {stmt}", "nv_rs_uvm_vma_open_eager must call nv_rs_uvm_file_vma_split"
             )
-        )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(
-                    uvm_c,
-                    "rc = nv_rs_uvm_file_vma_split(",
-                    "return;\n        rc = nv_rs_uvm_file_vma_split(",
-                )
-            )
-        )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(
-                    uvm_c,
-                    "new_ctx = nv_rs_uvm_vma_ctx_alloc(",
-                    "return;\n    new_ctx = nv_rs_uvm_vma_ctx_alloc(",
-                )
-            )
-        )
 
         # Wrapping open-path init in braced or unbraced `if (0)` (including with single-quoted
         # char literals like `'}'` that must not perturb brace depth) must fail with the exact
@@ -1612,168 +1529,154 @@ class TestNodeLockOrder(unittest.TestCase):
                 "nv_rs_uvm_open must unconditionally execute file->f_mapping = handle->mapping",
             ),
         ):
-            self.assertEqual(
-                uvm_vma_ops_hardening_errors(mutate_once(uvm_c, stmt, f"if (0) {{ {stmt} }}")),
-                [expected_err],
-            )
-            self.assertEqual(
-                uvm_vma_ops_hardening_errors(mutate_once(uvm_c, stmt, f"if (0) {stmt}")),
-                [expected_err],
-            )
-            self.assertEqual(
-                uvm_vma_ops_hardening_errors(mutate_once(uvm_c, stmt, f"if (0) {{ char c = '}}'; {stmt} }}")),
-                [expected_err],
-            )
+            for wrapped in (f"if (0) {{ {stmt} }}", f"if (0) {stmt}", f"if (0) {{ char c = '}}'; {stmt} }}"):
+                reject_vma_ops(stmt, wrapped, expected_err)
 
         # Disabling or detaching the empty-VMA guard in nv_rs_uvm_zap_file_va_span must fail.
         zap_guard_src = "if (!vma || !vma->vm_file || !vma->vm_file->f_mapping || full_start >= full_end)\n        return;"
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(
-                    uvm_c,
-                    zap_guard_src,
-                    "if (!vma || !vma->vm_file || !vma->vm_file->f_mapping || 0)\n        return;",
-                )
+        for bad_guard in (zap_guard_src.replace("full_start >= full_end", "0"), f"if (0) {{ {zap_guard_src} }}"):
+            reject_vma_ops(
+                zap_guard_src,
+                bad_guard,
+                "nv_rs_uvm_zap_file_va_span must unconditionally return early when full_start >= full_end",
             )
-        )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(mutate_once(uvm_c, zap_guard_src, f"if (0) {{ {zap_guard_src} }}"))
-        )
 
         # Conditionally skipping VM_WIPEONFORK in mmap or fork helper must fail.
         mmap_flags = "nv_rs_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, mmap_flags, f"if (0) {{ {mmap_flags} }}")))
+        reject_vma_ops(
+            mmap_flags,
+            f"if (0) {{ {mmap_flags} }}",
+            "nv_rs_uvm_mmap must unconditionally set VM_DONTCOPY | VM_WIPEONFORK before nv_rs_uvm_file_mmap",
+        )
         fork_flags = "nv_rs_vm_flags_set(vma, VM_WIPEONFORK);"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, fork_flags, f"if (0) {{ {fork_flags} }}")))
+        reject_vma_ops(
+            fork_flags,
+            f"if (0) {{ {fork_flags} }}",
+            "nv_rs_uvm_disable_forked_vma must unconditionally set VM_WIPEONFORK flag",
+        )
 
         # Dropping or disabling legacy < 6.9 guards, zap, or remap fallback (or reordering error
         # disable/close) must fail.
         legacy_guard_src = "if (!had_wipeonfork && vma->vm_file && vma->vm_file->f_mapping && vma->vm_start < vma->vm_end)"
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(
-                    uvm_c,
-                    legacy_guard_src,
-                    "if (!had_wipeonfork && 0 && vma->vm_file && vma->vm_file->f_mapping && vma->vm_start < vma->vm_end)",
-                )
+        for bad_guard in (legacy_guard_src.replace("&&", "&& 0 &&", 1), f"if (0) {legacy_guard_src}"):
+            reject_vma_ops(
+                legacy_guard_src,
+                bad_guard,
+                "nv_rs_uvm_disable_forked_vma missing unconditional pre-6.9 !had_wipeonfork fallback block",
             )
-        )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, legacy_guard_src, f"if (0) {legacy_guard_src}")
-            )
-        )
         legacy_zap = (
             f"{legacy_guard_src} {{\n"
             "        nv_rs_uvm_zap_vma_file_range(vma);"
         )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, legacy_zap, f"{legacy_guard_src} {{")
-            )
+        reject_vma_ops(
+            legacy_zap,
+            f"{legacy_guard_src} {{",
+            "pre-6.9 fork fallback must unconditionally zap child range before parent remap guard",
         )
         remap_guard_src = (
             "if (handle && original && original->vm_mm &&\n"
             "            (!group || atomic_read(&group->disabled) == 0) &&\n"
             "            original->vm_ops != &nv_rs_uvm_vm_ops_disabled)"
         )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(
-                    uvm_c,
-                    remap_guard_src,
-                    "if (handle && 0 && original && original->vm_mm &&\n"
-                    "            (!group || atomic_read(&group->disabled) == 0) &&\n"
-                    "            original->vm_ops != &nv_rs_uvm_vm_ops_disabled)",
-                )
+        for bad_guard in (remap_guard_src.replace("&&", "&& 0 &&", 1), f"if (0) {remap_guard_src}"):
+            reject_vma_ops(
+                remap_guard_src,
+                bad_guard,
+                "pre-6.9 fork fallback must remap whenever the parent VMA is still enabled",
             )
-        )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, remap_guard_src, f"if (0) {remap_guard_src}")
-            )
-        )
+        remap_call = "rc = nv_rs_uvm_file_vma_remap_cpu("
         remap_call_src = (
-            "            rc = nv_rs_uvm_file_vma_remap_cpu(handle->state, original,\n"
+            f"            {remap_call}handle->state, original,\n"
             "                                              (u64)original->vm_start,\n"
             "                                              (u64)original->vm_end);"
         )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, remap_call_src, f"            if (0) {{\n{remap_call_src}\n            }}")
+        for old, new in (
+            (remap_call_src, f"            if (0) {{\n{remap_call_src}\n            }}"),
+            (remap_call_src, f"            if (0)\n{remap_call_src}"),
+            (remap_call, "rc = 0; (void)("),
+        ):
+            reject_vma_ops(
+                old, new, "pre-6.9 fork fallback must unconditionally remap parent CPU PTEs and handle remap error"
             )
-        )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, remap_call_src, f"            if (0)\n{remap_call_src}")
-            )
-        )
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, "rc = nv_rs_uvm_file_vma_remap_cpu(", "rc = 0; (void)(")))
         legacy_err_disable = (
             "if (rc) {\n"
             "                if (group)\n"
             "                    atomic_set(&group->disabled, 1);\n"
             "                nv_rs_uvm_disable_vma(original);"
         )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, legacy_err_disable, "if (rc) {")
-            )
+        reject_vma_ops(
+            legacy_err_disable,
+            "if (rc) {",
+            "pre-6.9 remap error must disable original VMA before nv_rs_uvm_close_vma_range_locked",
         )
 
         # Semaphore split: removing nv_rs_uvm_disable_vma(vma) or moving revocations after Rust close must fail.
         sem_pair = "nv_rs_uvm_disable_vma(vma);\n    nv_rs_uvm_disable_vma(original);"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, sem_pair, "nv_rs_uvm_disable_vma(original);")))
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, sem_pair, "")))
-        sem_close_block = (
-            "    nv_rs_uvm_disable_vma(vma);\n"
-            "    nv_rs_uvm_disable_vma(original);\n"
-            "    nv_rs_uvm_close_vma_range_locked(handle, original, NULL, false);"
+        for remaining in ("nv_rs_uvm_disable_vma(original);", ""):
+            reject_vma_ops(
+                sem_pair,
+                remaining,
+                "nv_rs_uvm_vma_open_semaphore must revoke both vma and original before"
+                " nv_rs_uvm_close_vma_range_locked",
+            )
+        sem_close = "nv_rs_uvm_close_vma_range_locked(handle, original, NULL, false);"
+        reject_vma_ops(
+            f"{sem_pair}\n    {sem_close}",
+            f"{sem_close}\n    {sem_pair}",
+            "nv_rs_uvm_vma_open_semaphore must revoke both split pieces before notifying Rust",
         )
-        sem_reordered = (
-            "    nv_rs_uvm_close_vma_range_locked(handle, original, NULL, false);\n"
-            "    nv_rs_uvm_disable_vma(vma);\n"
-            "    nv_rs_uvm_disable_vma(original);"
-        )
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, sem_close_block, sem_reordered)))
 
         # Eager non-split move: calling nv_rs_uvm_disable_vma(vma) (which zaps original) must fail,
         # and dropping .mremap zap must fail.
-        eager_move_detach = "        nv_rs_uvm_detach_vma(vma);\n        return;"
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, eager_move_detach, "        nv_rs_uvm_disable_vma(vma);\n        return;")
-            )
+        reject_vma_ops(
+            "        nv_rs_uvm_detach_vma(vma);\n        return;",
+            "        nv_rs_uvm_disable_vma(vma);\n        return;",
+            "nv_rs_uvm_vma_open_eager non-split branch must detach vma without zapping original",
         )
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(
-                mutate_once(uvm_c, "    nv_rs_uvm_zap_vma_file_range(new_vma);\n    return 0;", "    return 0;")
-            )
+        reject_vma_ops(
+            "    nv_rs_uvm_zap_vma_file_range(new_vma);\n    return 0;",
+            "    return 0;",
+            "nv_rs_uvm_vma_mremap_eager must unconditionally zap new_vma file range",
         )
         # Skipping that zap for every detached destination (NULL), not only for a disabled source, must fail.
-        source_disabled = "new_vma->vm_private_data == NV_RS_UVM_VMA_SOURCE_DISABLED"
-        self.assertTrue(
-            uvm_vma_ops_hardening_errors(mutate_once(uvm_c, source_disabled, "new_vma->vm_private_data == NULL"))
+        reject_vma_ops(
+            "new_vma->vm_private_data == NV_RS_UVM_VMA_SOURCE_DISABLED",
+            "new_vma->vm_private_data == NULL",
+            "nv_rs_uvm_vma_mremap_eager may skip the zap only for a source of a disabled group",
         )
         # Close fallback: skipping atomic group disable or enclosing-span zap before whole-span close must fail.
-        fallback_disable = "        if (group)\n            atomic_set(&group->disabled, 1);"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, fallback_disable, "")))
-        fallback_zap = "        nv_rs_uvm_zap_file_va_span(vma, full_start, full_end);"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, fallback_zap, "")))
+        for dropped in (
+            "        if (group)\n            atomic_set(&group->disabled, 1);",
+            "        nv_rs_uvm_zap_file_va_span(vma, full_start, full_end);",
+        ):
+            reject_vma_ops(
+                dropped,
+                "",
+                "nv_rs_uvm_close_vma_range_locked fallback must atomically disable group and zap"
+                " enclosing span before whole-span close",
+            )
 
         # Eager split: moving vma->vm_private_data = new_ctx before split or wrapping in if (0) must fail,
         # and removing either disable_vma in the error path must fail.
         eager_restore = "    vma->vm_private_data = new_ctx;\n}"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, eager_restore, "    if (0) { vma->vm_private_data = new_ctx; }\n}")))
-        moved_before_split = mutate_once(
+        publish_err = (
+            "nv_rs_uvm_vma_open_eager must unconditionally publish vma->vm_private_data = new_ctx after split succeeds"
+        )
+        reject_vma_ops(eager_restore, "    if (0) { vma->vm_private_data = new_ctx; }\n}", publish_err)
+        assert_rejected(
+            uvm_vma_ops_hardening_errors,
             mutate_once(uvm_c, eager_restore, "}"),
             "rc = nv_rs_uvm_file_vma_split(",
             "vma->vm_private_data = new_ctx;\n        rc = nv_rs_uvm_file_vma_split(",
+            publish_err,
         )
-        self.assertTrue(uvm_vma_ops_hardening_errors(moved_before_split))
-        eager_err_pair = "nv_rs_uvm_disable_vma(original);\n        nv_rs_uvm_disable_vma(vma);"
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, eager_err_pair, "nv_rs_uvm_disable_vma(original);")))
-        self.assertTrue(uvm_vma_ops_hardening_errors(mutate_once(uvm_c, eager_err_pair, "nv_rs_uvm_disable_vma(vma);")))
+        for remaining in ("nv_rs_uvm_disable_vma(original);", "nv_rs_uvm_disable_vma(vma);"):
+            reject_vma_ops(
+                "nv_rs_uvm_disable_vma(original);\n        nv_rs_uvm_disable_vma(vma);",
+                remaining,
+                "nv_rs_uvm_vma_open_eager split error must disable group and revoke both original and vma"
+                " before nv_rs_uvm_close_vma_range_locked and return",
+            )
 
     def test_uvm_vma_ops_behavioral_c_harness(self):
         cc = (
@@ -2050,6 +1953,7 @@ static int g_remap_calls;
 static int g_remap_rc;
 static void *g_last_remap_vma;
 static u64 g_last_remap_start, g_last_remap_end;
+static bool g_remap_saw_live_ptes;
 static u8 g_mmap_kind;
 static int g_mmap_rc;
 static int g_release_calls;
@@ -2116,6 +2020,7 @@ static void reset_trace(void) {
     g_remap_rc = 0;
     g_last_remap_vma = NULL;
     g_last_remap_start = g_last_remap_end = 0;
+    g_remap_saw_live_ptes = false;
     g_mmap_kind = NV_RS_UVM_VMA_EAGER;
     g_mmap_rc = 0;
     g_lock_interruptible_fail = 0;
@@ -2215,14 +2120,19 @@ static void nv_rs_uvm_file_vma_unsplit(void *file, u64 boundary) {
     if (boundary)
         g_live_splits--;
 }
+/* As in Rust: a success has inserted the pages of [start, end) into `vma`, and only there. */
 __attribute__((unused))
 static int nv_rs_uvm_file_vma_remap_cpu(void *file, void *vma, u64 start, u64 end) {
+    const struct vm_area_struct *v = vma;
     (void)file;
     assert(nv_rs_uvm_lock.locked);
     g_remap_calls++;
     g_last_remap_vma = vma;
     g_last_remap_start = start;
     g_last_remap_end = end;
+    g_remap_saw_live_ptes = pte_is_live(vma);
+    if (g_remap_rc == 0 && start <= v->vm_start && v->vm_end <= end)
+        pte_set_live(vma, true);
     return g_remap_rc;
 }
 
@@ -2456,23 +2366,31 @@ int main(void) {
     struct vm_area_struct v_child_keep = v_parent;
     v_child_keep.vm_mm = &mm_child;
     v_child_keep.vm_flags &= ~VM_WIPEONFORK;
+    pte_register(&v_parent, true);
+    /* Before 6.9 copy_page_range() has run by now, from 6.9 on it comes after .open. */
+    pte_register(&v_child_keep, LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0));
     v_child_keep.vm_ops->open(&v_child_keep);
     assert(v_child_keep.vm_ops == &nv_rs_uvm_vm_ops_disabled);
     assert((v_child_keep.vm_flags & VM_WIPEONFORK) != 0);
     assert(v_parent.vm_ops == &nv_rs_uvm_vm_ops_eager);
+    assert(pte_is_live(&v_parent) && !pte_is_live(&v_child_keep));
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
     assert(g_zap_count == 1 && g_remap_calls == 1 && g_close_calls == 0);
     assert(g_last_remap_vma == &v_parent);
     assert(g_last_remap_start == 0x40000 && g_last_remap_end == 0x44000);
+    assert(!g_remap_saw_live_ptes); /* the zap came first, so the live PTEs are the restored ones */
     /* 7c. Pre-6.9 remap failure disables parent BEFORE Rust close. */
     reset_trace();
     g_remap_rc = -ENOMEM;
     struct vm_area_struct v_child_fail = v_parent;
     v_child_fail.vm_mm = &mm_child;
     v_child_fail.vm_flags &= ~VM_WIPEONFORK;
+    pte_register(&v_parent, true);
+    pte_register(&v_child_fail, true);
     v_child_fail.vm_ops->open(&v_child_fail);
     assert(v_parent.vm_ops == &nv_rs_uvm_vm_ops_disabled && v_parent.vm_private_data == NULL);
     assert(g_remap_calls == 1 && g_close_calls == 1 && g_close_saw_zaps == 2);
+    assert(!pte_is_live(&v_parent) && !pte_is_live(&v_child_fail));
 #else
     assert(g_zap_count == 0 && g_remap_calls == 0 && g_close_calls == 0);
     v_parent.vm_ops->close(&v_parent);
