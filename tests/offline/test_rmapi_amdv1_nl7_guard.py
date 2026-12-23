@@ -391,35 +391,35 @@ static void sg_free_table(struct sg_table *sgt)
     g_live_sg_tables--;
 }
 
+/* The index behind the run of adjacent PFNs that starts at `pages[i]`. */
+static unsigned int pfn_run_end(struct page **pages, unsigned int n_pages, unsigned int i)
+{
+    do
+        i++;
+    while (i < n_pages && pages[i]->pfn == pages[i - 1]->pfn + 1);
+    return i;
+}
+
 static int sg_alloc_table_from_pages_segment(struct sg_table *sgt, struct page **pages,
                                              unsigned int n_pages, unsigned int offset,
                                              unsigned long size, unsigned int max_segment,
                                              unsigned int gfp)
 {
     struct scatterlist *sg;
-    unsigned int runs = 0, i = 0;
+    unsigned int runs = 0, i, end;
     (void)offset;
     (void)size;
     (void)max_segment;
     (void)gfp;
-    while (i < n_pages) {
-        unsigned int j = i + 1;
-        while (j < n_pages && pages[j]->pfn == pages[j - 1]->pfn + 1)
-            j++;
+    for (i = 0; i < n_pages; i = pfn_run_end(pages, n_pages, i))
         runs++;
-        i = j;
-    }
     if (sg_alloc_table(sgt, runs, gfp))
         return -12;
-    i = 0;
     sg = sgt->sgl;
-    while (i < n_pages) {
-        unsigned int j = i + 1;
-        while (j < n_pages && pages[j]->pfn == pages[j - 1]->pfn + 1)
-            j++;
-        sg_set_page(sg, pages[i], (j - i) * (unsigned int)PAGE_SIZE, 0);
+    for (i = 0; i < n_pages; i = end) {
+        end = pfn_run_end(pages, n_pages, i);
+        sg_set_page(sg, pages[i], (end - i) * (unsigned int)PAGE_SIZE, 0);
         sg = sg_next(sg);
-        i = j;
     }
     return 0;
 }
@@ -899,6 +899,29 @@ static void check_lookups(struct device *dev, struct page **pages, u64 count, bo
     g_budget_limit = 100000;
 }
 
+/* What the two guard-page fields cost a map that has no guard page (stock divergence SD-26): they take the place of two
+ * page addresses, so the page count whose addresses filled the last page exactly without them, and the one below it,
+ * need one page more. Every other count costs what it did. check_lookups() holds both lookups to that price: admitted
+ * with exactly that much headroom, refused with one page less. */
+static void check_header_cost(struct device *dev, struct page **pages)
+{
+    const struct nv_rs_rmapi_dma_map *dm = NULL;
+    const u64 without = offsetof(struct nv_rs_rmapi_dma_map, encoded) -
+                        sizeof(dm->sg_pad_page) - sizeof(dm->sg_pad_charge);
+
+    for (u64 filled = 1; filled <= 2; filled++) {
+        const u64 full = (filled * PAGE_SIZE - without) / sizeof(u64);
+
+        assert(without + full * sizeof(u64) == filled * PAGE_SIZE);
+        assert(nv_rs_rmapi_dma_array_pages(full - 2) == filled);
+        assert(nv_rs_rmapi_dma_array_pages(full - 1) == filled + 1);
+        assert(nv_rs_rmapi_dma_array_pages(full) == filled + 1);
+        assert(nv_rs_rmapi_dma_array_pages(full + 1) == filled + 1); /* as without the fields */
+        for (u64 count = full - 2; count <= full + 1; count++)
+            check_lookups(dev, pages, count, false);
+    }
+}
+
 /* A batched lookup with headroom for the page addresses alone, 17 pages for 32 MiB: admitted on every IOMMU, with the
  * unpadded scatterlist or, when that fails, page by page. */
 static void check_array_only_headroom(struct device *dev, struct page **pages, u64 count)
@@ -999,12 +1022,6 @@ int main(void)
     struct dev_iommu on_amd = { .iommu_dev = &amd_iommu };
     struct dev_iommu on_intel = { .iommu_dev = &intel_iommu };
     struct dev_iommu on_virtio = { .iommu_dev = &virtio_iommu };
-    /* the header of the record moves the page boundary of its address array */
-    {
-        const u64 fit = (PAGE_SIZE - offsetof(struct nv_rs_rmapi_dma_map, encoded)) / sizeof(u64);
-
-        assert(nv_rs_rmapi_dma_array_pages(fit) == 1 && nv_rs_rmapi_dma_array_pages(fit + 1) == 2);
-    }
     struct device dev_amd = { .iommu = &on_amd, .domain = &dom_amdv1 };
     struct device dev_vtd = { .iommu = &on_intel, .domain = &dom_vtd };
     /* An unaffected translating domain with exactly the AMD-Vi v1 capabilities. */
@@ -1669,6 +1686,7 @@ int main(void)
     for (u64 i = 0; i < 1024; i++) /* no two adjacent: the longest table for this many pages */
         backing[i].pfn = 0x100000ULL + 2 * i;
     check_lookups(&dev_vtd, ptrs, 1024, false);
+    check_header_cost(&dev_vtd, ptrs);
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
 #ifdef CONFIG_IOMMU_API
     check_lookups(&dev_amd, ptrs, N_32M, true);
