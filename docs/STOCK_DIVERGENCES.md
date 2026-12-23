@@ -238,8 +238,9 @@ a new entry starts at SD-26.
   again when GSP-RM is booted again; stock keeps it as long as the `OBJRPC` lives. As in stock, a wait that ends
   because GSP-RM cannot answer any more does not count. A wait on a budget shorter than the RPC timeout does not count
   either; stock has none. The free that the retry worker of SD-73 sends counts after the same 10 s without a reply,
-  unless a record that may hide the reply is still waiting to be read. The waits for GSP-RM's init answer and for its
-  suspend do not count: that GSP-RM ends with them.
+  unless a record that may hide the reply is still waiting to be read, or a request that waited meanwhile was counted:
+  stock waits for one RPC at a time, so the same 10 s of silence count once there and here. The waits for GSP-RM's
+  init answer and for its suspend do not count: that GSP-RM ends with them.
 - **Why**: this is the part that ends the 10 s wait of each later request under the RM API lock.
 - **Stock's likely reason**: (guess) the dump and the event serve bug reports and monitoring tools.
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.

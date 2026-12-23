@@ -2867,12 +2867,12 @@ impl Ga10xGpu {
         unsafe { &mut *self.gsp }.poll_async_rm_free(seq)
     }
 
-    /// Counts an async free that got no reply in the time a waiting RPC gives GSP-RM, as that wait counts its timeout.
+    /// [`crate::ga10x_gsp::Ga10xGsp::async_rm_free_timed_out`]
     pub fn async_rm_free_timed_out(&mut self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
             // to null; the reference ends with the call, and `&mut self` keeps every other user out.
-            unsafe { &mut *self.gsp }.rpc_timed_out();
+            unsafe { &mut *self.gsp }.async_rm_free_timed_out();
         }
     }
 

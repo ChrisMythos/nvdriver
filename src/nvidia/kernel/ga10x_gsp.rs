@@ -1123,6 +1123,8 @@ pub(crate) struct Ga10xGsp {
     async_free_done_valid: bool,
     async_free_done_err: i32,
     async_free_done_status: u32,
+    /// `rpc_timeouts` when the probe was sent ([`Self::async_rm_free_timed_out`]).
+    async_free_timeouts: u8,
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
@@ -3491,7 +3493,7 @@ impl Ga10xGsp {
     /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
     /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
     /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.
-    pub(crate) fn rpc_timed_out(&mut self) {
+    fn rpc_timed_out(&mut self) {
         self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
             self.error(
@@ -4420,6 +4422,7 @@ impl Ga10xGsp {
             self.mark_stale(function::FREE, old);
         }
         self.async_free_done_valid = false;
+        self.async_free_timeouts = self.rpc_timeouts;
         let mut payload = [0u8; 16];
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
             fw::wr32(&mut payload, o, v).map_err(|_| EINVAL)?;
@@ -4621,6 +4624,15 @@ impl Ga10xGsp {
             }
             self.async_free_active = false;
             self.async_free_done_valid = false;
+        }
+    }
+
+    /// The async `FREE` probe got no reply in the time a waiting RPC gives GSP-RM: counted as that wait counts its
+    /// timeout, unless a request that waited meanwhile was counted. Stock waits for one RPC at a time
+    /// (`_kgspRpcRecvPoll` asserts `!bPollingForRpcResponse`), so it counts a silent period once.
+    pub(crate) fn async_rm_free_timed_out(&mut self) {
+        if self.rpc_timeouts == self.async_free_timeouts {
+            self.rpc_timed_out();
         }
     }
 
@@ -8528,6 +8540,25 @@ fn async_free_start_reports_a_full_command_queue() {
         assert_eq!(full, ENOSPC);
         assert!(sent > 0 && !gsp.async_free_active);
         assert_eq!(gsp.rpc_seq, sent);
+    });
+}
+
+/// A request that times out while an async free waits for its reply, and the free itself, count as one timeout. Without
+/// such a request the free counts.
+#[cfg(test)]
+#[test]
+fn async_free_and_a_request_that_waits_meanwhile_count_one_timeout() {
+    with_test_gmc_pci(&[], |gsp| {
+        for (waits_meanwhile, count) in [(true, 1), (false, 2), (true, 3)] {
+            let seq = gsp.start_async_rm_free(1, 0, 1).unwrap();
+            if waits_meanwhile {
+                let r = gsp.wait_gmc_record(function::FREE, seq + 1, &mut [], fw::MAX_ELEMENT_BYTES, 0);
+                assert_eq!(r, Err(ETIMEDOUT));
+            }
+            gsp.async_rm_free_timed_out();
+            gsp.cancel_async_rm_free(seq);
+            assert_eq!((gsp.rpc_timeouts, gsp.fatal), (count, count == 3));
+        }
     });
 }
 
