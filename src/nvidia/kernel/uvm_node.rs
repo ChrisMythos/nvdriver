@@ -13276,8 +13276,9 @@ mod tests {
         }
     }
 
-    /// A process dies with a split mapping, one more mapping and pages of an earlier `munmap` still pending: the
-    /// closes free nothing and never ask C for the whole-span retry. The file release frees every page once.
+    /// A process dies with a split mapping, one more mapping and a page of an earlier `munmap` still pending: the
+    /// closes free nothing and never ask C for the whole-span retry. The file release frees the mapped pages once. The
+    /// pending page never got a confirmed invalidate and this release keeps the tree, so it goes with the tree.
     #[test]
     fn eager_uvm_split_mapping_of_a_dying_process_is_freed_once_at_release() {
         let page_trees = PageTreesTestGuard::lock();
@@ -13292,13 +13293,7 @@ mod tests {
         let mut tree = tree_with_root(3);
         tree.owner = owner;
         page_trees.push(tree);
-        let frees = || {
-            pages
-                .iter()
-                // SAFETY: the counter only compares the pointer.
-                .map(|&page| unsafe { nv_rs_test_uvm_frees_of(page) })
-                .collect::<std::vec::Vec<_>>()
-        };
+        let frees = || frees_of(&pages);
         let split = |boundary: u64| {
             // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
             assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, boundary) }, 0);
@@ -13338,6 +13333,9 @@ mod tests {
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
         unsafe { nv_rs_uvm_file_release(file) };
+        assert_eq!(frees(), [0, 1, 1, 1, 1, 1, 1, 1, 1]);
+        // SAFETY: the test holds `PageTreesTestGuard`; the null device matches the one tree of the test.
+        unsafe { nv_rs_uvm_retire_gpu_page_trees(ptr::null_mut()) };
         assert_eq!(frees(), [1; 9]);
         // SAFETY: the test holds `PageTreesTestGuard`, which serializes `MANAGED_RANGES`.
         unsafe {
@@ -13345,6 +13343,215 @@ mod tests {
             assert!(table.iter().all(|slot| !slot.active && !slot.pending_free));
             table.clear_and_free();
         }
+    }
+
+    /// Pushes a tree of `owner` whose 2 MiB PTE maps the window at `base`.
+    fn push_tree_with_2m_pte(page_trees: &PageTreesTestGuard, gpu: u32, owner: usize, base: u64) {
+        let mut tree = tree_with_root(gpu);
+        tree.token = u64::from(gpu);
+        tree.owner = owner;
+        assert_eq!(tree.write_pte_2m(base, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
+        page_trees.push(tree);
+    }
+
+    /// What an unconfirmed channel stop makes of the tree `token`: `Unstopped`, then `Kept` when its GPU VA space goes.
+    fn hold_tree(token: u64, hold: TreeHold) {
+        let mut backend = KernelUvmBackend::default();
+        assert!(backend.hold_gpu_va_space(token).is_ok());
+        if hold == TreeHold::Kept {
+            assert!(backend.keep_gpu_va_space(token).is_ok());
+        }
+    }
+
+    /// The first `N` pages at `base` that the tree of `gpu` maps; `None` while its 2 MiB PTE maps them all.
+    fn small_ptes_of_gpu<const N: usize>(gpu: u32, base: u64) -> Option<[bool; N]> {
+        // SAFETY: the caller holds `PageTreesTestGuard`, which serializes `PAGE_TREES`.
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        let tree = trees.iter().find(|tree| tree.active && tree.gpu_id == gpu).unwrap();
+        let (p0, i0) = tree.pde0_of(base).unwrap();
+        if tree.pde0_low(p0, i0).unwrap() & mmu_v2::PTE_VALID_TRUE != 0 {
+            return None;
+        }
+        let small = tree.find_child(p0, i0).unwrap();
+        Some(core::array::from_fn(|i| table_word(tree, small, i as u16) & mmu_v2::PTE_VALID_TRUE != 0))
+    }
+
+    /// How often each of `pages` was freed.
+    fn frees_of(pages: &[*mut c_void]) -> std::vec::Vec<u32> {
+        // SAFETY: the counter only compares the pointer.
+        pages.iter().map(|&page| unsafe { nv_rs_test_uvm_frees_of(page) }).collect()
+    }
+
+    /// Splits, a partial close and a whole-span close without memory while a channel in one GPU's tree may still run
+    /// (#2107): that tree keeps its 2 MiB PTE and every closed page keeps its backing. A healthy tree of the same file
+    /// gets its 2 MiB PTE split, retried by the drain when the first try fails, and loses exactly the closed pages.
+    #[test]
+    fn eager_uvm_split_and_partial_close_keep_what_a_held_tree_maps() {
+        const HELD: u32 = 3;
+        const HEALTHY: u32 = 4;
+        for hold in [TreeHold::Unstopped, TreeHold::Kept] {
+            let page_trees = PageTreesTestGuard::lock();
+            let file = eager_vma_fixture();
+            let owner = file as usize;
+            let base = 0x5c00_0000u64;
+            let at = |page: u64| base + page * PAGE_4K;
+            let pages = mmap_eager(file, base, 6);
+            // the trees come after the mmap: an eager mmap would need DMA addresses for them
+            for gpu in [HELD, HEALTHY] {
+                push_tree_with_2m_pte(&page_trees, gpu, owner, base);
+            }
+            hold_tree(u64::from(HELD), hold);
+            // (base, pages, unmap_pending, unheld_unmap_pending) of each closed range
+            let pending = || {
+                // SAFETY: the test holds `PageTreesTestGuard`, which serializes `MANAGED_RANGES`.
+                let mut found = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }
+                    .iter()
+                    .filter(|slot| slot.pending_free)
+                    .map(|slot| (slot.base, slot.pages, slot.unmap_pending, slot.unheld_unmap_pending))
+                    .collect::<std::vec::Vec<_>>();
+                found.sort();
+                found
+            };
+            let live = || {
+                live_managed_ranges_for(owner)
+                    .iter()
+                    .map(|slot| (slot.0, slot.1))
+                    .collect::<std::vec::Vec<_>>()
+            };
+            let split = |boundary: u64| {
+                // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+                assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, boundary) }, 0);
+            };
+            let close = |start: u64, end: u64| {
+                // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+                assert!(unsafe {
+                    nv_rs_uvm_file_vma_closed(file, start, end, false, ptr::null_mut(), ptr::null_mut())
+                });
+            };
+            let drain = || {
+                // SAFETY: the test holds `PageTreesTestGuard`, which serializes the tables the drain walks.
+                let _ = unsafe { nv_rs_uvm_drain_deferred_frees() };
+            };
+
+            // 1. A split, its rollback and the split again touch no tree and leave nothing pending.
+            split(at(2));
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            unsafe { nv_rs_uvm_file_vma_unsplit(file, at(2)) };
+            split(at(2));
+            assert_eq!(live(), [(base, 2), (at(2), 4)]);
+            assert!(pending().is_empty());
+
+            // 2. A partial close whose split of the healthy tree's 2 MiB PTE fails, then the drain's retry.
+            {
+                let _tlb = TlbInvalidateGuard::fails();
+                close(at(2), at(4));
+            }
+            assert_eq!(live(), [(base, 2), (at(4), 2)]);
+            assert_eq!(pending(), [(at(2), 2, true, true)], "{hold:?}");
+            let _tlb = TlbInvalidateGuard::completes();
+            drain();
+            assert_eq!(pending(), [(at(2), 2, true, false)], "{hold:?}");
+            assert_eq!(small_ptes_of_gpu(HEALTHY, base), Some([true, true, false, false, true, true]));
+            assert_eq!(small_ptes_of_gpu::<6>(HELD, base), None, "{hold:?}: a held tree keeps its 2 MiB PTE");
+            assert_eq!(frees_of(&pages), [0; 6]);
+
+            // 3. The held tree still maps the closed pages, so nothing new is mapped at their address.
+            let (mut dummy_vma, mut kind) = (0u64, 0xffu8);
+            // SAFETY: `file` is the initialized fixture and `dummy_vma` / `kind` are valid local pointers.
+            let rc = unsafe {
+                nv_rs_uvm_file_mmap(
+                    file,
+                    (&mut dummy_vma as *mut u64).cast::<c_void>(),
+                    at(2),
+                    at(4),
+                    at(2),
+                    true,
+                    true,
+                    &mut kind,
+                )
+            };
+            assert_eq!((rc, kind), (-11, 0xff), "BUSY_RETRY is EAGAIN");
+
+            // 4. A partial close without memory tears down the whole lower half; the pages stay all the same.
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                close(base, at(1));
+            }
+            assert_eq!(live(), [(at(4), 2)]);
+            drain();
+            assert_eq!(pending(), [(base, 2, true, false), (at(2), 2, true, false)], "{hold:?}");
+            assert_eq!(small_ptes_of_gpu(HEALTHY, base), Some([false, false, false, false, true, true]));
+            assert_eq!(small_ptes_of_gpu::<6>(HELD, base), None, "{hold:?}");
+            assert_eq!(frees_of(&pages), [0; 6]);
+
+            // 5. With the held tree gone the closed pages go once; the surviving ones stay until the release.
+            // SAFETY: the test holds `PageTreesTestGuard`, which serializes `PAGE_TREES` and `SEM_POOLS`.
+            unsafe {
+                let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+                let held = trees.iter_mut().find(|tree| tree.gpu_id == HELD).unwrap();
+                held.destroy(&mut *ptr::addr_of_mut!(SEM_POOLS));
+            }
+            drain();
+            assert!(pending().is_empty());
+            assert_eq!(frees_of(&pages), [1, 1, 1, 1, 0, 0]);
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            unsafe { nv_rs_uvm_file_release(file) };
+            assert_eq!(frees_of(&pages), [1; 6]);
+            // SAFETY: the test holds `PageTreesTestGuard`, which serializes `MANAGED_RANGES`.
+            unsafe { (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free() };
+        }
+    }
+
+    /// A process dies with a split mapping and the channel stop at the file release is unconfirmed: the closes and the
+    /// release free nothing, both halves wait for the kept tree under one retirement id, and that id is not handed out
+    /// again before the last of them is gone.
+    #[test]
+    fn eager_uvm_split_mapping_of_a_dying_process_waits_for_a_kept_tree() {
+        use core::sync::atomic::Ordering;
+        const GPU: u32 = 3;
+        let page_trees = PageTreesTestGuard::lock();
+        let file = eager_vma_fixture();
+        let owner = file as usize;
+        let base = 0x5d00_0000u64;
+        let (mid, end) = (base + 2 * PAGE_4K, base + 4 * PAGE_4K);
+        let pages = mmap_eager(file, base, 4);
+        push_tree_with_2m_pte(&page_trees, GPU, owner, base);
+        // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+        assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, mid) }, 0);
+        for (start, end) in [(base, mid), (mid, end)] {
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            assert!(unsafe {
+                nv_rs_uvm_file_vma_closed(file, start, end, true, ptr::null_mut(), ptr::null_mut())
+            });
+        }
+        assert_eq!(live_managed_ranges_for(owner).len(), 2);
+
+        // The release stops the channels before it frees managed memory (`VaSpace::destroy`).
+        hold_tree(u64::from(GPU), TreeHold::Kept);
+        // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+        unsafe { nv_rs_uvm_file_release(file) };
+        assert_eq!(frees_of(&pages), [0; 4]);
+        assert_eq!(small_ptes_of_gpu::<4>(GPU, base), None, "a kept tree keeps its 2 MiB PTE");
+        // SAFETY: the test holds `PageTreesTestGuard`, which serializes `PAGE_TREES`.
+        let id = unsafe { &*ptr::addr_of!(PAGE_TREES) }.as_slice()[0].closed_owner;
+        assert_ne!(id, 0);
+        // SAFETY: the test holds `PageTreesTestGuard`, which serializes `MANAGED_RANGES`.
+        let waiting = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }
+            .iter()
+            .filter(|slot| slot.pending_free)
+            .map(|slot| (slot.base, slot.pages, slot.closed_owner))
+            .collect::<std::vec::Vec<_>>();
+        assert_eq!(waiting, [(base, 2, id), (mid, 2, id)]);
+        NEXT_CLOSED_OWNER.store(id, Ordering::Relaxed);
+        assert_ne!(next_closed_owner(), id);
+
+        // SAFETY: the test holds `PageTreesTestGuard`; the null device matches the one tree of the test.
+        unsafe { nv_rs_uvm_retire_gpu_page_trees(ptr::null_mut()) };
+        assert_eq!(frees_of(&pages), [1; 4]);
+        NEXT_CLOSED_OWNER.store(id, Ordering::Relaxed);
+        assert_eq!(next_closed_owner(), id);
+        // SAFETY: the test holds `PageTreesTestGuard`, which serializes `MANAGED_RANGES`.
+        unsafe { (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free() };
     }
 
     /// Closing part of a window a 2 MiB PTE maps frees the closed pages only once that PTE is split. While the split's
@@ -13394,14 +13601,7 @@ mod tests {
             assert!(pending().is_empty());
             assert_eq!(backing_pages(owner, base, 4), [pages[0], pages[3]]);
 
-            // SAFETY: the test holds `PageTreesTestGuard`, which serializes `PAGE_TREES`.
-            let tree = unsafe { &*ptr::addr_of!(PAGE_TREES) }.as_slice().last().unwrap();
-            let (p0, i0) = tree.pde0_of(base).unwrap();
-            assert_eq!(tree.pde0_low(p0, i0).unwrap() & mmu_v2::PTE_VALID_TRUE, 0, "the 2 MiB PTE is gone");
-            let small = tree.find_child(p0, i0).unwrap();
-            let valid: std::vec::Vec<bool> =
-                (0..4).map(|i| table_word(tree, small, i) & mmu_v2::PTE_VALID_TRUE != 0).collect();
-            assert_eq!(valid, [true, false, false, true]);
+            assert_eq!(small_ptes_of_gpu(3, base), Some([true, false, false, true]));
         }
         // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
         unsafe {

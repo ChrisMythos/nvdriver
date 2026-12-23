@@ -263,9 +263,10 @@ a new entry starts at SD-26.
   all user channels of the VA space first and then destroys the ranges. `uvm_destroy_vma_semaphore_pool` only unmaps the
   pool from the CPU.
 - **nvdriver**: `nv_rs_uvm_vma_close` takes `mm_users == 0` as `exit_mmap()` (process exit, or the old mm of an
-  `exec`) and never stops channels there. The managed ranges and their pages stay in both modes, split halves included,
-  and `nv_rs_uvm_file_release` frees them once. `UVM_CLEAN_UP_ZOMBIE_RESOURCES` frees nothing. Semaphore pools are as in
-  stock.
+  `exec`) and never stops channels there. The managed ranges and their pages stay in both modes, split halves included.
+  `nv_rs_uvm_file_release` stops the channels first and then frees each range once. Pages that a page tree with an
+  unconfirmed channel stop maps (`TreeHold::Kept`) stay until that tree goes, at GPU removal or module unload.
+  `UVM_CLEAN_UP_ZOMBIE_RESOURCES` frees nothing. Semaphore pools are as in stock.
 - **Why**: the files of a killed process are still open in `exit_mmap()` and its channels may still run, so unmapping its
   managed pages there logged an Xid 31. Stopping channels needs the RM node lock, which is taken before
   `nv_rs_uvm_lock` and not under `mmap_lock`.
@@ -273,7 +274,8 @@ a new entry starts at SD-26.
   faults in the system log". Guess: the ranges then go at once because nothing can use them any more.
 - **Suspect it when**: a process shares its `/dev/nvidia-uvm` file and dies (or calls `exec` with the file still open),
   and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`,
-  until the last reference to the file is closed.
+  until the last reference to the file is closed. Memory that stays longer than that points to an unconfirmed channel
+  stop instead (`src/nvidia/src/uvm/channel_stop.rs`).
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
   (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-72`.
 - **Status**: Open.
