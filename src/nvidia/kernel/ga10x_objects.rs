@@ -264,7 +264,8 @@ impl Vas {
     }
 }
 
-/// The kernel-side object tables of one GA10x GPU. Valid all-zero.
+/// The GR context buffers of one released TSG whose unmap or TLB invalidation failed, so the GPU may still reach
+/// them through `root`. `root == 0`: a free slot.
 #[derive(Clone, Copy)]
 struct UnretiredGrBacking {
     root: u64,
@@ -272,6 +273,7 @@ struct UnretiredGrBacking {
     sizes: [u64; 3],
 }
 
+/// The kernel-side object tables of one GA10x GPU. Valid all-zero.
 pub(crate) struct Objects {
     tsg: [Tsg; MAX_TSG],
     /// One past the last occupied `tsg` slot.
