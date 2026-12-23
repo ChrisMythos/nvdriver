@@ -231,6 +231,53 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+## UVM
+
+### SD-49: a managed VMA split that Linux rolls back is undone in the range tables
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_open_managed` splits the VA range and points the
+  ranges of the new VMA at its `vma_wrapper`. Linux 6.1 and 6.2 `__split_vma()` (`mm/mmap.c`) can fail after that:
+  `vma_adjust()` returns `-ENOMEM` from `mas_preallocate()`, and `.close` runs on the new VMA with
+  `vm_start == vm_end`. `uvm_destroy_vma_managed` then finds no range in the empty VMA and only frees the wrapper. The
+  split stays, and the ranges of the new half still point at the freed wrapper. Linux 6.3 and later preallocates before
+  `.open` and has no failure after it.
+- **nvdriver**: `nv_rs_uvm_vma_close` takes an empty VMA as this rollback and calls `nv_rs_uvm_file_vma_unsplit` with
+  the boundary that `.open` split. The upper ranges return to the original VMA, the two VA ranges become one unless a
+  policy call separated them in between, and the two backing slots become one. If there is no memory for the joined
+  backing pointer array, the two backing slots stay; every user of that table accepts them.
+- **Why**: the VA range table has a fixed size here, stock's range tree does not. Left-over splits would fill it, and a
+  later split of a valid mapping would then disable that mapping.
+- **Stock's likely reason**: Guess: the rollback close was not considered; extra ranges under one VMA are normal for
+  stock ("There can be multiple ranges under the vma already").
+- **Suspect it when**: on Linux 6.1 or 6.2, after `mprotect` or `munmap` failed with `ENOMEM` on a managed mapping,
+  that mapping loses a policy boundary, or its VA ranges differ from the ones stock reports.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/kernel/uvm_node.rs`
+  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-49`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
+- **Status**: Open.
+
+### SD-64: the managed ranges of a dying process stay until the file closes
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_close_managed` runs from `exit_mmap()` with
+  `current->mm == NULL`. With `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` it makes the ranges zombies
+  (`uvm_va_range_zombify`): they stay until `UVM_CLEAN_UP_ZOMBIE_RESOURCES` or the file close. Without that flag it stops
+  all user channels of the VA space first and then destroys the ranges. `uvm_destroy_vma_semaphore_pool` only unmaps the
+  pool from the CPU.
+- **nvdriver**: `nv_rs_uvm_vma_close` takes `mm_users == 0` as `exit_mmap()` (process exit, or the old mm of an
+  `exec`) and never stops channels there. The managed ranges and their pages stay in both modes, split halves included,
+  and `nv_rs_uvm_file_release` frees them once. `UVM_CLEAN_UP_ZOMBIE_RESOURCES` frees nothing. Semaphore pools are as in
+  stock.
+- **Why**: the files of a killed process are still open in `exit_mmap()` and its channels may still run, so unmapping its
+  managed pages there logged an Xid 31. Stopping channels needs the RM node lock, which is taken before
+  `nv_rs_uvm_lock` and not under `mmap_lock`.
+- **Stock's likely reason**: the comment in `uvm_vm_close_managed` says the channels are stopped "to avoid spurious MMU
+  faults in the system log". Guess: the ranges then go at once because nothing can use them any more.
+- **Suspect it when**: a process shares its `/dev/nvidia-uvm` file and dies (or calls `exec` with the file still open),
+  and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`,
+  until the last reference to the file is closed.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
+  (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-64`.
+- **Status**: Open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
