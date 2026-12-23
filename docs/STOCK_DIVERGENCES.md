@@ -255,12 +255,15 @@ a new entry starts at SD-26.
   `NV_ERR_RESET_REQUIRED` (`kernel_gsp.c:283`, `:2493`). A freed client is gone: nothing is retried. The display unbind
   of a context DMA that is freed returns nothing (`instmemUnbindContextDmaFromAllChannels_IMPL`,
   `src/nvidia/src/kernel/gpu/disp/inst_mem/disp_inst_mem.c:913`), so it cannot stop the free either.
-- **nvdriver:** the host side of a client goes only after GSP-RM confirmed the free, the GPU was removed, or GSP-RM was
-  confirmed stopped.
+- **nvdriver:** the host side of a client goes only after GSP-RM confirmed the free, or was confirmed stopped (also when
+  the GPU is removed).
   - *Retained:* when a file or the last file of a GPU closes and GSP-RM does not confirm the free of a client, the client
     moves to `RETAINED_UNCONFIRMED_OWNER` with its DMA mappings and memory.
   - *Quarantined:* when the stop of GSP-RM itself is not confirmed, the clients that depend on the GPU move to
-    `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed.
+    `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed: their memory stays allocated.
+  - *Lost GPU:* a GPU found lost (SD-56) counts as not confirmed stopped, so all its clients are quarantined, retained
+    ones too. It gets no RPC any more, and a wait for a reply ends when the GPU goes, as in stock
+    (`_kgspRpcSanityCheck`, `kernel_gsp.c:281`, which returns `NV_ERR_GPU_IS_LOST`).
   - *Teardown-only:* `NV_ESC_RM_FREE` returns GSP-RM's refusal instead of freeing the object anyway. A client left with a
     partial teardown accepts only the free of the client itself and the close of its file; every other call on it answers
     `NV_ERR_INVALID_STATE`.
@@ -286,7 +289,7 @@ a new entry starts at SD-26.
   instance memory, or a close takes 10 s once and later closes on the same GPU do not.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`,
   `pre_unbind_native_disp_object_with`, `close`, `step_retained_clients_async`, `free_firmware_clients`),
-  `src/nvidia/kernel/rmapi_node.rs`
+  `src/nvidia/kernel/ga10x_gsp.rs` (`rpc_refused`), `src/nvidia/kernel/rmapi_node.rs`
   (`RETAINED_UNCONFIRMED_OWNER`, `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_retained_retry_work_fn`).
 - **Status:** open.
@@ -373,6 +376,7 @@ a new entry starts at SD-26.
   notifier and its listeners are woken, then GSP-RM's clients are freed (as far as it answers, SD-73), then
   GSP-RM is unloaded with `bInPMTransition` 0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset,
   CUDA returns an error, programs must start over.
+  Channels of clients kept only for GSP-RM (SD-73) get no error.
   A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
   the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
 - **Why**: nothing saves GSP-RM's state or the video memory yet.
@@ -391,6 +395,8 @@ a new entry starts at SD-26.
     ends, or had a PCIe error while its diagnostic node was open. An ordinary frozen PCIe error goes through the normal
     teardown: code 45, with access to the GPU;
   - no Xid 79 line;
+  - a channel whose client was closed or freed by its program and is only kept for GSP-RM (SD-73) gets no code and no
+    wake: nobody waits for it;
   - a notifier in video memory is not written; the channel's listeners are woken all the same;
   - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
     quarantined GPU takes no more work;

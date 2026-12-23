@@ -19061,8 +19061,6 @@ mod tests {
             fn fixture_pci_create() -> *mut core::ffi::c_void;
             fn fixture_pci_remove(pci: *mut core::ffi::c_void);
             fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
-            fn fixture_kernel_write_log(on: bool);
-            fn fixture_kernel_write_take(i: u32, at: *mut u64, bytes: *mut u8) -> u32;
         }
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
         let (gpu, user, display) = (0xd1d1, 0xc1d1_0001u32, 0xc1d1_0002u32);
@@ -19100,28 +19098,17 @@ mod tests {
                 }));
                 let g = ga10x::get(gpu).unwrap();
                 g.runlist_valid[1] = true;
-                // SAFETY: the fixture's handle is owned here until the close below; the write log is a switch of the
-                // single-threaded test adapter.
+                // SAFETY: the fixture's handle is owned here until the close below.
                 let pci = unsafe { fixture_pci_create() };
                 g.mem.regs = crate::ga10x_gsp::Regs(pci);
-                unsafe {
-                    fixture_pci_remove(pci);
-                    fixture_kernel_write_log(true);
-                }
+                // SAFETY: as above
+                unsafe { fixture_pci_remove(pci) };
+                let writes = KernelWriteLog::on();
                 objs::test_seed_notifiers(g, &[(user, 0x51), (display, 0x52), (user, 0)]);
                 fail_channels(g, Some(&node.classes), ChannelsEnd::Lost);
-                let mut got = std::vec::Vec::new();
-                let (mut at, mut bytes) = (0u64, [0u8; 16]);
-                // SAFETY: `at` and `bytes` have the sizes the adapter fills.
-                while got.len() < unsafe {
-                    fixture_kernel_write_take(got.len() as u32, &mut at, bytes.as_mut_ptr())
-                } as usize
-                {
-                    got.push((at >> 32, at as u32, [0, 4, 8].map(|i| rd(&bytes, i))));
-                }
                 // stock's time of a GPU that is gone and the code first, then the engine (info16) and the status on their own
                 let of = |token| [(token, 0, [u32::MAX, u32::MAX, 79]), (token, 12, [0xffff_0001, 0, 0])];
-                assert_eq!(got, [of(0x51), of(0x52)].concat());
+                assert_eq!(writes.all(), [of(0x51), of(0x52)].concat());
                 assert_eq!(
                     take_posted_event_data(),
                     [(file, 0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 79, 0)]
@@ -19130,12 +19117,49 @@ mod tests {
                 g.mem.regs = crate::ga10x_gsp::Regs(core::ptr::null_mut());
                 drop_client(gpu, display);
                 // SAFETY: nothing holds the handle any more.
-                unsafe {
-                    fixture_kernel_write_log(false);
-                    assert_eq!(fixture_pci_close(pci), 0);
-                }
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
         });
+    }
+
+    /// The writes into the memory of client allocations while this lives, in order.
+    struct KernelWriteLog;
+    impl KernelWriteLog {
+        fn set(on: bool) {
+            unsafe extern "C" {
+                fn fixture_kernel_write_log(on: bool);
+            }
+            // SAFETY: a switch of the single-threaded test adapter
+            unsafe { fixture_kernel_write_log(on) };
+        }
+        fn on() -> Self {
+            Self::set(true);
+            Self
+        }
+        /// Allocation, offset and the first three words of each.
+        fn all(&self) -> std::vec::Vec<(u64, u32, [u32; 3])> {
+            unsafe extern "C" {
+                fn fixture_kernel_write_take(i: u32, at: *mut u64, bytes: *mut u8) -> u32;
+            }
+            let mut got = std::vec::Vec::new();
+            let (mut at, mut bytes) = (0u64, [0u8; 16]);
+            // SAFETY: `at` and `bytes` have the sizes the adapter fills.
+            while got.len()
+                < unsafe { fixture_kernel_write_take(got.len() as u32, &mut at, bytes.as_mut_ptr()) } as usize
+            {
+                got.push((at >> 32, at as u32, [0, 4, 8].map(|i| rd(&bytes, i))));
+            }
+            got
+        }
+        /// Allocation and code of each error notifier written.
+        fn errors(&self) -> std::vec::Vec<(u64, u32)> {
+            self.all().iter().filter(|w| w.1 == 0).map(|w| (w.0, w.2[2])).collect()
+        }
+    }
+    impl Drop for KernelWriteLog {
+        fn drop(&mut self) {
+            Self::set(false);
+        }
     }
 
     #[test]
@@ -19320,48 +19344,123 @@ mod tests {
         clear_all_mirrors_for_test();
     }
 
-    /// Only a program that still waits for its channels gets the error of a teardown: not the display module, not a
-    /// program that is gone, not a client GSP-RM has already freed for its owner.
+    /// Only an owner that still waits for its channels is told that they end, each once: not a program that is gone, not
+    /// a client GSP-RM has already freed for its owner, and the display module only of the loss of the GPU.
     #[test]
-    fn teardown_error_goes_only_to_programs_that_wait() {
+    fn channels_end_with_an_error_only_for_owners_that_wait() {
         let _guard = lock_mirror();
         clear_all_mirrors_for_test();
         let gpu = 0xd1d3;
         let (live, refused) = (0xc1d0_0061u32, 0xc1d0_0062u32);
         let (display, gone, freed) = (0xc1d0_0063u32, 0xc1d0_0064u32, 0xc1d0_0065u32);
-        let pa = |slot: usize| 0x10_0000 + 0x100 * slot as u64;
         let _regs = GspRegs::on();
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
                 g.test_report_engine(1);
-                let cases = [
-                    (live, 1, 45),
+                for (client, owner) in [
+                    (live, 1),
                     // the program is there and GSP-RM still has its client after a refused free
-                    (refused, 1, 45),
-                    (display, KERNEL_MODESET_OWNER, 0),
-                    (gone, crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER, 0),
-                    (freed, 1, 0),
-                ];
-                for (slot, (client, owner, _)) in cases.into_iter().enumerate() {
+                    (refused, 1),
+                    (display, KERNEL_MODESET_OWNER),
+                    (gone, crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER),
+                    (freed, 1),
+                ] {
                     assert!(add(teardown_root(gpu, owner, client)));
-                    g.objs.test_add_backed_chan(slot, client, 10 + slot as u32);
-                    g.objs.test_notifier_in_vram(slot, pa(slot));
                 }
                 for client in [refused, gone, freed] {
                     assert!(mark_client_unconfirmed_on_gpu(gpu, client));
                 }
                 mark_client_free_confirmed(gpu, freed);
-                fail_channels(
+                objs::test_seed_notifiers(
                     g,
-                    None::<&nv_rs_core::rmapi::gpu::GpuClasses<8, nv_rs_core::rmapi::slab::NoAlloc>>,
-                    ChannelsEnd::Teardown,
+                    &[(live, 0x51), (refused, 0x52), (display, 0x53), (gone, 0x54), (freed, 0x55)],
                 );
-                for (slot, (client, _, info32)) in cases.into_iter().enumerate() {
-                    assert_eq!(g.mem.try_rd32(pa(slot) + 8).unwrap(), info32, "client {client:#x}");
+                let classes = None::<&nv_rs_core::rmapi::gpu::GpuClasses<8, nv_rs_core::rmapi::slab::NoAlloc>>;
+                for (why, told) in [
+                    (ChannelsEnd::Teardown, &[(0x51, 45), (0x52, 45)][..]),
+                    (ChannelsEnd::Lost, &[(0x51, 79), (0x52, 79), (0x53, 79)]),
+                ] {
+                    let writes = KernelWriteLog::on();
+                    fail_channels(g, classes, why);
+                    assert_eq!(writes.errors(), told, "{why:?}");
                 }
             });
         });
+        clear_all_mirrors_for_test();
+    }
+
+    /// A GPU lost while the client of a program that is gone waits for its free: only the program that is still there is
+    /// told, once, before its client is taken from it; both clients keep their memory; and neither the retry worker nor
+    /// a close asks GSP-RM again (this GPU has no transport: an RPC would be a null dereference).
+    #[test]
+    fn a_lost_gpu_keeps_the_memory_of_live_and_retained_clients() {
+        use nv_rs_core::rmapi::{channel::NoEngine, client::UserWrites, memory, node::Call, server::Caller};
+        use crate::rmapi_node::{QUARANTINED_UNCONFIRMED_OWNER, RETAINED_UNCONFIRMED_OWNER};
+        let _guard = lock_mirror();
+        let _slots = crate::gsp_bringup::test_quarantine_lock();
+        clear_all_mirrors_for_test();
+        let (gpu, owner) = (0x0200u32, 0x7777u64);
+        let mut node = Box::new(Node::new());
+        node.gpus.add(test_gsp_gpu(0, 2, gpu)).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut os = TrackOs { freed: Vec::new(), next_tok: 100 };
+        let mut alloc = |node: &mut Node, client: u32, parent: u32, class: u32, params: &mut [u8]| {
+            let mut top = [0u8; 0x30];
+            for (at, v) in [(0, client), (4, parent), (12, class), (24, params.len() as u32)] {
+                wr(&mut top, at, v);
+            }
+            wr(&mut top, 16, u32::from(!params.is_empty()));
+            let caller = Caller { owner, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let call = Call { caller, escape: 0x2b, control_node: true };
+            let mut writes = UserWrites::default();
+            let ran = node.execute_full(&mut os, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+            assert_eq!((ran, rd(&top, 40)), (0, 0), "class {class:#x}");
+            rd(&top, 8)
+        };
+        let [live, gone] = [(); 2].map(|()| {
+            let client = alloc(&mut node, 0, 0, CLASS_ROOT, &mut []);
+            let mut device = [0u8; 56];
+            wr(&mut device, 4, client);
+            device[48] = 2;
+            let device = alloc(&mut node, client, client, 0x80, &mut device);
+            let mut system = [0u8; memory::PARAMS];
+            (wr(&mut system, 0, 1), wr(&mut system, 24, 1 << 25), wr(&mut system, 64, 0x2000));
+            alloc(&mut node, client, device, memory::CLASS_SYSTEM, &mut system);
+            client
+        });
+        assert!(add(teardown_root(gpu, owner, live)));
+        assert!(add(teardown_root(gpu, RETAINED_UNCONFIRMED_OWNER, gone)));
+        assert!(mark_client_unconfirmed_on_gpu(gpu, gone));
+        assert!(node.retain_client_owner(gone, RETAINED_UNCONFIRMED_OWNER));
+        // its free is on the way
+        pending_retained_probes()[0] =
+            PendingRetainedProbe { used: true, gpu, client: gone, seq: 7, ..EMPTY_RETAINED_PROBE };
+
+        let g = ga10x::publish_owned_test_gpu(gpu);
+        g.test_report_engine(1);
+        objs::test_seed_notifiers(g, &[(live, 0x51), (gone, 0x52)]);
+        let writes = KernelWriteLog::on();
+        crate::rmapi_node::with_rmapi_node_ptr_for_test(&mut node, || {
+            // the PCI error handler and then the runtime thread come here
+            for _ in 0..2 {
+                ga10x::mark_suspend_teardown_skipped(gpu);
+            }
+        });
+        assert_eq!(writes.errors(), [(0x51, 79)]);
+        assert!(ga10x::get(gpu).is_none() && ga10x::dma_quarantined(gpu));
+
+        let next = step_retained_clients_async(&mut node, &mut os, &mut NoEngine, RETAINED_UNCONFIRMED_OWNER);
+        assert_eq!((next, any_pending_retained_probe()), (0, false));
+        close(&mut node, &mut os, &mut NoEngine, owner, RETAINED_UNCONFIRMED_OWNER);
+        for owner in [owner, RETAINED_UNCONFIRMED_OWNER] {
+            assert_eq!(node.close_full(&mut os, &mut NoEngine, owner), 0);
+        }
+        assert_eq!([live, gone].map(|c| node.server.client_owner(c)), [Some(QUARANTINED_UNCONFIRMED_OWNER); 2]);
+        assert!(os.freed.is_empty());
+        assert_eq!(writes.errors().len(), 1);
+
+        ga10x::reset_slots_for_test();
         clear_all_mirrors_for_test();
     }
 

@@ -7130,6 +7130,21 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
 }
 
+/// An active GPU without a GSP-RM transport that its slot owns, so that the slot can retire it. The caller holds the
+/// quarantine lock and ends with [`reset_slots_for_test`].
+#[cfg(test)]
+pub(crate) fn publish_owned_test_gpu(gpu_id: u32) -> &'static mut Ga10xGpu {
+    // SAFETY: an all-zero `Ga10xGpu` is valid, as in the boot path
+    let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+    device.get().gpu_id = gpu_id;
+    let slot = &SLOTS[0];
+    assert_eq!(slot.state.load(Ordering::Acquire), FREE);
+    slot.gpu.store(device.into_raw(), Ordering::Relaxed);
+    slot.gpu_id.store(gpu_id, Ordering::Relaxed);
+    slot.state.store(ACTIVE, Ordering::Release);
+    get(gpu_id).unwrap()
+}
+
 #[cfg(test)]
 pub(crate) fn with_two_test_control_gpus<T>(
     gpu_a: u32,

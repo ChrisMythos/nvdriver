@@ -577,13 +577,6 @@ impl Objects {
         self.note_chan_used(slot);
     }
 
-    /// Moves the error notifier of the channel in `slot` to video memory at `pa`, where a test can read it back.
-    #[cfg(test)]
-    pub(crate) fn test_notifier_in_vram(&mut self, slot: usize, pa: u64) {
-        let c = &mut self.chan[slot];
-        (c.err, c.err_vram, c.err_pa) = (0, true, pa);
-    }
-
     pub(crate) fn chid_used(&self, i: usize) -> bool {
         i < CHIDS && self.chids[i / 64] >> (i % 64) & 1 != 0
     }
