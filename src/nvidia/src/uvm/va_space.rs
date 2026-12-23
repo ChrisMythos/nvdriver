@@ -574,9 +574,10 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Attaches an external memory pin (`map.pin`) to `gpu_va_space` during VA-space teardown when
-    /// per-mapping unmap aborted (`UnmapOutcome::PreUnmapFailed`), so the pin stays held while the
-    /// page tree may still be walked and is released via `unpin_external` only once
+    /// Attaches an external memory pin to `gpu_va_space` when the GPU may still reach the memory: a
+    /// per-mapping unmap aborted during VA-space teardown (`UnmapOutcome::PreUnmapFailed`), or an
+    /// unmap or the rollback of a failed map was not confirmed. The pin stays held while the page
+    /// tree may still be walked and is released via `unpin_external` only once
     /// [`Self::destroy_gpu_va_space`] confirms the tree is retired and destroyed.
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
@@ -1268,8 +1269,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(UnmapOutcome::PreUnmapFailed(st));
                 }
                 UnmapOutcome::PostUnmapUnconfirmed(st) => {
-                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory,
-                    // so it stays allocated (a leak on a TLB fault, never a reuse).
+                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory. It goes with the
+                    // page tree, whose end is a confirmed invalidate.
+                    if unpin
+                        && let Some(token) = token
+                        && let Err(error) =
+                            backend.defer_external_pin_on_va_space_destroy(token, map.pin)
+                    {
+                        self.remove_maps(first, index);
+                        return Err(error);
+                    }
                     if unconfirmed == status::OK {
                         unconfirmed = st;
                     }
@@ -2366,7 +2375,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
                         // space and retain the pin so backing cannot be freed while cached GPU
-                        // translations may survive.
+                        // translations may survive. The page tree releases it when it is destroyed.
+                        backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
                         backend.unpin_external(pin)?;

@@ -12483,7 +12483,41 @@ mod tests {
         trees[1].clear_refused = true;
         assert!(!eager_trees_ready_trylock(trees, OWNER));
         trees[1].clear_refused = false;
+        trees[1].quarantine_unset_pending = true;
+        assert!(!eager_trees_ready_trylock(trees, OWNER));
+        trees[1].quarantine_unset_pending = false;
         assert!(eager_trees_ready_trylock(trees, OWNER));
+
+        // An owed restore or clear is made up first, then the invalidate that it needs.
+        for restore in [true, false] {
+            let tree = &mut trees[0];
+            if restore {
+                tree.pending_big_restore = Some(PendingBigRestore {
+                    big_pt: 0,
+                    big_offset: 0,
+                    small_pt: 0,
+                    small_offset: 0,
+                    pte_64k: 0,
+                    clear_small: true,
+                    restore_big: true,
+                });
+            } else {
+                tree.pending_orphan_clear = Some(PendingOrphanClear { table: 0, offset: 0, count: 1 });
+            }
+            // Its table cannot be written yet.
+            let page = &mut tree.pages.as_mut_slice()[0];
+            let vid_gen = mem::replace(&mut page.vid_gen, 99);
+            assert!(!eager_trees_ready_trylock(trees, OWNER), "restore {restore}");
+            assert!(trees[0].rollback_pending() && !trees[0].tlb_rollback_pending);
+            trees[0].pages.as_mut_slice()[0].vid_gen = vid_gen;
+            {
+                let _tlb = TlbInvalidateGuard::fails();
+                assert!(!eager_trees_ready_trylock(trees, OWNER), "restore {restore}");
+            }
+            assert!(trees[0].tlb_rollback_pending);
+            assert!(eager_trees_ready_trylock(trees, OWNER), "restore {restore}");
+            assert!(!trees[0].is_quarantined());
+        }
     }
 
     #[test]
