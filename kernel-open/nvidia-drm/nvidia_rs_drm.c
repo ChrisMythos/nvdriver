@@ -2953,13 +2953,32 @@ out_exit:
 	return ret;
 }
 
+/* Returns an fd whose sync_file has its own reference to @fence, or a negative errno. */
+static int nv_rs_create_sync_file_fd(struct dma_fence *fence)
+{
+	struct sync_file *sync_file;
+	int fd;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+
+	sync_file = sync_file_create(fence);
+	if (!sync_file) {
+		put_unused_fd(fd);
+		return -ENOMEM;
+	}
+
+	fd_install(fd, sync_file->file);
+	return fd;
+}
+
 static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 					    struct drm_file *file_priv)
 {
 	struct drm_nvidia_semsurf_fence_create_params *p = data;
 	struct drm_gem_object *ctx_obj;
 	struct dma_fence *fence;
-	struct sync_file *sync_file;
 	int idx, fd, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
@@ -2977,22 +2996,13 @@ static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 		goto out_put_ctx;
 	}
 
-	fd = get_unused_fd_flags(O_CLOEXEC);
+	fd = nv_rs_create_sync_file_fd(fence);
+	dma_fence_put(fence);
 	if (fd < 0) {
 		ret = fd;
-		dma_fence_put(fence);
 		goto out_put_ctx;
 	}
 
-	sync_file = sync_file_create(fence);
-	dma_fence_put(fence);
-	if (!sync_file) {
-		put_unused_fd(fd);
-		ret = -ENOMEM;
-		goto out_put_ctx;
-	}
-
-	fd_install(fd, sync_file->file);
 	p->fd = fd;
 out_put_ctx:
 	drm_gem_object_put(ctx_obj);
