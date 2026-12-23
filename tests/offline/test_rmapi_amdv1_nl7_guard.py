@@ -8,7 +8,8 @@ Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi
 `nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
 `nv_rs_rmapi_dma_single_sg_base`, `nv_rs_rmapi_dma_unmap_whole_discard`,
 `nv_rs_dma_sg_walk_start`, `nv_rs_dma_sg_walk_next`, `nv_rs_dma_sync_range`,
-`nv_rs_dma_check_needs_sync`, `nv_rs_rmapi_os_page_dma`,
+`nv_rs_dev_dma_skip_sync_safe`, `nv_rs_dma_check_needs_sync`,
+`nv_rs_dma_check_whole_sg_sync`, `nv_rs_rmapi_os_page_dma`,
 `nv_rs_rmapi_os_page_dma_batch` and their cleanup) against minimal host stubs, under both
 `CONFIG_IOMMU_API` and non-IOMMU builds. The scatterlist stub chains its tables
 as Linux does, so code that steps from entry to entry without `sg_next()` fails.
@@ -154,12 +155,16 @@ struct device {
     struct iommu_domain *domain;
     int refs; /* taken by nv_rs_rmapi_gpu_device_get() */
     struct pci_dev *pci;
+    bool skip_sync; /* the kernel's skip-sync flag */
 };
 struct pci_dev {
     unsigned int untrusted : 1;
 };
 #define dev_is_pci(d) ((d)->pci != NULL)
 #define to_pci_dev(d) ((d)->pci)
+#define NV_RS_HAVE_DMA_DEV_NEED_SYNC 1
+static inline bool dma_dev_need_sync(const struct device *dev) { return !dev->skip_sync; }
+static inline bool is_swiotlb_force_bounce(struct device *dev) { (void)dev; return false; }
 
 #ifdef CONFIG_IOMMU_API
 static inline const char *dev_name(const struct device *dev) { return dev->name; }
@@ -1758,15 +1763,19 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_rmapi_dma_unmap_whole_discard",
             "nv_rs_dma_sync_range",
+            "nv_rs_dev_dma_skip_sync_safe",
             "nv_rs_dma_check_needs_sync",
+            "nv_rs_dma_check_whole_sg_sync",
             "nv_rs_rmapi_dma_map_free_locked",
             "nv_rs_rmapi_dma_map_has_mappings",
             "nv_rs_rmapi_dma_map_unmap_hw",
             "nv_rs_rmapi_dma_map_unmap_pending_unlock",
             "nv_rs_rmapi_dma_copy_encoded",
             "nv_rs_rmapi_dma_fill_contiguous",
+            "nv_rs_rmapi_dma_try_single_span",
             "nv_rs_rmapi_dma_read_mapped",
             "nv_rs_rmapi_os_page_dma",
+            "nv_rs_rmapi_os_page_dma_batch_impl",
             "nv_rs_rmapi_os_page_dma_batch",
         ])
         def struct(name: str) -> str:
