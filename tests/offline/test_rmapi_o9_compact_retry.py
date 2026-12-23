@@ -47,7 +47,7 @@ typedef unsigned int gfp_t;
 
 #define GFP_FAST  (GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN)
 #define GFP_RETRY (GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
-#define GFP_O0    (GFP_KERNEL | __GFP_ZERO)
+#define GFP_O0    (GFP_RETRY | __GFP_ZERO)
 
 struct page {
     unsigned int id;
@@ -283,7 +283,7 @@ int main(void)
         CHECK(count_events(6, GFP_FAST) == 1, "case 5a one o6");
         CHECK(count_events(5, GFP_FAST) == 1, "case 5a one o5");
         CHECK(count_events(4, GFP_FAST) == 1, "case 5a one o4");
-        CHECK(count_events(0, GFP_O0) == 15, "case 5a 15 order-0 pages with GFP_KERNEL|__GFP_ZERO");
+        CHECK(count_events(0, GFP_O0) == 15, "case 5a 15 order-0 pages with stock's no-OOM-kill mask");
 
         /* Also verify full lower-order failure cascade down to order-0 (orders 8..4 fail). */
         memset(pages, 0, sizeof(pages));

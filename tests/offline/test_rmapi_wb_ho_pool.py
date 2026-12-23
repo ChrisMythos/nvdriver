@@ -601,6 +601,17 @@ static size_t g_may_release_script_len;
 static size_t g_may_release_script_pos;
 static unsigned int g_o0_pool_push_calls;
 
+/* A request that cannot be met. The kernel returns NULL for order 0 only with __GFP_RETRY_MAYFAIL or
+ * __GFP_NORETRY; without them it runs the OOM killer and tries again. */
+static struct page *mock_alloc_miss(unsigned int order, gfp_t gfp)
+{
+    if (order == 0 && !(gfp & (__GFP_RETRY_MAYFAIL | __GFP_NORETRY))) {
+        fprintf(stderr, "FAIL: order-0 request with gfp 0x%x would run the OOM killer\n", gfp);
+        exit(1);
+    }
+    return NULL;
+}
+
 static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
 {
     size_t span = (size_t)1U << order;
@@ -614,16 +625,16 @@ static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
         return NULL;
     } else if (order == 0) {
         if (g_fail_o0_after >= 0 && g_o0_alloc_calls >= g_fail_o0_after)
-            return NULL;
+            return mock_alloc_miss(order, base_gfp);
         g_o0_alloc_calls++;
     }
     aligned = (g_fresh_next + span - 1) & ~(span - 1);
-    /* An order-0 GFP_KERNEL request runs the shrinkers before it fails. The higher orders pass
-     * __GFP_NORETRY or __GFP_RETRY_MAYFAIL and are taken to fail at once. */
+    /* An order-0 request runs the shrinkers until they free nothing more. The higher orders are taken to
+     * fail at once. */
     while (order == 0 && aligned + span > g_fresh_limit && mock_direct_reclaim(base_gfp) > 0)
         ;
     if (aligned + span > g_fresh_limit)
-        return NULL;
+        return mock_alloc_miss(order, base_gfp);
     g_fresh_next = aligned + span;
     for (size_t i = 0; i < span; i++) {
         g_fresh_pages[aligned + i].pfn = 0x20000UL + (unsigned long)(aligned + i);

@@ -5406,8 +5406,10 @@ static u64 nv_rs_alloc_fresh_order9(struct page **out_pages, u64 max_pages,
  * __GFP_NOWARN` on a fast-path miss, and latch `*allow_o9 = false` on the first
  * failed retry (preventing repeated compaction stalls on fragmented RAM while matching
  * stock's per-chunk retry semantics on compactable memory), falling back to orders 8..4
- * and order-0 (`GFP_KERNEL | __GFP_ZERO`). When `allow_o9_in` is non-NULL, shares the
- * order-9 latch with a prior pass-1 `nv_rs_alloc_fresh_order9()` call. */
+ * and order-0 with stock's mask. Without `__GFP_RETRY_MAYFAIL` an order-0 request that
+ * cannot be met runs the OOM killer and tries again instead of returning NULL. When
+ * `allow_o9_in` is non-NULL, shares the order-9 latch with a prior pass-1
+ * `nv_rs_alloc_fresh_order9()` call. */
 static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start,
                                              u64 count, bool *allow_o9_in)
 {
@@ -5454,7 +5456,7 @@ static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start,
         }
         if (allocated)
             continue;
-        pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        pages[index] = alloc_page(GFP_KERNEL | __GFP_RETRY_MAYFAIL | __GFP_NOWARN | __GFP_ZERO);
         if (!pages[index])
             return index;
         index++;
@@ -5519,7 +5521,8 @@ static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page *
 
 /* Makes room for the chunks `pool` still holds after a fresh tail ran out of memory. The fill took fresh order-9
  * chunks that end at `fresh_end`, and the pooled chunks left over are larger than the remainder behind `tail_start`;
- * direct reclaim normally frees them, but nv_rs_ho_shrinker_scan() gives up while nv_rs_rmapi_alloc_lock is taken.
+ * direct reclaim normally frees them, but nv_rs_ho_shrinker_scan() gives up while nv_rs_rmapi_alloc_lock is taken,
+ * and the order-0 request then returns NULL (nv_rs_alloc_noncontig_fresh_pages()).
  * Frees the tail `pages[tail_start..filled)` and the last fresh order-9 chunk, pops pooled chunks of every order into
  * the place of that chunk and moves `pages[fresh_end..tail_start)` down behind them. One chunk is enough: a pooled
  * chunk that did not fit the remainder replaces more pages than the remainder needs. Returns the new start of the
