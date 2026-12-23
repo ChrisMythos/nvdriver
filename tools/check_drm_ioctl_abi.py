@@ -294,8 +294,16 @@ def strip_c_comments(text: str) -> str:
 
 
 def rs_drm_table_suffixes(source_text: str) -> set[str]:
-    """Ioctls that nvidia_rs_drm.c registers in its dispatch table. A commented out entry does not count."""
-    return set(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", strip_c_comments(source_text)))
+    """Ioctls that nvidia_rs_drm.c registers in its dispatch table.
+
+    The preprocessor reads the table, so an entry in a comment or in an inactive block does not count.
+    """
+    table = re.search(r"^static const struct drm_ioctl_desc nv_rs_drm_ioctls\[\] = \{\n.*?^\};", source_text, re.M | re.S)
+    if table is None:
+        raise ValueError("Could not find 'nv_rs_drm_ioctls' in nvidia_rs_drm.c")
+    cmd = ["gcc", "-E", "-P", "-x", "c", "-"]
+    compiled = subprocess.run(cmd, input=table[0], capture_output=True, text=True, check=True).stdout
+    return set(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", compiled))
 
 
 def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:

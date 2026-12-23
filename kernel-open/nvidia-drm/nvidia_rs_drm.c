@@ -499,7 +499,6 @@ struct nv_rs_gem_object {
 	struct nv_rs_kms_semsurf *semsurf;
 	u64 fence_ctx_id;
 	u64 fence_sem_index;
-	atomic64_t fence_seqno;
 	spinlock_t fence_signal_lock;
 	struct list_head fence_signal_list;
 	struct mutex fence_signal_mutex;
@@ -1372,7 +1371,26 @@ static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
 	.get_driver_name   = nv_rs_fence_driver_name,
 	.get_timeline_name = nv_rs_fence_timeline_name,
 	.release           = nv_rs_fence_release,
+#ifndef NV_RS_HAVE_DMA_FENCE_INIT64
+	.use_64bit_seqno   = true,
+#endif
 };
+
+/*
+ * The sequence number is the semaphore value the fence waits for, compared in 64 bits, as in stock (580.178.04
+ * nvidia-drm-fence.c:1376, :1460): when the kernel merges fences of one context it keeps only the latest, which has to
+ * be the one that completes last. PRIME fences also use their value (:370-372), and stock compares those in 32 bits.
+ */
+static void nv_rs_semsurf_fence_init(struct nv_rs_semsurf_fence *nf, u64 wait_value)
+{
+#ifdef NV_RS_HAVE_DMA_FENCE_INIT64
+	dma_fence_init64(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
+			 nf->ctx_gem->fence_ctx_id, wait_value);
+#else
+	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
+		       nf->ctx_gem->fence_ctx_id, wait_value);
+#endif
+}
 
 static void nv_rs_semsurf_waiter_fired(void *ctx)
 {
@@ -1714,9 +1732,7 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	nf->ctx_gen = ctx_gen;
 	nf->prime_thresh = sem_thresh;
 	nf->prime_deadline = jiffies + msecs_to_jiffies(NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
-	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
-		       ctx_gem->fence_ctx_id,
-		       (u64)atomic64_inc_return(&ctx_gem->fence_seqno));
+	nv_rs_semsurf_fence_init(nf, sem_thresh);
 
 	if (sem_val >= sem_thresh) {
 		nf->done = true;
@@ -1778,9 +1794,7 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	nf->ctx_gem = ctx_gem;
 	nf->ctx_gen = ctx_gen;
 	nf->semsurf = ctx_gem->semsurf;
-	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
-		       ctx_gem->fence_ctx_id,
-		       (u64)atomic64_inc_return(&ctx_gem->fence_seqno));
+	nv_rs_semsurf_fence_init(nf, wait_value);
 
 	dma_fence_get(&nf->base); /* Ref held by waiter until fired or canceled. */
 	dma_fence_get(&nf->base); /* Ref held by timeout_work until fired or canceled. */
@@ -2840,7 +2854,6 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
-	atomic64_set(&nv_gem->fence_seqno, 0);
 	spin_lock_init(&nv_gem->fence_signal_lock);
 	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
 	mutex_init(&nv_gem->fence_signal_mutex);
@@ -2955,7 +2968,6 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 	nv_gem->semsurf = ss;
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
-	atomic64_set(&nv_gem->fence_seqno, 0);
 	spin_lock_init(&nv_gem->fence_signal_lock);
 	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
 	mutex_init(&nv_gem->fence_signal_mutex);

@@ -345,12 +345,14 @@ int main(void)
 
 
 class DrmSyncobjIoctlTest(unittest.TestCase):
-    def test_abi_check_ignores_commented_registrations(self) -> None:
+    def test_abi_check_counts_only_compiled_registrations(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
         entry = re.search(r"DRM_IOCTL_DEF_DRV\(\s*NVIDIA_SYNCOBJ_GET_SYNCFD,[^)]*\)", source)
         self.assertIn("SYNCOBJ_GET_SYNCFD", rs_drm_table_suffixes(source))
-        off = source.replace(entry[0], f"/* {entry[0]} */")
-        self.assertEqual(rs_drm_table_suffixes(source) - rs_drm_table_suffixes(off), {"SYNCOBJ_GET_SYNCFD"})
+        for template in ("/* {} */", "\n#if 0\n{}\n#endif\n", "\n#ifdef NV_RS_NOT_SET\n{}\n#endif\n"):
+            off = source.replace(entry[0], template.format(entry[0]))
+            with self.subTest(template=template):
+                self.assertEqual(rs_drm_table_suffixes(source) - rs_drm_table_suffixes(off), {"SYNCOBJ_GET_SYNCFD"})
 
     def test_handlers(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
