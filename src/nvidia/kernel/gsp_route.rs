@@ -21970,44 +21970,47 @@ mod tests {
         let (gpu, client, vas, space_id) = (0x0007_007au32, 0xc1d0_6001u32, 0x6001_0001u32, 9301u64);
         // `ga10x_unmap_root` with sparse entries put back, or the RM API's unmap
         for restore_sparse in [false, true] {
-            objs::tests::with_ram_backed_test_gpu(gpu, 0x940_0000, 64, false, |g| {
-                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
-                objs::seed_test_vas(g, 0, client, 0, vas, root, space_id);
+            objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+                // `ga10x_unmap_root` looks the GPU up itself, so no reference to it lives across a step
+                let g = || ga10x::get(gpu).unwrap();
+                let root = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                objs::seed_test_vas(g(), 0, client, 0, vas, root, space_id);
                 let mapped = [VA, CUT - HUGE, CUT];
                 for (va, pa) in mapped.into_iter().zip((PA..).step_by(HUGE as usize)) {
-                    g.mem.map4k_range_vram(root, va, pa, 512, 0).expect("map 2 MiB");
+                    g().mem.map4k_range_vram(root, va, pa, 512, 0).expect("map 2 MiB");
                 }
-                let entries = |g: &Ga10xGpu| {
+                let entries = || {
+                    let g = g();
                     mapped.map(|va| {
                         let pd0 = g.mem.test_find_pd0(root, va).expect("PD0");
                         g.mem.rd64(pd0 + ((va >> 21) & 0xff) * 16)
                     })
                 };
-                let before = entries(g);
+                let before = entries();
                 assert!(before.iter().all(|e| e & 1 != 0), "mapped with 2 MiB pages");
 
-                let unmap = |g: &mut Ga10xGpu| {
+                let unmap = || {
                     if restore_sparse {
                         // for the flush and the TLB invalidation
                         let _regs = objs::tests::TestGspRegsGuard::enable();
                         ga10x_unmap_root(gpu, root, space_id, VA, END - VA, true).expect("the space is live").0
                     } else {
                         let range = Ga10xDmaUnmap { root, space_id, va: VA, end: END, sparse: false };
-                        unmap_dma_ga10x_no_flush(g, &range).map_or(ST_NO_MEMORY, |()| 0)
+                        unmap_dma_ga10x_no_flush(g(), &range).map_or(ST_NO_MEMORY, |()| 0)
                     }
                 };
-                let full: Vec<u64> = core::iter::from_fn(|| g.mem.alloc(0x1000, 0x1000)).collect();
-                assert_eq!(unmap(g), ST_NO_MEMORY);
-                assert_eq!(entries(g), before, "restore_sparse={restore_sparse}: the whole range is still mapped");
+                let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+                assert_eq!(unmap(), ST_NO_MEMORY);
+                assert_eq!(entries(), before, "restore_sparse={restore_sparse}: the whole range is still mapped");
 
                 for p in full {
-                    g.mem.free(p, 0x1000);
+                    g().mem.free(p, 0x1000);
                 }
-                assert_eq!(unmap(g), 0, "the repeated unmap");
+                assert_eq!(unmap(), 0, "the repeated unmap");
                 let cleared = if restore_sparse { crate::ga10x_mem::SPARSE_PTE } else { 0 };
-                assert_eq!(entries(g), [cleared, cleared, 0]);
-                assert_eq!(g.mem.probe4k(root, END - 0x1000).1, cleared);
-                assert_eq!((g.mem.probe4k(root, END).1 >> 8) << 12, PA + 3 * HUGE - 0x3000, "the rest of the cut page");
+                assert_eq!(entries(), [cleared, cleared, 0]);
+                assert_eq!(g().mem.probe4k(root, END - 0x1000).1, cleared);
+                assert_eq!((g().mem.probe4k(root, END).1 >> 8) << 12, PA + 3 * HUGE - 0x3000, "the rest of the cut page");
             });
         }
     }

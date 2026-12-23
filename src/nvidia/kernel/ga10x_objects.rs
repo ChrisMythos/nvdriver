@@ -5920,7 +5920,8 @@ pub(crate) mod tests {
     /// Shared RAM-backed test GPU fixture owning the allocation bitmap and backing RAM for
     /// the duration of `body` and unconditionally resetting TLB overrides and pool pointers
     /// before releasing backing storage. `g.mem` writes both through raw pointers, so `body` gets no reference to
-    /// them (`test_pool_bitmap`).
+    /// them (`test_pool_bitmap`). A `body` that calls code which looks the GPU up itself uses
+    /// [`with_ram_backed_test_pool`].
     pub(crate) fn with_ram_backed_test_gpu(
         gpu_id: u32,
         base: u64,
@@ -5928,16 +5929,28 @@ pub(crate) mod tests {
         v3: bool,
         body: impl FnOnce(&mut Ga10xGpu),
     ) {
+        with_ram_backed_test_pool(gpu_id, base, pool_pages, v3, || {
+            body(crate::ga10x::get(gpu_id).unwrap())
+        });
+    }
+
+    /// [`with_ram_backed_test_gpu`] without a reference to the GPU: `ga10x::get` makes a new `&mut` at each call, so
+    /// `body` takes one for each step.
+    pub(crate) fn with_ram_backed_test_pool(
+        gpu_id: u32,
+        base: u64,
+        pool_pages: usize,
+        v3: bool,
+        body: impl FnOnce(),
+    ) {
         assert_eq!(pool_pages % 64, 0, "pool_pages must be a multiple of 64");
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
-                struct ResetOnDrop<'a> {
-                    g: &'a mut Ga10xGpu,
-                }
-                impl Drop for ResetOnDrop<'_> {
+                struct ResetOnDrop(u32);
+                impl Drop for ResetOnDrop {
                     fn drop(&mut self) {
                         TEST_TLB_INVAL_OK.with(|c| c.set(None));
-                        self.g.mem.test_set_ram_backing(
+                        crate::ga10x::get(self.0).unwrap().mem.test_set_ram_backing(
                             0,
                             0,
                             core::ptr::null_mut(),
@@ -5946,18 +5959,17 @@ pub(crate) mod tests {
                         );
                     }
                 }
-                let g = crate::ga10x::get(gpu_id).unwrap();
                 let mut bitmap = vec![0u64; pool_pages / 64];
                 let mut ram = vec![0u8; pool_pages * 0x1000];
-                g.mem.test_set_ram_backing(
+                crate::ga10x::get(gpu_id).unwrap().mem.test_set_ram_backing(
                     base,
                     pool_pages,
                     bitmap.as_mut_ptr(),
                     ram.as_mut_ptr(),
                     v3,
                 );
-                let guard = ResetOnDrop { g };
-                body(guard.g);
+                let _reset = ResetOnDrop(gpu_id);
+                body();
             });
         });
     }
@@ -6524,6 +6536,26 @@ pub(crate) mod tests {
             assert_eq!(g.mem.test_tracked_vas_count(), 0);
             assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
         });
+    }
+
+    /// An unmap whose end is not a 64-bit address is refused before it changes anything.
+    #[test]
+    fn unmap_of_a_range_that_ends_past_the_address_space_is_refused() {
+        use crate::ga10x_gsp::EINVAL;
+        const VA: u64 = 0x1_0000_0000;
+        for v3 in [false, true] {
+            with_ram_backed_test_gpu(0x0007_007b, 0x980_0000, 64, v3, |g| {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                g.mem.map4k(root, VA, 0x2000_0000, false).expect("map 4 KiB");
+                let (mapped, used) = (g.mem.probe4k(root, VA), g.mem.int_used);
+                assert_ne!(mapped.1 & 1, 0);
+                // the end overflows, then already the length in bytes
+                for pages in [u64::MAX >> 12, 1 << 52] {
+                    assert_eq!(g.mem.unmap4k_range(root, VA, pages), Err(EINVAL), "v3={v3} pages={pages:#x}");
+                }
+                assert_eq!((g.mem.probe4k(root, VA), g.mem.int_used), (mapped, used));
+            });
+        }
     }
 
     /// An unmap whose end cuts through a large page needs a table for the rest of that page. With no room for it, in

@@ -2842,7 +2842,8 @@ impl Ga10xMem {
     /// `restore_sparse` is true, unmapped entries revert to `SPARSE_PTE` (`0x8`) instead of `0`.
     /// Propagates demotion allocation errors on partial unmaps while keeping whole-leaf clears
     /// allocation-free. After such an error the whole range is still mapped: only the pages the range's ends cut
-    /// through need a table, the end's is made first and the start's before the first clear.
+    /// through need a table, the end's is made first and the start's before the first clear. `EINVAL`, with nothing
+    /// changed, for a range whose end is not a 64-bit address.
     #[inline(never)]
     pub fn unmap4k_range_opt(
         &mut self,
@@ -2855,6 +2856,10 @@ impl Ga10xMem {
         if pages_n == 0 {
             return Ok(());
         }
+        let end = pages_n
+            .checked_mul(0x1000)
+            .and_then(|bytes| va.checked_add(bytes))
+            .ok_or(EINVAL)?;
         if self.v3 {
             let fill = if restore_sparse {
                 mmu_v3::make_sparse_pte()
@@ -2865,7 +2870,7 @@ impl Ga10xMem {
             return fw::v3_set_4k(&mut v3t, root, va, pages_n, false, |_, _| fill)
                 .map_err(|_| ENOMEM);
         }
-        self.split_unmap_end(root, va + (pages_n << 12), restore_sparse)?;
+        self.split_unmap_end(root, end, restore_sparse)?;
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
         let mut done = 0u64;
         let mut cached_pd0_key = u64::MAX;
