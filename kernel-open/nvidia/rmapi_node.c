@@ -4326,12 +4326,13 @@ static u64 nv_rs_rmapi_dma_sg_table_pages(u64 nents)
  * exceeds the Zen 3 / AMD-Vi IOTLB capacity (~32-64 MiB) suffer a severe DMA / SM zero-copy cliff
  * (-18% to -29%). Unlike stock `nv_dma_map_scatterlist()`, prepending one private 4 KiB guard page
  * at `SG[0]` flips bit 12 of `(iova ^ phys)` for every real page without altering any physical
- * address, forcing native 4 KiB PTEs when doing so strictly reduces `8 KiB .. 256 KiB`
- * `NextLevel=7` coverage. Buffers smaller than 32 MiB (`< 8192` pages, e.g. 1-2 MiB CUDA
+ * address. It is done only when that strictly reduces the `8 KiB .. 256 KiB` `NextLevel=7`
+ * coverage; runs that had the other parity before may still get such PTEs. Buffers smaller than 32 MiB (`< 8192` pages, e.g. 1-2 MiB CUDA
  * staging/copy buffers) cannot thrash the IOTLB and are left unpadded so they retain 2 MiB/64 KiB
  * GPU PTE alignment. A buffer that does not fit in one DMA segment boundary window (4 GiB) with the guard page
  * is left unpadded as well: `iommu_dma_map_sg()` moves the segment that would straddle the boundary behind it,
- * and the pages from there on lose the 4 KiB shift. */
+ * and the pages from there on lose the 4 KiB shift. So is the buffer of an untrusted PCI device (Thunderbolt):
+ * `iommu_dma_map_sg()` maps each of its entries at an IOVA of its own, so a leading entry shifts nothing. */
 static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
                                               struct page **pages, u64 *bytes_nl7_out)
 {
@@ -4346,6 +4347,7 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         u64 sg_paid, old_table, new_table, peak_charge, keep_charge;
 
         if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
+            (dev_is_pci(dm->dev) && to_pci_dev(dm->dev)->untrusted) ||
             dm->count < 8192 || dm->count > UINT_MAX - 1 ||
             dm->sgt.orig_nents == 0 || dm->sgt.orig_nents >= UINT_MAX)
             return false;

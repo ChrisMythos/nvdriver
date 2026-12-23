@@ -153,7 +153,13 @@ struct device {
     struct dev_iommu *iommu;
     struct iommu_domain *domain;
     int refs; /* taken by nv_rs_rmapi_gpu_device_get() */
+    struct pci_dev *pci;
 };
+struct pci_dev {
+    unsigned int untrusted : 1;
+};
+#define dev_is_pci(d) ((d)->pci != NULL)
+#define to_pci_dev(d) ((d)->pci)
 
 #ifdef CONFIG_IOMMU_API
 static inline const char *dev_name(const struct device *dev) { return dev->name; }
@@ -508,37 +514,7 @@ struct nv_rs_dma_check_ctx {
     bool needs_sync;
 };
 
-struct nv_rs_rmapi_dma_map {
-    struct device *dev;
-    enum dma_data_direction dir;
-    u64 alloc_token;
-    u32 gpu_id;
-    bool contiguous;
-    bool user_pinned;
-    u64 charge;
-    u64 reserved;
-    u64 count;
-    struct sg_table sgt;
-    struct page *sg_pad_page;
-    u64 sg_pad_charge;
-    bool sg_mapped;
-    u64 map_bytes;
-    bool coherent;
-    bool needs_sync;
-    unsigned long *mapped_pfn_ranks;
-    unsigned long *mapped_pfn_bits;
-    u64 mapped_pfn_charge;
-    void *sorted_mapped_pfns;
-    u64 sorted_mapped_count;
-    u64 sorted_mapped_charge;
-    unsigned long mapped_min_pfn;
-    unsigned long mapped_max_pfn;
-    u64 mapped_pages_count;
-    u64 mapped_pfn_gen;
-    struct nv_rs_rmapi_alloc *pending_owner_alloc;
-    struct list_head pending_unmap_node;
-    u64 encoded[];
-};
+@DMA_MAP_STRUCT@
 
 struct sync_rec {
     dma_addr_t addr;
@@ -977,6 +953,12 @@ int main(void)
     struct dev_iommu on_amd = { .iommu_dev = &amd_iommu };
     struct dev_iommu on_intel = { .iommu_dev = &intel_iommu };
     struct dev_iommu on_virtio = { .iommu_dev = &virtio_iommu };
+    /* the header of the record moves the page boundary of its address array */
+    {
+        const u64 fit = (PAGE_SIZE - offsetof(struct nv_rs_rmapi_dma_map, encoded)) / sizeof(u64);
+
+        assert(nv_rs_rmapi_dma_array_pages(fit) == 1 && nv_rs_rmapi_dma_array_pages(fit + 1) == 2);
+    }
     struct device dev_amd = { .iommu = &on_amd, .domain = &dom_amdv1 };
     struct device dev_vtd = { .iommu = &on_intel, .domain = &dom_vtd };
     /* An unaffected translating domain with exactly the AMD-Vi v1 capabilities. */
@@ -1047,6 +1029,20 @@ int main(void)
         assert(nv_rs_rmapi_dma_single_sg_base(dm_virtio, &base) == true && base == g_dma_iova_base);
         nv_rs_rmapi_dma_unmap_whole_discard(dm_virtio);
         free(dm_virtio);
+    }
+
+    /* 3a''. Nor does an untrusted PCI device on AMD-Vi: the kernel maps its entries one by one. A trusted one does. */
+    for (unsigned int untrusted = 0; untrusted < 2; untrusted++) {
+        struct pci_dev pdev = { .untrusted = untrusted };
+        struct device dev_pci = { .iommu = &on_amd, .domain = &dom_amdv1, .pci = &pdev };
+        struct nv_rs_rmapi_dma_map *dm_pci = alloc_dm(&dev_pci, N_32M);
+
+        assert(nv_rs_rmapi_dma_map_whole(dm_pci, ptrs) == true);
+#ifdef CONFIG_IOMMU_API
+        assert((dm_pci->sg_pad_page != NULL) == !untrusted);
+#endif
+        nv_rs_rmapi_dma_unmap_whole_discard(dm_pci);
+        free(dm_pci);
     }
 
     struct nv_rs_rmapi_dma_map *dm_id = alloc_dm(&dev_ident, N_32M);
@@ -1684,10 +1680,16 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_os_page_dma",
             "nv_rs_rmapi_os_page_dma_batch",
         ])
-        walk = re.search(r"(?ms)^struct nv_rs_dma_sg_walk \{.*?^\};", source)
-        self.assertIsNotNone(walk)
-        extracted = "\n\n".join([walk.group(0), *(extract_c_function(source, fn) for fn in fns)])
-        full_src = "\n".join((HARNESS_PREFIX, extracted, HARNESS_MAIN))
+        def struct(name: str) -> str:
+            match = re.search(rf"(?ms)^struct {name} \{{.*?^\}};", source)
+            self.assertIsNotNone(match, name)
+            return match.group(0)
+
+        extracted = "\n\n".join([struct("nv_rs_dma_sg_walk"), *(extract_c_function(source, fn) for fn in fns)])
+        # the record's header size decides how many pages its addresses take: use the production declaration
+        self.assertEqual(HARNESS_PREFIX.count("@DMA_MAP_STRUCT@"), 1)
+        prefix = HARNESS_PREFIX.replace("@DMA_MAP_STRUCT@", struct("nv_rs_rmapi_dma_map"))
+        full_src = "\n".join((prefix, extracted, HARNESS_MAIN))
         out_dir = ROOT / "target/pci-bridge"
         out_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out_dir) as work:
