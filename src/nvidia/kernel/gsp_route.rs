@@ -19344,14 +19344,15 @@ mod tests {
         clear_all_mirrors_for_test();
     }
 
-    /// Only an owner that still waits for its channels is told that they end, each once: not a program that is gone, not
-    /// a client GSP-RM has already freed for its owner, and the display module only of the loss of the GPU.
+    /// Only an owner that still waits for its channels is told that they end, each once: not a program that is gone or
+    /// has freed its client, whether GSP-RM confirmed that free or not, and the display module only of the loss of the
+    /// GPU.
     #[test]
     fn channels_end_with_an_error_only_for_owners_that_wait() {
         let _guard = lock_mirror();
         clear_all_mirrors_for_test();
         let gpu = 0xd1d3;
-        let (live, refused) = (0xc1d0_0061u32, 0xc1d0_0062u32);
+        let (live, teardown_only, freeing) = (0xc1d0_0061u32, 0xc1d0_0062u32, 0xc1d0_0066u32);
         let (display, gone, freed) = (0xc1d0_0063u32, 0xc1d0_0064u32, 0xc1d0_0065u32);
         let _regs = GspRegs::on();
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
@@ -19360,22 +19361,35 @@ mod tests {
                 g.test_report_engine(1);
                 for (client, owner) in [
                     (live, 1),
-                    // the program is there and GSP-RM still has its client after a refused free
-                    (refused, 1),
+                    (teardown_only, 1),
+                    (freeing, 1),
                     (display, KERNEL_MODESET_OWNER),
                     (gone, crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER),
                     (freed, 1),
                 ] {
                     assert!(add(teardown_root(gpu, owner, client)));
                 }
-                for client in [refused, gone, freed] {
+                for client in [gone, freed] {
                     assert!(mark_client_unconfirmed_on_gpu(gpu, client));
                 }
+                // the program freed a display context DMA and the FB flush was not confirmed: its channels still run
+                record_client_disp_fb_flush_pending(gpu, teardown_only);
                 mark_client_free_confirmed(gpu, freed);
                 objs::test_seed_notifiers(
                     g,
-                    &[(live, 0x51), (refused, 0x52), (display, 0x53), (gone, 0x54), (freed, 0x55)],
+                    &[
+                        (live, 0x51),
+                        (teardown_only, 0x52),
+                        (display, 0x53),
+                        (gone, 0x54),
+                        (freed, 0x55),
+                        (freeing, 0x56),
+                    ],
                 );
+                // the program frees its client, which GSP-RM does not confirm: its channels are over for it
+                let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+                assert!(pre_free_owned_client_root(&mut Node::new(), &mut engine, 1, freeing).is_some());
+                assert!(find_root(gpu, freeing).is_some_and(|r| r.is_waited_for()));
                 let classes = None::<&nv_rs_core::rmapi::gpu::GpuClasses<8, nv_rs_core::rmapi::slab::NoAlloc>>;
                 for (why, told) in [
                     (ChannelsEnd::Teardown, &[(0x51, 45), (0x52, 45)][..]),
