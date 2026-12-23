@@ -5531,7 +5531,8 @@ static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start,
  *    instead would strand pooled chunks behind fresh pages the system may not have.
  * 2. When the index reached is 2 MiB-aligned, `*local_claim == 0`, and >= 2 MiB remain,
  *    allocate fresh order-9 chunks immediately after the pooled ones.
- * 3. Pop `< order-9` pooled chunks into the tail behind them, also when fresh order-9 failed.
+ * 3. Pop `< order-9` pooled chunks into the tail behind them, also when fresh order-9 failed. A request without a claim
+ *    on `pool` leaves them when another one got a claim on the pool during step 2.
  * Step 2 can only follow for a 2 MiB-aligned `start` without a claim that has 2 MiB or more left after the pooled
  * order-9 chunks. Every other request takes its chunks of all orders under one hold of the locks. With separate pops
  * another allocation could take the smaller chunks in between, and a request that the pool had covered would fail for
@@ -5569,8 +5570,9 @@ static u64 nv_rs_ho_pool_fill_o9_first(struct nv_rs_ho_pool *pool, struct page *
         }
         if (index < count) {
             sub_pop = nv_rs_ho_pool_pop_pages(pool, &pages[index], count - index,
-                                              pool->cfg->min_order,
-                                              NV_RS_HO_MAX_ORDER - 1, NV_RS_HO_POP_ANY,
+                                              pool->cfg->min_order, NV_RS_HO_MAX_ORDER - 1,
+                                              claim_kind == pool->cfg->kind && *local_claim > 0
+                                                  ? NV_RS_HO_POP_ANY : NV_RS_HO_POP_IF_UNCLAIMED,
                                               claim_kind, local_claim);
             index += sub_pop;
         }

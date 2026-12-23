@@ -628,11 +628,19 @@ static struct page *mock_alloc_miss(unsigned int order, gfp_t gfp)
     return NULL;
 }
 
+/* Runs once inside the next order-9 request, which holds no lock. */
+static void (*g_on_o9_alloc)(void);
 static struct page *nv_rs_alloc_zeroed_order(unsigned int order, gfp_t base_gfp)
 {
     size_t span = (size_t)1U << order;
     size_t aligned;
     if (order == 9) {
+        void (*hook)(void) = g_on_o9_alloc;
+
+        if (hook) {
+            g_on_o9_alloc = NULL;
+            hook();
+        }
         g_o9_attempts++;
         if (g_fail_o9_after >= 0 && g_o9_alloc_calls >= g_fail_o9_after)
             return NULL;
@@ -1193,6 +1201,7 @@ static void reset_all(void)
     memset(g_wb_o0_stack, 0, sizeof(g_wb_o0_stack));
     memset(g_o0_pages, 0, sizeof(g_o0_pages));
     g_on_kvmalloc = NULL;
+    g_on_o9_alloc = NULL;
     g_on_free_page = NULL;
     g_on_mutex_unlock = NULL;
     g_race_hook_ran = false;
@@ -1279,6 +1288,28 @@ static bool mock_can_fit_fresh(u64 need)
     u64 total_pool = nv_rs_rmapi_total_pool_pages();
     u64 effective_pool = total_pool > g_ledger_pool_claim ? total_pool - g_ledger_pool_claim : 0;
     return g_ledger_reserved + effective_pool + need <= g_ledger_memory_max;
+}
+
+/* Another request is admitted for `g_race_count` pages of `g_race_ho_pool` and does not pop them yet. */
+static u64 g_race_claim;
+static void race_claim(void)
+{
+    CHECK_VOID(mock_reserve_reuse(g_race_ho_pool->cfg->kind, g_race_count, &g_race_claim));
+    g_race_hook_ran = true;
+}
+
+/* The background scrub takes a chunk of `g_race_ho_pool`, and is done with it when the next lock hold ends. */
+static struct nv_rs_ho_chunk *g_race_scrubbing;
+static void race_scrub_done(void)
+{
+    CHECK_VOID(nv_rs_ho_pool_scrub_finish(g_race_ho_pool, g_race_scrubbing, true));
+    g_race_hook_ran = true;
+}
+static void race_scrub_during_first_pop(void)
+{
+    g_race_scrubbing = nv_rs_ho_pool_scrub_take(g_race_ho_pool);
+    CHECK_VOID(g_race_scrubbing != NULL);
+    g_on_mutex_unlock = race_scrub_done;
 }
 
 static void push_chunk(struct nv_rs_ho_pool *pool, size_t page_base, u32 span)
@@ -3123,6 +3154,74 @@ int main(void)
         CHECK(g_ledger_live == 0 && check_invariants("sc12o done") == 0, "sc12o invariants");
     }
 #endif
+
+    /* 12p. 768 pages and one pooled order-8 chunk, so the request has no claim. The chunk goes behind the fresh order-9
+     * chunk, unless another request was admitted for it while that one was allocated: then it stays for that request,
+     * also when the first one finds no other memory. */
+    for (unsigned int c = 0; c < 6; c++) {
+        const u32 cache = (c & 1) ? 2 : 0;
+        const bool claimed = c >= 2, fits = c < 4;
+        struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+        u64 tok = 0;
+
+#ifndef CONFIG_X86
+        if (cache)
+            continue;
+#endif
+        reset_all();
+        g_ledger_memory_max = 2048;
+        push_chunk(pool, 0, 256);
+        g_fresh_limit = claimed && fits ? 768 : 512;
+        g_reclaim_stalled = true;
+        g_race_ho_pool = pool;
+        g_race_count = 256;
+        g_on_o9_alloc = claimed ? race_claim : NULL;
+        CHECK(nv_rs_rmapi_os_alloc_pages(768, PAGE_SIZE, false, cache, &tok) == (fits ? 0 : NV_RS_STATUS_NO_MEMORY),
+              "sc12p: fails only if the claimed chunk is the last memory");
+        CHECK(g_race_hook_ran == claimed && g_ledger_live == (fits ? 768 : 0), "sc12p: exact result");
+        if (fits)
+            CHECK(g_last_telem.ho_pooled == (claimed ? 0 : 256) && g_last_telem.fresh == (claimed ? 768 : 512),
+                  "sc12p: the pooled chunk is used only without a claim on it");
+        CHECK(freed_times(&g_pages[0], 256, 0), "sc12p: the pooled chunk is not freed");
+        if (claimed) {
+            CHECK(nv_rs_pool_claims[pool->cfg->kind] == 256 && nv_rs_pool_credit[pool->cfg->kind] == 256,
+                  "sc12p: the claim and its credit are whole");
+            CHECK(nv_rs_ho_pool_pop_pages(pool, out, 256, pool->cfg->min_order, NV_RS_HO_MAX_ORDER, NV_RS_HO_POP_ANY,
+                                          pool->cfg->kind, &g_race_claim) == 256 && out[0] == &g_pages[0],
+                  "sc12p: the other request gets the chunk");
+            nv_rs_alloc_reg_unreserve(256, false);
+        }
+        CHECK(g_ledger_reserved == 0 && g_ledger_pool_claim == 0, "sc12p: no reservation or claim left");
+        if (fits)
+            nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], 768);
+        CHECK(g_ledger_live == 0 && check_invariants("sc12p done") == 0, "sc12p invariants");
+    }
+
+    /* 12q. 512 pages admitted for two pooled order-8 chunks, and no other memory. The scrub holds one of them during the
+     * first pop. The second pop takes it: the claim on the pool is this request's own. */
+    for (unsigned int c = 0; c < 2; c++) {
+        const u32 cache = c ? 2 : 0;
+        struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+        u64 tok = 0;
+
+#ifndef CONFIG_X86
+        if (cache)
+            continue;
+#endif
+        reset_all();
+        push_chunk(pool, 0, 256);
+        push_chunk(pool, 256, 256);
+        g_fresh_limit = 0;
+        g_reclaim_stalled = true;
+        g_race_ho_pool = pool;
+        g_on_kvmalloc = race_scrub_during_first_pop;
+        CHECK(nv_rs_rmapi_os_alloc_pages(512, PAGE_SIZE, false, cache, &tok) == 0, "sc12q: the request succeeds");
+        CHECK(g_race_hook_ran && g_last_telem.ho_pooled == 512 && g_last_telem.fresh == 0, "sc12q: both chunks used");
+        CHECK(g_ledger_live == 512 && g_ledger_reserved == 0 && g_ledger_pool_claim == 0 &&
+              nv_rs_pool_claims[pool->cfg->kind] == 0, "sc12q: no reservation or claim left");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], 512);
+        CHECK(g_ledger_live == 0 && check_invariants("sc12q done") == 0, "sc12q invariants");
+    }
 
     /* =========================================================================
      * Scenario 13: NR_KERNEL_MISC_RECLAIMABLE per-node accounting symmetry
