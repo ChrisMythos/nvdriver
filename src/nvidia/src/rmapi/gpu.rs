@@ -9479,6 +9479,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if gpu_id == 0 {
             return;
         }
+        self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {

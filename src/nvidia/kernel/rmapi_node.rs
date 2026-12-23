@@ -9423,6 +9423,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 || crate::gsp_route::has_any_unconfirmed_root()
                 || (&*node).server.has_any_teardown_only_client()
                 || any_gpu_dma_quarantined()
+                || crate::gsp_route::host_event_trigger_control(escape, top)
             {
                 if crate::gsp_route::pre(
                     &mut *node,
@@ -9701,11 +9702,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
-            // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
+            // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs); the HOST engine
+            // event trigger of a pre-GSP GPU is handled there too.
             if crate::ga10x::any_active()
                 || crate::gsp_route::has_any_unconfirmed_root()
                 || (&*node).server.has_any_teardown_only_client()
                 || any_gpu_dma_quarantined()
+                || crate::gsp_route::host_event_trigger_control(escape, top)
             {
                 if let Some(v) = crate::gsp_route::pre(
                     &mut *node,

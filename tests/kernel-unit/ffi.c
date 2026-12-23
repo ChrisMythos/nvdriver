@@ -175,6 +175,39 @@ u32 fixture_kernel_write_take(u32 i, u64 *at, uint8_t *bytes)
     }
     return kernel_write_count;
 }
+/* Semaphore memory of the deferred event pass: one value for every read on this thread, writes accepted. */
+static _Thread_local bool fake_sem_on;
+static _Thread_local u64 fake_sem_value;
+void nv_rs_test_fake_sem_memory(bool on, u64 value)
+{
+    fake_sem_on = on;
+    fake_sem_value = value;
+}
+static void need_fake_sem(const char *name)
+{
+    if (!fake_sem_on) {
+        fprintf(stderr, "unexpected kernel call: %s\n", name);
+        abort();
+    }
+}
+u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u32_status");
+    *value = (u32)fake_sem_value;
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
+{
+    (void)gpu;
+    (void)token;
+    (void)offset;
+    need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
+    *value = fake_sem_value;
+    return 0;
+}
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
     if (kernel_write_log_on) {
@@ -658,9 +691,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_register, u32, u64, u64, u
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_va, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read, u32, u64, u64, uint8_t *, size_t)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u32_status, u32, u64, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64_status, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_video, u64)
