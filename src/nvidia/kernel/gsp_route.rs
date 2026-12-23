@@ -906,6 +906,17 @@ struct Mirror {
 }
 
 impl Mirror {
+    /// GSP-RM may still have this `CLASS_ROOT` client: its free is not confirmed, and the session it belongs to has
+    /// not ended without a confirmed stop.
+    fn may_be_in_gsp(&self) -> bool {
+        !self.free_confirmed && !self.quarantined
+    }
+    /// The owner of this `CLASS_ROOT` client, a program or the display module, may still wait for its channels: not a
+    /// client whose file or last file of the GPU is closed (`RETAINED_UNCONFIRMED_OWNER`), not one GSP-RM has freed for
+    /// its owner.
+    fn is_waited_for(&self) -> bool {
+        self.owner != crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER && self.may_be_in_gsp()
+    }
     /// A device (`0x80`).
     fn is_device(&self) -> bool {
         self.class == 0x80
@@ -2520,7 +2531,8 @@ pub(crate) enum ChannelsEnd {
 }
 
 /// Each channel gets an error, or its program would wait for ever, or take what it reads for the result of work that
-/// was cut off. Without `classes` (the RM API node is gone) only the listeners are not woken; the errors are written
+/// was cut off. Not a channel of a client whose owner is gone or has freed it ([`Mirror::is_waited_for`]): nobody would
+/// read the error. Without `classes` (the RM API node is gone) only the listeners are not woken; the errors are written
 /// all the same.
 pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
@@ -2551,7 +2563,9 @@ pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>
         g,
         xid,
         |client| {
-            !lost && find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER)
+            find_root(gpu, client).is_some_and(|r| {
+                !r.is_waited_for() || (!lost && r.owner == KERNEL_MODESET_OWNER)
+            })
         },
         |g, client, ctxdma, id| {
             classes.map_or(0, |c| notify_error_notifier_listeners(g, gpu, c, client, ctxdma, id))
@@ -2585,26 +2599,42 @@ pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>
 /// Frees every client that GSP-RM still has on this GPU, for a teardown with open files (system sleep, AER, removal).
 /// `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 0 is stock's unload after its last client went; with a client left
 /// GSP-RM 580.178.04 does not answer it, and its channels would run on in memory the teardown has released. The mirrors
-/// stay for [`forget_gpu`]. A refused free is passed over; an RPC error ends the walk, and so does a GPU that is gone.
+/// stay for [`forget_gpu`], which keeps the clients' memory pinned unless GSP-RM is then confirmed stopped. A refused
+/// free is passed over; an RPC error ends the walk, and so does a GPU that is gone.
+///
+/// Retained clients (stock divergence SD-73) are freed here too, but not one whose free GSP-RM confirmed before. The
+/// host side of the objects is not retired one client at a time as in [`free_client_root_on_gpu_raw_mode`]:
+/// `release_all` takes it for the whole GPU next. Neither the pause after a failed free nor a free of the retry worker
+/// in flight shortens the wait for a reply.
 #[inline(never)]
 pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
     let gpu = g.gpu_id;
     for root in active_roots().iter().filter(|r| r.used && r.gpu == gpu) {
+        if !table()[usize::from(root.mirror_idx)].may_be_in_gsp() {
+            continue;
+        }
         if g.mem.regs.rd(0) == u32::MAX {
             return;
         }
-        let r = g.rm_free(root.client, 0, root.client);
-        trace(
+        let r = free_root_in_gsp(
+            g,
             b"teardown: free client (client, gpu, status)\0",
             root.client,
-            root.gpu,
-            err(r),
-            0,
         );
+        if rm_root_free_confirmed(r) {
+            mark_client_free_confirmed(gpu, root.client);
+        }
         if r.is_err() {
             return;
         }
     }
+}
+
+/// Sends the FREE of the root `client` to GSP-RM, which frees everything below it, and traces the status as `what`.
+fn free_root_in_gsp(g: &mut Ga10xGpu, what: &'static [u8], client: u32) -> Result<u32, i32> {
+    let r = g.rm_free(client, 0, client);
+    trace(what, client, g.gpu_id, err(r), 0);
+    r
 }
 
 #[inline(never)]
@@ -11948,14 +11978,7 @@ fn free_client_root_on_gpu_raw_mode(
         };
     }
     disable_cuda_limit_for_teardown(g, gpu, client, None);
-    let r = g.rm_free(client, 0, client);
-    trace(
-        b"free client (client, gpu, status)\0",
-        client,
-        gpu,
-        err(r),
-        0,
-    );
+    let r = free_root_in_gsp(g, b"free client (client, gpu, status)\0", client);
     if rm_root_free_confirmed(r) {
         return finish_newly_confirmed_gpu_client_root(g, gpu, client, defer_local_retire, budget);
     }
@@ -19125,6 +19148,187 @@ mod tests {
         });
         // SAFETY: as above
         unsafe { fixture_gsp_regs(false) };
+    }
+
+    /// The GSP register fixture, on while this lives.
+    struct GspRegs;
+    impl GspRegs {
+        fn set(on: bool) {
+            unsafe extern "C" {
+                fn fixture_gsp_regs(on: bool);
+            }
+            // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+            unsafe { fixture_gsp_regs(on) };
+        }
+        fn on() -> Self {
+            Self::set(true);
+            Self
+        }
+    }
+    impl Drop for GspRegs {
+        fn drop(&mut self) {
+            Self::set(false);
+        }
+    }
+
+    fn teardown_root(gpu: u32, owner: u64, client: u32) -> Mirror {
+        Mirror {
+            gpu,
+            owner,
+            client,
+            object: client,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }
+    }
+
+    /// The walk of a teardown sends one free for each client GSP-RM may still have, retained ones and the display
+    /// module's included, and none for a client whose free was confirmed before. What it learns stays on the mirror.
+    /// Without a confirmed stop of GSP-RM every client stays pinned and none is freed a second time.
+    #[test]
+    fn teardown_walk_and_retained_clients_agree_on_what_gsp_rm_freed() {
+        use nv_rs_core::rmapi::status::{BUSY_RETRY, INVALID_OBJECT_HANDLE};
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        let gpu = 0xd1d1;
+        let retained_owner = crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER;
+        let [live, gone, confirmed, late, display] =
+            [0xc1d0_0041u32, 0xc1d0_0042, 0xc1d0_0043, 0xc1d0_0044, 0xc1d0_0045];
+        let clients = [live, gone, confirmed, late, display];
+        let reply = |status: u32| {
+            let mut b = [0u8; 16];
+            wr(&mut b, 12, status);
+            b
+        };
+        // `gone`: its first free ran in GSP-RM after the reply was given up on
+        let replies = [0, INVALID_OBJECT_HANDLE.0, BUSY_RETRY.0, 0].map(reply);
+        let replies = replies.each_ref().map(|r| (fw::function::FREE, &r[..]));
+        let _regs = GspRegs::on();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(teardown_root(gpu, 1, live)));
+                for client in [gone, confirmed, late] {
+                    assert!(add(teardown_root(gpu, retained_owner, client)));
+                    assert!(mark_client_unconfirmed_on_gpu(gpu, client));
+                }
+                assert!(add(teardown_root(gpu, KERNEL_MODESET_OWNER, display)));
+                mark_client_free_confirmed(gpu, confirmed);
+                // a refusal makes only the retry worker wait for that client
+                note_retained_root_backoff(gpu, late, crate::ga10x_gsp::now_ns(), RETRY_COOLDOWN_NS);
+                free_firmware_clients(ga10x::get(gpu).unwrap());
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 4);
+            for (page, client) in [(0, live), (1, gone), (2, late), (3, display)] {
+                assert_eq!(rd(&gsp.test_cmdq_payload(page, 12), 0), client);
+            }
+        });
+        let known = clients.map(|client| is_client_free_confirmed(gpu, client));
+        assert_eq!(known, [true, true, true, false, true]);
+
+        // the stop is not confirmed: all stay pinned, the retry worker has nothing to do, a close frees nothing
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        forget_gpu_with(gpu, Some(&mut gpu_nice), true);
+        assert!(clients.into_iter().all(has_quarantined_client_root));
+        assert_eq!(next_retained_retry_delay_ms_with(retained_owner, 0, &[]), 0);
+        retry_retained_clients_with(
+            &mut gpu_nice,
+            retained_owner,
+            RETRY_COOLDOWN_NS,
+            || u64::MAX,
+            |_, client| panic!("second free of {client:#x}"),
+        );
+        let mut kept = std::vec::Vec::new();
+        close_with(
+            &mut gpu_nice,
+            1,
+            retained_owner,
+            RETRY_COOLDOWN_NS,
+            || 0,
+            |_, client| panic!("second free of {client:#x}"),
+            |client| kept.push(client),
+        );
+        assert_eq!(kept, [live]);
+
+        // confirmed stopped: nothing is left to free
+        forget_gpu_with(gpu, Some(&mut gpu_nice), false);
+        assert!(!clients.into_iter().any(has_client_root));
+        clear_all_mirrors_for_test();
+    }
+
+    /// The pause after a failed free does not change how a teardown waits: a record of GSP-RM in front of the replies
+    /// that a wait without sleeping leaves alone (an `RC_TRIGGERED` while `rc_notify` has no spare slot) is taken, and
+    /// every client GSP-RM frees ends confirmed.
+    #[test]
+    fn teardown_walk_reads_replies_behind_an_rc_during_the_pause_after_a_failed_free() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        let gpu = 0xd1d2;
+        let clients = [0xc1d0_0051u32, 0xc1d0_0052];
+        let rc_fn = nv_rs_core::gpu::gsp_event::active().event("RC_TRIGGERED").unwrap();
+        let (rc, freed) = ([0u8; 0x30], [0u8; 16]);
+        let free = (fw::function::FREE, &freed[..]);
+        let _regs = GspRegs::on();
+        crate::ga10x_gsp::with_test_rm_replies(&[(rc_fn, &rc[..]), free, free], |gsp| {
+            gsp.test_set_rpc_seq(1);
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for client in clients {
+                    assert!(add(teardown_root(gpu, 1, client)));
+                }
+                note_gpu_retry_backoff(gpu, crate::ga10x_gsp::now_ns(), RETRY_COOLDOWN_NS);
+                let g = ga10x::get(gpu).unwrap();
+                assert!(!g.has_rc_notify());
+                free_firmware_clients(g);
+                assert!(g.has_rc_notify());
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+        });
+        assert!(clients.into_iter().all(|client| is_client_free_confirmed(gpu, client)));
+        clear_all_mirrors_for_test();
+    }
+
+    /// Only a program that still waits for its channels gets the error of a teardown: not the display module, not a
+    /// program that is gone, not a client GSP-RM has already freed for its owner.
+    #[test]
+    fn teardown_error_goes_only_to_programs_that_wait() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        let gpu = 0xd1d3;
+        let (live, refused) = (0xc1d0_0061u32, 0xc1d0_0062u32);
+        let (display, gone, freed) = (0xc1d0_0063u32, 0xc1d0_0064u32, 0xc1d0_0065u32);
+        let pa = |slot: usize| 0x10_0000 + 0x100 * slot as u64;
+        let _regs = GspRegs::on();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.test_report_engine(1);
+                let cases = [
+                    (live, 1, 45),
+                    // the program is there and GSP-RM still has its client after a refused free
+                    (refused, 1, 45),
+                    (display, KERNEL_MODESET_OWNER, 0),
+                    (gone, crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER, 0),
+                    (freed, 1, 0),
+                ];
+                for (slot, (client, owner, _)) in cases.into_iter().enumerate() {
+                    assert!(add(teardown_root(gpu, owner, client)));
+                    g.objs.test_add_backed_chan(slot, client, 10 + slot as u32);
+                    g.objs.test_notifier_in_vram(slot, pa(slot));
+                }
+                for client in [refused, gone, freed] {
+                    assert!(mark_client_unconfirmed_on_gpu(gpu, client));
+                }
+                mark_client_free_confirmed(gpu, freed);
+                fail_channels(
+                    g,
+                    None::<&nv_rs_core::rmapi::gpu::GpuClasses<8, nv_rs_core::rmapi::slab::NoAlloc>>,
+                    ChannelsEnd::Teardown,
+                );
+                for (slot, (client, _, info32)) in cases.into_iter().enumerate() {
+                    assert_eq!(g.mem.try_rd32(pa(slot) + 8).unwrap(), info32, "client {client:#x}");
+                }
+            });
+        });
+        clear_all_mirrors_for_test();
     }
 
     #[test]

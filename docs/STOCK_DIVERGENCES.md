@@ -266,6 +266,11 @@ a new entry starts at SD-26.
     (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
     without waiting for the reply under the RM API lock, and frees the client when GSP-RM confirms.
+  - *Teardown of the GPU* (system sleep, AER, removal, SD-48): before GSP-RM is unloaded, every client it may still have
+    gets one free, retained ones too and without their wait after a refusal. A client whose free it confirmed before
+    is left out. The cooldown does not apply here. After an RPC error or timeout the rest is not sent. The host side of
+    the clients then follows the stop of GSP-RM: confirmed, the retained ones are released; not confirmed, all are
+    quarantined, including those GSP-RM has just freed.
 - **Why:** a channel that GSP-RM did not stop can still write through its page tables and to its USERD and notifiers.
   Unmapping them gives an IOMMU fault, and reusing the pages is memory corruption. The cooldown keeps one GPU that does
   not answer from holding the shared RM API lock for 10 s in every close.
@@ -275,9 +280,9 @@ a new entry starts at SD-26.
   program gets `NV_ERR_INVALID_STATE` (`0x40`) on a client after a failed free, or a close takes 10 s once and later
   closes on the same GPU do not.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`, `close`,
-  `step_retained_clients_async`), `src/nvidia/kernel/rmapi_node.rs` (`RETAINED_UNCONFIRMED_OWNER`,
-  `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`), `kernel-open/nvidia/rmapi_node.c`
-  (`nv_rs_retained_retry_work_fn`).
+  `step_retained_clients_async`, `free_firmware_clients`), `src/nvidia/kernel/rmapi_node.rs`
+  (`RETAINED_UNCONFIRMED_OWNER`, `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`),
+  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_retained_retry_work_fn`).
 - **Status:** open.
 
 ## PCIe
@@ -359,8 +364,9 @@ a new entry starts at SD-26.
   saved, and the channels exist again after the resume. The contents of ordinary client video memory are not kept by
   default in 580.178.04; 620.85.02 keeps them.
 - **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
-  notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
-  0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
+  notifier and its listeners are woken, then GSP-RM's clients are freed (as far as it answers, SD-73), then
+  GSP-RM is unloaded with `bInPMTransition` 0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset,
+  CUDA returns an error, programs must start over.
   A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
   the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
 - **Why**: nothing saves GSP-RM's state or the video memory yet.
