@@ -470,9 +470,19 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
     rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
 }
 
+/// The longest `nv_rs_os_sleep_us(20)` may ask for (`usleep_range(20, 25)`).
+const RPC_SLEEP_MAX_NS: u64 = 25_000;
+
+/// Whether the pause before the next poll spins: at first ([`keep_rpc_spinning`]), and in a wait on a short budget, which
+/// ends at `budget_end`, also once a sleep would no longer fit into the rest of it.
 #[inline]
-fn rpc_poll_pause(now: u64, start: u64) {
-    if keep_rpc_spinning(now, start) {
+fn rpc_pause_spins(now: u64, start: u64, budget_end: Option<u64>) -> bool {
+    budget_end.is_some_and(|end| end.saturating_sub(now) < RPC_SLEEP_MAX_NS) || keep_rpc_spinning(now, start)
+}
+
+#[inline]
+fn rpc_poll_pause(now: u64, start: u64, budget_end: Option<u64>) {
+    if rpc_pause_spins(now, start, budget_end) {
         for _ in 0..8 {
             core::hint::spin_loop();
         }
@@ -2978,7 +2988,7 @@ impl Ga10xGsp {
                     if quiet_timeout {
                         let now = now_ns();
                         if now < end {
-                            rpc_poll_pause(now, start);
+                            rpc_poll_pause(now, start, Some(end));
                         }
                     }
                     continue;
@@ -4354,7 +4364,7 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            rpc_poll_pause(now, start);
+            rpc_poll_pause(now, start, quiet_timeout.then_some(end));
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
@@ -9353,7 +9363,7 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
 
 #[cfg(test)]
 mod tests {
-    use super::{gsprm_image_note, rpc_spin_should_continue};
+    use super::{gsprm_image_note, rpc_pause_spins, rpc_spin_should_continue};
     use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
     #[test]
@@ -9395,5 +9405,13 @@ mod tests {
         assert!(!rpc_spin_should_continue(199_999, true));
         assert!(!rpc_spin_should_continue(200_000, false));
         assert!(!rpc_spin_should_continue(200_000, true));
+
+        // a wait on a short budget sleeps only while the sleep fits into the rest of it
+        let end = 500_000;
+        assert!(!rpc_pause_spins(475_000, 0, Some(end)));
+        assert!(rpc_pause_spins(475_001, 0, Some(end)));
+        assert!(rpc_pause_spins(end + 1, 0, Some(end)));
+        assert!(rpc_pause_spins(199_999, 0, Some(end)));
+        assert!(!rpc_pause_spins(475_001, 0, None));
     }
 }

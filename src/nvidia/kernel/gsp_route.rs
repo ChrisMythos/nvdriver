@@ -1072,6 +1072,10 @@ impl Mirror {
     fn is_device(&self) -> bool {
         self.class == 0x80
     }
+    /// A channel group (`0xa06c`) or a channel.
+    fn is_channel_or_group(&self) -> bool {
+        self.class == 0xa06c || is_gsp_channel_class(self.class)
+    }
     /// A device of `gpu`.
     fn is_device_of(&self, gpu: u32) -> bool {
         self.used && self.gpu == gpu && self.is_device()
@@ -2545,7 +2549,7 @@ fn drop_subtree_with<A, F>(
             }
             clear_nonstall_actions(|a| a.gpu == gpu && a.client == client && a.source == e.object);
         }
-        if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+        if e.is_channel_or_group() || e.class == 0x2080 {
             gpu_nice.remove_object(client, e.object);
         }
         let mut unconfirmed_zbc_fallback = false;
@@ -3894,20 +3898,24 @@ fn pre_free_owned_client_root(
         return Some(ST_INVALID_STATE);
     }
     if find_owned_root_any(client, owner).is_some() {
-        free_channel_groups_first(
-            node,
-            engine,
-            Some(owner),
-            client,
-            client,
-            &mut FailedGpus::default(),
-        );
-        if let Err(st) = free_client_inner_for_owner(
+        let mut failed = FailedGpus::default();
+        free_channel_groups_first(node, engine, Some(owner), client, client, &mut failed);
+        if let Err(st) = free_client_inner_scoped_with(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
             client,
             Some(owner),
             false,
+            |gpu, client| {
+                if !failed.contains(gpu) {
+                    return free_client_root_on_gpu(gpu, client);
+                }
+                // no second wait for a reply in this call: the root stays, like after an RPC error of its own free
+                if let Some(g) = ga10x::get(gpu) {
+                    objs::retire_channels_host(g, client, None);
+                }
+                Err(ST_INVALID_STATE)
+            },
         ) {
             // Latch teardown-only on the host client too so a subsequent clean stop
             // that erases the last firmware mirror cannot reopen ordinary ops while
@@ -3956,15 +3964,14 @@ fn pre_free_in_gsp(
         Ok(unbound) => unbound,
         Err(st) => return Some(st),
     };
-    let groups_may_be_gone = free_channel_groups_first(
-        node,
-        engine,
-        Some(owner),
-        client,
-        object,
-        &mut FailedGpus::default(),
-    );
-    // a group's display binding was cleared without a confirmed FB flush: its memory must stay
+    let mut failed = FailedGpus::default();
+    let groups_may_be_gone =
+        free_channel_groups_first(node, engine, Some(owner), client, object, &mut failed);
+    if failed.contains(m.gpu) {
+        // the free of a group ended with an RPC error: no second wait for a reply in this call, the device stays
+        let _ = node.server.mark_client_teardown_only(client);
+    }
+    // or a group's display binding was cleared without a confirmed FB flush: its memory must stay
     if is_client_teardown_only(node, client) {
         return Some(ST_INVALID_STATE);
     }
@@ -9462,7 +9469,8 @@ impl FailedGpus {
 /// before the device and the client. One free per topmost group or channel (GSP-RM frees what is below); invalidated
 /// dependants outside the subtree are left to the native walk. A refused free keeps its mirror for the free of the
 /// device or client, which the caller still sends, as stock asserts the status and continues (`clientFreeResource`);
-/// after an RPC error the GPU goes into `failed` (the caller keeps it across devices) and gets no more. `owner`: the
+/// after an RPC error the GPU goes into `failed` (the caller keeps it across devices) and gets no more: a program's
+/// `RM_FREE` does not send it the free of the device or client either (stock divergence SD-73). `owner`: the
 /// file of the `RM_FREE` (another file's client: none); `None` for the last release of the GPU. Returns whether any
 /// of them may be gone in GSP-RM: its free was confirmed, or its outcome is not known ([`rm_free_refused`]).
 #[inline(never)]
@@ -11971,8 +11979,8 @@ fn pre_free_mirrored_object(
                     r,
                 );
             }
-            if is_device && !rm_free_confirmed(r) && !rm_free_refused(r) {
-                // the native device stays, but GSP-RM may have freed it with everything below it
+            if (is_device || m.is_channel_or_group()) && !rm_free_confirmed(r) && !rm_free_refused(r) {
+                // the native object stays, but GSP-RM may have freed it with everything below it
                 let _ = node.server.mark_client_teardown_only(client);
             }
             let server = &mut node.server;
@@ -12243,6 +12251,13 @@ fn free_client_root_on_gpu(gpu: u32, client: u32) -> Result<RootFreeOk, u32> {
     }
 }
 
+/// Frees GSP-RM mirrors of `client` owned by `owner` (or all if `None`). When `drop_on_error` is
+/// `false` (explicit `0x29` `RM_FREE` pre-pass), an unconfirmed GPU keeps its mirrors and pending
+/// callbacks intact and returns `Err(status)` so `Node` does not free DMA pages out from under
+/// potentially active channels. When `true` (`post` fallback or retained retry), live unconfirmed
+/// mirrors stay retained so callers can retry, while stale mirrors for absent GPUs are dropped.
+/// `rm_free_root` frees the root on one GPU ([`free_client_root_on_gpu`]).
+#[inline(never)]
 fn free_client_inner_scoped_with<A, F>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
@@ -12378,29 +12393,6 @@ where
     )
 }
 
-/// Frees GSP-RM mirrors of `client` owned by `owner` (or all if `None`). When `drop_on_error` is
-/// `false` (explicit `0x29` `RM_FREE` pre-pass), an unconfirmed GPU keeps its mirrors and pending
-/// callbacks intact and returns `Err(status)` so `Node` does not free DMA pages out from under
-/// potentially active channels. When `true` (`post` fallback or retained retry), live unconfirmed
-/// mirrors stay retained so callers can retry, while stale mirrors for absent GPUs are dropped.
-#[inline(never)]
-fn free_client_inner_for_owner<A: nv_rs_core::rmapi::slab::RmAlloc>(
-    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
-    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
-    client: u32,
-    owner: Option<u64>,
-    drop_on_error: bool,
-) -> Result<(), u32> {
-    free_client_inner_scoped_with(
-        gpu_nice,
-        events,
-        client,
-        owner,
-        drop_on_error,
-        free_client_root_on_gpu,
-    )
-}
-
 #[inline(never)]
 fn free_client<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -12408,7 +12400,14 @@ fn free_client<A: nv_rs_core::rmapi::slab::RmAlloc>(
     client: u32,
     owner: u64,
 ) -> u32 {
-    match free_client_inner_for_owner(gpu_nice, Some(events), client, Some(owner), true) {
+    match free_client_inner_scoped_with(
+        gpu_nice,
+        Some(events),
+        client,
+        Some(owner),
+        true,
+        free_client_root_on_gpu,
+    ) {
         Ok(()) => 0,
         Err(st) => st,
     }
@@ -26257,13 +26256,16 @@ mod tests {
         clear_all_mirrors_for_test();
     }
 
-    /// Runs [`pre`] for a free of a device or of its client while the device has a channel group. `replies`: the status
-    /// of each `FREE` GSP-RM answers. Returns the ioctl status word (`None`: the native walk follows), the
+    /// The client, device, channel group and channel of [`pre_free_with_channel_group`].
+    const FREE_TREE: [u32; 4] = [0xc1d0_6002, 0xbeef_6002, 0xbeef_6003, 0xbeef_6004];
+
+    /// Runs [`pre`] for a free of `object`, one of [`FREE_TREE`]. `replies`: the status of each `FREE` GSP-RM answers
+    /// (`None`: a cut reply, an RPC error). Returns the ioctl status word (`None`: the native walk follows), the
     /// `(client, parent, object)` of each `FREE` sent, and whether the client is teardown-only afterwards.
     fn pre_free_with_channel_group(
         escape: u32,
-        whole_client: bool,
-        replies: &[u32],
+        object: u32,
+        replies: &[Option<u32>],
     ) -> (Option<u32>, std::vec::Vec<[u32; 3]>, bool) {
         use nv_rs_core::rmapi::{
             channel::NoEngine,
@@ -26271,7 +26273,7 @@ mod tests {
             status,
         };
         let (gpu, owner) = (0x0000_0100u32, 0x9998u64);
-        let (client, dev, tsg) = (0xc1d0_6002u32, 0xbeef_6002u32, 0xbeef_6003u32);
+        let [client, dev, tsg, channel] = FREE_TREE;
         let mut node = Node::new();
         let caller = Caller {
             owner,
@@ -26280,7 +26282,12 @@ mod tests {
             gpu_access: 1,
             pinned: false,
         };
-        for (parent, new, class) in [(0, client, 0x41), (client, dev, 0x80), (dev, tsg, 0xa06c)] {
+        for (parent, new, class) in [
+            (0, client, 0x41),
+            (client, dev, 0x80),
+            (dev, tsg, 0xa06c),
+            (tsg, channel, 0xc56f),
+        ] {
             let mut alloc = Alloc {
                 root: client,
                 parent,
@@ -26311,7 +26318,6 @@ mod tests {
                 ..EMPTY
             }));
         }
-        let object = if whole_client { client } else { dev };
         let mut top = [0u8; 0xb8];
         wr(&mut top, 0, client);
         wr(&mut top, 4, client);
@@ -26328,13 +26334,14 @@ mod tests {
             .iter()
             .map(|&st| {
                 let mut body = [0u8; 16];
-                wr(&mut body, 12, st);
+                wr(&mut body, 12, st.unwrap_or(0));
                 body
             })
             .collect();
         let framed: std::vec::Vec<(u32, &[u8])> = bodies
             .iter()
-            .map(|b| (fw::function::FREE, &b[..]))
+            .zip(replies)
+            .map(|(b, st)| (fw::function::FREE, &b[..if st.is_some() { 16 } else { 12 }]))
             .collect();
         let (answered, sent) = crate::ga10x_gsp::with_test_rm_replies(&framed, |gsp| {
             let answered = ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -26368,53 +26375,73 @@ mod tests {
     fn pre_frees_channel_groups_in_gsp_before_their_device_or_client() {
         let _guard = lock_mirror();
         clear_all_mirrors_for_test();
-        let (client, dev, tsg) = (0xc1d0_6002u32, 0xbeef_6002u32, 0xbeef_6003u32);
+        let [client, dev, tsg, channel] = FREE_TREE;
         let refused = nv_rs_core::rmapi::status::BUSY_RETRY.0;
         for escape in [0x29, 0x4a] {
-            for (whole_client, last) in [(false, [client, client, dev]), (true, [client, 0, client])]
-            {
+            for (object, last) in [(dev, [client, client, dev]), (client, [client, 0, client])] {
                 let order = std::vec![[client, dev, tsg], last];
                 assert_eq!(
-                    pre_free_with_channel_group(escape, whole_client, &[0, 0]),
+                    pre_free_with_channel_group(escape, object, &[Some(0), Some(0)]),
                     (None, order.clone(), false),
-                    "{escape:#x} {whole_client}"
+                    "{escape:#x} {object:#x}"
                 );
                 // a refused group free does not stop the free of what it is below
                 assert_eq!(
-                    pre_free_with_channel_group(escape, whole_client, &[refused, 0]),
+                    pre_free_with_channel_group(escape, object, &[Some(refused), Some(0)]),
                     (None, order.clone(), false),
-                    "{escape:#x} {whole_client}"
+                    "{escape:#x} {object:#x}"
                 );
                 // the group is gone but the device or client is not: nothing native goes, only teardown is left
                 assert_eq!(
-                    pre_free_with_channel_group(escape, whole_client, &[0, refused]),
+                    pre_free_with_channel_group(escape, object, &[Some(0), Some(refused)]),
                     (Some(refused), order.clone(), true),
-                    "{escape:#x} {whole_client}"
+                    "{escape:#x} {object:#x}"
                 );
                 // the same when the group may be gone, but not if the free of what it is below is confirmed
                 assert_eq!(
-                    pre_free_with_channel_group(escape, whole_client, &[ST_TIMEOUT, refused]),
+                    pre_free_with_channel_group(escape, object, &[Some(ST_TIMEOUT), Some(refused)]),
                     (Some(refused), order.clone(), true),
-                    "{escape:#x} {whole_client}"
+                    "{escape:#x} {object:#x}"
                 );
                 assert_eq!(
-                    pre_free_with_channel_group(escape, whole_client, &[ST_TIMEOUT, 0]),
+                    pre_free_with_channel_group(escape, object, &[Some(ST_TIMEOUT), Some(0)]),
                     (None, order.clone(), false),
-                    "{escape:#x} {whole_client}"
+                    "{escape:#x} {object:#x}"
                 );
                 // the device or client itself may be gone
                 assert_eq!(
-                    pre_free_with_channel_group(escape, whole_client, &[refused, ST_TIMEOUT]),
+                    pre_free_with_channel_group(escape, object, &[Some(refused), Some(ST_TIMEOUT)]),
                     (Some(ST_TIMEOUT), order, true),
-                    "{escape:#x} {whole_client}"
+                    "{escape:#x} {object:#x}"
                 );
+                // after an RPC error of the group free, the device or client gets none
+                assert_eq!(
+                    pre_free_with_channel_group(escape, object, &[None]),
+                    (Some(ST_INVALID_STATE), std::vec![[client, dev, tsg]], true),
+                    "{escape:#x} {object:#x}"
+                );
+            }
+            // the free of a group or channel itself: the client stays usable only if nothing went for sure
+            for (parent, object) in [(dev, tsg), (tsg, channel)] {
+                for (reply, answer, teardown_only) in [
+                    (Some(0), None, false),
+                    (Some(refused), Some(refused), false),
+                    (Some(ST_TIMEOUT), Some(ST_TIMEOUT), true),
+                    (None, Some(ST_INVALID_STATE), true),
+                ] {
+                    assert_eq!(
+                        pre_free_with_channel_group(escape, object, &[reply]),
+                        (answer, std::vec![[client, parent, object]], teardown_only),
+                        "{escape:#x} {object:#x} {reply:?}"
+                    );
+                }
             }
         }
         // nothing went: the client stays usable after the free of a device, but not after its own
-        for whole_client in [false, true] {
+        for object in [dev, client] {
             let (answer, _, teardown_only) =
-                pre_free_with_channel_group(0x29, whole_client, &[refused, refused]);
-            assert_eq!((answer, teardown_only), (Some(refused), whole_client));
+                pre_free_with_channel_group(0x29, object, &[Some(refused), Some(refused)]);
+            assert_eq!((answer, teardown_only), (Some(refused), object == client));
         }
     }
 
