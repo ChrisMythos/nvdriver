@@ -896,6 +896,8 @@ static const struct {
     { { { SEG, P(4) }, { 2 * SEG, P(3) + 0x800 } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(4) + 0x800 }, { 2 * SEG, P(4) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(8) }, { 2 * SEG, 0x800 } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, 0 }, { 2 * SEG, P(8) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(8) }, { 2 * SEG, 0 } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
 };
 
 /* The statuses decided before a record is read. */
@@ -1721,12 +1723,14 @@ PREDICATE_MAIN = r"""
 enum bus { NO_IOMMU, IDENTITY, TRANSLATED };
 enum { NONE = -1, ALL = -2 }; /* instead of a page number */
 
-/* One mapping of PAGES pages; `split` DMA segments, page `bounced` lies in the SWIOTLB pool. */
+/* One mapping of PAGES pages; `split` DMA segments, page `bounced` lies in the SWIOTLB pool. `padded`: the first segment
+ * starts with a guard page (SD-26), one page below IOVA. Nothing may ask about that address (iommu_iova_to_phys). */
 static const struct sync_case {
     enum bus bus;
     int split, bounced;
     bool non_coherent, untrusted, force_bounce;
     bool flag_set_again; /* dma_set_mask() ran after the bounce */
+    bool padded;
     bool needs_sync;
 } sync_cases[] = {
     /* nothing bounced */
@@ -1753,6 +1757,12 @@ static const struct sync_case {
     /* an IOMMU still tells where the pages are when the flag does not */
     { .bus = TRANSLATED, .split = 1, .bounced = ALL, .flag_set_again = true, .needs_sync = true },
     { .bus = TRANSLATED, .split = 3, .bounced = 3, .flag_set_again = true, .needs_sync = true },
+    /* behind a guard page; a segment that holds it holds no bounced page, since the kernel does not merge those */
+    { .bus = TRANSLATED, .split = 1, .bounced = NONE, .padded = true },
+    { .bus = TRANSLATED, .split = 3, .bounced = NONE, .padded = true },
+    { .bus = TRANSLATED, .split = 1, .bounced = NONE, .padded = true, .non_coherent = true, .needs_sync = true },
+    { .bus = TRANSLATED, .split = 3, .bounced = 3, .padded = true, .needs_sync = true },
+    { .bus = TRANSLATED, .split = 3, .bounced = 3, .padded = true, .flag_set_again = true, .needs_sync = true },
 };
 
 static bool check_page(struct nv_rs_rmapi_dma_map *dm, struct nv_rs_rmapi_alloc *alloc, u64 page)
@@ -1767,7 +1777,7 @@ static void run_sync_case(const struct sync_case *c)
 {
     struct pci_dev pdev = { .untrusted = c->untrusted };
     struct device *dev = &pdev.dev;
-    struct page backing[PAGES], *pages[PAGES];
+    struct page backing[PAGES], *pages[PAGES], guard = { .pfn = 0x777 };
     struct scatterlist sgl[SEGMENTS];
     struct nv_rs_rmapi_alloc alloc = { .count = PAGES, .pages = pages };
     struct nv_rs_rmapi_dma_map *dm = calloc(1, sizeof(*dm) + PAGES * sizeof(dm->encoded[0]));
@@ -1795,6 +1805,11 @@ static void run_sync_case(const struct sync_case *c)
         if (c->bus != TRANSLATED && (c->bounced == ALL || (c->bounced >= 0 && (u64)c->bounced / seg_pages == s)))
             sgl[s].dma_address = POOL + P(first);
         sgl[s].dma_length = (unsigned int)P(seg_pages);
+    }
+    if (c->padded) {
+        sgl[0].dma_address -= PAGE_SIZE;
+        sgl[0].dma_length += (unsigned int)PAGE_SIZE;
+        dm->sg_pad_page = &guard;
     }
     dm->dev = dev;
     dm->count = PAGES;

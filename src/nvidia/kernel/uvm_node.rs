@@ -12599,7 +12599,8 @@ mod tests {
             );
         }
 
-        // 3. +4 KiB-aligned (non-64K) single-seg DMA base -> 4 KiB PTEs, 0 batched fetches.
+        // 3. +4 KiB-aligned (non-64K) single-seg DMA base, as behind the guard page of stock divergence SD-26 -> 4 KiB PTEs,
+        //    0 batched fetches.
         let va_4k = 0x2_0060_0000u64;
         let dma_4k = 0x7_0000_1000u64;
         // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.

@@ -4432,7 +4432,8 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
 
 /* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and
  * `sg_pad_charge`. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
- * a CPU sync, and the page addresses read back from it are cleared. */
+ * a CPU sync, and the page addresses read back from it are cleared. That its pages need no sync
+ * (`sg_sync_verified`) was said about this table only and goes with it. */
 static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool mapped)
 {
     u64 pad_pages;
@@ -4440,6 +4441,7 @@ static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool
     if (mapped)
         dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, DMA_ATTR_SKIP_CPU_SYNC);
     sg_free_table(&dm->sgt);
+    dm->sg_sync_verified = false;
     pad_pages = nv_rs_rmapi_dma_free_sg_pad(dm);
     if (pad_pages)
         nv_rs_alloc_reg_uncharge_extra(pad_pages, dm->user_pinned);
@@ -4530,6 +4532,9 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
     }
 }
 
+/* The address of the allocation's first page when its scatterlist is one DMA segment: the page behind the guard page if
+ * there is one (stock divergence SD-26). A guard page that is a segment of its own makes two, and the callers then read
+ * `encoded[]`. */
 static inline bool nv_rs_rmapi_dma_single_sg_base(const struct nv_rs_rmapi_dma_map *dm, u64 *base_out)
 {
     if (!dm->sg_mapped || dm->sgt.nents != 1)
@@ -4589,7 +4594,6 @@ static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
     memset(&dm->sgt, 0, sizeof(dm->sgt));
     dm->sg_mapped = false;
     dm->needs_sync = false;
-    dm->sg_sync_verified = false;
 }
 
 /* Unmaps all DMA maps belonging to `alloc` during final release (`nv_rs_rmapi_alloc_destroy`).
@@ -6754,7 +6758,9 @@ void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma)
  *   dma_need_sync()       is false whenever dma_dev_need_sync() is false (<linux/dma-mapping.h>).
  *   IOMMU leads elsewhere only for a bounced page. Every bounce goes through swiotlb_tbl_map_single(), which clears the
  *                         device's skip-sync flag before it returns the bounced address, so dma_dev_need_sync() is true
- *                         from then on.
+ *                         from then on. Behind a guard page (stock divergence SD-26) the pages start PAGE_SIZE into
+ *                         the first segment, and the callers pass those addresses; the guard page itself is never
+ *                         asked about, as nothing reads or writes it.
  * Only dma_set_mask() sets the flag again. It does not run between a mapping and its check: every lookup raises the
  * mask to its final width before it maps (nv_rs_rmapi_gpu_ensure_default_dma()), and after probe only a raise calls it.
  * The answer may be kept with the mapping: a later bounce clears the flag for the device, but leaves the addresses of
@@ -6802,7 +6808,9 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
         /* `dma_set_mask()` sets the skip-sync flag again, so once the mask was raised (nv_rs_pci_widen_dma()) the
          * flag says nothing about a mapping that was found to need sync before: walk that one.
          * Page 0 is asked about all the same, and it answers for its whole DMA segment: the kernel bounces an entry of
-         * the scatterlist completely or not at all, and never merges a bounced entry with another one. */
+         * the scatterlist completely or not at all, and never merges a bounced entry with another one. So a segment of
+         * several entries has no bounced page, and one that starts with a guard page (stock divergence SD-26) has the
+         * entry of page 0 behind it. `dma_base` is the address of page 0, not of the guard page. */
         if (!dm->needs_sync && nv_rs_dev_dma_skip_sync_safe(dm->dev) &&
             nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
             u64 mapped_bytes = dm->count << PAGE_SHIFT;
@@ -9710,9 +9718,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
  * Returns:
  *   0                `*dma_base_out` is `start_page`'s address, page-aligned, and page `i` of the range is at
  *                    `*dma_base_out + (i << PAGE_SHIFT)`; `*dma_base_out + (count << PAGE_SHIFT)` fits in 64 bits.
- *   NOT_SUPPORTED    optional path declined, use nv_rs_rmapi_os_page_dma_batch: several segments, pages mapped one by
- *                    one, a one-page allocation without a record, imported pages, no device, an unmap pending in the
- *                    range, the whole range not admitted (sync conflict or no memory for its PFN index).
+ *                    A guard page (stock divergence SD-26) is not a page of the range; it only leaves page 0 4 KiB
+ *                    behind the start of the segment, so the caller has to judge the alignment of this address.
+ *   NOT_SUPPORTED    optional path declined, use nv_rs_rmapi_os_page_dma_batch: several segments (a guard page of its
+ *                    own counts), pages mapped one by one, a one-page allocation without a record, imported pages, no
+ *                    device, an unmap pending in the range, the whole range not admitted (sync conflict or no memory
+ *                    for its PFN index).
  *   NO_MEMORY        no memory for the map, its charge or its registry slot; the batched lookup may still succeed in
  *                    smaller windows.
  *   INVALID_ARGUMENT no output pointer, `count == 0`, unknown token, pages outside the allocation or its record,
