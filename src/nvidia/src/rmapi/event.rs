@@ -444,10 +444,6 @@ impl<A: RmAlloc> Table<A> {
         }
         removed
     }
-
-    pub fn release_client_gpus(&mut self, client: u32, gpus: &[u32]) -> usize {
-        self.release_client_gpus_with(client, gpus, |_| {})
-    }
 }
 
 /// Returns whether an RMAPI escape (and, for `RM_CONTROL` / `RM_VID_HEAP_CONTROL`, its command
@@ -531,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn release_client_gpus_drops_only_matching_client_and_gpu_and_bumps_generation() {
+    fn release_client_gpus_with_drops_only_matching_client_and_gpu_and_bumps_generation() {
         let mut table = Table::<DefaultAlloc>::new();
         for (client, handle, gpu_id) in [(1, 0xe0, 10), (1, 0xe1, 20), (2, 0xe2, 10), (1, 0xe3, 10)]
         {
@@ -549,9 +545,15 @@ mod tests {
             });
         }
         let gen0 = table.generation;
-        assert_eq!(table.release_client_gpus(1, &[30]), 0);
+        assert_eq!(table.release_client_gpus_with(1, &[30], |_| {}), 0);
         assert_eq!(table.generation, gen0);
-        assert_eq!(table.release_client_gpus(1, &[10]), 2);
+        let mut released = [0xe0, 0xe3].into_iter();
+        assert_eq!(
+            table.release_client_gpus_with(1, &[10], |event| {
+                assert_eq!(Some(event.handle), released.next());
+            }),
+            2
+        );
         assert_eq!(table.generation, gen0 + 1);
         assert!(table.event(1, 0xe0).is_none());
         assert!(table.event(1, 0xe3).is_none());

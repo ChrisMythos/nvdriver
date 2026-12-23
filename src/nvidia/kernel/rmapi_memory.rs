@@ -259,34 +259,6 @@ pub(crate) fn alloc_locked_cmpxchg_u64(
     }
 }
 
-/// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) 32-bit atomic compare-and-swap with
-/// bounded `BUSY_RETRY` backoff. Safe to call without `nv_rs_rmapi_lock`.
-#[allow(dead_code)]
-pub(crate) fn alloc_locked_cmpxchg_u32(
-    gpu: u32,
-    pages: OsToken,
-    offset: u64,
-    expected: u32,
-    desired: u32,
-) -> Result<u32, NvStatus> {
-    let mut attempt = 0u32;
-    loop {
-        let mut prev = 0u32;
-        // SAFETY: `prev` is a live local; C bridge synchronizes via `nv_rs_rmapi_alloc_lock`.
-        let st = NvStatus(unsafe {
-            nv_rs_rmapi_os_kernel_cmpxchg_u32(gpu, pages, offset, expected, desired, &mut prev)
-        });
-        if st == status::OK {
-            return Ok(prev);
-        }
-        if st != status::BUSY_RETRY || attempt >= KERNEL_WRITE_BUSY_MAX_RETRIES {
-            return Err(st);
-        }
-        attempt += 1;
-        unsafe { nv_rs_rmapi_os_sleep_us(50) };
-    }
-}
-
 /// Releases one atomic-CAS pin acquired via `KernelOs::pin_atomic_backing`.
 pub(crate) fn alloc_locked_unpin_atomic(pages: OsToken) {
     unsafe { nv_rs_rmapi_os_mem_unpin_atomic(pages) };

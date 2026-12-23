@@ -1931,9 +1931,6 @@ fn drop_mem_mapper(client: u32, object: u32) {
     }
 }
 
-/// How many times `close()` re-issues the free for one client before it gives the root mirror up.
-const CLOSE_FREE_TRIES: usize = 3;
-
 fn drop_mem_mapper_client_scoped(client: u32, owner: Option<u64>) {
     let hi = mem_mappers_hi();
     if hi == 0 {
@@ -1948,10 +1945,6 @@ fn drop_mem_mapper_client_scoped(client: u32, owner: Option<u64>) {
             mem_mapper_clear(i);
         }
     }
-}
-
-fn drop_mem_mapper_client(client: u32, owner: u64) {
-    drop_mem_mapper_client_scoped(client, Some(owner));
 }
 
 fn drop_mem_mapper_gpu_client(gpu: u32, client: u32) {

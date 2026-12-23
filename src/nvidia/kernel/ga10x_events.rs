@@ -1042,12 +1042,7 @@ impl<const N: usize> KcbQueue<N> {
         self.queue_reserved_inner(cb, true)
     }
 
-    fn queue_with_reserve_inner(
-        &self,
-        cb: PendingKernelCb,
-        reserve: usize,
-        teardown_completion: bool,
-    ) -> bool {
+    fn queue_inner(&self, cb: PendingKernelCb, teardown_completion: bool) -> bool {
         let _guard = self.lock_kcb();
         if self.stopped.load(Ordering::Acquire) {
             return false;
@@ -1056,7 +1051,7 @@ impl<const N: usize> KcbQueue<N> {
         let head = self.head.load(Ordering::Relaxed);
         let used = tail.wrapping_sub(head) as usize;
         let reserved = self.reserved.load(Ordering::Relaxed) as usize;
-        if used.saturating_add(reserved).saturating_add(reserve) >= N {
+        if used.saturating_add(reserved) >= N {
             return false;
         }
         unsafe {
@@ -1071,17 +1066,12 @@ impl<const N: usize> KcbQueue<N> {
 
     /// Queues a `0x78`/`0x7e` kernel callback for post-lock delivery into unreserved capacity.
     pub(crate) fn queue(&self, cb: PendingKernelCb) -> bool {
-        self.queue_with_reserve_inner(cb, 0, false)
+        self.queue_inner(cb, false)
     }
 
     /// Like [`Self::queue`], marking `cb` as a GPU-teardown error completion.
     pub(crate) fn queue_teardown(&self, cb: PendingKernelCb) -> bool {
-        self.queue_with_reserve_inner(cb, 0, true)
-    }
-
-    /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
-    pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
-        self.queue_with_reserve_inner(cb, reserve, false)
+        self.queue_inner(cb, true)
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
