@@ -298,7 +298,7 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     /// GR context backing buffers whose `tsg_release` unmap/TLB invalidation failed while their
-    /// `ctx_map_root` was still live or quarantined; reclaimed inside `retire_vas(root)` right
+    /// `ctx_map_root` was still held or quarantined; reclaimed inside `retire_vas(root)` right
     /// before `root` is freed for reuse (or during `release_all` at stop).
     unretired_gr_backing: KernelVec<UnretiredGrBacking>,
     chids: [u64; CHIDS / 64],
@@ -1055,6 +1055,16 @@ pub(crate) fn has_vas_root(g: &Ga10xGpu, root: u64) -> bool {
             .any(|v| v.is_live() && v.root == root)
 }
 
+/// Returns `true` while any VA-space entry, live or retained, still holds `root`. The release of the last one
+/// retires or quarantines it ([`vas_release`]).
+fn vas_root_held(g: &Ga10xGpu, root: u64) -> bool {
+    root != 0
+        && g.objs
+            .active_vas()
+            .iter()
+            .any(|v| v.handle != 0 && v.root == root)
+}
+
 /// Returns `true` if `root` is a live or still-unretired kernel-managed VA-space PD3 root
 /// belonging to `space_id` (or any live VA space when `space_id == 0`).
 pub(crate) fn has_vas_root_for_space(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
@@ -1472,9 +1482,10 @@ fn record_unretired_gr_backing(
     if root == 0 || pages.iter().zip(sizes).all(|(&p, s)| p == 0 || s == 0) {
         return true;
     }
-    // Bind deferred reclamation strictly to a live or quarantined VAS root so `retire_vas(root)`
-    // drains these buffers before `root` can be recycled; untracked roots stay reserved until stop.
-    if !has_vas_root(g, root) && !is_vas_space_unretired(g, root, 0) {
+    // Bind deferred reclamation strictly to a held (live or retained) or quarantined VAS root so
+    // `retire_vas(root)` drains these buffers before `root` can be recycled; buffers of untracked roots stay
+    // reserved until stop.
+    if !vas_root_held(g, root) && !is_vas_space_unretired(g, root, 0) {
         return true;
     }
     let entry = UnretiredGrBacking { root, pages, sizes };
@@ -1556,13 +1567,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
     let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas::EMPTY;
     g.objs.shrink_vas_end();
-    if root != 0
-        && !g
-            .objs
-            .active_vas()
-            .iter()
-            .any(|v| v.handle != 0 && v.root == root)
-    {
+    if root != 0 && !vas_root_held(g, root) {
         g.mem.invalidate_pd0_cache_root(root);
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
@@ -6945,8 +6950,19 @@ mod tests {
     }
 
     #[test]
-    fn tsg_release_oom_fallback_retains_backing_on_dead_tsg_slot_until_vas_retire() {
-        with_ram_backed_test_gpu(0x0007_0068, 0x800_0000, 128, false, |g, bitmap, _| {
+    fn unreclaimed_gr_backing_waits_for_a_live_or_retained_vas_root() {
+        for (gpu, retained, oom) in [
+            (0x0007_0068, false, true),
+            (0x0007_006c, false, false),
+            (0x0007_006d, true, true),
+            (0x0007_006e, true, false),
+        ] {
+            unreclaimed_gr_backing_waits_for_vas_root(gpu, retained, oom);
+        }
+    }
+
+    fn unreclaimed_gr_backing_waits_for_vas_root(gpu: u32, retained: bool, oom: bool) {
+        with_ram_backed_test_gpu(gpu, 0x800_0000, 128, false, |g, bitmap, _| {
             let _regs = TestGspRegsGuard::enable();
             g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
 
@@ -6975,18 +6991,25 @@ mod tests {
             g.objs.note_tsg_used(0);
             let used_with_backing = g.mem.int_used;
 
-            // Without pre-reserved `unretired_gr_backing` capacity AND under forced heap OOM,
-            // `tsg_release` clears handle/mthd single-shot while retaining GR backing on dead
-            // TSG slot 0 (blocking reuse) until `retire_vas(root)` drains and frees it.
+            if retained {
+                // GSP-RM did not confirm the free of the VA space: the entry holds the root until it does.
+                mark_vas_retained(g, client, vas_h);
+                assert_eq!(vas_root(g, client, vas_h), None);
+            }
+
+            // `tsg_release` clears handle/mthd single-shot and records the GR backing for `root`. Without
+            // pre-reserved `unretired_gr_backing` capacity AND under forced heap OOM it stays on dead TSG
+            // slot 0 (blocking reuse) instead. `retire_vas(root)` drains and frees it either way.
             TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
             {
-                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                let _oom = oom.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
                 tsg_release(g, 0);
             }
             assert_eq!(g.objs.tsg[0].handle, 0);
             assert_eq!(g.objs.tsg[0].mthd, [0, 0]);
-            assert_eq!(g.objs.tsg[0].ctx_map_root, root);
-            assert_eq!(g.objs.free_tsg_slot(), Some(1));
+            assert_eq!(g.objs.tsg[0].ctx_map_root, if oom { root } else { 0 });
+            assert_eq!(g.objs.free_tsg_slot(), Some(usize::from(oom)));
+            assert_eq!(g.objs.unretired_gr_backing.iter().any(|e| e.root == root), !oom);
             assert_eq!(g.mem.int_used, used_with_backing);
 
             assert!(!vas_release(g, 0), "vas_release must quarantine root while TLB fails");
