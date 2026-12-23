@@ -4450,7 +4450,7 @@ static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool
 /* The one place that turns a DMA segment and a page range into an address. True, with the address of `start_page` in
  * `*base_out`, only when `dma_base` is page-aligned and `dma_base + ((start_page + count) << PAGE_SHIFT)`, the end of
  * the range, fits in 64 bits; neither the shift nor the sum can wrap. Whether the pages belong to the segment is the
- * caller's check. `*base_out` is left alone otherwise. */
+ * caller's check. `*base_out` is left alone otherwise. Stock checks neither (stock divergence SD-79). */
 static bool nv_rs_rmapi_dma_span_base(u64 dma_base, u64 start_page, u64 count, u64 *base_out)
 {
     u64 max_pages = (U64_MAX - dma_base) >> PAGE_SHIFT;

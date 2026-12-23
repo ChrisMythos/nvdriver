@@ -152,6 +152,21 @@ a new entry starts at SD-26.
 - **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
   and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
 
+### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
+- **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA
+  segment and checks neither its alignment nor its end.
+- **nvdriver:** `nv_rs_rmapi_dma_span_base` accepts a segment only if it starts on a page and its end fits in 64 bits. A
+  scatterlist with any other segment, or with one that ends inside a page, is unmapped and the pages are mapped one by
+  one. A lookup that meets such an address returns `INVALID_ADDRESS`.
+- **Why:** a PTE cannot hold an unaligned address, and a sum that wraps would point the GPU at the wrong memory.
+- **Stock's likely reason:** guess: the kernel's DMA API returns page-aligned segments for page-aligned memory, so the
+  case does not occur.
+- **Suspect it when:** mapping system memory fails with `INVALID_ADDRESS` (0x1e), or an allocation that should have one
+  DMA segment is mapped page by page.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_dma_span_base`, `nv_rs_rmapi_dma_map_whole`, comment
+  `stock divergence SD-79`).
+- **Status:** open.
+
 ### SD-52: some UVM page table entries do not have stock's PTE kind
 - **Stock**: From Turing on UVM writes GENERIC_MEMORY (6) in every entry of its own, for system, video and peer memory
   (`make_pte_turing`, 580.178.04 `uvm_turing_mmu.c:32-106`; `make_pte_hopper`, `uvm_hopper_mmu.c:174-200`). An external
