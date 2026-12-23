@@ -269,8 +269,9 @@ a new entry starts at SD-26.
     moves to `RETAINED_UNCONFIRMED_OWNER` with its DMA mappings and memory.
   - *Quarantined:* when the stop of GSP-RM itself is not confirmed, the clients that depend on the GPU move to
     `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed: their memory stays allocated until the next reboot.
-    `release_retained` (SD-49) does not free it either, only GSP-RM's own memory. Nothing uses the memory after that,
-    and it does not pin `nvidia_rs`, which can be unloaded then. The exception is a client that holds a dma-buf imported
+    `release_retained` (SD-49) does not free it either, only GSP-RM's own memory. The driver does not use the memory
+    after that, but the GPU may still reach it as long as it was not reset. UVM refuses new mappings on that GPU. The
+    memory does not pin `nvidia_rs`, which can be unloaded then. The exception is a client that holds a dma-buf imported
     through the display module: that module stays in use, and `nvidia_rs` with it.
   - *Lost GPU:* a GPU found lost (SD-56) counts as not confirmed stopped, so all its clients are quarantined, retained
     ones too. A GPU that is removed or whose DMA was revoked gets no RPC any more, nor does a GSP-RM that reported a
@@ -288,10 +289,16 @@ a new entry starts at SD-26.
     command queue, the rest of a record, the link of the status queue at boot, a falcon to halt.
   - *Teardown-only:* `NV_ESC_RM_FREE` returns GSP-RM's refusal instead of freeing the object anyway. A client left with a
     partial teardown accepts only the free of the client itself and the close of its file; every other call on it answers
-    `NV_ERR_INVALID_STATE`.
+    `NV_ERR_INVALID_STATE`. Only the display module's semaphore surface controls that run without the RM API lock
+    (`fast_semsurf_control`) still work: they use the surface's own system memory, which stays, and not GSP-RM.
   - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything.
+  - *Scanout memory:* if the free of a framebuffer's memory object or context DMA is not confirmed, the display module
+    does not free its video memory but parks it in `nvidia_rs`. It is freed when the free of the display's client is
+    confirmed, or GSP-RM was confirmed stopped. The next open of the GPU by the display module looks for the stop and
+    otherwise sends the free again. Stock ignores the status of `nvRmApiFree` here too (`FreeSurfaceEvoRm`,
+    580.178.04 `src/nvidia-modeset/src/nvkms-surface.c:146`).
   - *Cooldown:* after a timed out or failed RPC, retained clients of that GPU get no free for 30 s
     (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
@@ -307,13 +314,14 @@ a new entry starts at SD-26.
   - *GSP-RM given up:* after the third RPC without an answer (SD-40), the retry worker's frees and flushes included,
     or another fatal error, no free is sent any more and the worker stops. Only a client whose free was confirmed before
     still gets the rest of its cleanup, unless its FB flush needs GSP-RM. The others stay retained until GSP-RM is
-    stopped: they are released if the stop is confirmed and quarantined if not. So none is left when GSP-RM boots again
-    and the count of unanswered RPCs starts from zero.
+    stopped: they are released if the stop is confirmed and quarantined if not. So none waits for this GPU when GSP-RM
+    boots again and the count of unanswered RPCs starts from zero. A confirmed stop settles a client for that GPU only:
+    it stays retained while the GSP-RM of another GPU still has it, or a channel there still uses its memory.
   - *Teardown of the GPU* (system sleep, AER, removal, SD-48): before GSP-RM is unloaded, every client it may still have
     gets one free, retained ones too and without their wait after a refusal. A client whose free it confirmed before
     is left out. The cooldown does not apply here. After an RPC error or timeout the rest is not sent. The host side of
-    the clients then follows the stop of GSP-RM: confirmed, the retained ones are released; not confirmed, all are
-    quarantined, including those GSP-RM has just freed.
+    the clients then follows the stop of GSP-RM: confirmed, the retained ones are released, unless another GPU still
+    keeps them as above; not confirmed, all are quarantined, including those GSP-RM has just freed.
 - **Why:** a channel that GSP-RM did not stop can still write through its page tables and to its USERD and notifiers.
   Unmapping them gives an IOMMU fault, and reusing the pages is memory corruption. The cooldown keeps one GPU that does
   not answer from holding the shared RM API lock for 10 s in every close. SD-40 limits that to three RPCs, but without
@@ -322,13 +330,16 @@ a new entry starts at SD-26.
   GSP-RM that times out needs a GPU reset, which stops DMA anyway.
 - **Suspect it when:** memory of a program that has exited stays allocated, a GPU stays pinned after its last user, a
   program gets `NV_ERR_INVALID_STATE` (`0x40`) on a client after a failed free or a failed FB flush of the display's
-  instance memory, or a close takes 10 s once and later closes on the same GPU do not.
+  instance memory, or a close takes 10 s once and later closes on the same GPU do not. Video memory is missing after a
+  display teardown, with `VRAM token ... parked for client` in the kernel log.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`,
   `pre_unbind_native_disp_object_with`, `close`, `step_retained_clients_async`, `free_firmware_clients`),
   `src/nvidia/kernel/ga10x_gsp.rs` (`rpc_refused`, `short_wait_settled`), `src/nvidia/kernel/ga10x.rs`
   (`fb_flush_until`), `src/nvidia/kernel/rmapi_node.rs`
   (`RETAINED_UNCONFIRMED_OWNER`, `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`),
-  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_retained_retry_work_fn`).
+  `src/nvidia/kernel/uvm_node.rs` (`ensure_ready`), `kernel-open/nvidia/rmapi_node.c`
+  (`nv_rs_retained_retry_work_fn`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_vram_release`),
+  `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_vram_park`, `nv_rs_modeset_dma_reclaim`).
 - **Status:** open.
 
 ## PCIe

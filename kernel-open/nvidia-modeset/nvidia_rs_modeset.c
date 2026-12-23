@@ -1301,6 +1301,8 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 	return st == 0U || st == 0x57U;
 }
 
+/* Frees scanout video memory, or parks it in the core module when a free of its RM objects was not confirmed (stock
+ * divergence SD-73). */
 static void kms_vram_release(struct nv_rs_kms_device *dev, u64 *token_p,
 			     void **park_desc_p, bool rm_freed)
 {

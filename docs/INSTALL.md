@@ -457,7 +457,7 @@ sudo rmmod nvidia_rs
 
 Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
 
-The memory of the programs that had a client on this GPU is not freed by this and stays allocated until the next reboot (`docs/STOCK_DIVERGENCES.md`, SD-73).
+The memory of the programs that had a client on this GPU is not freed by this and stays allocated until the next reboot (`docs/STOCK_DIVERGENCES.md`, SD-73). If such a program held a dma-buf imported through the display module, that module and `nvidia_rs` stay in use and the `rmmod` commands above fail. Then only a reboot helps.
 
 Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
 

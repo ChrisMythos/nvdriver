@@ -752,6 +752,7 @@ void nv_rs_modeset_vram_park_discard(void *reserved)
 	kfree(reserved);
 }
 
+/* Keeps scanout video memory until the free of its client or the stop of GSP-RM is confirmed (stock divergence SD-73). */
 void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *reserved)
 {
 	struct nv_rs_retained_dma *r = (struct nv_rs_retained_dma *)reserved;
