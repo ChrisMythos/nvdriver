@@ -242,9 +242,9 @@ a new entry starts at SD-26.
   split stays, and the ranges of the new half still point at the freed wrapper. Linux 6.3 and later preallocates before
   `.open` and has no failure after it.
 - **nvdriver**: `nv_rs_uvm_vma_close` takes an empty VMA as this rollback and calls `nv_rs_uvm_file_vma_unsplit` with
-  the boundary that `.open` split. The upper ranges return to the original VMA, the two VA ranges become one unless a
-  policy call separated them in between, and the two backing slots become one. If there is no memory for the joined
-  backing pointer array, the two backing slots stay; every user of that table accepts them.
+  the boundary that `.open` split. The upper ranges return to the original VMA, the two VA ranges become one unless
+  their policies differ (a policy call before or after `.open`), and the two backing slots become one. If there is no
+  memory for the joined backing pointer array, the two backing slots stay; every user of that table accepts them.
 - **Why**: the VA range table has a fixed size here, stock's range tree does not. Left-over splits would fill it, and a
   later split of a valid mapping would then disable that mapping.
 - **Stock's likely reason**: Guess: the rollback close was not considered; extra ranges under one VMA are normal for
@@ -293,7 +293,8 @@ a new entry starts at SD-26.
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c:876-880` [A]. `uvm_mmap` over an existing semaphore pool calls
   `uvm_mem_map_cpu_user`, which returns `NV_OK` without mapping anything when the pool is already mapped
   (`uvm_mem.c:839`). The second `mmap` succeeds, but its pages are not there.
-- **nvdriver**: the second `mmap` fails with `EADDRINUSE` while the first mapping exists.
+- **nvdriver**: the second `mmap` fails with `EADDRINUSE` while the first CPU mapping is active. A mapping that a split or
+  move has disabled does not count, even while its VMAs still exist.
 - **Why**: a pool records one CPU mapping. With two of them, on a `/dev/nvidia-uvm` file that two processes share, the
   close of one would clear the record and revoke the pages of the other.
 - **Stock's likely reason**: guess: the early return serves internal callers; one process cannot map a pool twice, because
@@ -311,10 +312,11 @@ a new entry starts at SD-26.
   and the parent's stay in place. The exception is a program that clears the flag with `madvise(MADV_KEEPONFORK)`, and
   `VM_DONTCOPY` with `MADV_DOFORK`, on a kernel before 6.9, which copies the entries before it calls `.open`: they are
   removed from both, as in stock, and the driver maps the parent's pages again at once. If that fails, the parent's
-  mapping is disabled and its managed range closed.
+  mapping is disabled. For managed memory its range is closed as well; a semaphore pool stays and can be mapped again.
 - **Why**: managed memory here is populated when it is mapped, not by CPU faults, so entries that a fork removes from the
   parent do not come back by themselves.
-- **Stock's likely reason**: its CPU fault handler maps the parent's pages again on the next access.
+- **Stock's likely reason**: guess: its CPU fault handler maps the parent's pages again on the next access, so it does
+  not need the flag from the start.
 - **Suspect it when**: `/proc/<pid>/smaps` shows the flag `wf` on a UVM mapping, `madvise` on it behaves differently
   from stock, or, before 6.9, a parent gets `SIGBUS` on managed memory after a fork with both flags cleared.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_mmap`, comment `stock divergence SD-77`;
