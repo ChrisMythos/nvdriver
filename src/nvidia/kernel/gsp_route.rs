@@ -3690,15 +3690,13 @@ pub(crate) fn reject_teardown_only(
     }
 }
 
-/// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
-/// kernel side's own. `Some(ioctl result)` when handled. Also enforces teardown-only gating while any unconfirmed or
-/// DMA-quarantined client root remains live.
 /// Applies pre-free root-client teardown safeguards shared by `NV_ESC_RM_FREE` (`0x29`)
 /// and `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, FREE/HW_FREE naming `client` itself):
-/// refuses quarantined clients with `ST_INVALID_STATE`, frees any owned GSP-RM root before
-/// native teardown releases DMA mappings, and latches teardown-only on failure.
+/// refuses quarantined clients with `ST_INVALID_STATE`, frees any owned GSP-RM root (its channel
+/// groups first) before native teardown releases DMA mappings, and latches teardown-only on failure.
 fn pre_free_owned_client_root(
-    node: &mut crate::rmapi_node::Node,
+    node: &mut Node,
+    engine: &mut dyn Engine,
     owner: u64,
     client: u32,
 ) -> Option<u32> {
@@ -3707,6 +3705,14 @@ fn pre_free_owned_client_root(
         return Some(ST_INVALID_STATE);
     }
     if find_owned_root_any(client, owner).is_some() {
+        free_channel_groups_first(
+            node,
+            engine,
+            Some(owner),
+            client,
+            client,
+            &mut FailedGpus::default(),
+        );
         if let Err(st) = free_client_inner_for_owner(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
@@ -3728,6 +3734,54 @@ fn pre_free_owned_client_root(
     None
 }
 
+/// The GSP-RM side of a free of `client`'s `object` by the file `owner`, before `Node::execute_full` unmaps GPU VA
+/// page tables and frees or IOMMU-unmaps the memory (`NV_ESC_RM_FREE`, and `NV_ESC_RM_VID_HEAP_CONTROL` FREE /
+/// HW_FREE): channels are stopped while everything they use is still mapped. As in stock 580.178.04, the channel
+/// groups and channels of a device or client go first ([`free_channel_groups_first`]), then the object itself.
+/// `parent` is only used for a mirror without one (NVOS32 names the device there, not the parent).
+/// `Some(status)`: the free ends here with it and nothing is freed natively.
+#[inline(never)]
+fn pre_free_in_gsp(
+    node: &mut Node,
+    engine: &mut dyn Engine,
+    owner: u64,
+    client: u32,
+    parent: u32,
+    object: u32,
+) -> Option<u32> {
+    if node.server.client_owner(client) != Some(owner) {
+        return None;
+    }
+    if object == client {
+        return pre_free_owned_client_root(node, engine, owner, client);
+    }
+    if is_client_teardown_only(node, client) {
+        return Some(ST_INVALID_STATE);
+    }
+    let m = find(client, object)?;
+    let groups_freed = free_channel_groups_first(
+        node,
+        engine,
+        Some(owner),
+        client,
+        object,
+        &mut FailedGpus::default(),
+    );
+    // a group's display binding was cleared without a confirmed FB flush: its memory must stay
+    if is_client_teardown_only(node, client) {
+        return Some(ST_INVALID_STATE);
+    }
+    let refused = pre_free_mirrored_object(node, client, parent, object, m);
+    if refused.is_some() && groups_freed {
+        // the device stays, but native channels below it have no GSP-RM channel any more
+        let _ = node.server.mark_client_teardown_only(client);
+    }
+    refused
+}
+
+/// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
+/// kernel side's own. `Some(ioctl result)` when handled. Also enforces teardown-only gating while any unconfirmed or
+/// DMA-quarantined client root remains live.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pre(
@@ -3769,38 +3823,10 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
-        // Free GSP-mirrored clients and objects in GSP-RM BEFORE `Node::execute_full` unmaps GPU
-        // VA page tables and IOMMU-unmaps / frees sysmem allocations, matching stock
-        // `ogkm-620.73.04` (`kernel_channel.c:1303` / `alloc_free.c:1003`) so channels are
-        // preempted and stopped while all DMA mappings remain valid.
-        if node.server.client_owner(client) == Some(owner) {
-            if object == client {
-                if let Some(st) = pre_free_owned_client_root(node, owner, client) {
-                    wr(top, 12, st);
-                    return Some(0);
-                }
-                return None;
-            }
-            if is_client_teardown_only(node, client) {
-                wr(top, 12, ST_INVALID_STATE);
-                return Some(0);
-            }
-            if let Some(m) = find(client, object) {
-                if let Some(st) = pre_free_mirrored_object(node, client, parent, object, m) {
-                    wr(top, 12, st);
-                    return Some(0);
-                }
-                return None;
-            }
+        if let Some(st) = pre_free_in_gsp(node, engine, owner, client, parent, object) {
+            wr(top, 12, st);
+            return Some(0);
         }
-        free_channel_groups_first(
-            node,
-            engine,
-            Some(owner),
-            client,
-            object,
-            &mut FailedGpus::default(),
-        );
         return None;
     }
     // NV_ESC_RM_VID_HEAP_CONTROL FREE / HW_FREE free like NV_ESC_RM_FREE: same hooks.
@@ -3825,29 +3851,11 @@ pub(crate) fn pre(
                     unpublish_fast_semsurf(client, object);
                 }
             }
-            if let Some(st) = pre_free(node, owner, client, rd(top, 4), object) {
+            if let Some(st) = pre_free(node, owner, client, rd(top, 4), object)
+                .or_else(|| pre_free_in_gsp(node, engine, owner, client, rd(top, 4), object))
+            {
                 wr(top, 0x14, st);
                 return Some(0);
-            }
-            if node.server.client_owner(client) == Some(owner) {
-                if object == client {
-                    if let Some(st) = pre_free_owned_client_root(node, owner, client) {
-                        wr(top, 0x14, st);
-                        return Some(0);
-                    }
-                    return None;
-                }
-                if is_client_teardown_only(node, client) {
-                    wr(top, 0x14, ST_INVALID_STATE);
-                    return Some(0);
-                }
-                if let Some(m) = find(client, object) {
-                    if let Some(st) = pre_free_mirrored_object(node, client, m.parent, object, m) {
-                        wr(top, 0x14, st);
-                        return Some(0);
-                    }
-                    return None;
-                }
             }
         }
         return None;
@@ -9185,14 +9193,15 @@ impl FailedGpus {
     }
 }
 
-/// Before an `RM_FREE` of a device (`object`, a GSP-RM `0x80`) or of a whole client (`object == client`): each
-/// device's topmost channel groups and channels are freed in GSP-RM first, in pending-free-list order, where stock RM
-/// sends each object's free as it destroys it (`serverFreeResourceRpcUnderLock`). Otherwise nvdriver's walk unmaps
-/// their memory before GSP-RM hears of the free. One free per topmost group or channel (GSP-RM frees what is below);
-/// invalidated dependants outside the subtree are left to the walk. A refused free keeps its mirror for the device
-/// free and the walk goes on, as stock asserts the status and continues (`clientFreeResource`); after an RPC error
-/// the GPU goes into `failed` (the caller keeps it across devices) and gets no more. `owner`: the file of the
-/// `RM_FREE` (another file's client: none); `None` for the last release of the GPU.
+/// Before GSP-RM is asked to free a device (`object`, a GSP-RM `0x80`) or a whole client (`object == client`): each
+/// device's topmost channel groups and channels are freed there first, in pending-free-list order. Stock RM sends each
+/// object's free as it destroys it (`serverFreeResourceRpcUnderLock`), so its GSP-RM gets these (`freePriority` 1)
+/// before the device and the client. One free per topmost group or channel (GSP-RM frees what is below); invalidated
+/// dependants outside the subtree are left to the native walk. A refused free keeps its mirror for the free of the
+/// device or client, which the caller still sends, as stock asserts the status and continues (`clientFreeResource`);
+/// after an RPC error the GPU goes into `failed` (the caller keeps it across devices) and gets no more. `owner`: the
+/// file of the `RM_FREE` (another file's client: none); `None` for the last release of the GPU. Returns whether
+/// GSP-RM confirmed the free of any.
 #[inline(never)]
 fn free_channel_groups_first(
     node: &mut Node,
@@ -9201,12 +9210,12 @@ fn free_channel_groups_first(
     client: u32,
     object: u32,
     failed: &mut FailedGpus,
-) {
+) -> bool {
     if object != client && find(client, object).is_none_or(|m| !m.is_device()) {
-        return;
+        return false;
     }
     if object == client && find_root_by_client(client).is_none() {
-        return;
+        return false;
     }
     let bound = nv_rs_core::rmapi::gpu::Bound {
         classes: &mut node.classes,
@@ -9220,12 +9229,14 @@ fn free_channel_groups_first(
         .high_priority_free_roots(owner, client, object, &bound);
     // the server's own selection, complete without allocating; nothing below frees in the server
     let mut disp_flush_pending = false;
+    let mut any_freed = false;
     for &handle in roots {
         // host-side objects are the native walk's alone
         let Some(m) = find(client, handle) else {
             continue;
         };
-        if !failed.contains(m.gpu) {
+        // GSP-RM confirmed this client's own free earlier: only local retirement is left
+        if !failed.contains(m.gpu) && !is_client_free_confirmed(m.gpu, client) {
             if let Some(res) = rm_free_object(
                 &mut node.gpu_nice,
                 Some(&mut node.classes.events),
@@ -9234,6 +9245,7 @@ fn free_channel_groups_first(
                 handle,
                 false,
             ) {
+                any_freed |= rm_free_confirmed(res.rm);
                 if res.disp_flush_pending {
                     disp_flush_pending = true;
                 }
@@ -9253,6 +9265,7 @@ fn free_channel_groups_first(
     if disp_flush_pending {
         let _ = node.server.mark_client_teardown_only(client);
     }
+    any_freed
 }
 
 /// Before the last release of `gpu`'s device node, which frees every device of the GPU: [`free_channel_groups_first`]
@@ -25280,6 +25293,148 @@ mod tests {
         purge_deferred_kcbs_gpu(gpu_ok);
         purge_deferred_kcbs_gpu(gpu_fail);
         clear_all_mirrors_for_test();
+    }
+
+    /// Runs [`pre`] for a free of a device or of its client while the device has a channel group. `replies`: the status
+    /// of each `FREE` GSP-RM answers. Returns the ioctl status word (`None`: the native walk follows), the
+    /// `(client, parent, object)` of each `FREE` sent, and whether the client is teardown-only afterwards.
+    fn pre_free_with_channel_group(
+        escape: u32,
+        whole_client: bool,
+        replies: &[u32],
+    ) -> (Option<u32>, std::vec::Vec<[u32; 3]>, bool) {
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            server::{Alloc, Caller},
+            status,
+        };
+        let (gpu, owner) = (0x0000_0100u32, 0x9998u64);
+        let (client, dev, tsg) = (0xc1d0_6002u32, 0xbeef_6002u32, 0xbeef_6003u32);
+        let mut node = Node::new();
+        let caller = Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        };
+        for (parent, new, class) in [(0, client, 0x41), (client, dev, 0x80), (dev, tsg, 0xa06c)] {
+            let mut alloc = Alloc {
+                root: client,
+                parent,
+                new,
+                class,
+                flags: 0,
+            };
+            let size = nv_rs_core::rmapi::abi::parameter_size(class, true).unwrap();
+            let mut params = std::vec![0u8; size as usize];
+            assert_eq!(
+                node.server.alloc(
+                    &caller,
+                    &mut alloc,
+                    true,
+                    &mut params,
+                    &mut crate::uvm_node::tests::NoOpObjects,
+                ),
+                status::OK,
+                "{class:#x}"
+            );
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent,
+                object: new,
+                class: if new == client { CLASS_ROOT } else { class },
+                ..EMPTY
+            }));
+        }
+        let object = if whole_client { client } else { dev };
+        let mut top = [0u8; 0xb8];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, client);
+        let (len, status_at) = if escape == 0x29 {
+            wr(&mut top, 8, object);
+            (0x10, 12)
+        } else {
+            // NVOS32 HW_FREE of `hResourceHandle`
+            wr(&mut top, 8, 20);
+            wr(&mut top, 0x28, object);
+            (0xb8, 0x14)
+        };
+        let bodies: std::vec::Vec<[u8; 16]> = replies
+            .iter()
+            .map(|&st| {
+                let mut body = [0u8; 16];
+                wr(&mut body, 12, st);
+                body
+            })
+            .collect();
+        let framed: std::vec::Vec<(u32, &[u8])> = bodies
+            .iter()
+            .map(|b| (fw::function::FREE, &b[..]))
+            .collect();
+        let (answered, sent) = crate::ga10x_gsp::with_test_rm_replies(&framed, |gsp| {
+            let answered = ga10x::with_test_control_gpu(gpu, gsp, || {
+                pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    escape,
+                    &mut top[..len],
+                    &mut [],
+                    &mut [],
+                )
+            });
+            let sent = (0..gsp.test_cmdq_writes())
+                .map(|page| {
+                    let b = gsp.test_cmdq_payload(page, 12);
+                    [rd(&b, 0), rd(&b, 4), rd(&b, 8)]
+                })
+                .collect();
+            (answered, sent)
+        });
+        let teardown_only = is_client_teardown_only(&node, client);
+        clear_all_mirrors_for_test();
+        (answered.map(|_| rd(&top, status_at)), sent, teardown_only)
+    }
+
+    /// As stock's pending-free list: channel groups (`freePriority` 1), then the device or client they are below, and
+    /// all of it before the native walk.
+    #[test]
+    fn pre_frees_channel_groups_in_gsp_before_their_device_or_client() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        let (client, dev, tsg) = (0xc1d0_6002u32, 0xbeef_6002u32, 0xbeef_6003u32);
+        let refused = nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        for escape in [0x29, 0x4a] {
+            for (whole_client, last) in [(false, [client, client, dev]), (true, [client, 0, client])]
+            {
+                let order = std::vec![[client, dev, tsg], last];
+                assert_eq!(
+                    pre_free_with_channel_group(escape, whole_client, &[0, 0]),
+                    (None, order.clone(), false),
+                    "{escape:#x} {whole_client}"
+                );
+                // a refused group free does not stop the free of what it is below
+                assert_eq!(
+                    pre_free_with_channel_group(escape, whole_client, &[refused, 0]),
+                    (None, order.clone(), false),
+                    "{escape:#x} {whole_client}"
+                );
+                // the group is gone but the device or client is not: nothing native goes, only teardown is left
+                assert_eq!(
+                    pre_free_with_channel_group(escape, whole_client, &[0, refused]),
+                    (Some(refused), order, true),
+                    "{escape:#x} {whole_client}"
+                );
+            }
+        }
+        // nothing went: the client stays usable
+        let (answer, _, teardown_only) =
+            pre_free_with_channel_group(0x29, false, &[refused, refused]);
+        assert_eq!((answer, teardown_only), (Some(refused), false));
     }
 
     #[test]

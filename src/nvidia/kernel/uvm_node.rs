@@ -6519,7 +6519,7 @@ pub(crate) fn test_tree_ensure_ready(gpu_id: u32, client: u32) -> Result<(), NvS
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
@@ -11190,7 +11190,7 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    struct NoOpObjects;
+    pub(crate) struct NoOpObjects;
 
     #[cfg(not(nv_rs_edu_guest))]
     impl nv_rs_core::rmapi::server::Objects for NoOpObjects {
