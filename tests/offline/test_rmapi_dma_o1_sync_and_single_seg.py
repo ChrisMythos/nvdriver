@@ -898,19 +898,26 @@ int main(void)
     dm->sgt.orig_nents = 2;
     dm->count = 8;
     dm->sg_sync_verified = false;
-    ctx.offset = 0;
-    ctx.length = 8 * PAGE_SIZE;
-    ctx.needs_sync = false;
+    alloc.count = 8;
     reset_probes(0x10000ULL + 5);
-    nv_rs_dma_check_needs_sync(dm, &ctx);
-    assert(ctx.needs_sync == true);
+    assert(nv_rs_dma_check_whole_sg_sync(&alloc, dm) == true);
     assert(g_sync_probe_calls == 6);
+    assert(dm->sg_sync_verified == false);
 
-    ctx.needs_sync = false;
     reset_probes(U64_MAX);
+    assert(nv_rs_dma_check_whole_sg_sync(&alloc, dm) == false);
+    assert(g_sync_probe_calls == 8);
+    assert(dm->sg_sync_verified == true);
+
+    /* A later range check, here across the two segments, asks nothing about any page. */
+    ctx.offset = 3 * PAGE_SIZE + 0x10;
+    ctx.length = 2 * PAGE_SIZE;
+    ctx.needs_sync = false;
+    reset_probes(0x10000ULL + 4);
     nv_rs_dma_check_needs_sync(dm, &ctx);
     assert(ctx.needs_sync == false);
-    assert(g_sync_probe_calls == 8);
+    assert(g_sync_probe_calls == 0);
+    alloc.count = N_PAGES;
 
     /* 3. `nv_rs_rmapi_dma_try_single_span` & `nv_rs_rmapi_dma_read_mapped`. */
     u64 base = 0;
