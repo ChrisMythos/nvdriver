@@ -2585,7 +2585,9 @@ impl Ga10xGsp {
 
     /// `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c`): nothing is sent to a GSP-RM that is not running or marked
     /// fatal, or on a GPU that is gone. A wait for GSP-RM ends on it too, in a round that found the awaited message not
-    /// in the status queue: as in `_kgspRpcRecvPoll`, the queue is read first, so a reply already there is taken.
+    /// in the status queue: as in `_kgspRpcRecvPoll`, the queue is read first, so a reply found there is taken. On the
+    /// 615+ framing the queue's head is a BAR0 register, which does not read once the GPU is removed: a reply behind
+    /// the head read last is then not found.
     fn rpc_refused(&self) -> bool {
         !self.running || self.fatal || self.gpu_gone()
     }
@@ -7873,12 +7875,22 @@ fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
 /// published in it one element each, and the posted ring full.
 #[cfg(test)]
 fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_gmc_pci(records, |gsp| {
+        gsp.pci = ptr::null_mut();
+        run(gsp)
+    })
+}
+
+/// [`with_test_gmc_status`] with the PCI handle of the DMA fixture as `gsp.pci`: it reaches the register fixture too.
+#[cfg(test)]
+fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV};
     let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_gsp_regs(on: bool);
+        fn fixture_gsp_regs_of(pci: *mut c_void);
     }
     struct RegsOff;
     impl Drop for RegsOff {
@@ -7947,7 +7959,11 @@ fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xG
         gsp.test_post_event(1, event);
     }
 
+    // SAFETY: a switch of the single-threaded test adapter; nothing reads a register once `pci` is closed below
+    unsafe { fixture_gsp_regs_of(pci) };
+    gsp.pci = pci;
     let result = run(gsp);
+    gsp.pci = ptr::null_mut();
     gsp.shm.free(&mut gsp.dma);
     assert!(gsp.dma.close_in_place().is_ok());
     drop(state);
@@ -7955,7 +7971,7 @@ fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xG
     result
 }
 
-/// While this lives, the DMA of every PCI handle of the test adapter is revoked, from `after_ms` on.
+/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on.
 #[cfg(test)]
 struct TestDmaRevoked(Option<std::thread::JoinHandle<()>>);
 #[cfg(test)]
@@ -7967,6 +7983,10 @@ impl TestDmaRevoked {
         // SAFETY: an atomic switch of the test adapter
         unsafe { fixture_suspend_dma_revoke(revoked) };
     }
+    fn now() -> Self {
+        Self::set(true);
+        Self(None)
+    }
     fn from(after_ms: u64) -> Self {
         Self(Some(std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(after_ms));
@@ -7977,7 +7997,9 @@ impl TestDmaRevoked {
 #[cfg(test)]
 impl Drop for TestDmaRevoked {
     fn drop(&mut self) {
-        self.0.take().unwrap().join().unwrap();
+        if let Some(thread) = self.0.take() {
+            thread.join().unwrap();
+        }
         Self::set(false);
     }
 }
@@ -8003,23 +8025,8 @@ fn test_pci_remove(pci: *mut c_void) {
     unsafe extern "C" {
         fn fixture_pci_remove(pci: *mut c_void);
     }
-    // SAFETY: the callers pass a handle of [`with_test_pci`]
+    // SAFETY: the callers pass a handle of [`with_test_pci`] or [`with_test_gmc_pci`]
     unsafe { fixture_pci_remove(pci) };
-}
-
-/// [`with_test_gmc_status`] on the PCI handle `pci`, which reaches the register fixture.
-#[cfg(test)]
-fn with_test_gmc_pci(pci: *mut c_void, records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)) {
-    unsafe extern "C" {
-        fn fixture_gsp_regs_of(pci: *mut c_void);
-    }
-    with_test_gmc_status(records, |gsp| {
-        // SAFETY: the fixture's registers are this handle's too until they are switched off
-        unsafe { fixture_gsp_regs_of(pci) };
-        gsp.pci = pci;
-        run(gsp);
-        gsp.pci = ptr::null_mut();
-    });
 }
 
 /// A GPU that is gone and a GSP-RM marked fatal get no RPC, and every wait for GSP-RM ends soon after, not at its
@@ -8074,34 +8081,35 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
         });
     });
 
-    with_test_pci(|pci| {
-        // the head register still reads, no record comes
-        with_test_gmc_pci(pci, &[], |gsp| {
-            ends(gsp, "615 reply", &|gsp| {
-                let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
-                gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
-            });
-            ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
-            ends(gsp, "GSP_SUSPEND", &|gsp| {
-                gsp.suspend_gmc();
-                Err(ENODEV)
-            });
+    // the head register still reads, no record comes
+    with_test_gmc_pci(&[], |gsp| {
+        ends(gsp, "615 reply", &|gsp| {
+            let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+            gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
         });
-        // the head record is never published whole
-        with_test_gmc_pci(pci, &[(NVDM_TYPE_RM_RPC, &[0; 0x1800])], |gsp| {
-            ends(gsp, "stalled head", &|gsp| {
-                gsp.gmc_rx_stalls = GMC_RX_STALL_RETRIES;
-                gsp.gmc_head_settled_until(None)
-            });
-            test_pci_remove(pci);
-            assert_eq!(gsp.send_gmc(NVDM_TYPE_GMCAPI, 8), Err(ENODEV));
-            assert_eq!(Regs(ptr::null_mut()).rd(msgq_gmc::gsp_queue_head(0)), 0);
+        ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
+        ends(gsp, "GSP_SUSPEND", &|gsp| {
+            gsp.suspend_gmc();
+            Err(ENODEV)
         });
+    });
+    // the head record is never published whole
+    with_test_gmc_pci(&[(NVDM_TYPE_RM_RPC, &[0; 0x1800])], |gsp| {
+        ends(gsp, "stalled head", &|gsp| {
+            gsp.gmc_rx_stalls = GMC_RX_STALL_RETRIES;
+            gsp.gmc_head_settled_until(None)
+        });
+        // not a removed GPU: its registers refuse the send anyway
+        let _lost = TestDmaRevoked::now();
+        assert_eq!(gsp.send_gmc(NVDM_TYPE_GMCAPI, 8), Err(ENODEV));
+        assert_eq!(Regs(gsp.pci).rd(msgq_gmc::gsp_queue_head(0)), 0);
     });
 }
 
 /// A reply that GSP-RM wrote before the GPU went is taken, also from behind an event; only then does the wait end
-/// (`_kgspRpcRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`).
+/// (`_kgspRpcRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`). The 580 queue is in system memory whole.
+/// The head of the 615+ one is a BAR0 register, which still reads when only the DMA is revoked. Once the GPU is
+/// removed, the queue ends at the head read last (`msgqRxGetReadAvailable`, 620.70.06 `msgq.c:416`).
 #[cfg(test)]
 #[test]
 fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
@@ -8121,29 +8129,43 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
             assert_eq!(gsp.wait(function::FREE, 3, &mut [], 1000), Err(ENODEV));
             gsp.pci = ptr::null_mut();
         });
-        let gmc: std::vec::Vec<_> = records
-            .iter()
-            .enumerate()
-            .map(|(seq, (function, payload))| {
-                let mut p = [0u8; 32].to_vec();
-                RpcHeader::request(*function, payload.len() as u32, seq as u32, 0).encode(&mut p).unwrap();
-                fw::wr32(&mut p, 16, 0).unwrap(); // rpc_result = 0 (reply)
-                p.extend_from_slice(payload);
-                p
-            })
-            .collect();
-        with_test_gmc_pci(pci, &[(RM_RPC, &gmc[0]), (RM_RPC, &gmc[1]), (RM_RPC, &gmc[2])], |gsp| {
-            let wait = |gsp: &mut Ga10xGsp, seq| {
-                let end = now_ns() + 1_000_000_000;
-                gsp.wait_gmc_record(function::FREE, seq, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|(_, n)| n)
-            };
-            assert_eq!(wait(gsp, 1), Ok(16));
-            // the poll reads no record while the ring is full
-            while gsp.take_posted_event().is_some() {}
-            (gsp.async_free_active, gsp.async_free_seq) = (true, 2);
-            assert_eq!(gsp.read_async_rm_free(2), AsyncFreePoll::Ready(Ok(0)));
-            assert_eq!(wait(gsp, 3), Err(ENODEV));
-        });
+    });
+
+    let gmc: std::vec::Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(seq, (function, payload))| {
+            let mut p = [0u8; 32].to_vec();
+            RpcHeader::request(*function, payload.len() as u32, seq as u32, 0).encode(&mut p).unwrap();
+            fw::wr32(&mut p, 16, 0).unwrap(); // rpc_result = 0 (reply)
+            p.extend_from_slice(payload);
+            p
+        })
+        .collect();
+    let gmc: [(u8, &[u8]); 3] = [(RM_RPC, &gmc[0]), (RM_RPC, &gmc[1]), (RM_RPC, &gmc[2])];
+    let wait = |gsp: &mut Ga10xGsp, seq| {
+        let end = now_ns() + 1_000_000_000;
+        gsp.wait_gmc_record(function::FREE, seq, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|(_, n)| n)
+    };
+    with_test_gmc_pci(&gmc, |gsp| {
+        let _lost = TestDmaRevoked::now();
+        assert_eq!(wait(gsp, 1), Ok(16));
+        // the poll reads no record while the ring is full
+        while gsp.take_posted_event().is_some() {}
+        (gsp.async_free_active, gsp.async_free_seq) = (true, 2);
+        assert_eq!(gsp.read_async_rm_free(2), AsyncFreePoll::Ready(Ok(0)));
+        assert_eq!(wait(gsp, 3), Err(ENODEV));
+    });
+    // removed before the head that covers the replies is read, then after it
+    with_test_gmc_pci(&gmc, |gsp| {
+        test_pci_remove(gsp.pci);
+        assert_eq!(wait(gsp, 1), Err(ENODEV));
+    });
+    with_test_gmc_pci(&gmc, |gsp| {
+        assert_eq!(wait(gsp, 1), Ok(16));
+        test_pci_remove(gsp.pci);
+        assert_eq!(wait(gsp, 2), Ok(16));
+        assert_eq!(wait(gsp, 3), Err(ENODEV));
     });
 }
 

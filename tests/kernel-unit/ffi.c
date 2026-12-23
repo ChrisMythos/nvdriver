@@ -564,6 +564,10 @@ void fixture_gsp_regs(bool on)
 }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
+struct nv_rs_pci;
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+/* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
+static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
@@ -602,6 +606,8 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
     }
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
     *value = *gsp_reg(offset);
     return 0;
 }
@@ -609,6 +615,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
     if (gsp_regs_refuse(pci))
         abort();
+    if (gsp_regs_removed(pci))
+        return -ENODEV;
     if (gsp_regs_on) {
         if (offset == 0x00070000u)
             value = 0;

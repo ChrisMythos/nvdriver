@@ -265,8 +265,11 @@ a new entry starts at SD-26.
     ones too. A GPU that is removed or whose DMA was revoked gets no RPC any more, nor does a GSP-RM that reported a
     fatal error (`rpc_refused`). The waits for a reply, for the answer to `GSP_INIT` and, on the 615+ framing, for the
     suspend at the unload and for a stalled head of the status queue end on the same test, after a round that did not
-    find what they wait for in the queue: a reply already there is taken. Stock tests the same in this order
-    (`_kgspRpcSanityCheck`, `kernel_gsp.c:281`, called at `:409` and, after the queue is drained, at `:2458`). The wait
+    find what they wait for in the queue: a reply found there is taken. On the 615+ framing the queue's head is a
+    BAR0 register. It can still be read when only the DMA was revoked, but not once the GPU is removed: then only records up
+    to the head read last are found, as with the cached write pointer of stock's `msgqRxGetReadAvailable` (620.70.06
+    `src/nvidia/src/libraries/msgq/msgq.c:416`). Stock tests the same in this order (`_kgspRpcSanityCheck`,
+    `kernel_gsp.c:281`, called at `:409` and, after the queue is drained, at `:2458`). The wait
     for the suspend on the 580 framing (2 s) ends when the GPU is gone, not on a fatal error, as stock's `timeoutCheck`
     (`gpu_timeout.c:408`). Waits of at most a few seconds for something else keep their limit: room in the command
     queue, the rest of a record, the link of the status queue at boot, a falcon to halt.
