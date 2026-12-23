@@ -217,11 +217,22 @@ DRM_IOCTL_SPECS: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
     ),
 )
 
-# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header, checked against
-# nvidia_rs_drm.c only. Empty until nvidia_rs_drm.c implements one (0x1d SEMSURF_EXPORT_TO_SYNCOBJ_POINT and
-# 0x1e SYNCOBJ_GET_SYNCFD come with the 620 explicit-sync change); decode_nv_drm.py names the others from
-# the stock 620 header when it is installed.
-DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = ()
+# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header. decode_nv_drm.py names
+# the ones not implemented (0x19..0x1c) from the stock 620 header when it is installed.
+DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
+    (
+        "SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+        0x1D,
+        "drm_nvidia_semsurf_export_to_syncobj_point_params",
+        ("fence_context_handle", "syncobj_handle", "wait_value", "syncobj_point"),
+    ),
+    (
+        "SYNCOBJ_GET_SYNCFD",
+        0x1E,
+        "drm_nvidia_syncobj_get_syncfd_params",
+        ("syncobj_handle", "fd", "syncobj_point"),
+    ),
+)
 
 DRM_HELPER_STRUCTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drm_nvidia_crtc_crc32", ("value", "supported", "__pad0", "__pad1")),

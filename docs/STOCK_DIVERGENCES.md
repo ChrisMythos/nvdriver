@@ -646,6 +646,23 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
 - **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
+
+## DRM
+
+### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
+- **Stock:** 620.73.04 `nvidia-drm-fence.c`. When `nv_drm_semsurf_export_to_syncobj_point_ioctl` cannot create the
+  fence, it leaks the `dma_fence_chain` (`:1883-1910`) and calls `dma_fence_put` on the error pointer (`:1922-1924`).
+  `nv_drm_syncobj_get_syncfd_ioctl` uses the fence of a successful `drm_syncobj_find_fence` without a NULL check
+  (`:1965-1977`).
+- **nvdriver:** frees the chain, does not touch the error pointer, and takes an already signaled fence for NULL.
+  The checks run in stock's order.
+- **Why:** a leak and two invalid accesses. In stock the fence fails only when memory runs out; here also when the
+  waiter registration is refused, or an earlier signal of the same context failed. NULL comes from kernels without
+  `b19926d4f3a6` (5.15.0, for example), for a point that is already signaled.
+- **Stock's likely reason:** guess: an oversight.
+- **Suspect it when:** not expected to matter.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`,
+  `nv_rs_ioctl_syncobj_get_syncfd`).
 - **Status:** open.
 
 ### SD-89: a head is detached with two updates, the window first
