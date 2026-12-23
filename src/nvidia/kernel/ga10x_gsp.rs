@@ -5962,7 +5962,8 @@ impl Ga10xGsp {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
             let mut none = [0u8; 0];
             let r = self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none);
-            // `timeoutCheck` (gpu_timeout.c) ends the wait on a GPU that is gone
+            // A GPU that is gone ends the wait, as in stock: `timeoutCheck` -> `threadStateCheckTimeout` ->
+            // `_threadNodeCheckTimeout` (580.178.04 thread_state.c:408)
             if !poll_sleep(2_000_000, || self.gpu_gone() || self.frd(GSP, 0x040) == 0x8000_0000) {
                 self.error(
                     b"unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000)\0",
