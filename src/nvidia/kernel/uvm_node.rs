@@ -131,7 +131,9 @@ const PAGE_2M: u64 = mmu_v2::PAGE_2M;
 enum HugeMapResult {
     Mapped,
     HasSubtable,
-    NoMemory,
+    /// Not mapped. The bytes the caller's rollback has to cover: [`PAGE_2M`] when the failed store may have left the
+    /// PTE in place ([`SysmemPageTree::write64_batch_live`]), else 0.
+    NoMemory(u64),
 }
 
 pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
@@ -1902,21 +1904,27 @@ impl SysmemPageTree {
     /// `uvm_pascal_mmu.c` `page_table_depth_pascal(UVM_PAGE_SIZE_2M) == 3`.
     fn write_pte_2m(&mut self, va: u64, pte: u64) -> HugeMapResult {
         if !self.active || self.vid_lost {
-            return HugeMapResult::NoMemory;
+            return HugeMapResult::NoMemory(0);
         }
         let Some((p0, i0)) = self.pde0_alloc(va) else {
-            return HugeMapResult::NoMemory;
+            return HugeMapResult::NoMemory(0);
         };
         // a 64 KiB table holds the big half of the dual PDE (`pde0_split::write_2m` checks for a 4 KiB table)
         if self.find_big_child(p0, i0).is_some() {
             return HugeMapResult::HasSubtable;
         }
         let pte = self.convert_leaf_pte(pte);
+        self.write_converted_pte_2m(p0, i0, pte)
+    }
+
+    /// Writes `pte` (already converted, [`Self::convert_leaf_pte`]) into PDE0 `(p0, i0)`, which has no 64 KiB table.
+    fn write_converted_pte_2m(&mut self, p0: usize, i0: u16, pte: u64) -> HugeMapResult {
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
         match pde0_split::write_2m(&mut entry, pte) {
             Write2m::HasTable => HugeMapResult::HasSubtable,
             Write2m::Written if entry.landed => HugeMapResult::Mapped,
-            Write2m::Written => HugeMapResult::NoMemory,
+            Write2m::Written if entry.failed_2m_live => HugeMapResult::NoMemory(PAGE_2M),
+            Write2m::Written => HugeMapResult::NoMemory(0),
         }
     }
 
@@ -2890,6 +2898,8 @@ struct Pde0Slot<'a> {
     locked: bool,
     /// Every `write64` of this entry landed. A video-memory store that did not is not a mapping.
     landed: bool,
+    /// The last [`Pde0Entry::write_2m`] failed and may have left its PTE in the entry.
+    failed_2m_live: bool,
 }
 
 impl<'a> Pde0Slot<'a> {
@@ -2901,6 +2911,7 @@ impl<'a> Pde0Slot<'a> {
             tlb,
             locked: false,
             landed: true,
+            failed_2m_live: false,
         }
     }
 
@@ -2967,8 +2978,9 @@ impl Pde0Entry for Pde0Slot<'_> {
     }
 
     fn write_2m(&mut self, pte: u64) {
-        let off = self.offset();
-        self.landed &= self.tree.write64_batch(self.p0, off, &[pte, 0]);
+        let written = self.tree.write64_batch_live(self.p0, self.offset(), &[pte, 0]);
+        self.landed &= written.is_ok();
+        self.failed_2m_live = written.is_err_and(|landed| landed > 0);
     }
 
     fn alloc_table(&mut self) -> Option<usize> {
@@ -3335,13 +3347,13 @@ where
             let d0 = window_page_dma(win_contig_dma, dma_buf, 0);
             let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             // the new 2 MiB PTE maps every page, so a record of unmapped pages goes ([`pde0_split::write_2m`])
-            let mut entry = Pde0Slot::new(tree, p0, i0, SplitTlb::Unavailable);
-            if pde0_split::write_2m(&mut entry, pte_2m) == Write2m::Written {
-                if !entry.landed {
-                    return Err(no_mem(cur));
+            match tree.write_converted_pte_2m(p0, i0, pte_2m) {
+                HugeMapResult::Mapped => {
+                    cur += PAGE_2M;
+                    continue;
                 }
-                cur += PAGE_2M;
-                continue;
+                HugeMapResult::NoMemory(live) => return Err(no_mem(cur + live)),
+                HugeMapResult::HasSubtable => {}
             }
         }
         // 4 KiB and 64 KiB PTEs go into the window's tables directly: a valid 2 MiB PTE is split first and an earlier
@@ -3696,7 +3708,8 @@ fn map_external_sysmem_runs(
 /// the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With
 /// 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
 /// Maps a contiguous peer BAR1 span into `tree`. On error returns `(written_bytes, status)` so
-/// the caller can unmap any published prefix through checked rollback and TLB invalidation.
+/// the caller can unmap any published prefix through checked rollback and TLB invalidation. The prefix includes a
+/// 2 MiB PTE whose failed store may have landed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn map_peer_bar1(
@@ -3730,7 +3743,7 @@ fn map_peer_bar1(
                     cur += PAGE_2M;
                     continue;
                 }
-                HugeMapResult::NoMemory => return Err((cur, status::NO_MEMORY)),
+                HugeMapResult::NoMemory(live) => return Err((cur + live, status::NO_MEMORY)),
                 HugeMapResult::HasSubtable => {}
             }
         }
@@ -4620,7 +4633,10 @@ impl Backend for KernelUvmBackend {
                                         mapped_bytes = mapped_bytes.saturating_add(PAGE_2M);
                                         continue;
                                     }
-                                    HugeMapResult::NoMemory => return Err(status::NO_MEMORY),
+                                    HugeMapResult::NoMemory(live) => {
+                                        mapped_bytes = mapped_bytes.saturating_add(live);
+                                        return Err(status::NO_MEMORY);
+                                    }
                                     HugeMapResult::HasSubtable => {}
                                 }
                             }
@@ -8377,7 +8393,7 @@ mod tests {
         assert!(!map(&mut tree, VA + PAGE_4K));
         // Its tables are all there in system memory, but the GPU walks a lost root.
         assert!(!map(&mut tree, VA2 + PAGE_4K));
-        assert!(tree.write_pte_2m(VA2 + PAGE_2M, 1) == HugeMapResult::NoMemory);
+        assert!(tree.write_pte_2m(VA2 + PAGE_2M, 1) == HugeMapResult::NoMemory(0));
         assert!(!unsafe { with_rmapi_lock(|| map(&mut tree, VA + 2 * PAGE_4K)) });
         tree.unmap_page_4k(VA);
         tree.unmap_range(VA, PAGE_2M);
@@ -11076,6 +11092,23 @@ mod tests {
                 )
             );
         }
+
+        // 3. The store of the 2 MiB leaf fails after it landed in a video-memory PDE0: the failed map leaves none.
+        let _vid = fake_vid_mem::install(0, 1, 32);
+        let mut tree = tree_with_root(0);
+        tree.token = TOKEN + 1;
+        let (p0, i0) = locked(|| tree.pde0_alloc(base)).unwrap();
+        page_trees.push(tree);
+        fail_batch_after(2, 1);
+        assert_eq!(
+            locked(|| backend.map_external(TOKEN + 1, &aligned_mem, base, PAGE_2M, 0, &attrs)),
+            Ok(status::NO_MEMORY)
+        );
+        let tree = find_tree_mut(TOKEN + 1).unwrap();
+        assert!(tree.pages.as_slice()[p0].vid());
+        assert_eq!(tree.pde0_low(p0, i0), Some(0));
+        assert!(!tree.is_quarantined());
+        locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
     }
 
     #[test]
@@ -15110,6 +15143,65 @@ mod tests {
             }
             assert!(!tree.is_quarantined());
             locked(|| tree.destroy(&mut pools));
+        }
+    }
+
+    /// A 2 MiB PTE whose store fails after 4 KiB PTEs of the same map landed: the failure covers its window only when
+    /// the PTE is in place or cannot be read back, and the rollback then clears it.
+    #[test]
+    fn a_failed_2m_batch_counts_its_window_when_the_pte_may_be_live() {
+        const GPU: u32 = 33;
+        const VA: u64 = 0x3_0020_0000;
+        const PHYS: u64 = 0x8_0020_0000;
+        const HEAD: u64 = 4;
+        let base = VA - HEAD * PAGE_4K;
+        let _tlb = TlbInvalidateGuard::completes();
+        for writer in ["single segment", "batched lookup", "peer BAR1"] {
+            for (landed, unreadable, live) in
+                [(0, false, false), (1, false, true), (2, false, true), (0, true, true)]
+            {
+                let case = format!("{writer}, {landed} of 2 landed, unreadable {unreadable}");
+                let _vid = fake_vid_mem::install(GPU, 1, 32);
+                let mut pools = SemaphorePoolTable::new();
+                let mut tree = tree_with_root(GPU);
+                // The window before `VA` has its 4 KiB table, so the 2 MiB PTE is the only batch of two entries.
+                let kept = VA - PAGE_64K;
+                assert!(locked(|| tree.map_page_4k(kept, PAGE_2M, true, Protection::ReadWrite, true)));
+                let (p0, i0) = locked(|| tree.pde0_alloc(VA)).unwrap();
+
+                fail_batch_after(2, landed);
+                fake_vid_mem::with(|f| f.fail_reads = unreadable);
+                let mapped = if writer == "peer BAR1" {
+                    let length = 3 * PAGE_2M;
+                    let bus = PHYS - HEAD * PAGE_4K;
+                    let (mapped, st) =
+                        locked(|| map_peer_bar1(&mut tree, base, bus, length, Protection::ReadWrite))
+                            .unwrap_err();
+                    assert_eq!(st, status::NO_MEMORY, "{case}");
+                    mapped
+                } else {
+                    let dma = |page| PHYS - HEAD * PAGE_4K + page * PAGE_4K;
+                    let single_seg = writer == "single segment";
+                    let failure =
+                        map_sysmem_from(&mut tree, base, HEAD + 1024, single_seg, dma).unwrap_err();
+                    assert_eq!((failure.status, failure.stage), (status::NO_MEMORY, c"host-pte"));
+                    failure.mapped_bytes
+                };
+                fake_vid_mem::with(|f| {
+                    f.fail_batch_write_len = None;
+                    f.fail_reads = false;
+                });
+                assert_eq!(mapped, HEAD * PAGE_4K + if live { PAGE_2M } else { 0 }, "{case}");
+                assert_eq!(tree.pde0_low(p0, i0).unwrap() != 0, landed > 0, "{case}");
+
+                let st = Some(status::NO_MEMORY);
+                locked(|| finish_or_rollback_external_map(&mut tree, base, mapped, st));
+                assert_eq!(tree.pde0_low(p0, i0), Some(0), "{case}");
+                assert_eq!(live_ptes(&tree, base, HEAD), [false; HEAD as usize], "{case}");
+                assert_eq!(live_ptes(&tree, kept, 1), [true], "{case}");
+                assert!(!tree.is_quarantined(), "{case}");
+                locked(|| tree.destroy(&mut pools));
+            }
         }
     }
 
