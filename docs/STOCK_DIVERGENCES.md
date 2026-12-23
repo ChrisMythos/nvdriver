@@ -476,8 +476,8 @@ a new entry starts at SD-26.
   read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
   On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer. Until the window-off is
   confirmed or a new surface is sent, every later commit that keeps the head on without a surface waits again, cursor
-  moves included: a head whose window is stuck feels frozen. A detach of the head waits for the window too, but with the
-  commit lock held, and goes on after a timeout (SD-89).
+  moves included: a head whose window is stuck feels frozen. A detach of the head waits for the window too, in a commit
+  with the commit lock held, and goes on after a timeout (SD-89).
 - **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
   they took effect.
 - **Stock's likely reason:** guess: one path for all channels, and a surface must never be freed while it is in use.
@@ -508,6 +508,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
 - **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
+- **Status:** open.
 
 ### SD-89: a head is detached with two updates, the window first
 - **Stock:** `nvEvoDetachConnector` (580.178.04 `nvkms-evo.c:302-347`) turns the layers of the head off (`BlankHeadEvo`,
@@ -521,8 +522,8 @@ a new entry starts at SD-26.
   firmware's picture again. The wait has to end before the core update. In a commit it runs with the commit lock held:
   no other head can flip meanwhile, normally for up to a frame. With a stuck window it takes roughly 40 to 100 ms per
   try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
-  The last close of the device (`kms_put_device_locked`) detaches its heads without that lock, when no commit can come
-  any more.
+  The last close of the device (`kms_put_device_locked`) detaches the heads that use DSC or whose detach is still
+  pending. It does so without that lock, because no commit can come any more.
 - **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
   frees the framebuffer after the disable.
 - **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
