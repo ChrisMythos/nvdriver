@@ -2064,7 +2064,7 @@ static int nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define NVDISP_CORE_HEAD_BASE 0x2000U
-struct nv_rs_kms_mode_timings { u32 dummy; };
+struct nv_rs_kms_mode_timings { u32 hdisplay; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_head_state {
@@ -2079,10 +2079,12 @@ struct nv_rs_kms_head_state {
     u32  hw_cursor_w;
     u32  hw_fb_format;
     struct nv_rs_kms_mode_timings hw_mode;
+    bool hw_win_off;
     bool crc_notifier_ready;
 };
 struct nv_rs_kms_device {
-    bool hw_channels_ready;
+    bool hw_channels_ready, dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head;
     struct { u32 core_channel_class; } caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
@@ -2204,11 +2206,28 @@ def kms_fail_macro(source):
 
 
 
-def detach_head_core(source):
-    signature = "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
-    return ("#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n"
-            + extract_function(source, "static void ca_independent_core_update(")
-            + "\n" + extract_function(source, signature))
+# For probes that check only the order of the core detach and the DSC teardown.
+DETACH_WINDOW_STUB = "static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head) { (void)dev; (void)head; }"
+
+
+def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
+    return "\n".join((
+        "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U",
+        detach_window,
+        extract_function(source, "static void ca_independent_core_update("),
+        extract_function(source, "static bool ca_firmware_head("),
+        extract_function(source, "static bool kms_hw_detach_head_core("),
+    ))
+
+
+def detach_window(source):
+    return "\n".join((
+        extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n"),
+        *(extract_function(source, signature) for signature in (
+            "static bool nvdisp_poll_eq(", "static bool nvdisp_win_wait_off(",
+            "static bool kms_hw_window_usable(", "static void kms_hw_push_window_off(",
+            "static void kms_hw_kick_window_update(", "static void kms_hw_detach_window(")),
+    ))
 
 
 CLOSE_CHANNEL_FIELDS = r"""
@@ -2488,7 +2507,7 @@ int main(void) {{
     u32 dummy_bar0 = 0, dummy_pb = 0;
     struct nv_rs_kms_head_commit dis_commit = {{ .head = 0U, .enable = 0 }};
     struct nv_rs_kms_head_commit re_commit = {{
-        .head = 0U, .enable = 1, .dpy_id = 0x2000U, .fb_format = 10U, .mode = {{ .dummy = 42U }}
+        .head = 0U, .enable = 1, .dpy_id = 0x2000U, .fb_format = 10U, .mode = {{ .hdisplay = 42U }}
     }};
     memset(&dev, 0, sizeof(dev));
     dev.hw_channels_ready = true;
@@ -2498,7 +2517,7 @@ int main(void) {{
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     dev.heads[0].hw_fb_format = 10U;
-    dev.heads[0].hw_mode.dummy = 42U;
+    dev.heads[0].hw_mode.hdisplay = 42U;
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
     kms_dp_mark_dsc_cleanup(&dev, 0x2000U, 0x2000U, 0x2000U);
@@ -2554,7 +2573,7 @@ int main(void) {{
     dev.heads[0].hw_detach_pending = false;
     dev.heads[0].hw_disable_cleanup_pending = false;
     dev.heads[0].hw_fb_format = 10U;
-    dev.heads[0].hw_mode.dummy = 42U;
+    dev.heads[0].hw_mode.hdisplay = 42U;
     assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
     assert(kickoff_calls == 3U && teardown_calls == 2U && pwr_off_calls == 2U);
     assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_disable_cleanup_pending);
@@ -2797,6 +2816,8 @@ struct nv_rs_kms_head_state {{
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id, hw_sor;
     bool hw_dsc_enabled;
+    bool hw_win_off;
+    struct {{ u32 hdisplay; }} hw_mode;
     bool crc_notifier_ready;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
@@ -2808,7 +2829,8 @@ struct nv_rs_kms_device {{
     u32 gpu_id;
     u32 h_client;
     bool rm_open;
-    bool hw_channels_ready;
+    bool hw_channels_ready, dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class; }} caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask;
@@ -4178,7 +4200,8 @@ typedef int32_t s32;
 #define ETIMEDOUT 110
 #endif
 #define pr_warn(...) ((void)0)
-#define pr_warn_ratelimited pr_warn
+static u32 warnings;
+#define pr_warn_ratelimited(...) ((void)warnings++)
 static int nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -4237,6 +4260,7 @@ struct nv_rs_kms_head_commit {{
 
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
+static bool mock_core_room_ok = true;
 static bool mock_idle_ok = true;
 static bool mock_link_train_ok = true;
 static bool mock_link_train_dsc = false;
@@ -4249,6 +4273,22 @@ static u32 pwr_off_log_n = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
 static struct {{ u32 m, d; }} win_log[32];
 static u32 win_log_n = 0;
+static u32 win_room; /* what is left of the last reservation in the window ring */
+static struct nv_rs_modeset_dma_buf *core_pb_watch;
+static struct {{ u32 n, d; }} core_log[0x8000 / 4]; /* by method: how often it was sent, and the last value */
+static const void *kick_log[8];
+static u32 kick_log_n;
+static void clear_logs(void) {{
+    win_log_n = kick_log_n = poll_sleeps = warnings = 0U;
+    memset(core_log, 0, sizeof(core_log));
+}}
+/* The window was sent exactly a window-off. */
+static bool win_log_is_off(bool addr) {{
+    return win_log_n == 3U &&
+           win_log[0].m == (addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0) && win_log[0].d == 0U &&
+           win_log[1].m == (addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0) && win_log[1].d == 0U &&
+           win_log[2].m == NVDISP_WIN_UPDATE && win_log[2].d == 1U;
+}}
 
 struct nv_rs_kms_dp_sink {{ u32 unused; }};
 static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -4278,16 +4318,31 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
     static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
-    (void)c; (void)put; (void)n; return mock_make_room_ok && (mock_win_room_ok || pb != win_pb_watch);
+    (void)c; (void)put;
+    if (pb == win_pb_watch)
+        win_room = n;
+    return mock_make_room_ok && (pb == win_pb_watch ? mock_win_room_ok : mock_core_room_ok);
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
-    if (pb == win_pb_watch && win_log_n < 32U) {{
-        win_log[win_log_n].m = m;
-        win_log[win_log_n++].d = d;
+    if (pb == win_pb_watch) {{
+        assert(win_room >= 8U);
+        win_room -= 8U;
+        if (win_log_n < 32U) {{
+            win_log[win_log_n].m = m;
+            win_log[win_log_n++].d = d;
+        }}
+    }} else if (pb == core_pb_watch) {{
+        core_log[m / 4U].n++;
+        core_log[m / 4U].d = d;
     }}
     *put += 8U;
 }}
-static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
+static void nvdisp_pb_kickoff(void *c, u32 put) {{
+    (void)put;
+    detach_kickoff_calls++;
+    if (kick_log_n < 8U)
+        kick_log[kick_log_n++] = c;
+}}
 static u32 *newer_put; /* another commit sends to this window during the wait */
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; if (newer_put) (*newer_put)++; return mock_idle_ok; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
@@ -4356,7 +4411,7 @@ static bool ca_multi, ca_rgb8;
 {pending_fn}
 {cancel_pwr_fn}
 {needs_quiesce_fn}
-{detach_head_core(source)}
+{detach_head_core(source, detach_window(source))}
 {drain_fn}
 {rollback_fn}
 {quiesce_enable_fn}
@@ -4369,8 +4424,6 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
 {commit_fn}
-{extract_function(source, "static bool nvdisp_poll_eq(")}
-{extract_function(source, "static bool nvdisp_win_wait_off(")}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 {extract_function(source, "static int kms_commit_head(")}
@@ -4694,10 +4747,7 @@ int main(void) {{
                        win_log[win_log_n - 1U].d == 1U);
                 if (shown)
                     continue;
-                assert(win_log_n == 3U);
-                assert(win_log[0].m == (addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0));
-                assert(win_log[1].m == (addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0));
-                assert(win_log[0].d == 0U && win_log[1].d == 0U);
+                assert(win_log_is_off(addr));
             }}
             /* The window is off: a cursor change goes to the core alone, even when the window ring is full. */
             {{
@@ -4770,6 +4820,104 @@ int main(void) {{
             assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_win_off_unconfirmed);
             newer_put = NULL;
             assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
+
+            /* A disable turns the window off before the core detaches the head, and leaves the window its owner. */
+            for (step = 0; step < 5U; step++) {{
+                const u32 win_owner = NVDISP_CORE_WIN_SET_CTRL_BASE / 4U;
+                const u32 display_id = (NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0) / 4U;
+                struct nv_rs_kms_head_state *hs = &dev.heads[0];
+
+                core_pb_watch = &dev.core_pb;
+                c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                assert(kms_commit_head(&dev, &c) == 0 && !hs->hw_win_off && !hs->hw_win_off_unconfirmed);
+                c.enable = 0U;
+                clear_logs();
+                if (step == 0U) {{ /* latches after three polls */
+                    armed_until = 3U;
+                    assert(kms_commit_head(&dev, &c) == 0 && poll_sleeps == 3U && warnings == 0U);
+                }} else if (step == 1U) {{ /* never latches: a warning, and the head is detached all the same */
+                    armed_until = 0xffffffffU;
+                    assert(kms_commit_head(&dev, &c) == 0 && poll_sleeps == 500U && warnings == 1U);
+                    assert(hs->hw_win_off_unconfirmed);
+                }} else if (step == 2U) {{ /* both rings are stuck: the core decides the result */
+                    mock_idle_ok = false;
+                    assert(kms_commit_head(&dev, &c) == -EBUSY && warnings == 1U);
+                    mock_idle_ok = true;
+                }} else if (step == 3U) {{ /* a full core ring does not keep the window on */
+                    armed_until = 0U;
+                    mock_core_room_ok = false;
+                    assert(kms_commit_head(&dev, &c) == -EBUSY && win_log_is_off(addr));
+                    assert(kick_log_n == 1U && core_log[display_id].n == 0U);
+                    mock_core_room_ok = true;
+                }} else {{ /* no room in the window ring */
+                    mock_win_room_ok = false;
+                    assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 0U && warnings == 1U);
+                    assert(!hs->hw_win_off && core_log[display_id].n == 1U);
+                    mock_win_room_ok = true;
+                }}
+                if (step < 3U) {{
+                    assert(win_log_is_off(addr));
+                    assert(kick_log_n == 2U && kick_log[0] == bar0 + 0x10000U && kick_log[1] == bar0);
+                    assert(core_log[display_id].n == 1U && core_log[display_id].d == 0U);
+                }}
+                assert(core_log[win_owner].n == 0U);
+                /* The next disable sends what is missing, and waits for the window until it is off. */
+                armed_until = 2U;
+                poll_sleeps = 0U;
+                assert(kms_commit_head(&dev, &c) == 0 && win_log_is_off(addr));
+                assert(poll_sleeps == (step == 0U || step == 3U ? 0U : 2U));
+                assert(hs->hw_win_off && !hs->hw_win_off_unconfirmed && core_log[win_owner].n == 0U);
+            }}
+            /* A head whose first enable failed has no display yet, but its window can hold an older surface. */
+            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+            c.enable = 1U;
+            mock_link_train_ok = false;
+            clear_logs();
+            assert(kms_commit_head(&dev, &c) == -EIO && win_log_n == 0U && dev.heads[0].hw_dpy_id == 0U);
+            mock_link_train_ok = true;
+            c.enable = 0U;
+            assert(kms_commit_head(&dev, &c) == 0 && win_log_is_off(addr));
+            assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
+            /* A modeset that detaches a DSC head first: with a surface the reserved space is enough for the window-off
+             * and the flip, without one the window is not turned off twice. */
+            for (step = 0; step < 2U; step++) {{
+                c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                assert(kms_commit_head(&dev, &c) == 0);
+                dev.heads[0].hw_dsc_enabled = true;
+                dev.heads[0].hw_mode.hdisplay++;
+                if (step != 0U) {{
+                    c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+                }}
+                clear_logs();
+                assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
+                assert(dev.heads[0].hw_win_off == (step != 0U));
+                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 3U + 11U);
+            }}
+            /* The takeover of a firmware head leaves the firmware's surface alone and takes the window's owner. */
+            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+            dev.ca_boot_dpy = 0x2000U;
+            c.enable = 0U;
+            clear_logs();
+            assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 0U && !dev.heads[0].hw_win_off);
+            assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 1U &&
+                   core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].d == 0x0fU);
+            /* After a mode of this driver its window shows our surface, even if the next link training fails. */
+            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+            c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+            assert(kms_commit_head(&dev, &c) == 0);
+            c.fb_format = 8U;
+            mock_link_train_ok = false;
+            assert(kms_commit_head(&dev, &c) == -EIO);
+            mock_link_train_ok = true;
+            for (step = 0; step < 2U; step++) {{ /* and once it is off, it stays ours */
+                c.enable = 0U;
+                clear_logs();
+                assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_win_off);
+                assert(step != 0U ? win_log_n == 0U : win_log_is_off(addr));
+                assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
+            }}
+            dev.ca_boot_dpy = 0U;
+            c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
             armed_reg = NULL;
         }}
         /* a head without a window channel has nothing to turn off */
