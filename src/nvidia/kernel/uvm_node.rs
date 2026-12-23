@@ -1809,28 +1809,31 @@ impl SysmemPageTree {
     ///
     /// Slow path (valid 2 MiB PTE needing split, or pending split invalidate): delegates page 0 to
     /// [`pde0_split::write_4k`] so split/invalidate/rollback invariants stay in one place, then
-    /// batches `ptes[1..]` into the resulting 4 KiB table. On failure returns `false` with 0 PTEs
-    /// of `ptes` published.
+    /// batches `ptes[1..]` into the resulting 4 KiB table.
+    ///
+    /// Returns the number of leading PTEs of `ptes` published (`0`, `1` when the slow path
+    /// published `ptes[0]` and the `ptes[1..]` batch write failed, or `ptes.len()` on success)
+    /// so callers roll back the exact published prefix.
     #[inline(never)]
-    fn write_pte_4k_batch_converted(&mut self, va: u64, ptes: &[u64]) -> bool {
+    fn write_pte_4k_batch_converted(&mut self, va: u64, ptes: &[u64]) -> usize {
         if ptes.is_empty() {
-            return true;
+            return 0;
         }
         if !self.active || self.vid_lost {
-            return false;
+            return 0;
         }
         let (_, _, _, i0, ip) = self.indices(va);
         let start_ip = usize::from(ip);
         if ptes.len() > 512 - start_ip {
-            return false;
+            return 0;
         }
         let Some((p0, _)) = self.pde0_alloc(va) else {
-            return false;
+            return 0;
         };
 
         if self.find_big_child(p0, i0).is_some() {
             let Some(table) = self.attach_small_table(p0, i0) else {
-                return false;
+                return 0;
             };
             let win_base = va & !(PAGE_2M - 1);
             let first_chunk = start_ip >> 4;
@@ -1844,32 +1847,40 @@ impl SysmemPageTree {
                     false,
                     SplitTlb::Locked,
                 ) {
-                    return false;
+                    return 0;
                 }
             }
-            return self.write64_batch(table, (start_ip as u32) * 8, ptes);
+            return if self.write64_batch(table, (start_ip as u32) * 8, ptes) {
+                ptes.len()
+            } else {
+                0
+            };
         }
 
         if let Some(table) = self.find_child(p0, i0) {
             if !self.pending_split_slot(p0, i0) {
-                return self.write64_batch(table, (start_ip as u32) * 8, ptes);
+                return if self.write64_batch(table, (start_ip as u32) * 8, ptes) {
+                    ptes.len()
+                } else {
+                    0
+                };
             }
         } else if let Some(low) = self.read64(p0, u32::from(i0) * 16)
             && (low & mmu_v2::PTE_VALID_TRUE) == 0
         {
             if usize::from(i0) >= self.children(p0).len() {
-                return false;
+                return 0;
             }
             let Some(table) = self.alloc_page(4) else {
-                return false;
+                return 0;
             };
             if !self.write64_batch(table, (start_ip as u32) * 8, ptes) {
                 self.release_last_page(table);
-                return false;
+                return 0;
             }
             let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
             entry.write_pde(table);
-            return entry.landed;
+            return if entry.landed { ptes.len() } else { 0 };
         }
 
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Locked);
@@ -1878,15 +1889,17 @@ impl SysmemPageTree {
             Write4k::Written | Write4k::Split
         ) || !entry.landed
         {
-            return false;
+            return 0;
         }
         if ptes.len() > 1 {
             let Some(table) = self.find_child(p0, i0) else {
-                return false;
+                return 1;
             };
-            return self.write64_batch(table, ((start_ip + 1) as u32) * 8, &ptes[1..]);
+            if !self.write64_batch(table, ((start_ip + 1) as u32) * 8, &ptes[1..]) {
+                return 1;
+            }
         }
-        true
+        ptes.len()
     }
 
     fn sysmem_pte_template(&self, prot: Protection, cached: bool, kind: u64) -> u64 {
@@ -3705,10 +3718,11 @@ fn map_vram_4k_run(
             unsafe { ptr::write(base_ptr.add(i), pte) };
         }
         let vals = unsafe { slice::from_raw_parts(base_ptr.cast_const(), n) };
-        if !tree.write_pte_4k_batch_converted(va + (done as u64) * PAGE_4K, vals) {
+        let written = tree.write_pte_4k_batch_converted(va + (done as u64) * PAGE_4K, vals);
+        done += written;
+        if written < n {
             return done;
         }
-        done += n;
     }
     done
 }
@@ -14321,6 +14335,135 @@ mod tests {
         assert_ne!(next_p0, p0);
         assert_eq!(next_i0, 0);
         assert_ne!(tree.read64(next_p0, 3 * 16).unwrap(), 0);
+
+        rmapi_locked(|| tree.destroy(&mut pools));
+    }
+
+    #[test]
+    fn write_pte_4k_batch_slow_path_tail_failure_reports_and_rolls_back_first_pte() {
+        const GPU: u32 = 31;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let base = 0x7_0000_0000u64;
+
+        // 1. Valid 2 MiB PTE split slow path: `pde0_split::write_4k` issues batch write #1
+        //    (`write_pde`) to publish the new 4 KiB table with `ptes[0]` at slot 4; batch write #2
+        //    (`ptes[1..]`) fails. `map_external_vram_segment` must report `Err(PAGE_4K)` so rollback
+        //    unmaps the published `ptes[0]` instead of leaving it valid.
+        let seed_phys = 0x2000_0000u64;
+        let seed = mmu_v2::make_pte_4k_kind(
+            seed_phys,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        rmapi_locked(|| {
+            assert_eq!(tree.write_pte_2m(base, seed), HugeMapResult::Mapped);
+        });
+        let split_va = base + 4 * PAGE_4K;
+        let new_phys = 0x9000_0000u64;
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.fail_on_batch_write = Some(2);
+        });
+        let err = rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                split_va,
+                new_phys,
+                4 * PAGE_4K,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+        });
+        assert_eq!(err, Err(PAGE_4K));
+        let (p0, i0) = tree.pde0_of(base).unwrap();
+        let pt = tree.find_child(p0, i0).expect("split must publish 4 KiB table");
+        let expected_p0 = mmu_v2::make_pte_4k_kind(
+            new_phys,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        let expected_split_p5 = mmu_v2::make_pte_4k_kind(
+            seed_phys + 5 * PAGE_4K,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        assert_eq!(tree.read64(pt, 4 * 8).unwrap(), expected_p0);
+        assert_eq!(tree.read64(pt, 5 * 8).unwrap(), expected_split_p5);
+
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        let st = rmapi_locked(|| {
+            finish_or_rollback_external_map_with(
+                &mut tree,
+                split_va,
+                err.unwrap_err(),
+                Some(status::NO_MEMORY),
+                |_| Ok(()),
+            )
+        });
+        assert_eq!(st, status::NO_MEMORY);
+        assert_eq!(
+            tree.read64(pt, 4 * 8).unwrap(),
+            0,
+            "rollback must clear the published ptes[0]"
+        );
+        assert_eq!(
+            tree.read64(pt, 5 * 8).unwrap(),
+            expected_split_p5,
+            "untouched sibling split PTE must stay intact"
+        );
+
+        // 2. Existing 4 KiB table with `pending_split_slot`: `write_4k` writes `ptes[0]` via
+        //    scalar `write64`, then batch write #1 (`ptes[1..]`) fails. Must also report
+        //    `Err(PAGE_4K)` and roll back `ptes[0]`.
+        let pending_va = base + 8 * PAGE_4K;
+        rmapi_locked(|| assert!(tree.unmap_range(pending_va, 4 * PAGE_4K)));
+        tree.set_pending_split_slot(p0, i0, true);
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.fail_on_batch_write = Some(1);
+        });
+        let err2 = rmapi_locked(|| {
+            map_external_vram_segment(
+                &mut tree,
+                pending_va,
+                new_phys + 8 * PAGE_4K,
+                4 * PAGE_4K,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v2::PTE_KIND_PITCH,
+            )
+        });
+        assert_eq!(err2, Err(PAGE_4K));
+        assert_ne!(tree.read64(pt, 8 * 8).unwrap(), 0);
+        assert_eq!(tree.read64(pt, 9 * 8).unwrap(), 0);
+
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        let st2 = rmapi_locked(|| {
+            finish_or_rollback_external_map_with(
+                &mut tree,
+                pending_va,
+                err2.unwrap_err(),
+                Some(status::NO_MEMORY),
+                |_| Ok(()),
+            )
+        });
+        assert_eq!(st2, status::NO_MEMORY);
+        assert_eq!(tree.read64(pt, 8 * 8).unwrap(), 0);
+        assert_eq!(tree.read64(pt, 9 * 8).unwrap(), 0);
 
         rmapi_locked(|| tree.destroy(&mut pools));
     }
