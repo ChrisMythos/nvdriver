@@ -9294,8 +9294,11 @@ fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> DispUnbind
     let mut all = DispUnbindOutcome::NoFlush;
     if disp_bind_may_have_client(client) {
         ga10x::each_active(|g| {
+            let gpu = g.gpu_id;
+            // a context DMA of the class table, or one that only kernel modeset's records have
             let outcome = disp_instmem_unbind_ctxdmas(g, client, |h_ctxdma| {
                 node.classes.context_dma_memory(client, h_ctxdma) == Some(memory)
+                    || modeset_ctx(gpu, client, h_ctxdma).is_some_and(|c| c.h_mem == memory)
             });
             if outcome == DispUnbindOutcome::FlushPending {
                 record_client_disp_fb_flush_pending(g.gpu_id, client);
@@ -17497,17 +17500,21 @@ fn record_modeset_ctx(
     }
 }
 
+/// The record of kernel modeset's context DMA `h_ctxdma`.
+fn modeset_ctx(gpu: u32, client: u32, h_ctxdma: u32) -> Option<&'static ModesetCtxRec> {
+    // SAFETY: the RM API node lock serializes every access to the modeset tables.
+    let ctxs = unsafe { &*core::ptr::addr_of!(MODESET_CTXS) };
+    ctxs.iter().find(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
+}
+
 fn lookup_modeset_ctxdma(
     gpu: u32,
     client: u32,
     h_ctxdma: u32,
 ) -> Option<Result<(bool, u64, u64, u32, u32, u32), u32>> {
     unsafe {
-        let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
-        let c = ctxs
-            .iter()
-            .find(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)?;
+        let c = modeset_ctx(gpu, client, h_ctxdma)?;
         let m = mems
             .iter()
             .find(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == c.h_mem)?;
@@ -24363,7 +24370,7 @@ mod tests {
         let _guard = lock_mirror();
         let (gpu, owner) = (0xd08u32, 0x9997u64);
         let (client, mem, other_mem) = (0xc1d0_0080u32, 0x5c00_0d01u32, 0x5c00_0d02u32);
-        let (ctxdma, other_ctxdma) = (0x5c00_0c11u32, 0x5c00_0c12u32);
+        let (ctxdma, other_ctxdma, modeset_ctxdma) = (0x5c00_0c11u32, 0x5c00_0c12u32, 0x5c00_0c13u32);
         /// Memory of this driver alone, memory GSP-RM has too (freed there only after the flush), and user pages of
         /// kernel modeset, which GSP-RM has as well and which are freed on a path of their own.
         #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24409,6 +24416,8 @@ mod tests {
             }
             if kind == Memory::Modeset {
                 assert!(record_modeset_mem(gpu, client, client, mem, false, 0x1000, 0x1000, 0));
+                // one that only the records of kernel modeset have
+                assert!(record_modeset_ctx(gpu, client, client, modeset_ctxdma, mem, 0, 0, 0xfff));
             }
             for (memory, handle) in [(mem, ctxdma), (other_mem, other_ctxdma)] {
                 for (mut new, class) in [(memory, 0x40), (handle, 0x0002)] {
@@ -24462,7 +24471,7 @@ mod tests {
                         g.mem.zero_fb = true;
                         g.mem.flush_mode = fw::SysmembarFlush::GspControl;
                         g.disp_instmem_pa = 0x10_0000;
-                        for (i, h) in [ctxdma, other_ctxdma].into_iter().enumerate() {
+                        for (i, h) in [ctxdma, other_ctxdma, modeset_ctxdma].into_iter().enumerate() {
                             g.disp_binds[i] = crate::ga10x::DispInstBind {
                                 used: true,
                                 client,
@@ -24473,7 +24482,7 @@ mod tests {
                                 inst_32b_idx: i as u16,
                             };
                         }
-                        g.disp_binds_hi = 2;
+                        g.disp_binds_hi = 3;
                         disp_bind_track_mark(gpu, client);
                         let answered = pre(
                             &mut node,
@@ -24486,11 +24495,11 @@ mod tests {
                             &mut [],
                         );
                         disp_bind_track_remove_gpu(gpu);
-                        (answered, [g.disp_binds[0].used, g.disp_binds[1].used])
+                        (answered, [0, 1, 2].map(|i: usize| g.disp_binds[i].used))
                     })
                 },
             );
-            assert_eq!(bound, [false, true], "{case}");
+            assert_eq!(bound, [false, true, kind != Memory::Modeset], "{case}");
             let answer = answered.map(|_| rd(&top, status_at));
             let refused = if flushed { freed } else { ST_INVALID_STATE };
             assert_eq!(answer, (refused != 0).then_some(refused), "{case}");
