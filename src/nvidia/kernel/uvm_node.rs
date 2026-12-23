@@ -14829,7 +14829,11 @@ mod tests {
             for tree in (*ptr::addr_of_mut!(PAGE_TREES)).iter_mut() {
                 tree.vid_lost = false;
             }
+            // Without the lost tree the closed pieces go; the release would keep the tree, and their pages with it.
+            assert!(!nv_rs_uvm_drain_deferred_frees());
+            assert!(ranges().iter().all(|slot| !slot.pending_free && (slot.active || slot.cpu_pages.is_null())));
             nv_rs_uvm_file_release(file);
+            assert!(ranges().iter().all(|slot| slot.cpu_pages.is_null()));
             (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
         }
     }
