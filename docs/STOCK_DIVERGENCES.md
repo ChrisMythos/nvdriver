@@ -233,7 +233,7 @@ a new entry starts at SD-26.
 
 ## UVM
 
-### SD-88: a managed VMA split that Linux rolls back is undone in the range tables
+### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
 
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_open_managed` splits the VA range and points the
   ranges of the new VMA at its `vma_wrapper`. Linux 6.1 and 6.2 `__split_vma()` (`mm/mmap.c`) can fail after that:
@@ -252,7 +252,7 @@ a new entry starts at SD-26.
 - **Suspect it when**: on Linux 6.1 or 6.2, after `mprotect` or `munmap` failed with `ENOMEM` on a managed mapping,
   that mapping loses a policy boundary, or its VA ranges differ from the ones stock reports.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/kernel/uvm_node.rs`
-  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-88`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
+  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-90`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
 - **Status**: Open.
 
 ### SD-81: the managed ranges of a dying process stay until the file closes
