@@ -3166,7 +3166,7 @@ where
             SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
                 let page = start_page + cur / PAGE_4K;
                 // Up to 15 earlier windows can be staged here: a batch is looked up window by window and then written, where
-                // stock queries up to 96 KiB of PTEs in one call and then writes them (stock divergence SD-65).
+                // stock queries up to 96 KiB of PTEs in one call and then writes them (stock divergence SD-74).
                 if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
                     // The staged windows precede this one, so they are written first and a failure of that write is reported.
                     if !batch_2m.flush(tree) {
