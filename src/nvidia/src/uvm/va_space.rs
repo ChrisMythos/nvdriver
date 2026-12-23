@@ -2433,7 +2433,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         op_res
     }
 
-    /// `uvm_api_free` -> `uvm_free`.
+    /// The range 615's `uvm_free(va_space, base)` frees, as `(base, length)`: the one that starts at `base`.
     fn resolve_free_615(&self, block: &[u8]) -> Result<(u64, u64), NvStatus> {
         let base = get64(block, 0);
         let Some(range) = self.find(base).and_then(|index| self.ranges[index]) else {
@@ -2518,6 +2518,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.try_free_bounds_without_rm(get64(block, 0), get64(block, 8))
     }
 
+    /// `uvm_api_free` -> `uvm_free`.
     /// 615's `uvm_free(va_space, base)` (uvm_va_range.c): `UVM_FREE_PARAMS` lost `length`; no range check on the
     /// argument, the range must start at `base` (INVALID_ADDRESS otherwise) and goes whole. The types and their
     /// teardown are those of 580's (a dma-buf range, new in 615, does not exist here).
