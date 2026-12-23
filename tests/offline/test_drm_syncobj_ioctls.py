@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(Path(__file__).resolve().parent)]
-from check_drm_ioctl_abi import extract_rs_drm_uapi_section  # noqa: E402
+from check_drm_ioctl_abi import extract_rs_drm_uapi_section, rs_drm_table_suffixes  # noqa: E402
 from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function  # noqa: E402
 
 FUNCTIONS = (
@@ -345,6 +345,13 @@ int main(void)
 
 
 class DrmSyncobjIoctlTest(unittest.TestCase):
+    def test_abi_check_ignores_commented_registrations(self) -> None:
+        source = DRM_SOURCE.read_text(encoding="utf-8")
+        entry = re.search(r"DRM_IOCTL_DEF_DRV\(\s*NVIDIA_SYNCOBJ_GET_SYNCFD,[^)]*\)", source)
+        self.assertIn("SYNCOBJ_GET_SYNCFD", rs_drm_table_suffixes(source))
+        off = source.replace(entry[0], f"/* {entry[0]} */")
+        self.assertEqual(rs_drm_table_suffixes(source) - rs_drm_table_suffixes(off), {"SYNCOBJ_GET_SYNCFD"})
+
     def test_handlers(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
         timeout = re.search(r"^#define NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS .*$", source, re.M).group(0)

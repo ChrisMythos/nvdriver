@@ -289,6 +289,15 @@ def extract_rs_drm_uapi_section(source_text: str) -> str:
     return "\n".join(lines[start_idx : end_idx + 1]) + "\n"
 
 
+def strip_c_comments(text: str) -> str:
+    return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.DOTALL)
+
+
+def rs_drm_table_suffixes(source_text: str) -> set[str]:
+    """Ioctls that nvidia_rs_drm.c registers in its dispatch table. A commented out entry does not count."""
+    return set(re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", strip_c_comments(source_text)))
+
+
 def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:
     """Parse ordered field names of a flat C struct definition."""
     m = re.search(
@@ -298,8 +307,7 @@ def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:
     )
     if m is None:
         raise ValueError(f"Could not find 'struct {struct_name}' definition")
-    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.DOTALL)
-    body = re.sub(r"//.*", "", body)
+    body = strip_c_comments(m.group(1))
     fields: list[str] = []
     for raw_stmt in body.split(";"):
         stmt = raw_stmt.strip()
@@ -555,9 +563,7 @@ def verify_drm_ioctl_abi() -> dict:
     spec_structs = {st for _, _, st, _ in DRM_IOCTL_SPECS if st is not None} | {
         st for st, _ in DRM_HELPER_STRUCTS
     }
-    rs_table_suffixes = set(
-        re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", rs_text)
-    )
+    rs_table_suffixes = rs_drm_table_suffixes(rs_text)
 
     completeness_diffs: list[dict] = []
     if stock_cmd_suffixes != spec_suffixes:
