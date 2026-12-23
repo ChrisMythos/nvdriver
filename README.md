@@ -386,6 +386,10 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+### 2× GeForce RTX 3090 (GA102, NV4, 32 GiB BAR1 on `0b`), Linux 7.3.8-1-cachyos (`580.178.04` GSP-RM, bare `master` `2cef8910`) — [full report](docs/FIELD-REPORT-rtx-3090-ga102-nv4-580.md)
+
+Both GA102s on bare metal, stock `nvidia` blacklisted at boot (`module_blacklist`), NV4 bridge attached, explicit `pci_target=0000:0b:00.0,0000:0c:00.0` override (module default `*`), all other module parameters default. Both GPUs bring up GSP-RM 580 (`GSP-RM up` 0b / 0c), `nvidia-smi` lists both (`580.178.04`, 24576 MiB, BDF `0B` / `0C`), and the in-tree CUDA smoke suite passes (`GA10X_CUDA_SMOKE_PASS`: vec-add, atomics, pinned host async, UVM managed, CUDA graph, CUDA VMM, two-process). Peer path: despite the attached NV4 bridge, `can_access_peer` is 0 both ways (all P2P attributes 0) and peer copies run at 6.27–6.34 GB/s — about half the same run's 13.47/13.56 GB/s H2D/D2H controls, i.e. host-staged — against the same pair's stock NV4 baseline of 52.8 / 44–48 GB/s; D2D control 396.7/418.8 GB/s, every row `VERIFY_OK`. No NVIDIA Xid/Oops; PyTorch/NCCL, display and suspend not tested. Capability-off cause split (translating IOMMU vs NVLink training) is open; `iommu=pt` is the next test.
+
 ### NVIDIA CMP 50HX (TU102-100, 10 GiB, 64 MiB BAR1), CachyOS kernel 7.3.9 (`580.178.04` GSP-RM; bare `master` and #1858) — [full report](docs/FIELD-REPORT-cmp-50hx-tu102.md)
 
 On bare `master` `f0d31766` the R580 firmware boots GSP-RM in 1.19 s and `bar1_identity()` then fails with EINVAL (-22),

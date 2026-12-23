@@ -5043,8 +5043,9 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 #ifdef lockdep_assert_not_held
     lockdep_assert_not_held(&nv_rs_rmapi_lock);
 #endif
-#ifdef FOLL_LONGTERM
-    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+#ifdef CONFIG_X86
+    /* As stock (os-mlock.c, x86 only): a pin held this long must not sit in CMA or a movable zone, and pages the pin
+     * faults in come from the unmovable free lists. FOLL_LONGTERM is an enum constant, so #ifdef cannot test for it. */
     gup_flags |= FOLL_LONGTERM;
 #endif
 

@@ -1022,6 +1022,8 @@ pub(crate) struct Ga10xGpu {
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
+    /// The TU10x GR scrubber channel is up in GSP-RM (`ga10x_objects::gr_scrubber_start`).
+    pub gr_scrubber: bool,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
@@ -1556,6 +1558,31 @@ impl Ga10xGpu {
                     force_gpc_zero,
                     force_mem_zero,
                 );
+                for (tag, range, asked_khz, applied_khz) in [
+                    (
+                        &b"GSP clock offset gpc limited by the VBIOS (asked, clamped, min, max kHz)\0"[..],
+                        domains.gpc,
+                        i64::from(req_gpc) * 1000,
+                        applied.gpc_khz,
+                    ),
+                    (
+                        &b"GSP clock offset mclk limited by the VBIOS (asked, clamped, min, max kHz)\0"[..],
+                        domains.mclk,
+                        i64::from(req_mem) * 500,
+                        applied.mclk_khz,
+                    ),
+                ] {
+                    if let Some((min_khz, max_khz)) = co::limited_by(range, asked_khz, applied_khz) {
+                        ga10x_gsp::note(
+                            self.pci,
+                            tag,
+                            asked_khz as u64,
+                            i64::from(applied_khz) as u64,
+                            i64::from(min_khz) as u64,
+                            i64::from(max_khz) as u64,
+                        );
+                    }
+                }
                 if domains.gpc.is_none() {
                     self.clk_gpc_tracker.yield_ownership();
                 }
@@ -5785,6 +5812,7 @@ impl Ga10xGpu {
         self.hwmon_i2c_alloc_uncertain = false;
         crate::uvm_r620::unlink(self);
         crate::uvm_kchan::tear_down(self);
+        crate::ga10x_objects::gr_scrubber_stop(self);
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);

@@ -1307,6 +1307,9 @@ pub struct ScrubCeState {
     pub active: bool,
     pub retire_pending: bool,
     pub init_retry_pending: bool,
+    /// A submit timeout was reported to the HBM backoff and no push has completed since, so the
+    /// self-tests of later rebuilds on a silent CE do not lower the memory clock once more each.
+    pub timeout_reported: bool,
     pub pde3: u64,
     pub pde0: u64,
     pub inst_vram: u64,
@@ -1329,6 +1332,7 @@ impl ScrubCeState {
             active: false,
             retire_pending: false,
             init_retry_pending: false,
+            timeout_reported: false,
             pde3: 0,
             pde0: 0,
             inst_vram: 0,
@@ -6710,7 +6714,16 @@ impl LiveEngine {
             };
             (pde3, pde0, ring_vram, userd_vram, inst_vram)
         };
-        self.pramin_zero(ring_vram, 0x3000);
+        // A rebuild counts from 1 again: a semaphore word that keeps an old value could match.
+        if self.pramin_zero_checked(ring_vram, 0x3000).is_err() {
+            if !reused_backing {
+                self.vram_cursor = saved_cursor;
+                self.unmap_bar2_method_buffers(Some(METHOD_BUF_GROUP_INTERNAL));
+            }
+            self.scrub_ce.init_retry_pending = true;
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 10) };
+            return;
+        }
         self.pramin_zero(userd_vram, 0x1000);
         self.pramin_zero(inst_vram, 0x1000);
 
@@ -7143,6 +7156,7 @@ impl LiveEngine {
         // Fast non-sleeping poll for small scrubs (<= ~500 us).
         for iter in 0..256u32 {
             if self.pramin_read32(sem_vram) == seq {
+                self.scrub_ce.timeout_reported = false;
                 return ScrubCeOutcome::Done;
             }
             if iter >= 32 {
@@ -7157,6 +7171,7 @@ impl LiveEngine {
         for _ in 0..safety_ticks {
             unsafe { nv_rs_os_schedule_tick() };
             if self.pramin_read32(sem_vram) == seq {
+                self.scrub_ce.timeout_reported = false;
                 return ScrubCeOutcome::Done;
             }
             let elapsed_ns = self.read_ptimer_ns().wrapping_sub(start_ns);
@@ -7165,16 +7180,29 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
-        crate::rmapi_node::signal_hbm_instability(
-            self.gpu_id,
-            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::CeTimeout,
-        );
+        if !self.scrub_ce.timeout_reported {
+            self.scrub_ce.timeout_reported = true;
+            crate::rmapi_node::signal_hbm_instability(
+                self.gpu_id,
+                nv_rs_core::gpu::hbm_clock::HbmBackoffReason::CeTimeout,
+            );
+        }
+        // Stock keeps its scrubber after a payload wait times out ([D] `_waitForPayload`,
+        // mem_scrub.c: returns the error, destroys nothing). The channel is retired here, now
+        // or by a later `stop_scrub_ce`, so `scrub_ce_chunks` has to build it again.
+        self.scrub_ce.init_retry_pending = true;
         if self.stop_scrub_ce(runlists) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
         } else {
             ScrubCeOutcome::RetirePending { submitted: true }
         }
+    }
+
+    /// RC recovery or an HBM clock change holds the scrubber's runlist, so a push would not run.
+    fn scrub_runlist_held(&self) -> bool {
+        let held = self.scrub_ce.pending_sched_restore_mask | self.hbm_sched_held();
+        held & (1u32 << SCRUB_RUNLIST) != 0
     }
 
     /// Hardware-zeroes a physical VRAM range `[dst_phys, dst_phys + bytes)` using GV100 CE `0xC3B5`.
@@ -7240,6 +7268,7 @@ impl LiveEngine {
             && self.scrub_ce.init_retry_pending
             && !self.ce_topo_hw_dirty
             && !self.ce_topo_switch_pending
+            && !self.scrub_runlist_held()
         {
             self.init_scrub_ce(runlists);
             if self.scrub_ce.retire_pending {
@@ -7452,6 +7481,7 @@ impl LiveEngine {
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
+        self.scrub_ce.timeout_reported = false;
         let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
@@ -10807,9 +10837,14 @@ impl Engine for LiveEngine {
             ScrubCeOutcome::RetirePending { .. } => NvStatus(0x65), // NV_ERR_TIMEOUT: CE work may still be in flight
             ScrubCeOutcome::Unavailable => {
                 if bytes <= 0x1_0000 {
-                    self.pramin_zero(offset, bytes);
-                    self.flush_bus();
-                    status::OK
+                    // The caller hands the memory to a client: a lost write is not a clear.
+                    match self
+                        .pramin_zero_checked(offset, bytes)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        Ok(()) => status::OK,
+                        Err(st) => st,
+                    }
                 } else {
                     NvStatus(0x65) // NV_ERR_TIMEOUT
                 }
@@ -12322,12 +12357,11 @@ impl LiveEnginePool {
                     eng.ce_topo_resubmit_mask = remaining;
                 }
                 if !eng.ce_topo_hw_dirty && eng.ce_topo_restart_scrub {
-                    let scrub_bit = 1u32 << SCRUB_RUNLIST;
-                    let scrub_held = ((eng.scrub_ce.pending_sched_restore_mask
-                        | eng.hbm_sched_held())
-                        & scrub_bit)
-                        != 0;
-                    if !scrub_held && (!eng.scrub_ce.retire_pending || eng.stop_scrub_ce(runlists))
+                    if eng.scrub_ce.active {
+                        // A clear already rebuilt the channel, on the new topology.
+                        eng.ce_topo_restart_scrub = false;
+                    } else if !eng.scrub_runlist_held()
+                        && (!eng.scrub_ce.retire_pending || eng.stop_scrub_ce(runlists))
                     {
                         eng.init_scrub_ce(runlists);
                         if eng.scrub_ce.active {
@@ -13970,6 +14004,7 @@ mod tests {
         fail_pramin_win_read_after_write_fail: bool,
         fail_pramin_win_read_armed: bool,
         fail_window_restore_after_zeroing: Option<u64>,
+        ce_sem: Option<u64>,
         fail_window_restore_armed: bool,
         fecs_golden_ok: bool,
         fecs_last_method: u32,
@@ -14043,6 +14078,7 @@ mod tests {
                 fail_pramin_win_read_after_write_fail: false,
                 fail_pramin_win_read_armed: false,
                 fail_window_restore_after_zeroing: None,
+                ce_sem: None,
                 fail_window_restore_armed: false,
                 fecs_golden_ok: false,
                 fecs_last_method: 0,
@@ -14229,6 +14265,11 @@ mod tests {
                 }
                 self.win = val;
                 return Ok(());
+            }
+            if offset == USERMODE_DOORBELL_REG {
+                if let Some(sem) = self.ce_sem {
+                    *self.vram.entry(sem).or_insert(0) += 1;
+                }
             }
             if offset == 0x200 && self.clear_runlist_preempt_on_ce_reset {
                 self.runlist_preempt_val = 0;
@@ -14873,6 +14914,92 @@ mod tests {
         assert_eq!(eng.failed_pte_restores.cap(), reserved);
         assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x60_0000, 0x1000, 0), status::OK);
         assert_eq!(eng.failed_pte_restores.cap(), 0);
+        eng.clear_and_free();
+    }
+
+    /// Stock's scrubber survives a payload wait that times out (`_waitForPayload`), so a later
+    /// clear succeeds; here the CE channel is retired, and the next clear has to rebuild it.
+    #[test]
+    fn gv100_scrub_after_a_timed_out_clear_uses_the_ce_again() {
+        struct Runlists;
+        impl RunlistOwner for Runlists {
+            fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x994;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        // Backing as an earlier bring-up left it, so that no BAR2 method buffer is needed.
+        let (pde3, pde0) = eng.uvm_create_vas().unwrap();
+        eng.scrub_ce.pde3 = pde3;
+        eng.scrub_ce.pde0 = pde0;
+        eng.scrub_ce.gpfifo_vram = eng.alloc_vram(0x3000, 0x1000).unwrap();
+        eng.scrub_ce.userd_vram = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        eng.scrub_ce.inst_vram = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        eng.scrub_ce.mb_vram = 0x1000;
+        let sem = eng.scrub_ce.gpfifo_vram + 0x2000;
+        mock.with(|m| m.ce_sem = Some(sem));
+        eng.init_scrub_ce(&Runlists);
+        assert!(eng.scrub_ce.active);
+        let clear = |eng: &mut LiveEngine| {
+            Engine::scrub_video_memory(eng, 0x994, 0x4000_0000, 0x20_0000, &Runlists)
+        };
+        assert_eq!(clear(&mut eng), status::OK);
+        let reports = crate::rmapi_node::hbm_instability_epoch(eng.gpu_id);
+
+        // One clear whose semaphore never arrives: the channel is stopped and retired.
+        mock.with(|m| m.ce_sem = None);
+        assert_eq!(clear(&mut eng), NvStatus(0x65));
+        assert!(!eng.scrub_ce.active && !eng.scrub_ce.retire_pending);
+
+        // Still silent: the rebuild's self-test times out too, and stays retryable.
+        assert_eq!(clear(&mut eng), NvStatus(0x65));
+        assert!(!eng.scrub_ce.active);
+        // Both timeouts are one report to the HBM backoff.
+        assert_eq!(
+            crate::rmapi_node::hbm_instability_epoch(eng.gpu_id),
+            reports + 1
+        );
+
+        // The semaphore keeps an old 1 because it cannot be zeroed: that is not a completion.
+        mock.with(|m| {
+            m.vram.insert(sem, 1);
+            m.fail_write_phys = Some(sem);
+        });
+        assert_eq!(clear(&mut eng), NvStatus(0x65));
+        assert!(!eng.scrub_ce.active && eng.scrub_ce.init_retry_pending);
+        assert_eq!(
+            crate::rmapi_node::hbm_instability_epoch(eng.gpu_id),
+            reports + 1
+        );
+
+        // Without the CE, a small clear goes through PRAMIN: a lost write there is an error too.
+        let small = |eng: &mut LiveEngine| {
+            Engine::scrub_video_memory(eng, 0x994, 0x4000_0000, 0x1000, &Runlists)
+        };
+        assert_eq!(small(&mut eng), status::OK);
+        eng.scrub_ce.init_retry_pending = false;
+        mock.with(|m| m.fail_write_phys = Some(0x4000_0000));
+        assert_ne!(small(&mut eng), status::OK);
+        eng.scrub_ce.init_retry_pending = true;
+        mock.with(|m| m.fail_write_phys = None);
+
+        // The CE answers again, but not while its runlist is held.
+        mock.with(|m| m.ce_sem = Some(sem));
+        eng.scrub_ce.pending_sched_restore_mask = 1 << SCRUB_RUNLIST;
+        assert_eq!(clear(&mut eng), NvStatus(0x65));
+        assert!(!eng.scrub_ce.active && eng.scrub_ce.init_retry_pending);
+        eng.scrub_ce.pending_sched_restore_mask = 0;
+        assert_eq!(clear(&mut eng), status::OK);
+        assert_eq!(clear(&mut eng), status::OK);
+        assert!(eng.scrub_ce.active);
         eng.clear_and_free();
     }
 

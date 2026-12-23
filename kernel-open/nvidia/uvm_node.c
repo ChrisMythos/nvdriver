@@ -49,7 +49,7 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
 extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
-extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
+extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
@@ -1030,7 +1030,9 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     if (!handle)
         return;
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start);
+    /* mm_users is 0 in exit_mmap() of a dying process */
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start,
+                              atomic_read(&vma->vm_mm->mm_users) == 0);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 

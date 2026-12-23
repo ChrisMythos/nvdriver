@@ -6355,7 +6355,10 @@ impl Ga10xGsp {
                 info.console_fb_size,
                 info.primary_vga != 0,
             ),
-            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(fw_family),
+            reserve_zero_fb_addr_as_region: gsp_gmc::reserve_zero_fb_addr_as_region(
+                fw_family,
+                gsp_gmc::legacy_vga_console(info.console_fb_size, info.primary_vga != 0),
+            ),
             driver_version: gsp_gmc::driver_version(),
             driver_changelist: gsp_gmc::driver_changelist(),
             registry: &gsp_gmc::BOOT_REGISTRY,
@@ -7678,6 +7681,14 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
     assert_eq!(cl.fhb.subvendor_id, 0x1022);
     assert_eq!(cl.fhb.subdevice_id, 0x14d8);
     assert_eq!(cl.fhb.revision_id, 0x07);
+
+    // A firmware console keeps the zero-FB region; the legacy VGA console replaces it with its own reservation.
+    assert!(s.reserve_zero_fb_addr_as_region);
+    let mut vga = info;
+    vga.console_fb_size = 0;
+    let s_vga = Ga10xGsp::build_system_info_gmc(&vga, &ad107, GspFirmwareChipFamily::Ad10x, true);
+    assert_eq!(s_vga.console_mem_size, 0x4_0000);
+    assert!(!s_vga.reserve_zero_fb_addr_as_region);
 
     // Clamping of out-of-range hypervisor_type to OS_HYPERVISOR_UNKNOWN.
     let mut bare = info;
