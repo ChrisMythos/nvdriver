@@ -9943,8 +9943,13 @@ mod tests {
     struct FreeUvmFile(*mut UvmFile);
     impl Drop for FreeUvmFile {
         fn drop(&mut self) {
-            // SAFETY: `self.0` was allocated by `nv_rs_uvm_kvzalloc` below and is freed once.
-            unsafe { nv_rs_uvm_kvfree(self.0.cast()) };
+            // SAFETY: `self.0` was allocated by `nv_rs_uvm_kvzalloc` below, nothing else refers to it any more, and
+            // it is freed once. Its tables came from `KernelUvmBackend::table`, so `release` can free them; it does
+            // that also when the rest of it fails.
+            unsafe {
+                let _ = (*self.0).release(&mut KernelUvmBackend::default());
+                nv_rs_uvm_kvfree(self.0.cast());
+            }
         }
     }
     fn alloc_uvm_file() -> FreeUvmFile {
@@ -9987,9 +9992,11 @@ mod tests {
                 len: usize,
                 fill: impl Fn() -> T,
             ) -> Option<&'static mut [T]> {
-                Some((0..len).map(|_| fill()).collect::<std::vec::Vec<_>>().leak())
+                KernelUvmBackend::default().table(len, fill)
             }
-            fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {}
+            fn free_table<T: 'static>(&mut self, table: &'static mut [T]) {
+                KernelUvmBackend::default().free_table(table);
+            }
             fn retain_gpu(
                 &mut self,
                 uuid: &[u8; 16],
