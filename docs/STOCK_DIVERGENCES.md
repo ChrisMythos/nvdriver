@@ -259,11 +259,11 @@ a new entry starts at SD-26.
   `rmresControl_Prologue_IMPL` sends it. The control cache stores successful replies only (`rmapiControlCacheSet` is
   reached with `rmStatus == NV_OK`, `control.c`).
 - **nvdriver:** the first `NV_ERR_NOT_SUPPORTED` (`0x56`) is remembered per GPU and per `flags` (< 8,
-  `grRouteInfo == 0`, clean padding) until the driver state is torn down or GSP-RM answers any later
-  `0x2080_012f` request successfully. Equal requests are answered `0x56` without an RPC until then. The cache never
-  holds refusals and successful ECC replies (SD-60) together: an answer of one kind drops the other. The rule is the
-  same on every route to GSP-RM, the 615+ pass-through included. A refusal of any
-  other request is not remembered; its status is GSP-RM's as well. That includes thermal events (`0x2080_8546`):
+  `grRouteInfo == 0`, clean padding, and one of the three block sizes the releases send: 1,464, 1,664 or 1,824 bytes)
+  until the driver state is torn down or GSP-RM answers any later `0x2080_012f` request successfully. Equal requests
+  are answered `0x56` without an RPC until then. The cache never holds refusals and successful ECC replies (SD-60)
+  together: an answer of one kind drops the other. The rule is the same on every route to GSP-RM, the 615+ pass-through
+  included. A refusal of any other request is not remembered; its status is GSP-RM's as well. That includes thermal events (`0x2080_8546`):
   nothing shows that their support stays the same for the session.
 - **Why:** NVML, Vulkan and CUDA start-up repeat the query, and each one costs a GSP round trip. ECC support does not
   change without a GPU reset.
@@ -296,8 +296,9 @@ a new entry starts at SD-26.
     reply that reports ECC enabled or a count, or a success without a readable reply, drops every ECC reply kept so
     far, whatever its size and `flags`. So does a reply whose `flags` or `grRouteInfo` are not those of a request that
     could be kept (default route, output bytes zero): stock's handler (`_nv057872rm` / `_nv031075rm`) writes neither,
-    so it answers something else. It goes to the caller and is not kept. For any other request the two fields are not
-    compared: its reply is never kept, and an all-disabled one leaves the older all-disabled replies in place.
+    so it answers something else. It goes to the caller and is not kept. For any other request of one of these sizes the
+    two fields are not compared: its reply is never kept, and an all-disabled one leaves the older all-disabled replies
+    in place. A successful reply of any other size drops them.
 - **Why:** Vulkan, CUDA and NVML start-up repeat these queries, and each one costs a GSP round trip. The replies
   describe the chip, or a state (ECC) that changes only with a GPU reset.
 - **Stock's likely reason:** guess: its own handlers for GR info and the class list are cheap, and ECC counters are live.

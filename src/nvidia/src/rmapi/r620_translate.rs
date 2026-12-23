@@ -82,7 +82,7 @@ pub const SIZE_620_GPU_ECC_STATUS: usize = 1_824;
 /// 36 ECC units * 40 bytes = 1,440 bytes in 580; 45 units * 40 bytes = 1,800 bytes in 620.
 const ECC_UNITS_BYTES_580: usize = 1_440;
 const ECC_UNITS_BYTES_620: usize = 1_800;
-const ECC_TAIL_BYTES: usize = 24;
+pub const ECC_TAIL_BYTES: usize = 24;
 pub const SIZE_595_GPU_ECC_STATUS: usize = 1_664;
 /// 41 units * 40 bytes in 595 (`NV2080_CTRL_GPU_ECC_UNIT_COUNT` 0x29).
 const ECC_UNITS_BYTES_595: usize = 1_640;

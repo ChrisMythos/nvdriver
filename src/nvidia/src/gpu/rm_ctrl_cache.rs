@@ -6,7 +6,10 @@
 //! `patch_fb_caps_gsp`, `answer_cpu_rm_entries`) have been applied. Valid all-zero.
 
 use crate::le::idx;
-use crate::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS;
+use crate::rmapi::r620_translate::{
+    CMD_GPU_QUERY_ECC_STATUS, ECC_TAIL_BYTES, SIZE_580_GPU_ECC_STATUS, SIZE_595_GPU_ECC_STATUS,
+    SIZE_620_GPU_ECC_STATUS,
+};
 use crate::rmapi::status::NOT_SUPPORTED;
 
 const WHOLE_SLOTS: usize = 48;
@@ -664,6 +667,16 @@ fn lookup_info_in(
         .map(|s| s.data)
 }
 
+/// Bytes of the unit array (40 each) in an ECC block of `len` bytes: `None` unless a release sends that size. No other
+/// length is cached or remembered, since a refusal could then be about the length.
+fn ecc_units_len(len: usize) -> Option<usize> {
+    matches!(
+        len,
+        SIZE_580_GPU_ECC_STATUS | SIZE_595_GPU_ECC_STATUS | SIZE_620_GPU_ECC_STATUS
+    )
+    .then(|| len - ECC_TAIL_BYTES)
+}
+
 /// The key (`flags`) that the parameter block of an ECC query names, a reply as well as a request: `None` unless its
 /// `grRouteInfo` is the default one. Both fields are inputs, and stock's handler (580.178.04 `_nv057872rm` /
 /// `_nv031075rm`) reads them at +0x5a4 and +0x5a8 but writes neither, so a reply names the key of its request.
@@ -743,20 +756,14 @@ fn nvlink_status_has_no_links(params: &[u8]) -> bool {
 /// disabled across every unit (`enabled == 0`, all error counters == 0) with no poison or
 /// uncorrectable errors. Enabling ECC requires a GPU reset, so this reply is GPU-session-static.
 fn ecc_status_all_disabled(params: &[u8]) -> bool {
-    if params.len() < 64
-        || params.len() > LARGE_MAX_BYTES
-        || !(params.len() - 24).is_multiple_of(40)
-    {
+    let Some(tail) = ecc_units_len(params.len()) else {
         return false;
-    }
-    let unit_count = (params.len() - 24) / 40;
-    for i in 0..unit_count {
-        let base = i * 40;
+    };
+    for base in (0..tail).step_by(40) {
         if params[base] != 0 || !all_zero(&params[base + 8..base + 40]) {
             return false;
         }
     }
-    let tail = params.len() - 24;
     params[tail] == 0 && params[tail + 1] == 0
 }
 
@@ -829,9 +836,7 @@ fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_known_disabled: bool
         // for default `grRouteInfo == 0` with zeroed input/padding bytes; stored ONLY when all
         // units report `enabled == 0`.
         (0x2080, 0x2080_012f)
-            if params.len() >= 64
-                && (params.len() - 24).is_multiple_of(40)
-                && all_zero(&params[..params.len() - 20]) =>
+            if ecc_units_len(params.len()).is_some() && all_zero(&params[..params.len() - 20]) =>
         {
             ecc_block_key(params)
         }
@@ -930,14 +935,13 @@ fn scrub_large_slot_padding(cmd: u32, data: &mut [u8]) {
                 idx::zero(&mut data[4 + count * 4..]);
             }
         }
-        0x2080_012f if data.len() >= 64 && (data.len() - 24).is_multiple_of(40) => {
-            let unit_count = (data.len() - 24) / 40;
-            for i in 0..unit_count {
-                let base = i * 40;
-                idx::zero(&mut data[base + 3..base + 8]);
+        0x2080_012f => {
+            if let Some(tail) = ecc_units_len(data.len()) {
+                for base in (0..tail).step_by(40) {
+                    idx::zero(&mut data[base + 3..base + 8]);
+                }
+                idx::zero(&mut data[tail + 2..tail + 4]);
             }
-            let tail = data.len() - 24;
-            idx::zero(&mut data[tail + 2..tail + 4]);
         }
         0x2080_3801 if data.len() == 1928 => {
             let count = (rd16(data, 0) as usize).min(96);
@@ -2096,6 +2100,27 @@ mod tests {
             cache.lookup(0x2080, 0x2080_012f, &mut ecc(1464, 8)),
             Lookup::Miss(Some(8))
         );
+
+        // A length no release sends has no key, also one of whole units (24 + 40 * n): neither its refusal nor its
+        // reply answers a later request.
+        for len in [64, 1424, 1504, 1864] {
+            for flags in [0, 1] {
+                let mut cache = Box::new(RmCtrlCache::default());
+                let mut odd = ecc(len, flags);
+                let Lookup::Miss(key) = cache.lookup(0x2080, 0x2080_012f, &mut odd) else {
+                    panic!("{len}");
+                };
+                assert_eq!(key, None, "{len}");
+                cache.note_answer(0x2080, 0x2080_012f, key, NOT_SUPPORTED.0, None);
+                for len in [1464, 1664, 1824] {
+                    assert_eq!(
+                        cache.lookup(0x2080, 0x2080_012f, &mut ecc(len, flags)),
+                        Lookup::Miss(Some(u64::from(flags)))
+                    );
+                }
+                assert!(!ecc_status_all_disabled(&odd), "{len}");
+            }
+        }
 
         // 3. A thermal event's 0x56 is not remembered: nothing shows that it holds for the session.
         let mut event = [0u8; 24];
