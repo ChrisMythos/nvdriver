@@ -268,7 +268,8 @@ int main(void)
         CHECK(count_events(8, GFP_FAST) == 0, "case 4b no fallback needed");
     }
 
-    /* Case 5: Requests below 512 pages never attempt order-9 or __GFP_RETRY_MAYFAIL.
+    /* Case 5: Requests below 512 pages never attempt order-9. Orders 8..4 use the fast mask, order-0 the one with
+     * __GFP_RETRY_MAYFAIL.
      * count = 511 => 256 (o8) + 128 (o7) + 64 (o6) + 32 (o5) + 16 (o4) + 15x order-0. */
     {
         memset(pages, 0, sizeof(pages));
@@ -373,6 +374,11 @@ int main(void)
               "case 8a event 0: o8 reaches page 1024");
         CHECK(g_events[1].order == 9 && g_events[1].gfp == GFP_FAST && g_events[1].succeeded,
               "case 8a event 1: o9 allocated at aligned page 1024");
+        for (size_t i = 0; i < 768; i++)
+            CHECK(pages[i] == &sentinel, "case 8a preserves the prefix");
+        CHECK(check_filled(pages, 768, 1536) == 0, "case 8a pages in place, no gap");
+        CHECK(pages[1024] == &g_fake_pages[256] && pages[1535] == &g_fake_pages[767],
+              "case 8a the o9 chunk starts at page 1024");
 
         /* 8b: start = 784, count = 1536 -> 128+64+32+16 reaches 1024 without overshoot, then o9. */
         memset(pages, 0, sizeof(pages));
@@ -386,6 +392,9 @@ int main(void)
               g_events[2].order == 5 && g_events[3].order == 4 &&
               g_events[4].order == 9 && g_events[4].succeeded,
               "case 8b aligns cleanly to 1024 before order-9");
+        for (size_t i = 0; i < 784; i++)
+            CHECK(pages[i] == &sentinel, "case 8b preserves the prefix");
+        CHECK(check_filled(pages, 784, 1536) == 0, "case 8b pages in place, no gap");
 
         /* 8c: start = 10, count = 540 -> no aligned 512-page window fits -> zero order-9 attempts. */
         memset(pages, 0, sizeof(pages));
@@ -396,6 +405,9 @@ int main(void)
               "case 8c filled 10..540");
         CHECK(count_events(9, GFP_FAST) == 0 && count_events(9, GFP_RETRY) == 0,
               "case 8c skips unaligned order-9 when no aligned 2 MiB window fits");
+        for (size_t i = 0; i < 10; i++)
+            CHECK(pages[i] == &sentinel, "case 8c preserves the prefix");
+        CHECK(check_filled(pages, 10, 540) == 0, "case 8c pages in place, no gap");
     }
 
     return 0;
