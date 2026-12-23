@@ -4031,12 +4031,12 @@ pub(crate) fn pre(
         wr(top, 28, ST_INVALID_STATE);
         return Some(0);
     }
-    // Hardware PMGR power policy/monitor controls, clock-domain VF offset controls
-    // (0x2080_9029 GET_INFO / 0x2080_9030 GET_CONTROL / 0x2080_d031 SET_CONTROL),
-    // `QUERY_ECC_STATUS`, and thermal event queries (`0x2080_8546`) are
-    // authoritative GSP-RM controls on a GSP-RM GPU: never fall back from GSP-RM's
-    // NOT_SUPPORTED to CPU-RM's pre-GSP GV100 tables, whether or not the cache remembers the
-    // refusal (ECC only, stock divergence SD-59).
+    // Hardware PMGR power policy/monitor controls and the clock-domain VF offset controls
+    // (0x2080_9029 GET_INFO / 0x2080_9030 GET_CONTROL / 0x2080_d031 SET_CONTROL) are
+    // GSP-RM's on a GSP-RM GPU: never fall back from GSP-RM's NOT_SUPPORTED to CPU-RM's
+    // pre-GSP answers (hardcoded GV100 300 W defaults; INVALID_STATE). The same holds for
+    // `QUERY_ECC_STATUS` and thermal events (0x2080_8546), whether or not the cache remembers
+    // the refusal (ECC only, stock divergence SD-59).
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) && gsp_not_supported_is_final(m.class, cmd) {
         reconcile_cuda_limit(cuda_limit_rollback, r);
         wr(top, 28, ST_NOT_SUPPORTED);
@@ -4045,9 +4045,14 @@ pub(crate) fn pre(
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
-            let success = matches!(r, Ok((0, _)));
             if control_reply_may_mutate(r) {
-                reconcile_gsp_control_mutation(g, m.class, cmd, ext_clk, success);
+                reconcile_gsp_control_mutation(
+                    g,
+                    m.class,
+                    cmd,
+                    ext_clk,
+                    matches!(r, Ok((0, _))),
+                );
             }
             reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
@@ -4204,7 +4209,6 @@ pub(crate) fn pre(
 /// inside `g.scratch` before forwarding them to R580 GSP-RM (`ga10x_gsp=1`), then expands
 /// the reply back into the caller's R620 buffer.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn forward_r620_resized_gsp(
     node: &mut Node,
     gpu_id: u32,
@@ -4268,65 +4272,58 @@ fn forward_r620_resized_gsp(
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, class, cmd, top, params) else {
         return Some(0);
     };
+    let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
+        r620::encode_single_req(cmd, params, v580)?;
+        Ok(())
+    });
+    trace(
+        b"control -> GSP-RM R620->580 (object, command, size, status)\0",
+        object,
+        cmd,
+        target_len as u32,
+        err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
+    );
+    let gsp_status = r.map(|(st, _)| st).ok();
     let mut r620_pwr_rails = None;
     let mut r620_therm_map = None;
-    let (st, gsp_status) = {
-        let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
-            r620::encode_single_req(cmd, params, v580)
-        });
-        trace(
-            b"control -> GSP-RM R620->580 (object, command, size, status)\0",
-            object,
-            cmd,
-            target_len as u32,
-            err(r.map(|(st, _)| st).map_err(|(e, _)| e)),
-        );
-        let gsp_status = r.map(|(st, _)| st).ok();
-        let st = match fw::route_control_reply(r) {
-            Some(Ok(v580)) => {
-                if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
-                    r620_pwr_rails =
-                        Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
-                } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
-                    && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
-                {
-                    // Record channel discovery from the translated R580 reply, as the
-                    // non-translated route does before mirroring the same control.
-                    r620_therm_map =
-                        Some(nv_rs_core::gpu::hwmon_telemetry::parse_thermal_channels(v580));
-                }
-                let st = match r620::decode_single_reply(cmd, v580, params) {
-                    Ok(()) => 0,
-                    Err(st) => st,
-                };
-                if st == 0
-                    && matches!(
-                        cmd,
-                        0x2080_0513
-                            | 0x2080_8546
-                            | 0x2080_9004
-                            | 0x2080_a097
-                            | 0x2080_a613
-                            | 0x2080_a61f
-                    )
-                {
-                    sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
-                }
-                st
+    let st = match fw::route_control_reply(r) {
+        Some(Ok(v580)) => {
+            if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
+                r620_pwr_rails =
+                    Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
+                && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
+            {
+                // Record channel discovery from the translated R580 reply, as the
+                // non-translated route does before mirroring the same control.
+                r620_therm_map =
+                    Some(nv_rs_core::gpu::hwmon_telemetry::parse_thermal_channels(v580));
             }
-            Some(Err(st)) => st,
-            None => {
-                // Only fall back to native handlers that explicitly understand R620 buffer layouts.
+            let st = match r620::decode_single_reply(cmd, v580, params) {
+                Ok(()) => 0,
+                Err(st) => st,
+            };
+            if st == 0 {
                 if matches!(
                     cmd,
-                    r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
+                    0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
                 ) {
-                    return None;
+                    sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
                 }
-                ST_NOT_SUPPORTED
             }
-        };
-        (st, gsp_status)
+            st
+        }
+        Some(Err(st)) => st,
+        None => {
+            // Only fall back to native handlers that explicitly understand R620 buffer layouts.
+            if matches!(
+                cmd,
+                r620::CMD_GPU_GET_NAME_STRING | r620::CMD_GR_GET_GLOBAL_SM_ORDER
+            ) {
+                return None;
+            }
+            ST_NOT_SUPPORTED
+        }
     };
     if let Some(rails) = r620_pwr_rails {
         g.record_hwmon_pwr_rails(rails);
