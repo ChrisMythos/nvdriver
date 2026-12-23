@@ -19496,6 +19496,12 @@ mod tests {
         assert_eq!([live, gone].map(|c| node.server.client_owner(c)), [Some(QUARANTINED_UNCONFIRMED_OWNER); 2]);
         assert!(os.freed.is_empty());
         assert_eq!(writes.errors().len(), 1);
+        // UVM maps nothing new for them on the lost GPU, also without their root mirrors; another GPU is not affected
+        for client in [live, gone] {
+            assert!(!has_client_root(client));
+            let ready = [gpu, gpu + 1].map(|gpu| crate::uvm_node::test_tree_ensure_ready(gpu, client).is_ok());
+            assert_eq!(ready, [false, true]);
+        }
 
         ga10x::reset_slots_for_test();
         clear_all_mirrors_for_test();

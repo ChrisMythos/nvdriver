@@ -2333,12 +2333,15 @@ impl SysmemPageTree {
         if self.pdb_detached || self.quarantine_unset_pending {
             return Err(status::INVALID_STATE);
         }
+        // No new work for a client whose teardown GSP-RM did not confirm on this GPU, or on a GPU whose GSP-RM is not
+        // confirmed stopped: the quarantine of its clients drops the root mirrors that the first test looks at (stock
+        // divergence SD-73).
         #[cfg(not(nv_rs_edu_guest))]
         if self.gpu_id != 0
-            && crate::gsp_route::is_client_unconfirmed_on_gpu(
+            && (crate::gsp_route::is_client_unconfirmed_on_gpu(
                 self.gpu_id,
                 (self.token >> 32) as u32,
-            )
+            ) || rmapi_node::is_gpu_dma_quarantined(self.gpu_id))
         {
             return Err(status::INVALID_STATE);
         }
