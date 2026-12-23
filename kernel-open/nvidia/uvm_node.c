@@ -814,7 +814,7 @@ struct nv_rs_uvm_handle {
 
 /* Page protection for the CPU PTEs of a UVM VMA: vm_get_page_prot() as in stock, and on x86
  * _PAGE_DIRTY for writable PTEs, which saves the hardware dirty-bit update on the first CPU write
- * to each page. Dirty without _PAGE_RW marks a shadow stack on x86 (pfn_pte() warns about it), so
+ * to each page (stock divergence SD-78). Dirty without _PAGE_RW marks a shadow stack on x86 (pfn_pte() warns about it), so
  * a read-only protection never gets it. */
 static pgprot_t nv_rs_uvm_page_prot(vm_flags_t flags)
 {
@@ -1683,6 +1683,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
+    /* VM_WIPEONFORK from the start: stock divergence SD-77 */
     nv_rs_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY | VM_WIPEONFORK);
     vma->vm_ops = &nv_rs_uvm_vm_ops;
     vma->vm_private_data = ctx;

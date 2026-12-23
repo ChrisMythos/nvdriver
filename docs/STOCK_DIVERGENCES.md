@@ -278,6 +278,48 @@ a new entry starts at SD-26.
   (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-72`.
 - **Status**: Open.
 
+### SD-76: a semaphore pool can be mapped for the CPU only once at a time
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c:876-880` [A]. `uvm_mmap` over an existing semaphore pool calls
+  `uvm_mem_map_cpu_user`, which returns `NV_OK` without mapping anything when the pool is already mapped
+  (`uvm_mem.c:839`). The second `mmap` succeeds, but its pages are not there.
+- **nvdriver**: the second `mmap` fails with `EADDRINUSE` while the first mapping exists.
+- **Why**: a pool records one CPU mapping. With two of them, on a `/dev/nvidia-uvm` file that two processes share, the
+  close of one would clear the record and revoke the pages of the other.
+- **Stock's likely reason**: guess: the early return serves internal callers; one process cannot map a pool twice, because
+  the file offset has to equal the address.
+- **Suspect it when**: a process that got the file from another one fails to `mmap` a semaphore pool with `EADDRINUSE`.
+- **Code**: `src/nvidia/src/uvm/va_space.rs` (`mmap_va_space`, comment `stock divergence SD-76`).
+- **Status**: Open.
+
+### SD-77: UVM mappings are wiped in a forked child from the start
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_mmap` sets `VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY`
+  (`:835`). `VM_WIPEONFORK` is added only in the `.open` callbacks (`:607`, `:697`). A child that inherits the mapping
+  after `madvise(MADV_DOFORK)` has it disabled there, which also unmaps the parent's pages; the parent maps them again.
+- **nvdriver**: `nv_rs_uvm_mmap` sets `VM_WIPEONFORK` as well. The kernel then copies no page table entries to the child,
+  and the parent's stay in place.
+- **Why**: managed memory here is populated when it is mapped, not by CPU faults, so entries that a fork removes from the
+  parent do not come back by themselves.
+- **Stock's likely reason**: its CPU fault handler maps the parent's pages again on the next access.
+- **Suspect it when**: `/proc/<pid>/smaps` shows the flag `wf` on a UVM mapping, or `madvise` on it behaves differently
+  from stock.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_mmap`, comment `stock divergence SD-77`;
+  `nv_rs_uvm_disable_forked_vma`).
+- **Status**: Open.
+
+### SD-78: writable CPU entries of UVM memory are created dirty
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm_va_block.c` (`uvm_cpu_insert_page`) [A] inserts with plain
+  `vm_get_page_prot()`. The CPU sets the dirty bit at the first write to each page.
+- **nvdriver**: on x86, `nv_rs_uvm_page_prot` adds `_PAGE_DIRTY` to a writable protection. #1554 introduced it.
+- **Why**: it saves the hardware update of the dirty bit at the first write to each page.
+- **Stock's likely reason**: guess: stock enters its fault handler for the first access anyway, so the bit costs little.
+- **Suspect it when**: `/proc/<pid>/smaps` counts UVM pages as dirty that were never written, or `pfn_pte()` warns about a
+  dirty entry without write permission.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_page_prot`, comment `stock divergence SD-78`).
+- **Status**: Open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read

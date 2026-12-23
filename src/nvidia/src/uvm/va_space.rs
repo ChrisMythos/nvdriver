@@ -4407,6 +4407,7 @@ fn mmap_va_space<const R: usize, const C: usize>(
                     start: s,
                     end: e,
                     kind: RangeKind::SemaphorePool { cpu_mapped, .. },
+                    // one CPU mapping at a time: stock divergence SD-76
                 }) if *s == start && *e + 1 == end && !*cpu_mapped => {
                     let result = backend.semaphore_pool_map_cpu(start)?;
                     *cpu_mapped |= result == status::OK;
