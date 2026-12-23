@@ -4448,8 +4448,9 @@ static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool
 /* Reads each page's DMA address back from the mapped scatterlist (nv_load_dma_map_scatterlist, 620.73.04
  * nv-dma.c:327-354). One segment over the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base).
  * False when the segments do not cover every page, with the addresses read so far left in `encoded`. Behind a guard
- * page (stock divergence SD-26), which is the first page of the table and skipped, a segment that is not whole pages is
- * refused as well: the caller still has the unpadded table to try. */
+ * page (stock divergence SD-26), which is the first page of the table and skipped, a segment has to be one or more whole
+ * pages that end below 2^64: an empty first one would leave the guard page to the next, and an address past the end
+ * would wrap. Anything else is refused as well: the caller still has the unpadded table to try. */
 static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm);
@@ -4459,7 +4460,9 @@ static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
 
     if (lead) {
         for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            if ((sg_dma_address(sg) | sg_dma_len(sg)) & ~PAGE_MASK)
+            u64 addr = sg_dma_address(sg), len = sg_dma_len(sg);
+
+            if (((addr | len) & ~PAGE_MASK) || !len || len > U64_MAX - addr)
                 return false;
         }
     }

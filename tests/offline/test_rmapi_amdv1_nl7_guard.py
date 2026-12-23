@@ -260,6 +260,7 @@ static bool g_multi_dma_seg;
 static bool g_dma_offset_map; /* every CPU segment is a DMA segment at its physical address + DMA_OFFSET */
 #define DMA_OFFSET 0x800000000ULL
 static u64 g_multi_dma_seg0_len;
+static bool g_multi_dma_seg0_empty;
 static dma_addr_t g_dma_iova_base = 0x100000000ULL;
 
 static u64 nv_rs_rmapi_total_pool_pages(void) { return 0; }
@@ -460,7 +461,8 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
     } else {
         /* Two DMA segments: first holds `g_multi_dma_seg0_len` (or `SG[0]` when 0),
          * second holds the remainder at a distinct non-contiguous IOVA. */
-        u64 first_len = g_multi_dma_seg0_len ? g_multi_dma_seg0_len : (u64)sgt->sgl[0].length;
+        u64 first_len = g_multi_dma_seg0_empty ? 0 :
+                        g_multi_dma_seg0_len ? g_multi_dma_seg0_len : (u64)sgt->sgl[0].length;
         assert(total > first_len && sgt->orig_nents >= 2);
         sgt->nents = 2;
         sgt->sgl[0].dma_address = g_dma_iova_base;
@@ -909,6 +911,9 @@ static void check_header_cost(struct device *dev, struct page **pages)
     const u64 without = offsetof(struct nv_rs_rmapi_dma_map, encoded) -
                         sizeof(dm->sg_pad_page) - sizeof(dm->sg_pad_charge);
 
+    /* SD-26 names these numbers: whoever changes the header has to correct them there too. */
+    assert(without == 216 && offsetof(struct nv_rs_rmapi_dma_map, encoded) == 232);
+    assert((PAGE_SIZE - without) / sizeof(u64) == 485);
     for (u64 filled = 1; filled <= 2; filled++) {
         const u64 full = (filled * PAGE_SIZE - without) / sizeof(u64);
 
@@ -1466,23 +1471,39 @@ int main(void)
         free(dm);
     }
 
-    /* 8e. DMA segments that are not whole pages refuse a table with a guard page, and the unpadded one is mapped
-     *     instead: two that meet inside a page, two that meet inside the guard page (which is skipped, so the first real
-     *     page would start at an unaligned address), and a single one at an unaligned address. */
+    /* 8e. An unusable DMA segment refuses a table with a guard page, and the unpadded one is mapped instead. */
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
     build_contig_pages(backing + N_32M / 2, ptrs + N_32M / 2, N_32M / 2, 0x300002ULL);
-    for (int c = 0; c < 3; c++) {
-        g_multi_dma_seg = c < 2;
-        g_multi_dma_seg0_len = c == 0 ? 4 * PAGE_SIZE + 0x800ULL : c == 1 ? 0x800ULL : 0;
-        g_dma_iova_base += c == 2 ? 0x800ULL : 0;
-        g_dma_map_calls = 0;
-        g_dma_unmap_calls = 0;
-        dm = alloc_dm(&dev_amd, N_32M);
-        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
-        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && dm->sg_pad_page == NULL && g_extra_charged == 0);
-        nv_rs_rmapi_dma_unmap_whole_discard(dm);
-        free(dm);
-        g_dma_iova_base -= c == 2 ? 0x800ULL : 0;
+    {
+        const dma_addr_t usual = g_dma_iova_base, last_page = 0 - (dma_addr_t)PAGE_SIZE;
+        const struct { bool multi, empty; u64 seg0_len; dma_addr_t base; } unusable[] = {
+            { true, false, 4 * PAGE_SIZE + 0x800ULL, usual }, /* two that meet inside a page */
+            /* two that meet inside the guard page: the first real page would start at an unaligned address */
+            { true, false, 0x800ULL, usual },
+            { false, false, 0, usual + 0x800ULL },
+            { true, true, 0, usual }, /* an empty one before the one with the guard page */
+            { false, false, 0, last_page }, /* the address behind the guard page would be 0 */
+            { true, false, 4 * PAGE_SIZE, last_page - 0x40000000ULL }, /* the same in the second segment */
+        };
+
+        for (size_t c = 0; c < ARRAY_SIZE(unusable); c++) {
+            g_multi_dma_seg = unusable[c].multi;
+            g_multi_dma_seg0_len = unusable[c].seg0_len;
+            g_multi_dma_seg0_empty = unusable[c].empty;
+            g_dma_iova_base = unusable[c].base;
+            g_dma_map_calls = 0;
+            g_dma_unmap_calls = 0;
+            g_alloc_page_calls = 0;
+            dm = alloc_dm(&dev_amd, N_32M);
+            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+            assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && g_alloc_page_calls == 1);
+            assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_live_pad_pages == 0);
+            assert(g_extra_charged == 0 && g_live_sg_tables == 1);
+            nv_rs_rmapi_dma_unmap_whole_discard(dm);
+            free(dm);
+        }
+        g_dma_iova_base = usual;
+        g_multi_dma_seg0_empty = false;
     }
     g_multi_dma_seg = false;
     g_multi_dma_seg0_len = 0;
