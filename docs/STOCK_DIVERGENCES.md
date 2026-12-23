@@ -231,6 +231,112 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+## UVM
+
+### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_open_managed` splits the VA range and points the
+  ranges of the new VMA at its `vma_wrapper`. Linux 6.1 and 6.2 `__split_vma()` (`mm/mmap.c`) can fail after that:
+  `vma_adjust()` returns `-ENOMEM` from `mas_preallocate()`, and `.close` runs on the new VMA with
+  `vm_start == vm_end`. `uvm_destroy_vma_managed` then finds no range in the empty VMA and only frees the wrapper. The
+  split stays, and the ranges of the new half still point at the freed wrapper. Linux 6.3 and later preallocates before
+  `.open` and has no failure after it.
+- **nvdriver**: `nv_rs_uvm_vma_close` takes an empty VMA as this rollback and calls `nv_rs_uvm_file_vma_unsplit` with
+  the boundary that `.open` split. The upper ranges return to the original VMA, the two VA ranges become one unless
+  their policies differ (a policy call before or after `.open`), and the two backing slots become one. If there is no
+  memory for the joined backing pointer array, the two backing slots stay; every user of that table accepts them.
+- **Why**: the VA range table has a fixed size here, stock's range tree does not. Left-over splits would fill it, and a
+  later split of a valid mapping would then disable that mapping.
+- **Stock's likely reason**: Guess: the rollback close was not considered; extra ranges under one VMA are normal for
+  stock ("There can be multiple ranges under the vma already").
+- **Suspect it when**: on Linux 6.1 or 6.2, after `mprotect` or `munmap` failed with `ENOMEM` on a managed mapping,
+  that mapping loses a policy boundary, or its VA ranges differ from the ones stock reports.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/kernel/uvm_node.rs`
+  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-90`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
+- **Status**: Open.
+
+### SD-81: the managed ranges of a dying process stay until the file closes
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_close_managed` runs from `exit_mmap()` with
+  `current->mm == NULL`. With `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` it makes the ranges zombies
+  (`uvm_va_range_zombify`): they stay until `UVM_CLEAN_UP_ZOMBIE_RESOURCES` or the file close. Without that flag it stops
+  all user channels of the VA space first and then destroys the ranges. `uvm_destroy_vma_semaphore_pool` only unmaps the
+  pool from the CPU. 620.73.04 `uvm.c` [A]: when the VA space has an mm (`UVM_MM_INITIALIZE`), the mm file holds a user
+  reference on it. `exit_mmap()` then runs from the `mmput()` in `uvm_release_mm`, after `uvm_va_space_mm_shutdown` has
+  stopped and detached the channels, and the ranges are destroyed there as well.
+- **nvdriver**: `nv_rs_uvm_vma_close` takes `mm_users == 0` as `exit_mmap()` (process exit, or the old mm of an
+  `exec`) and never stops channels there. The managed ranges and their pages stay in both modes, split halves included.
+  With an mm file (6xx profile, or a process that negotiated RM 610 or later) `exit_mmap()` runs after
+  `VaSpace::mm_shutdown` has stopped the channels, as in stock, but the ranges still stay until the VA-space file closes.
+  `nv_rs_uvm_file_release` stops the channels first and then frees each range once. Pages that a page tree with an
+  unconfirmed channel stop maps (`TreeHold::Kept`) stay until that tree goes, at GPU removal or module unload. Pages
+  whose TLB invalidate was not confirmed stay until a later one of the drain succeeds (`drain_deferred_tlb_and_frees`).
+  `UVM_CLEAN_UP_ZOMBIE_RESOURCES` frees nothing. Semaphore pools are as in stock.
+- **Why**: without an mm file (580 behaviour, or `UVM_MM_INITIALIZE` never called) the files of a killed process are
+  still open in `exit_mmap()` and its channels may still run, so unmapping its managed pages there logged an Xid 31.
+  Stopping channels needs the RM node lock, which is taken before `nv_rs_uvm_lock` and not under `mmap_lock`. With an mm
+  file the channels are stopped by then, unless a stop was not confirmed; the same rule covers both cases.
+- **Stock's likely reason**: the comment in `uvm_vm_close_managed` says the channels are stopped "to avoid spurious MMU
+  faults in the system log". Guess: the ranges then go at once because nothing can use them any more.
+- **Suspect it when**: a process shares its `/dev/nvidia-uvm` file and dies (or calls `exec` with the file still open),
+  and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`
+  (only in a VA space without an mm; with one, stock refuses other processes too), until the last reference to the file
+  is closed. Memory that stays longer than that points to an unconfirmed channel stop
+  (`src/nvidia/src/uvm/channel_stop.rs`) or, also without one, to a TLB invalidate that keeps failing. If they no longer
+  fail, the flush worker may have used up its retries before: the pages then stay until something else starts a drain,
+  such as a UVM ioctl or the close of a UVM file. That the whole address space of a dead process stays while another
+  process holds its mm file is stock behaviour, not this entry.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
+  (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-81`.
+- **Status**: Open.
+
+### SD-76: a semaphore pool can be mapped for the CPU only once at a time
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c:876-880` [A]. `uvm_mmap` over an existing semaphore pool calls
+  `uvm_mem_map_cpu_user`, which returns `NV_OK` without mapping anything when the pool is already mapped
+  (`uvm_mem.c:839`). The second `mmap` succeeds, but its pages are not there.
+- **nvdriver**: the second `mmap` fails with `EADDRINUSE` while the first CPU mapping is active. A mapping that a split or
+  move has disabled does not count, even while its VMAs still exist.
+- **Why**: a pool records one CPU mapping. With two of them, on a `/dev/nvidia-uvm` file that two processes share, the
+  close of one would clear the record and revoke the pages of the other.
+- **Stock's likely reason**: guess: the early return serves internal callers; one process cannot map a pool twice, because
+  the file offset has to equal the address.
+- **Suspect it when**: a process that got the file from another one fails to `mmap` a semaphore pool with `EADDRINUSE`.
+- **Code**: `src/nvidia/src/uvm/va_space.rs` (`mmap_va_space`, comment `stock divergence SD-76`).
+- **Status**: Open.
+
+### SD-77: UVM mappings are wiped in a forked child from the start
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_mmap` sets `VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY`
+  (`:835`). `VM_WIPEONFORK` is added only in the `.open` callbacks (`:607`, `:697`). A child that inherits the mapping
+  after `madvise(MADV_DOFORK)` has it disabled there, which also unmaps the parent's pages; the parent maps them again.
+- **nvdriver**: `nv_rs_uvm_mmap` sets `VM_WIPEONFORK` as well. The kernel then copies no page table entries to the child,
+  and the parent's stay in place. The exception is a program that clears the flag with `madvise(MADV_KEEPONFORK)`, and
+  `VM_DONTCOPY` with `MADV_DOFORK`, on a kernel before 6.9, which copies the entries before it calls `.open`: they are
+  removed from both, as in stock, and the driver maps the parent's pages again at once. If that fails, the parent's
+  mapping is disabled. For managed memory its range is closed as well; a semaphore pool stays and can be mapped again.
+- **Why**: managed memory here is populated when it is mapped, not by CPU faults, so entries that a fork removes from the
+  parent do not come back by themselves.
+- **Stock's likely reason**: guess: its CPU fault handler maps the parent's pages again on the next access, so it does
+  not need the flag from the start.
+- **Suspect it when**: `/proc/<pid>/smaps` shows the flag `wf` on a UVM mapping, `madvise` on it behaves differently
+  from stock, or, before 6.9, a parent gets `SIGBUS` on managed memory after a fork with both flags cleared.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_mmap`, comment `stock divergence SD-77`;
+  `nv_rs_uvm_disable_forked_vma`).
+- **Status**: Open.
+
+### SD-78: writable CPU entries of UVM memory are created dirty
+
+- **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm_va_block.c` (`uvm_cpu_insert_page`) [A] inserts with plain
+  `vm_get_page_prot()`. The CPU sets the dirty bit at the first write to each page.
+- **nvdriver**: on x86, `nv_rs_uvm_page_prot` adds `_PAGE_DIRTY` to a writable protection. #1554 introduced it.
+- **Why**: it saves the hardware update of the dirty bit at the first write to each page.
+- **Stock's likely reason**: guess: stock enters its fault handler for the first access anyway, so the bit costs little.
+- **Suspect it when**: `/proc/<pid>/smaps` counts UVM pages as dirty that were never written, or `pfn_pte()` warns about a
+  dirty entry without write permission.
+- **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_page_prot`, comment `stock divergence SD-78`).
+- **Status**: Open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
@@ -498,6 +604,28 @@ a new entry starts at SD-26.
 - **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
 - **Status**: Open.
 
+### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
+
+- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
+  later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
+  initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
+  self-refresh or saved to system memory (`nv-reg.h:640-654`).
+- **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
+  (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
+  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
+  D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
+  the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
+- **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
+  GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
+- **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
+  the GPU open for the whole session.
+- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
+  the first open after an idle time is slow with `rtd3_enable=1`.
+- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
+  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
+- **Status**: Open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
@@ -580,15 +708,15 @@ a new entry starts at SD-26.
   `nvkms-evo3.c:2950-2968`, 620.85.02 `:2895-2913`) then sends the software method `NVC57E_SW_SET_MCLK_SWITCH`
   (0x02b4, `clc57esw.h`) with FALSE before that window's UPDATE and with TRUE after it. The comment there says that this
   tells RM to apply a workaround for hardware bug 2193096. The Volta, Ampere and later versions of the hook are empty.
-- **nvdriver:** sends the UPDATE alone in both directions: the window-off of a head that loses its primary framebuffer,
-  and the first flip after it or after a modeset.
+- **nvdriver:** sends the UPDATE alone in both directions: the window-off of a head that loses its primary framebuffer
+  or is detached, and the first flip after it or after a modeset.
 - **Why:** not implemented yet. The method is handled by RM, not by the display engine, and nobody has checked here
   what RM does with it.
 - **Stock's likely reason:** the source names only the bug number. Guess, from the method's name: a memory clock switch
   while a window starts or stops fetching can underflow the display or hang the switch.
 - **Suspect it when:** a Turing GPU shows a flash, an underflow or a stuck memory clock change at the moment a screen
   gets its first framebuffer or loses it, and not during ordinary flips.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`, at the window UPDATE).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
 - **Status:** open.
 
 ### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle
@@ -599,8 +727,8 @@ a new entry starts at SD-26.
   read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
   On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer. Until the window-off is
   confirmed or a new surface is sent, every later commit that keeps the head on without a surface waits again, cursor
-  moves included: a head whose window is stuck feels frozen. A head disable does not wait for the window; it detaches it
-  in the core channel.
+  moves included: a head whose window is stuck feels frozen. A detach of the head waits for the window too, in a commit
+  with the commit lock held, and goes on after a timeout (SD-89).
 - **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
   they took effect.
 - **Stock's likely reason:** guess: one path for all channels, and a surface must never be freed while it is in use.
@@ -631,6 +759,31 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
 - **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
+- **Status:** open.
+
+### SD-89: a head is detached with two updates, the window first
+- **Stock:** `nvEvoDetachConnector` (580.178.04 `nvkms-evo.c:302-347`) turns the layers of the head off (`BlankHeadEvo`,
+  `:255-300`) and detaches the head in one update. `nvEvoUpdateC3` (`nvkms-evo3.c:3121`) interlocks the channels with
+  `SET_INTERLOCK_FLAGS` and `SET_WINDOW_INTERLOCK_FLAGS`, so both take effect together.
+- **nvdriver:** turns the window off, waits until the armed surface is zero, and then sends the core update. If there
+  is no room for the window-off, or it does not take effect in time, it logs a warning and tries to detach the head all
+  the same. A core channel without room still refuses that: the head stays and the commit fails. The window is off then,
+  unless its own channel had no room or the window-off was not confirmed. The first takeover of a firmware head
+  (`ca_sst`) does not touch the window and takes its owner away instead, so that a failed takeover can show the
+  firmware's picture again. The wait has to end before the core update. In a commit it runs with the commit lock held:
+  no other head can flip meanwhile, normally for up to a frame. With a stuck window it takes roughly 40 to 100 ms per
+  try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
+  The last close of the device (`kms_put_device_locked`) detaches the heads that use DSC or whose detach is still
+  pending. It does so without that lock, because no commit can come any more.
+- **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
+  frees the framebuffer after the disable.
+- **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
+  its window.
+- **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
+  turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
+  words, and nvdriver does not write those of the window. A bit that the firmware left there makes the window wait for
+  another channel and is one possible reason for the warning.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
 ## RM API objects

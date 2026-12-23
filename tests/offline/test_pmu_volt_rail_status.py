@@ -10,6 +10,11 @@ else:
     from _pmu_bringup_harness import BRINGUP_RS, compile_and_run
 
 FUNCTIONS = [
+    "pmu_write_copy_out",
+    "pmu_send_built",
+    "pmu_status_record",
+    "runtime_pmu_power_poll_status",
+    "pmu_power_read",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -34,7 +39,7 @@ FUNCTIONS = [
 def extract_production(bringup_path: Path) -> str:
     source = bringup_path.read_text(encoding="utf-8")
     chunks = []
-    for name in FUNCTIONS:
+    for name in dict.fromkeys((*FUNCTIONS, "pmu_send_built")):
         marker = f"fn {name}("
         start = source.index(marker)
         end = source.index("\n}", start) + 2
@@ -48,6 +53,7 @@ def extract_production(bringup_path: Path) -> str:
             "field!(io, volt_pacing).due(",
             "io.state.volt_pacing.borrow().due(",
         )
+        body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
         chunks.append(body)
     return "\n\n".join(chunks) + "\n"
