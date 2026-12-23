@@ -372,6 +372,8 @@ struct SysmemPageTree {
     /// The GPU's kernel-side video memory went with tables of this tree in it ([`nv_rs_uvm_vid_area_lost`]): those
     /// tables are neither written nor freed again, and the tree maps nothing more.
     vid_lost: bool,
+    /// Which loss that was, counted in [`VID_LOSSES`] from 1.
+    vid_loss: u64,
     dev: *mut c_void,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
@@ -430,6 +432,7 @@ impl SysmemPageTree {
             ga10x_leaf: false,
             vid: None,
             vid_lost: false,
+            vid_loss: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
@@ -773,6 +776,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = ga10x_leaf(gpu_id);
         self.vid = None;
         self.vid_lost = false;
+        self.vid_loss = 0;
         self.closed_owner = 0;
         self.drain_flush_failed = false;
         self.tlb_flush_needed = false;
@@ -925,6 +929,7 @@ impl SysmemPageTree {
         self.ga10x_leaf = false;
         self.vid = None;
         self.vid_lost = false;
+        self.vid_loss = 0;
         self.root_phys = 0;
         self.active = false;
         self.globals_mapped = false;
@@ -2664,7 +2669,7 @@ fn rollback_managed_map_cpu_gpu(
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
-            in_lost_tree: false,
+            vid_losses: vid_losses(),
             owner,
             closed_owner: 0,
             base,
@@ -4863,7 +4868,7 @@ impl Backend for KernelUvmBackend {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
-            in_lost_tree: false,
+            vid_losses: vid_losses(),
             owner,
             closed_owner: 0,
             base,
@@ -5121,9 +5126,9 @@ struct ManagedRange {
     /// not be removed yet: the drain retries that removal (and flushes) without waiting for the
     /// hold, which only keeps the backing.
     unheld_unmap_pending: bool,
-    /// Made before a tree of its file lost its tables ([`SysmemPageTree::vid_lost`]), which can still name its
-    /// pages. A range made since was never mapped there.
-    in_lost_tree: bool,
+    /// [`VID_LOSSES`] when the range was made. A tree that lost its tables later ([`SysmemPageTree::vid_loss`]) can
+    /// still name its pages; in one that had lost them before, it was never mapped.
+    vid_losses: u64,
     owner: usize,
     closed_owner: u16,
     base: u64,
@@ -5138,7 +5143,7 @@ impl ManagedRange {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
-            in_lost_tree: false,
+            vid_losses: 0,
             owner: 0,
             closed_owner: 0,
             base: 0,
@@ -5156,7 +5161,7 @@ impl ManagedRange {
     }
 
     fn matches_tree(&self, tree: &SysmemPageTree) -> bool {
-        if tree.vid_lost && !self.in_lost_tree {
+        if tree.vid_lost && self.vid_losses >= tree.vid_loss {
             return false;
         }
         if self.closed_owner != 0 {
@@ -5214,6 +5219,14 @@ fn eager_pages_admit_now(request: u64) -> bool {
     let budget = unsafe { nv_rs_uvm_eager_budget_bytes() };
     nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, budget)
 }
+/// How many page trees have lost their video memory tables so far ([`lose_vid_area`]). Read and written under
+/// `nv_rs_uvm_lock`.
+static VID_LOSSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn vid_losses() -> u64 {
+    VID_LOSSES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -5361,10 +5374,13 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 }
                 if managed_teardown_blocked(tree) {
                     all_unmapped = false;
-                } else if !tree.unmap_range_for_free(slot.base, total_len, split_tlb) {
+                    continue;
+                }
+                if !tree.unmap_range_for_free(slot.base, total_len, split_tlb) {
                     all_unmapped = false;
                     unheld_failed = true;
                 }
+                tree.tlb_flush_needed = true;
             }
             if all_unmapped {
                 slot.unmap_pending = false;
@@ -5376,23 +5392,13 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
         }
     }
-    // Flush only active trees that actually owe invalidation (`tlb_flush_needed` or a matching
-    // `pending_free` range) at most once per drain pass, so repeated background sweeps never
-    // revisit unrelated healthy trees whose flushes already succeeded.
+    // Flush only the trees that owe an invalidate, at most once per pass. Whoever removes PTEs of a range records it on
+    // the tree (above, and `free_managed_range_slot`), so a range that waits for one GPU does not flush the others of
+    // its file again.
     let mut all_flushed = true;
-    for index in 0..trees.len() {
-        let needed = {
-            let all = trees.as_slice();
-            let tree = &all[index];
-            tree.owes_tlb_flush()
-                || (tree.active
-                    && ranges.iter().any(|s| {
-                        s.pending_free && s.matches_tree(tree) && !managed_slot_held(s, all)
-                    }))
-        };
-        let tree = &mut trees.as_mut_slice()[index];
+    for tree in trees.iter_mut() {
         tree.drain_flush_failed = false;
-        if !needed {
+        if !tree.owes_tlb_flush() {
             continue;
         }
         if !managed_tlb_flushed(tree, rmapi_lock_held) {
@@ -5642,7 +5648,7 @@ fn commit_managed_split(
     left_slot.pages = left_pages as u32;
     left_slot.cpu_pages = left_arr;
     for &(slot_idx, base, pages, arr) in new_pieces {
-        // The rest is as in the source, also that a lost tree can still name the pages (`in_lost_tree`).
+        // The rest is as in the source, also which lost trees can still name the pages (`vid_losses`).
         table.as_mut_slice()[slot_idx] = ManagedRange {
             base,
             pages: pages as u32,
@@ -7129,13 +7135,9 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
-        // SAFETY: the caller holds `nv_rs_uvm_lock`, which serializes `MANAGED_RANGES`; `trees` is no part of it.
-        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        for slot in ranges.iter_mut().filter(|slot| slot.active || slot.pending_free) {
-            slot.in_lost_tree |= slot.matches_tree(tree);
-        }
         tree.vid = None;
         tree.vid_lost = true;
+        tree.vid_loss = VID_LOSSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
         #[cfg(not(nv_rs_edu_guest))]
         crate::ga10x_gsp::note(
             ptr::null_mut(),
@@ -8896,6 +8898,7 @@ mod tests {
         static TLB_FLUSHES: core::cell::RefCell<std::vec::Vec<(u32, bool)>> =
             const { core::cell::RefCell::new(std::vec::Vec::new()) };
         static TLB_FLUSH_OK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+        static TLB_FLUSH_FAIL_GPU: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
         static TLB_FLUSH_FAIL_OWNER: core::cell::Cell<Option<usize>> =
             const { core::cell::Cell::new(None) };
         /// When set, [`managed_tlb_flushed`] calls `flush_gpu_tlb` instead of the stub.
@@ -8908,6 +8911,9 @@ mod tests {
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().push((gpu_id, rmapi_lock_held)));
         if let Some(fail_owner) = TLB_FLUSH_FAIL_OWNER.with(core::cell::Cell::get) {
             return owner != fail_owner;
+        }
+        if TLB_FLUSH_FAIL_GPU.with(core::cell::Cell::get) == Some(gpu_id) {
+            return false;
         }
         TLB_FLUSH_OK.with(core::cell::Cell::get)
     }
@@ -9133,6 +9139,99 @@ mod tests {
             safe fn nv_rs_test_uvm_drains_scheduled() -> u32;
         }
         nv_rs_test_uvm_drains_scheduled()
+    }
+
+    /// Two GPUs of one file lose their tables one after the other. A range made in between was never mapped on the
+    /// first one, so it waits for the second alone; a range from before both losses waits for both.
+    #[test]
+    fn a_range_made_between_two_losses_waits_for_the_later_one_only() {
+        const OWNER: usize = 1;
+        let _guard = RealFlushGuard;
+        let push_with_tables = |gpu: u32| {
+            let _vid = fake_vid_mem::install(gpu, 1, 8);
+            let mut tree = tree_with_root(gpu);
+            tree.owner = OWNER;
+            assert!(tree.vid.is_some());
+            // SAFETY: single-threaded test; the reference ends with this statement.
+            unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.push(tree).unwrap()
+        };
+        let lose = |gpu: u32| {
+            // SAFETY: as above.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.as_mut_slice();
+            // SAFETY: as in every test here, one thread stands for the holder of both locks.
+            unsafe { with_rmapi_lock(|| lose_vid_area(trees, gpu)) };
+        };
+        let retire = |tree: usize| {
+            let mut pools = SemaphorePoolTable::new();
+            // SAFETY: as above.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.as_mut_slice();
+            // SAFETY: as in `lose`.
+            unsafe { with_rmapi_lock(|| trees[tree].destroy(&mut pools)) };
+            drain_deferred_tlb_and_frees(true);
+        };
+        let range_at = |base: u64| {
+            // SAFETY: as above, for `MANAGED_RANGES`.
+            push_managed_page(unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }, OWNER, base).0
+        };
+        for later_first in [true, false] {
+            let (a, b) = (push_with_tables(3), push_with_tables(4));
+            let before = range_at(0x2_0000_0000);
+            lose(3);
+            let between = range_at(0x2_0000_1000);
+            lose(4);
+            let after = range_at(0x2_0000_2000);
+            // SAFETY: as above.
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice();
+            for slot in [before, between, after] {
+                free_managed_range_slot(&mut ranges[slot], true);
+            }
+            let pending = || [before, between, after].map(|slot| managed_range(slot).pending_free);
+            assert_eq!(pending(), [true, true, false]);
+            if later_first {
+                retire(b);
+                assert_eq!(pending(), [true, false, false], "the first loss does not hold it");
+                retire(a);
+            } else {
+                retire(a);
+                assert_eq!(pending(), [true, true, false]);
+                retire(b);
+            }
+            assert_eq!(pending(), [false; 3]);
+            release_real_flush_fixture();
+        }
+    }
+
+    /// A range waits for the invalidate of one GPU. The file's other GPU has confirmed its own and is not flushed
+    /// again by the drains that retry the first.
+    #[test]
+    fn a_failing_gpu_does_not_flush_the_others_of_its_file_again() {
+        const OWNER: usize = 1;
+        let _guard = RealFlushGuard;
+        push_tree(OWNER, 3, TreeHold::Normal);
+        push_tree(OWNER, 4, TreeHold::Normal);
+        TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(4)));
+        // PTEs that munmap removed, and PTEs that a drain has to remove first.
+        for removed in [true, false] {
+            let slot = if removed {
+                push_unmapped_page(OWNER, 0x2_0000_0000)
+            } else {
+                let slot = push_page_to_unmap(OWNER, 0x2_0000_0000);
+                drain_deferred_tlb_and_frees(true);
+                slot
+            };
+            assert_eq!(taken_flushes(), [3, 4], "removed {removed}");
+            for _ in 0..2 {
+                drain_deferred_tlb_and_frees(true);
+                assert_eq!(taken_flushes(), [4], "removed {removed}");
+                assert!(managed_range(slot).pending_free && flush_flag());
+            }
+            TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(None));
+            drain_deferred_tlb_and_frees(true);
+            assert_eq!(taken_flushes(), [4], "removed {removed}");
+            assert!(!managed_range(slot).pending_free && !flush_flag());
+            TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(4)));
+        }
+        release_real_flush_fixture();
     }
 
     /// A range that waits only for a held tree leaves the flush flag clear. Its file keeps its ioctls off
@@ -9735,7 +9834,7 @@ mod tests {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
-            in_lost_tree: false,
+            vid_losses: vid_losses(),
             owner: 1,
             closed_owner: 0,
             base: 0x2_0000_0000,
@@ -10472,7 +10571,7 @@ mod tests {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
-            in_lost_tree: false,
+            vid_losses: vid_losses(),
             owner,
             closed_owner: 0,
             base,
@@ -10504,6 +10603,7 @@ mod tests {
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         TLB_FLUSH_FAIL_OWNER.with(|owner| owner.set(None));
+        TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(None));
         arm_managed_flush_worker();
         let _ = unsafe { nv_rs_uvm_drain_deferred_frees() };
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
@@ -10530,6 +10630,8 @@ mod tests {
         tree.active = true;
         tree.owner = owner;
         tree.gpu_id = gpu_id;
+        // As `free_managed_range_slot` leaves it: the PTEs are gone and the invalidate was not confirmed.
+        tree.tlb_flush_needed = true;
         assert_eq!(tree.alloc_page(0), Some(0));
         tree.root_phys = 0x1000;
         assert_eq!(trees.push(tree), Some(0));
@@ -13042,7 +13144,7 @@ mod tests {
                     pending_free: true,
                     unmap_pending: true,
                     unheld_unmap_pending: false,
-                    in_lost_tree: false,
+                    vid_losses: vid_losses(),
                     owner: OWNER,
                     closed_owner: 0,
                     base,
@@ -14654,10 +14756,11 @@ mod tests {
         let mut tree = tree_with_root(3);
         tree.owner = owner;
         tree.vid_lost = true;
+        tree.vid_loss = VID_LOSSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+        let lost = tree.vid_loss;
         page_trees.push(tree);
         // SAFETY: single-threaded test; each reference ends with its use.
         let ranges = || unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice();
-        ranges().iter_mut().filter(|slot| slot.active).for_each(|slot| slot.in_lost_tree = true);
         // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
         assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, base + 4 * PAGE_4K) }, 0);
         for (first, last) in [(4, 6), (1, 2)] {
@@ -14666,7 +14769,7 @@ mod tests {
         let waiting: std::vec::Vec<_> =
             ranges().iter().filter(|slot| slot.pending_free).map(|slot| slot.pages).collect();
         assert_eq!(waiting.iter().sum::<u32>(), 3, "{waiting:?}");
-        assert!(ranges().iter().filter(|slot| slot.active).all(|slot| slot.in_lost_tree));
+        assert!(ranges().iter().filter(|slot| slot.active).all(|slot| slot.vid_losses < lost));
 
         // SAFETY: as above.
         unsafe {

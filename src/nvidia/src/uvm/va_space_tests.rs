@@ -10171,6 +10171,110 @@ fn two_phase_try_ioctl_without_rm_fast_paths_and_escalations() {
     assert_eq!(kfile.managed_range_group_at(m_base), Some(rg_nonmig));
 }
 
+/// `UVM_FREE` without the RM lock, for the ranges that are not external: one that the backend has to unmap or free goes
+/// to the locked path with nothing changed, and the others end as they do there.
+#[test]
+fn rm_free_uvm_free_of_sked_reflected_and_semaphore_pool_ranges() {
+    const SENTINEL: u32 = 0xdead_beef;
+    let (mut kfile, mut mock) = setup_initialized_gpu_a_vas_file();
+    let locked = |kfile: &mut KernelFile<64, 16>, mock: &mut Mock, command, block: &mut [u8]| {
+        let result = kfile.ioctl(&ENV, mock, command, block, false, None, None, false);
+        assert_eq!(result, Ok(0));
+        ioctl::get32(block, ioctl::route_of(command).unwrap().status)
+    };
+    let free_block = |base: u64, length: u64| {
+        let mut block = [0u8; 0x18];
+        put64(&mut block, 0, base);
+        put64(&mut block, 8, length);
+        put32(&mut block, 0x10, SENTINEL);
+        block
+    };
+    // The answer without the RM lock: a status, or `None` for the locked path.
+    let free_without_rm = |kfile: &mut KernelFile<64, 16>, base: u64, length: u64| {
+        let mut block = free_block(base, length);
+        let result = kfile.try_ioctl_without_rm(&ENV, ioctl::UVM_FREE, &mut block);
+        let status = ioctl::get32(&block, 0x10);
+        match result {
+            Some(Ok(Some(0))) => Some(status),
+            Some(Ok(None)) => {
+                assert_eq!(status, SENTINEL);
+                None
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // A SKED-reflected range is mapped while its GPU VA space exists.
+    let (sked, sked_len) = (0x1_0000u64, 0x1_0000u64);
+    let route = ioctl::route_of(ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION).unwrap();
+    let mut map = vec![0u8; route.size];
+    put64(&mut map, 0, sked);
+    put64(&mut map, 8, sked_len);
+    map[0x10..0x20].copy_from_slice(&UUID_A);
+    assert_eq!(locked(&mut kfile, &mut mock, route.command, &mut map), 0);
+    mock.taken();
+    assert_eq!(free_without_rm(&mut kfile, sked, sked_len), None);
+    assert!(mock.taken().is_empty());
+    let mut unregister = vec![
+        0u8;
+        ioctl::route_of(ioctl::UVM_UNREGISTER_GPU_VASPACE)
+            .unwrap()
+            .size
+    ];
+    unregister[..16].copy_from_slice(&UUID_A);
+    let command = ioctl::UVM_UNREGISTER_GPU_VASPACE;
+    assert_eq!(locked(&mut kfile, &mut mock, command, &mut unregister), 0);
+    assert!(mock
+        .taken()
+        .iter()
+        .any(|line| line.starts_with("unmap_sked ")));
+    assert_eq!(free_without_rm(&mut kfile, sked, sked_len), Some(0));
+    assert_eq!(
+        free_without_rm(&mut kfile, sked, sked_len),
+        Some(status::INVALID_ADDRESS.0),
+        "gone"
+    );
+    assert!(mock.taken().is_empty());
+
+    // A semaphore pool: refused while the CPU maps it, as on the locked path, and freed only there.
+    let (pool, pool_len) = (0x8000_0000u64, 0x1000u64);
+    let route = ioctl::route_of(ioctl::UVM_ALLOC_SEMAPHORE_POOL).unwrap();
+    let mut alloc = vec![0u8; route.size];
+    put64(&mut alloc, 0, pool);
+    put64(&mut alloc, 8, pool_len);
+    assert_eq!(locked(&mut kfile, &mut mock, route.command, &mut alloc), 0);
+    let vma = Vma {
+        start: pool,
+        end: pool + pool_len,
+        offset: pool,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kfile.mmap(&ENV, &mut mock, &vma), Ok(0));
+    mock.taken();
+    let refused = status::INVALID_ARGUMENT.0;
+    assert_eq!(free_without_rm(&mut kfile, pool, pool_len), Some(refused));
+    let mut block = free_block(pool, pool_len);
+    assert_eq!(
+        locked(&mut kfile, &mut mock, ioctl::UVM_FREE, &mut block),
+        refused
+    );
+    let closed = kfile.vma_closed_range(&mut mock, pool, pool + pool_len, false);
+    assert_eq!(closed, Ok(status::OK));
+    mock.taken();
+    assert_eq!(free_without_rm(&mut kfile, pool, pool_len), None);
+    assert!(mock.taken().is_empty());
+    assert_eq!(
+        locked(&mut kfile, &mut mock, ioctl::UVM_FREE, &mut block),
+        0
+    );
+    assert_eq!(
+        free_without_rm(&mut kfile, pool, pool_len),
+        Some(status::INVALID_ADDRESS.0),
+        "gone"
+    );
+}
+
 #[test]
 fn managed_unmap_gpu_distinguishes_cpu_migrate_from_explicit_revoke() {
     fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
