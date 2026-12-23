@@ -2758,7 +2758,7 @@ impl Ga10xGpu {
                 }
                 // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the
                 // pointer to null; the reference ends with the call, and `&mut self` keeps every other user out.
-                if let Err(timed_out) = unsafe { &mut *self.gsp }.short_wait_settled() {
+                if let Err(timed_out) = unsafe { &mut *self.gsp }.short_wait_settled(deadline) {
                     if timed_out {
                         crate::gsp_route::note_gpu_retry_backoff(self.gpu_id, now, crate::gsp_route::RETRY_COOLDOWN_NS);
                     }

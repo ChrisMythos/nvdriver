@@ -2877,14 +2877,14 @@ impl Ga10xGsp {
     /// The reply only makes room for the next request: an FB flush does not cover what was written after it was sent.
     /// Without a reply in the time an RPC has, the earlier request counts like an async free
     /// ([`Self::async_rm_free_timed_out`]), unless an unread record may hide the reply. It is given up then, and GSP-RM
-    /// should be left alone for a while (`Err(true)`). Does not sleep.
+    /// should be left alone for a while (`Err(true)`). Does not sleep, and reads no further record after `deadline_ns`.
     #[inline(never)]
-    pub(crate) fn short_wait_settled(&mut self) -> Result<(), bool> {
+    pub(crate) fn short_wait_settled(&mut self, deadline_ns: u64) -> Result<(), bool> {
         let sent = self.short_wait;
         if sent.function == 0 || !self.running {
             return Ok(());
         }
-        let poll = self.take_async_reply(sent.function, sent.seq);
+        let poll = self.take_async_reply(sent.function, sent.seq, deadline_ns);
         self.schedule_async_leftovers();
         if matches!(poll, AsyncFreePoll::Ready(_)) {
             self.take_stale(sent.function, sent.seq);
@@ -4607,7 +4607,11 @@ impl Ga10xGsp {
         }
         // the queue first, as a wait does ([`Self::rpc_refused`]); that of a stopped transport is not read. What is
         // `Deferred` stays so: the event pass takes the reply if it is behind those records.
-        let poll = if self.running { self.take_async_reply(function::FREE, seq) } else { AsyncFreePoll::Pending };
+        let poll = if self.running {
+            self.take_async_reply(function::FREE, seq, u64::MAX)
+        } else {
+            AsyncFreePoll::Pending
+        };
         if matches!(poll, AsyncFreePoll::Ready(_)) {
             self.async_free_active = false;
         }
@@ -4620,14 +4624,15 @@ impl Ga10xGsp {
     }
 
     /// Reads the status queue for the reply to `function` with sequence `seq`, without sleeping. `Ready(Ok(_))` is the RM
-    /// status of a `FREE` reply.
+    /// status of a `FREE` reply. After `deadline_ns` it reads one record at most.
     #[inline(never)]
-    fn take_async_reply(&mut self, function: u32, seq: u32) -> AsyncFreePoll {
+    fn take_async_reply(&mut self, function: u32, seq: u32, deadline_ns: u64) -> AsyncFreePoll {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
             let mut out = DrainOut::default();
-            let res = self.drain_gmc_inner(function, seq, now_ns() + 1_000_000, true, &mut out);
+            let end = deadline_ns.min(now_ns() + 1_000_000);
+            let res = self.drain_gmc_inner(function, seq, end, true, &mut out);
             match res {
                 Ok(true) => {
                     let elem =
@@ -4652,8 +4657,8 @@ impl Ga10xGsp {
                 }
             }
         }
-        for _ in 0..64 {
-            if (self.posted_count as usize) >= POSTED_EVENT_RING {
+        for records in 0..64 {
+            if (self.posted_count as usize) >= POSTED_EVENT_RING || (records > 0 && now_ns() > deadline_ns) {
                 break;
             }
             let m = match self.recv_with_defer(0, true) {
@@ -8646,7 +8651,7 @@ fn async_free_and_a_request_that_waits_meanwhile_count_one_timeout() {
 #[test]
 fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
     let send_within = |gsp: &mut Ga10xGsp, budget_ns: u64| {
-        assert_eq!(gsp.short_wait_settled(), Ok(()));
+        assert_eq!(gsp.short_wait_settled(u64::MAX), Ok(()));
         let end = now_ns() + budget_ns;
         gsp.rpc_inplace_staged_until(function::GSP_RM_CONTROL, &mut [0u8; 64], 24, Some(end)).map(|_| ())
     };
@@ -8654,7 +8659,7 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
     let silent = |gsp: &mut Ga10xGsp| {
         for (count, free) in [(1, true), (2, false), (3, false)] {
             assert_eq!(send(gsp), Err((ETIMEDOUT, true)));
-            assert_eq!(gsp.short_wait_settled(), Err(false));
+            assert_eq!(gsp.short_wait_settled(u64::MAX), Err(false));
             if free {
                 let seq = gsp.start_async_rm_free(1, 0, 1).unwrap();
                 gsp.async_rm_free_timed_out();
@@ -8662,7 +8667,7 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
             }
             assert_eq!(gsp.rpc_timeouts, count - u8::from(!free));
             gsp.test_expire_short_wait();
-            assert_eq!(gsp.short_wait_settled(), Err(true));
+            assert_eq!(gsp.short_wait_settled(u64::MAX), Err(true));
             assert_eq!((gsp.rpc_timeouts, gsp.fatal), (count, count == 3));
         }
         assert_eq!(send(gsp), Err((ENODEV, false)));
@@ -8678,7 +8683,7 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
     let answered = |gsp: &mut Ga10xGsp| {
         for _ in 0..3 {
             assert_eq!(send_within(gsp, 1_000_000_000), Ok(()));
-            assert_eq!(gsp.short_wait_settled(), Ok(()));
+            assert_eq!(gsp.short_wait_settled(u64::MAX), Ok(()));
             assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
         }
     };
@@ -8700,34 +8705,39 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
         with_test_rm_replies(&hidden, |gsp| {
             gsp.rpc_seq = 1;
             assert_eq!(send(gsp), Err((ETIMEDOUT, true)));
-            assert_eq!(gsp.short_wait_settled(), Err(false));
+            assert_eq!(gsp.short_wait_settled(u64::MAX), Err(false));
             if event_pass {
                 gsp.drain_events();
-                assert_eq!(gsp.short_wait_settled(), Ok(()));
+                assert_eq!(gsp.short_wait_settled(u64::MAX), Ok(()));
             } else {
                 gsp.test_expire_short_wait();
-                assert_eq!(gsp.short_wait_settled(), Err(true));
+                assert_eq!(gsp.short_wait_settled(u64::MAX), Err(true));
             }
             assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
             gsp.drain_events();
         });
     }
 
-    // replies that come after the wait: a free's stays for its poll, the request's own makes room for the next one
-    let free = [0u8; 16];
-    with_test_rm_replies(&[(function::FREE, &free), (function::GSP_RM_CONTROL, &[])], |gsp| {
+    // replies that come after the wait: a free's stays for its poll, the request's own makes room for the next one.
+    // After the deadline each pass takes one record.
+    let late = |gsp: &mut Ga10xGsp| {
         assert_eq!(gsp.start_async_rm_free(1, 0, 1), Ok(0));
         gsp.note_short_wait(function::GSP_RM_CONTROL, 1, Some(0));
-        assert_eq!(gsp.short_wait_settled(), Ok(()));
+        assert_eq!(gsp.short_wait_settled(0), Err(false));
+        assert_eq!(gsp.short_wait_settled(0), Ok(()));
         assert_eq!(gsp.poll_async_rm_free(0), AsyncFreePoll::Ready(Ok(0)));
         assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
+    };
+    with_test_rm_replies(&[(function::FREE, &[0u8; 16][..]), (function::GSP_RM_CONTROL, &[])], late);
+    let replies = [(function::FREE, 0), (function::GSP_RM_CONTROL, 1)].map(|(function, seq)| {
+        let mut reply = [0u8; 48];
+        reply[..32].copy_from_slice(&test_gmc_rpc_header(function, seq));
+        fw::wr32(&mut reply, 8, 48).unwrap(); // length
+        reply
     });
-    let reply = test_gmc_rpc_header(function::GSP_RM_CONTROL, 1);
-    with_test_gmc_status(&[(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, &reply)], |gsp| {
-        gsp.note_short_wait(function::GSP_RM_CONTROL, 1, Some(0));
+    with_test_gmc_pci(&replies.each_ref().map(|r| (nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, &r[..])), |gsp| {
         gsp.posted_count = 0;
-        assert_eq!(gsp.short_wait_settled(), Ok(()));
-        assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
+        late(gsp);
     });
 }
 
