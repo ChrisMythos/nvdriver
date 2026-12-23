@@ -4851,6 +4851,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     }
 
     /// Kind of VMA range starting at `start`: `2` = eager managed, `0` = non-managed (semaphore pool).
+    /// `NV_RS_UVM_VMA_*` in `kernel-open/nvidia/uvm_node.c`, which also says why `1` is unused.
     pub fn managed_range_kind_at(&self, start: u64) -> u8 {
         if self.kind != 1 {
             return 0;

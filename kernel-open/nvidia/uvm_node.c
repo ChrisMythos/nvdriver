@@ -59,6 +59,8 @@ extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 extern bool nv_rs_uvm_file_mm_enabled(void *file);
 extern bool nv_rs_uvm_file_is_mm(void *file);
 extern void nv_rs_uvm_file_mm_shutdown(void *file);
+/* VMA kinds, as managed_range_kind_at() returns them. The value 1 is unused: it stays free for
+ * managed ranges that are populated by CPU faults, which this driver does not have. */
 #define NV_RS_UVM_VMA_SEMAPHORE 0u
 #define NV_RS_UVM_VMA_EAGER     2u
 
