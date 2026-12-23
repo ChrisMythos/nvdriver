@@ -891,25 +891,30 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
             __free_page(pages[i]);
     }
 }
-static void nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims);
+static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims);
 
 /* SLICE_POOL */
 
 /* SLICE_O0_POP */
 
-static void nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims)
+static u64 nv_rs_rmapi_trim_page_pools_impl(unsigned long target, bool preserve_claims)
 {
-    u64 keep;
+    u64 keep, freed = 0;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     keep = preserve_claims ? nv_rs_pool_claims[NV_RS_POOL_WB] : 0;
     if (target < keep)
         target = (unsigned long)keep;
-    if (g_wb_o0_pages > (u64)target) {
-        g_wb_o0_pages = (u64)target;
+    while (g_wb_o0_pages > (u64)target) {
+        struct page *page;
+
+        (void)nv_rs_sysmem_pool_pop_batch(&page, 1);
         nv_rs_pool_sync_credit_locked(NV_RS_POOL_WB, g_wb_o0_pages);
+        __free_page(page);
+        freed++;
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return freed;
 }
 
 /* SLICE_TRIM */
@@ -993,7 +998,7 @@ static void race_drain_order8(void)
     u64 no_claim = 0;
 
     CHECK_VOID(nv_rs_ho_pool_pop_pages(g_race_ho_pool, taken, ARRAY_SIZE(taken), 8, 8,
-                                       false, NV_RS_POOL_NONE, &no_claim) > 0);
+                                       NV_RS_HO_POP_ANY, NV_RS_POOL_NONE, &no_claim) > 0);
     g_fresh_limit += g_race_fresh_room;
     g_race_hook_ran = true;
 }
@@ -1005,18 +1010,19 @@ static void __attribute__((unused)) race_drain_order8_and_budget(void)
     g_ledger_memory_max = 512;
 }
 
-/* Another allocation of 256 pages comes in as soon as the first pop of the outer one gives the lock back. */
+/* Another allocation comes in: at a hook, or as soon as the first pop of the outer one gives the lock back. */
 static u32 g_race_cache;
+static u32 g_race_count;
 static u32 g_race_status;
 static u64 g_race_token;
-static void race_alloc_256(void)
+static void race_alloc(void)
 {
-    g_race_status = nv_rs_rmapi_os_alloc_pages(256, PAGE_SIZE, false, g_race_cache, &g_race_token);
+    g_race_status = nv_rs_rmapi_os_alloc_pages(g_race_count, PAGE_SIZE, false, g_race_cache, &g_race_token);
     g_race_hook_ran = true;
 }
-static void race_alloc_256_after_first_pop(void)
+static void race_alloc_after_first_pop(void)
 {
-    g_on_mutex_unlock = race_alloc_256;
+    g_on_mutex_unlock = race_alloc;
 }
 
 static bool freed_times(const struct page *first, size_t n, unsigned int times)
@@ -1319,7 +1325,7 @@ int main(void)
         g_clear_page_calls = 0;
         u64 popped = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 32,
                                              NV_RS_WB_HO_MIN_ORDER, NV_RS_HO_MAX_ORDER,
-                                             false, NV_RS_POOL_WB_HO, &local_claim);
+                                             NV_RS_HO_POP_ANY, NV_RS_POOL_WB_HO, &local_claim);
         CHECK(popped == 32, "sc1: popped all 32 pages with zero shortfall");
         CHECK(local_claim == 0, "sc1: claim fully consumed");
         CHECK(g_clear_page_calls == 32, "sc1: dirty order-5 scrubbed inline");
@@ -1338,7 +1344,7 @@ int main(void)
         g_clear_page_calls = 0;
         u64 popped = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16,
                                              NV_RS_WB_HO_MIN_ORDER, NV_RS_HO_MAX_ORDER,
-                                             false, NV_RS_POOL_NONE, &local_claim);
+                                             NV_RS_HO_POP_ANY, NV_RS_POOL_NONE, &local_claim);
         CHECK(popped == 16, "sc1b: popped 16p");
         CHECK(g_clear_page_calls == 0, "sc1b: preferred clean chunk (zero inline scrub)");
         CHECK(out[0] == &g_pages[0], "sc1b: popped the clean order-4 chunk");
@@ -1375,7 +1381,7 @@ int main(void)
         /* Subcase 2a: Reserving thread pops while chunk is in scrub -> shortfall -> release. */
         u64 popped = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16,
                                              NV_RS_WB_HO_MIN_ORDER, NV_RS_HO_MAX_ORDER,
-                                             false, NV_RS_POOL_WB_HO, &local_claim);
+                                             NV_RS_HO_POP_ANY, NV_RS_POOL_WB_HO, &local_claim);
         CHECK(popped == 0 && local_claim == 16, "sc2a: pop returns 0 while chunk in scrub");
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         nv_rs_pool_claim_release_locked(NV_RS_POOL_WB_HO, &local_claim);
@@ -1412,7 +1418,7 @@ int main(void)
         g_clear_page_calls = 0;
         u64 popped = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16,
                                              NV_RS_WB_HO_MIN_ORDER, NV_RS_HO_MAX_ORDER,
-                                             false, NV_RS_POOL_WB_HO, &local_claim);
+                                             NV_RS_HO_POP_ANY, NV_RS_POOL_WB_HO, &local_claim);
         CHECK(popped == 16 && g_clear_page_calls == 0, "sc2b: popped clean chunk");
         CHECK(local_claim == 0 && nv_rs_pool_claims[NV_RS_POOL_WB_HO] == 0, "sc2b: claim cleared");
         CHECK(check_invariants("sc2b after pop") == 0, "sc2b zero double-debit");
@@ -1446,7 +1452,7 @@ int main(void)
         /* Pool disabled by cap==0 -> pop returns 0 -> shortfall releases claim & trims cap. */
         CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16,
                                       NV_RS_WB_HO_MIN_ORDER, NV_RS_HO_MAX_ORDER,
-                                      false, NV_RS_POOL_WB_HO, &local_claim) == 0,
+                                      NV_RS_HO_POP_ANY, NV_RS_POOL_WB_HO, &local_claim) == 0,
               "sc3: pop returns 0 when cap==0");
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         need_trim = nv_rs_pool_claim_finish_locked(NV_RS_POOL_WB_HO, &local_claim);
@@ -1538,7 +1544,7 @@ int main(void)
         CHECK(nv_rs_rmapi_trim_pools_to(0, 64, false), "sc5: pass-2 trim drained remaining");
         CHECK(nv_rs_rmapi_total_pool_pages() == 0, "sc5: all 3 pools empty");
         CHECK(g_set_pages_wb_calls == 2, "sc5: both PAT chunks restored to WB on trim");
-        CHECK(g_free_page_calls == 96, "sc5: all 96 HO pages returned via __free_page");
+        CHECK(g_free_page_calls == 128, "sc5: all 32 order-0 and 96 HO pages returned via __free_page");
         CHECK(g_queue_work_calls > 0 && g_flush_work_calls == 0, "sc5: work counters sane");
         CHECK(g_ledger_pool_claim == 0 &&
               nv_rs_pool_credit[NV_RS_POOL_WB] == 0 &&
@@ -2141,7 +2147,7 @@ int main(void)
         g_clear_page_calls = 0;
         u64 popped = nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 544,
                                              NV_RS_WB_HO_MIN_ORDER, NV_RS_HO_MAX_ORDER,
-                                             false, NV_RS_POOL_NONE, &local_claim);
+                                             NV_RS_HO_POP_ANY, NV_RS_POOL_NONE, &local_claim);
         CHECK(popped == 544, "sc12a: popped 544 pages");
         CHECK(out[0] == &g_pages[0] && out[511] == &g_pages[511],
               "sc12a: dirty order-9 placed first at 2 MiB-aligned offset 0");
@@ -2987,7 +2993,8 @@ int main(void)
         push_chunk(pool, 512, 256);
         CHECK(nv_rs_ho_pool_can_reuse(pool, count, 0) == (fresh == 0), "sc12l: only 768 pages are covered");
         g_race_cache = cache;
-        g_on_kvmalloc = race_alloc_256_after_first_pop;
+        g_race_count = 256;
+        g_on_kvmalloc = race_alloc_after_first_pop;
         CHECK(nv_rs_rmapi_os_alloc_pages(count, PAGE_SIZE, false, cache, &tok) == 0, "sc12l: the request succeeds");
         CHECK(g_race_hook_ran && g_race_status == NV_RS_STATUS_NO_MEMORY,
               "sc12l: the other request came in between and found nothing");
@@ -3038,26 +3045,82 @@ int main(void)
         CHECK(g_ledger_live == 0 && check_invariants("sc12m done") == 0, "sc12m invariants");
     }
 
-    /* 12n. As 12m, but the chunk is claimed: a request for 512 pages of the other cache type has been admitted for it
-     * and has not popped it yet. The 256-page request fails and leaves it alone, so the claimed one succeeds. */
+    /* 12n. No free memory, and direct reclaim frees nothing. A request (`claimed`) has been admitted for pooled chunks
+     * and has not popped them yet when another one runs out of memory. That one fails and takes nothing from the pool,
+     * so the claimed request succeeds from the pool alone. The chunks, in the order they were pooled:
+     *   512           the only chunk
+     *   512c 256      clean and dirty: without the 256 the pool still counts enough pages, but none that fit
+     *   256 256       the other request takes a fresh order-9 chunk and gives it back for pooled ones (as in 12h) */
 #ifdef CONFIG_X86
-    for (u32 cache = 0; cache <= 2; cache += 2) {
-        struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+    {
+        static const struct {
+            u32 chunks[2];
+            bool first_clean, same_pool;
+            u32 claimed, other;
+            size_t free_pages;
+        } cases[] = {
+            { { 512, 0 }, false, false, 512, 256, 0 },
+            { { 512, 256 }, true, false, 256, 256, 0 },
+            { { 256, 256 }, false, true, 256, 528, 512 },
+        };
+
+        for (size_t c = 0; c < 2 * ARRAY_SIZE(cases); c++) {
+            const u32 cache = (c & 1) ? 2 : 0, claimed = cases[c / 2].claimed;
+            struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+            u32 pooled = 0;
+            u64 tok = 0;
+
+            reset_all();
+            g_ledger_memory_max = 2048;
+            for (size_t i = 0; i < 2 && cases[c / 2].chunks[i]; i++) {
+                push_chunk(pool, pooled, cases[c / 2].chunks[i]);
+                pooled += cases[c / 2].chunks[i];
+                if (i == 0 && cases[c / 2].first_clean)
+                    nv_rs_ho_scrub_work_fn(&pool->scrub_work);
+            }
+            g_fresh_limit = cases[c / 2].free_pages;
+            g_reclaim_stalled = true;
+            g_race_cache = cases[c / 2].same_pool ? cache : 2 - cache;
+            g_race_count = cases[c / 2].other;
+            g_on_kvmalloc = race_alloc;
+            CHECK(nv_rs_rmapi_os_alloc_pages(claimed, PAGE_SIZE, false, cache, &tok) == 0,
+                  "sc12n: the claimed request succeeds");
+            CHECK(g_race_hook_ran && g_race_status == NV_RS_STATUS_NO_MEMORY,
+                  "sc12n: the other request finds no memory");
+            CHECK(g_last_telem.ho_pooled == claimed && g_last_telem.fresh == 0 && freed_times(&g_pages[0], pooled, 0),
+                  "sc12n: all from the pool, no pooled chunk was freed");
+            CHECK(nv_rs_ho_pool_total_pages(pool) == pooled - claimed, "sc12n: the rest stays pooled");
+            CHECK(g_ledger_live == claimed && g_ledger_reserved == 0 && g_ledger_pool_claim == 0,
+                  "sc12n: exact ledger");
+            nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], claimed);
+            CHECK(g_ledger_live == 0 && check_invariants("sc12n done") == 0, "sc12n invariants");
+        }
+    }
+#endif
+
+    /* 12o. A write-combined request, no free memory, and only order-0 WB pages in the pools, which nothing but this
+     * request's own recovery frees. A claim on them stays. */
+#ifdef CONFIG_X86
+    for (u32 unclaimed = 7; unclaimed <= 8; unclaimed++) {
+        const bool fits = unclaimed == 8;
         u64 tok = 0;
+        u32 st;
 
         reset_all();
-        g_ledger_memory_max = 768;
-        push_chunk(pool, 0, 512);
+        g_ledger_memory_max = 64;
+        for (u32 i = 0; i < 16; i++)
+            g_wb_o0_stack[g_wb_o0_pages++] = &g_o0_pages[i];
+        nv_rs_pool_claims[NV_RS_POOL_WB] = 16 - unclaimed;
         g_fresh_limit = 0;
         g_reclaim_stalled = true;
-        g_race_cache = 2 - cache;
-        g_on_kvmalloc = race_alloc_256;
-        CHECK(nv_rs_rmapi_os_alloc_pages(512, PAGE_SIZE, false, cache, &tok) == 0, "sc12n: the claimed request succeeds");
-        CHECK(g_race_hook_ran && g_race_status == NV_RS_STATUS_NO_MEMORY, "sc12n: the other request finds no memory");
-        CHECK(g_last_telem.ho_pooled == 512 && freed_times(&g_pages[0], 512, 0), "sc12n: the chunk was not freed");
-        CHECK(g_ledger_live == 512 && g_ledger_reserved == 0 && g_ledger_pool_claim == 0, "sc12n: exact ledger");
-        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], 512);
-        CHECK(g_ledger_live == 0 && check_invariants("sc12n done") == 0, "sc12n invariants");
+        st = nv_rs_rmapi_os_alloc_pages(8, PAGE_SIZE, false, 2, &tok);
+        CHECK(st == (fits ? 0 : NV_RS_STATUS_NO_MEMORY), "sc12o: succeeds with 8 unclaimed pages, not with 7");
+        CHECK(g_wb_o0_pages == 16 - unclaimed, "sc12o: the claimed pages stay pooled");
+        CHECK(g_ledger_live == (fits ? 8 : 0) && g_ledger_reserved == 0, "sc12o: exact ledger");
+        nv_rs_pool_claims[NV_RS_POOL_WB] = 0;
+        if (fits)
+            nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], 8);
+        CHECK(g_ledger_live == 0 && check_invariants("sc12o done") == 0, "sc12o invariants");
     }
 #endif
 
@@ -3109,7 +3172,7 @@ int main(void)
 
         /* 13c. Clean pop (node-1 32p from clean_list) decrements node 1 cleanly. */
         CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 32, NV_RS_WB_HO_MIN_ORDER,
-                                      NV_RS_HO_MAX_ORDER, false, NV_RS_POOL_NONE, &local_claim) == 32,
+                                      NV_RS_HO_MAX_ORDER, NV_RS_HO_POP_ANY, NV_RS_POOL_NONE, &local_claim) == 32,
               "sc13c: clean pop returned 32p from node 1");
 #ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
         CHECK(g_misc_reclaimable[0] == 16 && g_misc_reclaimable[1] == 0,
@@ -3118,7 +3181,7 @@ int main(void)
 
         /* 13d. Dirty pop (node-0 16p from dirty_list) decrements node 0 cleanly. */
         CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16, NV_RS_WB_HO_MIN_ORDER,
-                                      NV_RS_HO_MAX_ORDER, false, NV_RS_POOL_NONE, &local_claim) == 16,
+                                      NV_RS_HO_MAX_ORDER, NV_RS_HO_POP_ANY, NV_RS_POOL_NONE, &local_claim) == 16,
               "sc13d: dirty pop returned 16p from node 0");
 #ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
         CHECK(g_misc_reclaimable[0] == 0 && g_misc_reclaimable[1] == 0,
@@ -3133,7 +3196,7 @@ int main(void)
         g_warn_count = 0;
         g_free_page_calls = 0;
         CHECK(nv_rs_ho_pool_pop_pages(&nv_rs_wb_ho_pool, out, 16, NV_RS_WB_HO_MIN_ORDER,
-                                      NV_RS_HO_MAX_ORDER, false, NV_RS_POOL_NONE, &local_claim) == 0,
+                                      NV_RS_HO_MAX_ORDER, NV_RS_HO_POP_ANY, NV_RS_POOL_NONE, &local_claim) == 0,
               "sc13e: bad-scrub dirty pop returned 0 pages to caller");
         g_pages[0].vaddr = saved_vaddr;
         CHECK(g_warn_count == 1 && g_free_page_calls == 16 &&
