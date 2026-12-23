@@ -498,6 +498,17 @@ a new entry starts at SD-26.
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
 
+### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment
+- **Stock:** on a GPU with video memory, a framebuffer outside it gets no NVKMS surface (580.178.04
+  `nvidia-drm-fb.c:167-169`, `236-238`), and the plane check returns `-EINVAL` (`nvidia-drm-crtc.c:1178-1181`).
+- **nvdriver:** the same refusal up to Ada, and for the cursor plane on every class. From C97E (Blackwell) on, the
+  primary plane shows a dma-buf with one DMA segment by its DMA address.
+- **Why:** the window takes an address there instead of a context DMA, and this path existed before the refusal.
+- **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
+- **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
