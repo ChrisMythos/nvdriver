@@ -4883,7 +4883,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     /// `exiting`: `exit_mmap()` closes it, at process exit or for the old mm of an `exec`. The files
     /// are still open and the channels may still run, so unmapping managed pages now would fault
     /// them (Xid 31); [`Self::release`] frees the ranges.
-    /// stock divergence SD-64.
+    /// stock divergence SD-72.
     pub fn vma_closed_range(
         &mut self,
         backend: &mut impl Backend,

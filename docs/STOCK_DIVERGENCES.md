@@ -233,7 +233,7 @@ a new entry starts at SD-26.
 
 ## UVM
 
-### SD-49: a managed VMA split that Linux rolls back is undone in the range tables
+### SD-71: a managed VMA split that Linux rolls back is undone in the range tables
 
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_open_managed` splits the VA range and points the
   ranges of the new VMA at its `vma_wrapper`. Linux 6.1 and 6.2 `__split_vma()` (`mm/mmap.c`) can fail after that:
@@ -252,10 +252,10 @@ a new entry starts at SD-26.
 - **Suspect it when**: on Linux 6.1 or 6.2, after `mprotect` or `munmap` failed with `ENOMEM` on a managed mapping,
   that mapping loses a policy boundary, or its VA ranges differ from the ones stock reports.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/kernel/uvm_node.rs`
-  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-49`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
+  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-71`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
 - **Status**: Open.
 
-### SD-64: the managed ranges of a dying process stay until the file closes
+### SD-72: the managed ranges of a dying process stay until the file closes
 
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_close_managed` runs from `exit_mmap()` with
   `current->mm == NULL`. With `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` it makes the ranges zombies
@@ -275,7 +275,7 @@ a new entry starts at SD-26.
   and its managed memory is not returned, or `mmap` at one of its addresses in another process fails with `EADDRINUSE`,
   until the last reference to the file is closed.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
-  (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-64`.
+  (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-72`.
 - **Status**: Open.
 
 ## GSP

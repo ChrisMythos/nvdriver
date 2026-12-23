@@ -6656,7 +6656,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_split(file: *mut UvmFile, boundary: 
 /// `vma_adjust()` and calls `.close` on the emptied new VMA. No-op when `boundary` is not a split
 /// between two managed ranges.
 ///
-/// stock divergence SD-49: stock keeps the split after such a rollback.
+/// stock divergence SD-71: stock keeps the split after such a rollback.
 ///
 /// # Safety
 /// `file` was initialized and caller holds `nv_rs_uvm_lock`.
