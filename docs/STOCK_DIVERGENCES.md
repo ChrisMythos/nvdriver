@@ -233,7 +233,7 @@ a new entry starts at SD-26.
 
 ## UVM
 
-### SD-71: a managed VMA split that Linux rolls back is undone in the range tables
+### SD-80: a managed VMA split that Linux rolls back is undone in the range tables
 
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_open_managed` splits the VA range and points the
   ranges of the new VMA at its `vma_wrapper`. Linux 6.1 and 6.2 `__split_vma()` (`mm/mmap.c`) can fail after that:
@@ -252,10 +252,10 @@ a new entry starts at SD-26.
 - **Suspect it when**: on Linux 6.1 or 6.2, after `mprotect` or `munmap` failed with `ENOMEM` on a managed mapping,
   that mapping loses a policy boundary, or its VA ranges differ from the ones stock reports.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/kernel/uvm_node.rs`
-  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-71`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
+  (`nv_rs_uvm_file_vma_unsplit`, comment `stock divergence SD-80`), `src/nvidia/src/uvm/va_space.rs` (`join_managed`).
 - **Status**: Open.
 
-### SD-72: the managed ranges of a dying process stay until the file closes
+### SD-81: the managed ranges of a dying process stay until the file closes
 
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_close_managed` runs from `exit_mmap()` with
   `current->mm == NULL`. With `UVM_INIT_FLAGS_MULTI_PROCESS_SHARING_MODE` it makes the ranges zombies
@@ -266,8 +266,8 @@ a new entry starts at SD-26.
   stopped and detached the channels, and the ranges are destroyed there as well.
 - **nvdriver**: `nv_rs_uvm_vma_close` takes `mm_users == 0` as `exit_mmap()` (process exit, or the old mm of an
   `exec`) and never stops channels there. The managed ranges and their pages stay in both modes, split halves included.
-  With an mm file (6xx profile) `exit_mmap()` runs after `VaSpace::mm_shutdown` has stopped the channels, as in stock,
-  but the ranges still stay until the VA-space file closes.
+  With an mm file (6xx profile, or a process that negotiated RM 610 or later) `exit_mmap()` runs after
+  `VaSpace::mm_shutdown` has stopped the channels, as in stock, but the ranges still stay until the VA-space file closes.
   `nv_rs_uvm_file_release` stops the channels first and then frees each range once. Pages that a page tree with an
   unconfirmed channel stop maps (`TreeHold::Kept`) stay until that tree goes, at GPU removal or module unload. Pages
   whose TLB invalidate was not confirmed stay until a later one of the drain succeeds (`drain_deferred_tlb_and_frees`).
@@ -285,7 +285,7 @@ a new entry starts at SD-26.
   (`src/nvidia/src/uvm/channel_stop.rs`) or, also without one, to a TLB invalidate that keeps failing. That the whole
   address space of a dead process stays while another process holds its mm file is stock behaviour, not this entry.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vma_close`), `src/nvidia/src/uvm/va_space.rs`
-  (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-72`.
+  (`KernelFile::vma_closed_range`), both with the comment `stock divergence SD-81`.
 - **Status**: Open.
 
 ### SD-76: a semaphore pool can be mapped for the CPU only once at a time

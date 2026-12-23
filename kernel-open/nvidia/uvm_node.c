@@ -1632,7 +1632,7 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
          * then vma_adjust() can fail in mas_preallocate(), and the new VMA is emptied and closed.
          * The original VMA still covers both halves, so undo the split .open committed; repeated
          * failures would otherwise fill the fixed-size Rust range table. Linux 6.3 and later
-         * preallocates before .open. stock divergence SD-71.
+         * preallocates before .open. stock divergence SD-80.
          */
         mutex_lock(&nv_rs_uvm_lock);
         nv_rs_uvm_file_vma_unsplit(handle->state, split_boundary);
@@ -1645,7 +1645,7 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
          * in another process, so current->mm says nothing here. Without an mm file, or after a stop
          * that was not confirmed, the GPU may still use the managed ranges: they stay until the
          * VA-space file closes, in every case.
-         * stock divergence SD-72.
+         * stock divergence SD-81.
          */
         exiting = atomic_read(&vma->vm_mm->mm_users) == 0;
         /* Zap PTEs at this VMA's per-file offset so a moved mremap() VMA sharing vm_pgoff

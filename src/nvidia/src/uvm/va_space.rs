@@ -4886,7 +4886,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     /// mm file the files are still open and the channels may still run, so unmapping managed pages now
     /// would fault them (Xid 31); with one, [`Self::mm_shutdown`] has stopped them, except for a stop
     /// that was not confirmed. [`Self::release`] frees the ranges in both cases.
-    /// stock divergence SD-72.
+    /// stock divergence SD-81.
     pub fn vma_closed_range(
         &mut self,
         backend: &mut impl Backend,

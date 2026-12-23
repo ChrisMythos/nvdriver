@@ -6656,7 +6656,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_split(file: *mut UvmFile, boundary: 
 /// `vma_adjust()` and calls `.close` on the emptied new VMA. No-op when `boundary` is not a split
 /// between two managed ranges.
 ///
-/// stock divergence SD-71: stock keeps the split after such a rollback.
+/// stock divergence SD-80: stock keeps the split after such a rollback.
 ///
 /// # Safety
 /// `file` was initialized and caller holds `nv_rs_uvm_lock`.
@@ -13557,12 +13557,20 @@ mod tests {
     /// The VA space's mm file closes ([`nv_rs_uvm_file_mm_shutdown`]) while a split mapping exists: the managed pages
     /// stay. After it an mmap is refused without a trace, a munmap still frees its pages unless a channel stop was not
     /// confirmed, the closes of the dying mm free nothing, and the rest goes once at the release, or with the kept tree.
+    /// The mm comes from a 6xx profile, or without one from the RM major the process negotiated.
     #[test]
     fn eager_uvm_ranges_outlive_the_mm_shutdown() {
         const GPU: u32 = 3;
-        for confirmed in [true, false] {
+        for (confirmed, profile, major) in [
+            (true, Some(0), None),
+            (false, Some(0), None),
+            (true, None, Some(610)),
+            (false, None, Some(610)),
+        ] {
             let page_trees = PageTreesTestGuard::lock();
             let file = eager_vma_fixture();
+            // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
+            unsafe { (&mut *file).latch_init_flags_mask(major) };
             let owner = file as usize;
             let base = 0x5e00_0000u64;
             let at = |page: u64| base + page * PAGE_4K;
@@ -13584,8 +13592,8 @@ mod tests {
             };
             let _tlb = TlbInvalidateGuard::completes();
 
-            // A VA space with an mm, as `nv_rs_uvm_ioctl` sees it under a 6xx profile.
-            nv_rs_core::profile::select(Some(0));
+            // A VA space with an mm, as `nv_rs_uvm_ioctl` sees it.
+            nv_rs_core::profile::select(profile);
             nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
             // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
             assert!(unsafe { nv_rs_uvm_file_mm_enabled(file) });

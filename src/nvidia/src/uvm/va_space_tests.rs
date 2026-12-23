@@ -6799,7 +6799,7 @@ fn split_managed_ranges_outlive_a_dying_process_and_go_once_at_release() {
 
 /// A VA space with an mm: its mm file closes first ([`KernelFile::mm_shutdown`]), whose `mmput` runs `exit_mmap()`
 /// at the latest when the process is gone. The shutdown stops the channels and touches no managed range. A split and
-/// a `munmap` after it work as before, no new mapping is taken, the closes of the dying mm keep their ranges (SD-72),
+/// a `munmap` after it work as before, no new mapping is taken, the closes of the dying mm keep their ranges (SD-81),
 /// and the release frees each once. A stop the shutdown could not confirm is tried again only by the release, and
 /// the page tree is kept with what it maps before the ranges go.
 #[test]
