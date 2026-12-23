@@ -13833,10 +13833,15 @@ fn next_retained_retry_delay_ms_with(
         if !m.used || m.class != CLASS_ROOT || m.owner != retained_owner || m.quarantined {
             continue;
         }
+        // what only the stop of GSP-RM can settle now
+        if ga10x::get(m.gpu).is_some_and(|g| {
+            let can_go_on = if m.free_confirmed { g.local_cleanup_can_finish() } else { g.transport_running() };
+            !can_go_on
+        }) {
+            continue;
+        }
         let gpu_wait = if m.free_confirmed {
             None
-        } else if ga10x::get(m.gpu).is_some_and(|g| !g.transport_running()) {
-            continue;
         } else {
             retry_backoff()
                 .iter()
@@ -13863,7 +13868,7 @@ fn next_retained_retry_delay_ms_with(
 
 /// Returns the delay in milliseconds until the next non-quarantined `retained_owner` root is due
 /// for a background retry (`100` ms while an async probe is in flight), or `0` when none remain that a retry can
-/// free: not one whose GSP-RM takes no RPC until it is stopped, which then settles the client.
+/// free: not one that needs a GSP-RM which takes no RPC any more, whose stop then settles the client.
 #[cfg(not(feature = "host"))]
 pub(crate) fn next_retained_retry_delay_ms(retained_owner: u64) -> u32 {
     next_retained_retry_delay_ms_with(retained_owner, crate::ga10x_gsp::now_ns(), &[])
@@ -19527,9 +19532,14 @@ mod tests {
                     if counted {
                         assert_eq!(step(), 0);
                         assert!(!any_pending_retained_probe());
-                        // what is left to do without GSP-RM goes on
+                        // what is left to do of a confirmed client goes on, but not where its flush needs GSP-RM
                         mark_client_free_confirmed(gpu, client);
+                        record_client_disp_fb_flush_pending(gpu, client);
                         assert_eq!(next_retained_retry_delay_ms_with(RETAINED, 0, &[]), RETAINED_PROBE_POLL_MS);
+                        let g = ga10x::get(gpu).unwrap();
+                        (g.mem.zero_fb, g.mem.flush_mode) = (true, fw::SysmembarFlush::GspControl);
+                        assert_eq!(step(), 0);
+                        assert!(is_client_disp_fb_flush_pending(gpu, client));
                     }
                 });
                 assert_eq!((gsp.fatal, gsp.test_cmdq_writes()), (counted, 3));

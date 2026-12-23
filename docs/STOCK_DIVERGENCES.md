@@ -295,9 +295,10 @@ a new entry starts at SD-26.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
     without waiting for the reply under the RM API lock, and frees the client when GSP-RM confirms.
   - *GSP-RM given up:* after the third RPC without an answer (SD-40), the retry worker's included, or another fatal
-    error, no free is sent any more and the worker stops. The clients stay retained until GSP-RM is stopped: they are
-    released if the stop is confirmed and quarantined if not. So none is left when GSP-RM boots again and the count of
-    unanswered RPCs starts from zero.
+    error, no free is sent any more and the worker stops. Only a client whose free was confirmed before still gets the
+    rest of its cleanup, unless its FB flush needs GSP-RM (GH100, GB100, GB102). The others stay retained until GSP-RM
+    is stopped: they are released if the stop is confirmed and quarantined if not. So none is left when GSP-RM boots
+    again and the count of unanswered RPCs starts from zero.
   - *Teardown of the GPU* (system sleep, AER, removal, SD-48): before GSP-RM is unloaded, every client it may still have
     gets one free, retained ones too and without their wait after a refusal. A client whose free it confirmed before
     is left out. The cooldown does not apply here. After an RPC error or timeout the rest is not sent. The host side of

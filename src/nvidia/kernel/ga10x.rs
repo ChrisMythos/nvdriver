@@ -2522,6 +2522,12 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
     }
 
+    /// What is left to clean up of a client whose free GSP-RM confirmed can still finish. It may need an FB flush, and
+    /// some chips flush through GSP-RM ([`Self::fb_flush_until`]).
+    pub(crate) fn local_cleanup_can_finish(&self) -> bool {
+        self.mem.flush_mode != fw::SysmembarFlush::GspControl || self.transport_running()
+    }
+
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         Self::link_caps_for_pci(self.pci)
     }
