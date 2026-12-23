@@ -15876,7 +15876,7 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
     let _ = pump_fast_semsurf_waiters_inner(Some(gpu), None, true, true, &mut AllocLockedSemMem);
 }
 
-/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read` (wired once PR #1233 merges).
+/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read`.
 #[cfg(test)]
 #[allow(dead_code)]
 #[inline(never)]
