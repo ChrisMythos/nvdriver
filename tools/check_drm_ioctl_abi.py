@@ -420,12 +420,22 @@ def rs_drm_probe_source(specs=DRM_IOCTL_SPECS) -> str:
     )
 
 
+# nv_rs_kms_abi.h includes these kernel headers. The structs compared here have no member from them.
+KERNEL_HEADER_STUBS = {
+    "list.h": "#pragma once\nstruct list_head { struct list_head *next, *prev; };\n",
+    "mutex.h": "#pragma once\nstruct mutex { int unused; };\n",
+}
+
+
 def compile_and_run_c(source: str, extra_args: list[str], label: str) -> dict:
     with tempfile.TemporaryDirectory(prefix=f"nvrs-abi-{label}-") as td:
         src_path = Path(td) / f"{label}.c"
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
-        cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, str(src_path), "-o", str(exe_path)]
+        (Path(td) / "linux").mkdir()
+        for name, text in KERNEL_HEADER_STUBS.items():
+            (Path(td) / "linux" / name).write_text(text, encoding="utf-8")
+        cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, "-idirafter", td, str(src_path), "-o", str(exe_path)]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(
