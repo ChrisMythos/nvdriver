@@ -3,12 +3,13 @@
 Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi_node.c`
 (`nv_rs_rmapi_dma_free_sg_pad`, `nv_rs_rmapi_dma_sg_lead_bytes`,
 `nv_rs_dev_translating_domain`, `nv_rs_dev_iommu_is_amd_vi`,
-`nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_sg_amdv1_nl7_bytes`,
+`nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_sg_amdv1_nl7_bytes`, `nv_rs_rmapi_dma_sg_table_pages`,
 `nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_drop_sgt_locked`,
 `nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
 `nv_rs_rmapi_dma_single_sg_base`, `nv_rs_rmapi_dma_unmap_whole_discard`,
 `nv_rs_dma_sg_walk_start`, `nv_rs_dma_sg_walk_next`, `nv_rs_dma_sync_range`,
-`nv_rs_dma_check_needs_sync`) against minimal host stubs, under both
+`nv_rs_dma_check_needs_sync`, `nv_rs_rmapi_os_page_dma`,
+`nv_rs_rmapi_os_page_dma_batch` and their cleanup) against minimal host stubs, under both
 `CONFIG_IOMMU_API` and non-IOMMU builds. The scatterlist stub chains its tables
 as Linux does, so code that steps from entry to entry without `sg_next()` fails.
 """
@@ -114,6 +115,7 @@ typedef uint64_t phys_addr_t;
 #define IOMMU_DOMAIN_IDENTITY 2u
 #define IOMMU_DOMAIN_DMA      3u
 
+#define DIV_ROUND_UP_ULL(n, d) (((n) + (d) - 1ULL) / (d))
 #define ALIGN(x, a)      (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1ULL))
 #define struct_size(p, member, n) (sizeof(*(p)) + sizeof((p)->member[0]) * (size_t)(n))
@@ -518,6 +520,7 @@ struct nv_rs_rmapi_dma_map {
     u64 count;
     struct sg_table sgt;
     struct page *sg_pad_page;
+    u64 sg_pad_charge;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -806,6 +809,7 @@ static struct nv_rs_rmapi_dma_map *alloc_dm(struct device *dev, u64 count)
     dm->dev = dev;
     dm->dir = DMA_BIDIRECTIONAL;
     dm->count = count;
+    dm->charge = nv_rs_rmapi_dma_map_pages(count); /* as a single-page lookup pays; the tests of the price set others */
     return dm;
 }
 
@@ -840,28 +844,45 @@ static u32 look_up(bool batch, u64 own, u64 budget, u64 *dmas)
 static void check_ledger(u64 own)
 {
     const struct nv_rs_rmapi_dma_map *dm = g_registered;
-    const u64 pad = dm && dm->sg_pad_page ? 1 : 0;
 
     assert(g_record_reserved + g_returned_reserved + (dm ? dm->reserved : 0) == own);
-    assert(g_extra_charged == (dm ? dm->charge - dm->reserved + pad : 0));
+    assert(g_extra_charged == (dm ? dm->charge - dm->reserved + dm->sg_pad_charge : 0));
     assert(g_gpu->refs == (dm ? 1 : 0) && !nv_rs_rmapi_alloc_lock.locked);
     if (!dm)
         assert(g_live_dma_maps == 0 && g_live_sg_tables == 0 && g_live_sg_chunks == 0 && g_live_pad_pages == 0);
 }
 
+static void use_alloc(struct nv_rs_rmapi_alloc *alloc, struct device *dev, struct page **pages, u64 count)
+{
+    *alloc = (struct nv_rs_rmapi_alloc){ .token = 0x42, .count = count, .pages = pages };
+    g_alloc = alloc;
+    g_gpu = dev;
+    g_gpu->refs = 0; /* the maps above never took their reference */
+}
+
+/* Unmaps and frees the registered map; the record and the budget have everything back afterwards. */
+static void drop_registered(u64 own)
+{
+    struct nv_rs_rmapi_dma_map *dm = g_registered;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    g_registered = NULL;
+    nv_rs_rmapi_dma_map_unmap_pending_unlock(g_alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
+    check_ledger(own);
+}
+
 static void check_lookups(struct device *dev, struct page **pages, u64 count, bool pads)
 {
     static struct nv_rs_rmapi_alloc alloc;
-    const u64 array = nv_rs_rmapi_dma_array_pages(count), paid = nv_rs_rmapi_dma_map_pages(count);
-    const u64 owns[] = { 0, 1, paid - array, paid - 1, paid };
+    const u64 array = nv_rs_rmapi_dma_array_pages(count), with_table = nv_rs_rmapi_dma_map_pages(count);
+    const u64 owns[] = { 0, 1, with_table - array, array - 1, array, with_table - 1, with_table };
 
-    alloc = (struct nv_rs_rmapi_alloc){ .token = 0x42, .count = count, .pages = pages };
-    g_alloc = &alloc;
-    g_gpu = dev;
-    g_gpu->refs = 0; /* the maps above never took their reference */
+    use_alloc(&alloc, dev, pages, count);
     for (int batch = 0; batch < 2; batch++) {
         for (size_t o = 0; o < ARRAY_SIZE(owns); o++) {
-            const u64 own = owns[o], fresh = paid - own;
+            /* The single-page lookup pays for the scatterlist as well, the batched one for the page addresses. */
+            const u64 paid = batch ? array : with_table;
+            const u64 own = owns[o], fresh = paid > own ? paid - own : 0;
             u64 dmas[4] = { 0 };
 
             /* One page short of the whole price: refused, and nothing is held. */
@@ -895,16 +916,39 @@ static void check_lookups(struct device *dev, struct page **pages, u64 count, bo
                     assert(again[0] == dmas[0] && (!batch || again[3] == dmas[3]));
                     assert(g_record_reserved == own_left && g_extra_charged == extra);
                 }
-                mutex_lock(&nv_rs_rmapi_alloc_lock);
-                {
-                    struct nv_rs_rmapi_dma_map *dm = g_registered;
-
-                    g_registered = NULL;
-                    nv_rs_rmapi_dma_map_unmap_pending_unlock(&alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
-                }
-                check_ledger(own);
+                drop_registered(own);
             }
         }
+    }
+    g_budget_limit = 100000;
+}
+
+/* A batched lookup with headroom for the page addresses alone, 17 pages for 32 MiB: admitted on every IOMMU, with the
+ * unpadded scatterlist or, when that fails, page by page. */
+static void check_array_only_headroom(struct device *dev, struct page **pages, u64 count)
+{
+    static struct nv_rs_rmapi_alloc alloc;
+    const u64 array = nv_rs_rmapi_dma_array_pages(count);
+
+    use_alloc(&alloc, dev, pages, count);
+    for (int fail = 0; fail < 3; fail++) {
+        u64 dmas[4] = { 0 };
+
+        g_fail_sg_alloc = fail == 1;
+        g_fail_dma_map = fail == 2;
+        assert(look_up(true, 0, array, dmas) == 0);
+        g_fail_sg_alloc = false;
+        g_fail_dma_map = false;
+        assert(g_registered != NULL && g_registered->sg_mapped == (fail == 0));
+        assert(g_registered->sg_pad_page == NULL && g_registered->sg_pad_charge == 0);
+        for (u64 i = 0; i < 4; i++)
+            assert(dmas[i] == (fail ? DMA_OFFSET + page_to_phys(pages[1 + i]) :
+                                      g_dma_iova_base + ((1 + i) << PAGE_SHIFT)));
+        assert(g_registered->charge == array && g_registered->reserved == 0 && g_extra_charged == array);
+        assert(g_live_dma_maps == (fail ? 4 : 1));
+        check_ledger(0);
+        drop_registered(0);
+        assert(g_extra_charged == 0 && g_returned_reserved == 0);
     }
     g_budget_limit = 100000;
 }
@@ -1345,80 +1389,68 @@ int main(void)
         }
     }
 
-    /* 8d. Both attempts map short (by a full page or by 1 byte): both are unmapped and nothing
-     *     is left for the per-page fallback to trip over. */
-    for (int multi = 0; multi < 2; multi++) {
-        static const u64 short_cases[2] = { PAGE_SIZE, 1ULL };
-
-        for (int sc = 0; sc < 2; sc++) {
-            g_multi_dma_seg = multi != 0;
-            g_short_dma_bytes = short_cases[sc];
-            g_short_dma_maps = 2;
-            g_dma_map_calls = 0;
-            g_dma_unmap_calls = 0;
-            g_alloc_page_calls = 0;
-            dm = alloc_dm(&dev_amd, N_32M);
-            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-            assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
-            assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 0);
-            assert(dm->sg_mapped == false && dm->sg_pad_page == NULL &&
-                   g_extra_charged == 0 && all_encoded_clear(dm));
-            free(dm);
-        }
-    }
+    /* 8d. Both attempts leave the last page uncovered: both are unmapped and nothing is left for
+     *     the per-page fallback to trip over. */
     g_short_dma_bytes = PAGE_SIZE;
+    for (int multi = 0; multi < 2; multi++) {
+        g_multi_dma_seg = multi != 0;
+        g_short_dma_maps = 2;
+        g_dma_map_calls = 0;
+        g_dma_unmap_calls = 0;
+        g_alloc_page_calls = 0;
+        dm = alloc_dm(&dev_amd, N_32M);
+        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
+        assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 0);
+        assert(dm->sg_mapped == false && dm->sg_pad_page == NULL &&
+               g_extra_charged == 0 && all_encoded_clear(dm));
+        free(dm);
+    }
 
-    /* 8e. Two segments cover every byte but meet inside a page: neither table is used. */
-    g_multi_dma_seg = true;
-    g_multi_dma_seg0_len = 4 * PAGE_SIZE + 0x800ULL;
-    dm = alloc_dm(&dev_amd, N_32M);
-    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-    assert(dm->sg_mapped == false && dm->sg_pad_page == NULL && all_encoded_clear(dm));
-    assert(g_live_dma_maps == 0 && g_live_sg_tables == 0 && g_extra_charged == 0);
-    free(dm);
-    /* 8f. The segments meet inside the guard page, which the walk skips: the first real page would start at an
-     *     unaligned address. Neither table is used. */
+    /* 8e. DMA segments that are not whole pages refuse a table with a guard page, and the unpadded one is mapped
+     *     instead: two that meet inside a page, two that meet inside the guard page (which is skipped, so the first real
+     *     page would start at an unaligned address), and a single one at an unaligned address. */
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
     build_contig_pages(backing + N_32M / 2, ptrs + N_32M / 2, N_32M / 2, 0x300002ULL);
-    g_multi_dma_seg0_len = 0x800ULL;
-    g_dma_map_calls = 0;
-    dm = alloc_dm(&dev_amd, N_32M);
-    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-    assert(g_dma_map_calls == 2 && dm->sg_mapped == false && dm->sg_pad_page == NULL && all_encoded_clear(dm));
-    free(dm);
-    /* One segment at an unaligned address, which has no per-page addresses to look at. */
+    for (int c = 0; c < 3; c++) {
+        g_multi_dma_seg = c < 2;
+        g_multi_dma_seg0_len = c == 0 ? 4 * PAGE_SIZE + 0x800ULL : c == 1 ? 0x800ULL : 0;
+        g_dma_iova_base += c == 2 ? 0x800ULL : 0;
+        g_dma_map_calls = 0;
+        g_dma_unmap_calls = 0;
+        dm = alloc_dm(&dev_amd, N_32M);
+        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && dm->sg_pad_page == NULL && g_extra_charged == 0);
+        nv_rs_rmapi_dma_unmap_whole_discard(dm);
+        free(dm);
+        g_dma_iova_base -= c == 2 ? 0x800ULL : 0;
+    }
     g_multi_dma_seg = false;
     g_multi_dma_seg0_len = 0;
-    g_dma_iova_base += 0x800ULL;
-    dm = alloc_dm(&dev_amd, N_32M);
-    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-    assert(dm->sg_mapped == false && dm->sg_pad_page == NULL);
-    free(dm);
-    g_dma_iova_base -= 0x800ULL;
     assert(g_live_dma_maps == 0 && g_live_sg_tables == 0 && g_live_pad_pages == 0 && g_extra_charged == 0);
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
 
-    /* 9. Peak-cost budget admission: headroom enough for the guard page that stays (1) but NOT
-     *    for the peak (2 candidates + the replacement table) refuses padding with 0 alloc_page calls! */
-    g_budget_limit = 2; /* peak_charge == 2 + 1 == 3 -> refused */
-    g_alloc_page_calls = 0;
-    dm = alloc_dm(&dev_amd, N_32M);
-    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
-    assert(dm->sg_pad_page == NULL &&
-           g_alloc_page_calls == 0 && g_extra_charged == 0);
-    nv_rs_rmapi_dma_unmap_whole_discard(dm);
-    free(dm);
+    /* 9. The guard page is admitted by its peak: two candidates, and both tables (one page each here) as far as the map
+     *    did not pay for a table. A single-page lookup did, a batched one did not. One page less refuses the padding
+     *    without allocating a guard page, and the unpadded table is mapped. */
+    for (int batch = 0; batch < 2; batch++) {
+        const u64 peak = batch ? 4 : 2, keep = batch ? 2 : 1;
 
-    /* 9b. With peak headroom available (3 pages), padding admits peak_charge=3, frees old
-     *     table, and refunds everything but the guard page! */
-    g_budget_limit = 3;
-    g_peak_extra_charged = 0;
-    dm = alloc_dm(&dev_amd, N_32M);
-    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
-    assert(g_peak_extra_charged == 3 && dm->sg_pad_page != NULL &&
-           g_extra_charged == 1);
-    nv_rs_rmapi_dma_unmap_whole_discard(dm);
-    free(dm);
+        for (int fits = 0; fits < 2; fits++) {
+            g_budget_limit = peak - 1 + (u64)fits;
+            g_alloc_page_calls = 0;
+            g_peak_extra_charged = 0;
+            dm = alloc_dm(&dev_amd, N_32M);
+            if (batch)
+                dm->charge = nv_rs_rmapi_dma_array_pages(N_32M);
+            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+            assert((dm->sg_pad_page != NULL) == fits && g_alloc_page_calls == (unsigned int)fits);
+            assert(g_peak_extra_charged == (fits ? peak : 0) && g_extra_charged == (fits ? keep : 0));
+            nv_rs_rmapi_dma_unmap_whole_discard(dm);
+            assert(g_extra_charged == 0);
+            free(dm);
+        }
+    }
     g_budget_limit = 100000;
 
     /* 10. alloc_page OOM & sg_alloc_table failure free pad storage before refunding charge. */
@@ -1448,17 +1480,16 @@ int main(void)
 
     /* 11. Normal teardown via nv_rs_rmapi_dma_map_free_unmapped frees pad before refunding. */
     dm = alloc_dm(&dev_amd, N_32M);
-    dm->charge = 10;
-    dm->reserved = 10;
+    dm->reserved = dm->charge;
     dm->alloc_token = 77;
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
     assert(dm->sg_pad_page != NULL && g_extra_charged == 1);
     dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, 0); /* by its caller, unlocked */
     nv_rs_rmapi_dma_map_free_unmapped(dm);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
-           g_returned_reserved == 10);
+           g_returned_reserved == nv_rs_rmapi_dma_map_pages(N_32M));
 
-    /* 12. The storage of a chained table: nv_rs_rmapi_dma_sg_pages() is what sg_alloc_table() really allocates. */
+    /* 12. The storage of a chained table: nv_rs_rmapi_dma_sg_table_pages() is what sg_alloc_table() really allocates. */
     {
         const unsigned int ppsg = (unsigned int)SG_PER_CHUNK;
         struct page syn_pg = { .pfn = 0x100002ULL };
@@ -1467,24 +1498,24 @@ int main(void)
         unsigned int i;
         u64 bytes_nl7 = 0;
 
-        assert(nv_rs_rmapi_dma_sg_pages(0) == 0);
         for (unsigned int n = 1; n <= 4 * ppsg; n++) {
             struct sg_table sgt;
 
             assert(sg_alloc_table(&sgt, n, GFP_KERNEL) == 0);
-            assert(nv_rs_rmapi_dma_sg_pages(n) == g_live_sg_chunks);
+            assert(nv_rs_rmapi_dma_sg_table_pages(n) == g_live_sg_chunks);
             sg_free_table(&sgt);
             assert(g_live_sg_chunks == 0);
         }
 
-        /* 12a. orig_nents = 2*ppsg - 1 (exact total = N_32M pages): the table with the guard page needs 3 pages, one
-         *      more than the old one, so the peak is 2 + 3 = 5 (refused at budget=4, admitted at budget=5). */
+        /* 12a. orig_nents = 2*ppsg - 1 (exact total = N_32M pages) in a batched lookup, which paid for no table: the
+         *      old one has 2 pages, the one with the guard page 3, so the peak is 2 + 2 + 3 = 7 and 1 + 3 stay. */
         {
             unsigned int n255 = 2 * ppsg - 1;
             u64 rem_pages = N_32M;
 
             assert(n255 <= N_32M / 2);
             dm = alloc_dm(&dev_amd, N_32M);
+            dm->charge = nv_rs_rmapi_dma_array_pages(N_32M);
             assert(sg_alloc_table(&dm->sgt, n255, GFP_KERNEL) == 0);
             for_each_sgtable_sg(&dm->sgt, sg, i) {
                 u64 seg_pages = (i + 1 < n255) ? (N_32M / n255) : rem_pages;
@@ -1493,14 +1524,14 @@ int main(void)
             }
             assert(rem_pages == 0);
 
-            g_budget_limit = 4;
+            g_budget_limit = 6;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
             assert(dm->sg_pad_page == NULL && g_extra_charged == 0 && g_live_sg_chunks == 2);
 
-            g_budget_limit = 5;
+            g_budget_limit = 7;
             g_peak_extra_charged = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
-            assert(g_peak_extra_charged == 5 && g_extra_charged == 1 && g_live_sg_chunks == 3);
+            assert(g_peak_extra_charged == 7 && g_extra_charged == 4 && g_live_sg_chunks == 3);
             nv_rs_rmapi_dma_drop_sgt_locked(dm, false);
             assert(g_extra_charged == 0);
             free(dm);
@@ -1508,14 +1539,15 @@ int main(void)
 
         /* 12b. A fragmented allocation of 4 GiB less one page, which with the guard page just fits in one DMA segment
          *      boundary window: 4,096 two-page NL7 runs (32 MiB, the threshold) and 1,040,384 single
-         *      pages. What the map paid for its table (nv_rs_rmapi_dma_sg_pages(count)) covers the live one when the
-         *      padding is refused and when it is admitted; without the link entries it would not. */
+         *      pages. The table reserved with the record (nv_rs_rmapi_dma_sg_pages(count)) leaves out the link entries,
+         *      33 pages here; the padding pays for them. */
         {
             const u64 n = (1ULL << 20) - 1;
             const unsigned int nl7_runs = 4096U;
             const unsigned int orig_nents = (unsigned int)n - nl7_runs;
             const u64 paid = nv_rs_rmapi_dma_map_pages(n) - nv_rs_rmapi_dma_array_pages(n);
-            const u64 peak = 2ULL + nv_rs_rmapi_dma_sg_pages((u64)orig_nents + 1ULL);
+            const u64 table = nv_rs_rmapi_dma_sg_table_pages((u64)orig_nents + 1ULL);
+            const u64 peak = 2ULL + 2ULL * table - paid; /* the entry more does not start another chunk */
             u64 sum_bytes = 0;
 
             dm = calloc(1, sizeof(*dm));
@@ -1523,6 +1555,7 @@ int main(void)
             dm->dev = &dev_amd;
             dm->dir = DMA_BIDIRECTIONAL;
             dm->count = n;
+            dm->charge = nv_rs_rmapi_dma_map_pages(n);
             assert(sg_alloc_table(&dm->sgt, orig_nents, GFP_KERNEL) == 0);
             for_each_sgtable_sg(&dm->sgt, sg, i) {
                 sg_set_page(sg, &syn_pg, (i < nl7_runs ? 2U : 1U) * (unsigned int)PAGE_SIZE, 0);
@@ -1543,14 +1576,14 @@ int main(void)
             g_alloc_page_calls = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == false);
             assert(g_alloc_page_calls == 0 && dm->sg_pad_page == NULL && g_extra_charged == 0);
-            assert(g_live_sg_chunks <= paid && g_live_sg_chunks > n / ppsg);
+            assert(g_live_sg_chunks == table && table == paid + 33);
 
-            /* The exact peak admits it, and only the guard page stays charged. */
+            /* The exact peak admits it; the guard page and the 33 pages stay charged. */
             g_budget_limit = peak;
             g_peak_extra_charged = 0;
             assert(nv_rs_rmapi_dma_try_pad_amdv1_sgt(dm, syn_ptrs, &bytes_nl7) == true);
-            assert(g_peak_extra_charged == peak && g_extra_charged == 1 && g_live_pad_pages == 1);
-            assert(g_live_sg_chunks <= paid);
+            assert(g_peak_extra_charged == peak && g_extra_charged == 34 && g_live_pad_pages == 1);
+            assert(g_live_sg_chunks == table);
             nv_rs_rmapi_dma_drop_sgt_locked(dm, false);
             assert(dm->sg_pad_page == NULL && g_live_pad_pages == 0 && g_extra_charged == 0);
             free(dm);
@@ -1567,29 +1600,19 @@ int main(void)
     (void)nv_rs_rmapi_memory_max_pages;
     (void)nv_rs_alloc_reg_charge_extra;
 
-    /* A short mapping (by a full page or by 1 byte) of a table that was never padded is dropped,
-     * not retried. */
-    {
-        static const u64 short_cases[2] = { PAGE_SIZE, 1ULL };
-
-        for (int sc = 0; sc < 2; sc++) {
-            g_short_dma_bytes = short_cases[sc];
-            g_short_dma_maps = 1;
-            g_dma_map_calls = 0;
-            g_dma_unmap_calls = 0;
-            dm = alloc_dm(&dev_amd, N_32M);
-            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-            assert(g_dma_map_calls == 1 && g_dma_unmap_calls == 1);
-            assert(dm->sg_mapped == false && all_encoded_clear(dm) && g_live_sg_tables == 0);
-            free(dm);
-        }
-        g_short_dma_bytes = PAGE_SIZE;
-    }
+    /* A mapping that leaves a page uncovered, of a table that was never padded, is dropped, not retried. */
+    g_short_dma_maps = 1;
+    g_dma_map_calls = 0;
+    g_dma_unmap_calls = 0;
+    dm = alloc_dm(&dev_amd, N_32M);
+    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+    assert(g_dma_map_calls == 1 && g_dma_unmap_calls == 1);
+    assert(dm->sg_mapped == false && all_encoded_clear(dm) && g_live_sg_tables == 0);
+    free(dm);
 
     g_dma_map_calls = 0;
     dm = alloc_dm(&dev_amd, N_32M);
-    dm->charge = 10;
-    dm->reserved = 10;
+    dm->reserved = dm->charge;
     dm->alloc_token = 77;
     assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
     assert(g_dma_map_calls == 1);
@@ -1597,33 +1620,10 @@ int main(void)
     dma_unmap_sgtable(dm->dev, &dm->sgt, dm->dir, 0); /* by its caller, unlocked */
     nv_rs_rmapi_dma_map_free_unmapped(dm);
     assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_extra_charged == 0 &&
-           g_returned_reserved == 10);
+           g_returned_reserved == nv_rs_rmapi_dma_map_pages(N_32M));
 #endif
 
-    /* 13. A new map that got no scatterlist gives back what it paid for the table: first what the record had reserved,
-     *     then the fresh part. A map of one page never paid for one. */
-    for (int c = 0; c < 4; c++) {
-        static const u64 counts[4] = { N_32M, N_32M, N_32M, 1 };
-        const u64 count = counts[c], array = nv_rs_rmapi_dma_array_pages(count);
-        const u64 paid = nv_rs_rmapi_dma_map_pages(count), table = paid - array;
-        const u64 reserved = c == 0 ? paid : c == 1 ? table - 1 : 0;
-        const u64 back = table < reserved ? table : reserved;
-
-        assert(table == (count > 1 ? 65 : 0));
-        dm = alloc_dm(&dev_vtd, count);
-        dm->charge = paid;
-        dm->reserved = reserved;
-        dm->encoded[count - 1] = 1;
-        g_extra_charged = paid - reserved;
-        g_returned_reserved = 0;
-        nv_rs_rmapi_dma_map_without_sgt_locked(dm);
-        assert(all_encoded_clear(dm) && dm->charge == array && dm->reserved == reserved - back);
-        assert(g_returned_reserved == back && g_extra_charged == dm->charge - dm->reserved);
-        g_extra_charged = 0;
-        free(dm);
-    }
-
-    /* 14. Both lookups pay for the scatterlist they build, and the ledger is right after every outcome. */
+    /* 13. What the lookups pay, and the ledger after every outcome. */
     for (u64 i = 0; i < 1024; i++) /* no two adjacent: the longest table for this many pages */
         backing[i].pfn = 0x100000ULL + 2 * i;
     check_lookups(&dev_vtd, ptrs, 1024, false);
@@ -1631,6 +1631,9 @@ int main(void)
 #ifdef CONFIG_IOMMU_API
     check_lookups(&dev_amd, ptrs, N_32M, true);
 #endif
+    check_array_only_headroom(&dev_vtd, ptrs, N_32M);
+    check_array_only_headroom(&dev_virtio, ptrs, N_32M);
+    check_array_only_headroom(&dev_amd, ptrs, N_32M);
 
     free(ptrs);
     free(backing);
@@ -1660,6 +1663,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
                 "nv_rs_dev_iommu_is_amd_vi",
                 "nv_rs_dev_has_amdv1_8k_iommu",
                 "nv_rs_sg_amdv1_nl7_bytes",
+                "nv_rs_rmapi_dma_sg_table_pages",
             ])
         fns.extend([
             "nv_rs_rmapi_dma_try_pad_amdv1_sgt",
@@ -1667,7 +1671,6 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_load_segments",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
-            "nv_rs_rmapi_dma_map_without_sgt_locked",
             "nv_rs_rmapi_dma_unmap_whole_discard",
             "nv_rs_dma_sync_range",
             "nv_rs_dma_check_needs_sync",

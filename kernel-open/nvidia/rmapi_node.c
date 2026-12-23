@@ -1067,9 +1067,11 @@ struct nv_rs_rmapi_dma_map {
      * `dm->sgt` would otherwise map a significant portion of a >= 32 MiB allocation with
      * `8 KiB .. 256 KiB` (`NextLevel=7`) IOMMU PTEs, shifting every allocation page's IOVA
      * parity by +4 KiB so `iommu_map_nosync` emits 4 KiB PTEs instead of thrashing the
-     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. The page is charged on its own, beside `charge`, and
-     * refunded when it is freed (nv_rs_rmapi_dma_free_sg_pad). */
+     * Zen 3 / AMD-Vi `NextLevel=7` IOTLB. `sg_pad_charge` pays for the page and for what `charge`
+     * does not cover of the table behind it, and is refunded with the page
+     * (nv_rs_rmapi_dma_free_sg_pad). */
     struct page *sg_pad_page;
+    u64 sg_pad_charge;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -3914,18 +3916,14 @@ static u64 nv_rs_rmapi_dma_array_pages(u64 count)
     return bytes / PAGE_SIZE + (bytes % PAGE_SIZE ? 1 : 0);
 }
 
-/* The most pages a scatterlist with one entry per page of a `count`-page range occupies. sg_alloc_table() allocates
- * chunks of one page (SG_MAX_SINGLE_ALLOC entries, 128 on x86_64) and gives the last entry of every chunk but the final
- * one to the link: 1..128 entries take 1 page, 129..255 take 2, 256..382 take 3. A map of more than one page builds such
- * a table, with fewer entries when pages are adjacent, so this much is reserved with the record
- * (nv_rs_rmapi_dma_map_pages). */
+/* The pages the scatterlist of a whole-allocation map occupies: one entry per page (sizeof(struct scatterlist) = 32 B
+ * on x86_64, so one budget page per 128 pages of range). A map of more than one page builds one, so its cost is
+ * reserved with the record (nv_rs_rmapi_dma_map_pages). */
 static u64 nv_rs_rmapi_dma_sg_pages(u64 count)
 {
-    const u64 per_chunk = PAGE_SIZE / sizeof(struct scatterlist);
+    const u64 pages_per_sg_page = PAGE_SIZE / sizeof(struct scatterlist);
 
-    if (count <= per_chunk)
-        return count ? 1 : 0;
-    return (count - 1) / (per_chunk - 1) + ((count - 1) % (per_chunk - 1) ? 1 : 0);
+    return count / pages_per_sg_page + (count % pages_per_sg_page ? 1 : 0);
 }
 
 /* What a record's first map costs: the encoded addresses every mapping needs, plus the scatterlist the
@@ -3956,11 +3954,14 @@ static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned
 /* Frees the optional AMD-Vi guard page. Returns the pages the caller refunds for it, storage first and charge after. */
 static inline u64 nv_rs_rmapi_dma_free_sg_pad(struct nv_rs_rmapi_dma_map *dm)
 {
+    u64 charge = dm->sg_pad_charge;
+
     if (!dm->sg_pad_page)
         return 0;
     __free_page(dm->sg_pad_page);
     dm->sg_pad_page = NULL;
-    return 1;
+    dm->sg_pad_charge = 0;
+    return charge;
 }
 
 static inline u64 nv_rs_rmapi_dma_sg_lead_bytes(const struct nv_rs_rmapi_dma_map *dm)
@@ -3970,8 +3971,8 @@ static inline u64 nv_rs_rmapi_dma_sg_lead_bytes(const struct nv_rs_rmapi_dma_map
 
 /* A walk over the DMA addresses of a range of a whole-allocation scatterlist map: one piece per page, or per part of a
  * page where the range or a DMA segment starts or ends inside it. Offsets are those of the allocation; the walk skips the
- * guard page in front of it (`sg_pad_page`, stock divergence SD-26). Whoever takes the table's one DMA segment as a whole
- * has to skip it too: nv_rs_rmapi_dma_single_sg_base() and the first test of nv_rs_rmapi_dma_load_segments(). */
+ * guard page in front of it (`sg_pad_page`, stock divergence SD-26). nv_rs_rmapi_dma_single_sg_base() and
+ * nv_rs_rmapi_dma_load_segments() skip it on their own. */
 struct nv_rs_dma_sg_walk {
     struct scatterlist *sg;
     unsigned int segs_left; /* `sg` and the segments after it */
@@ -4307,6 +4308,16 @@ static u64 nv_rs_sg_amdv1_nl7_bytes(const struct sg_table *sgt, u64 init_off,
         *fast_large_out = fast_large;
     return bytes_nl7;
 }
+
+/* The pages sg_alloc_table() allocates for `nents` entries: chunks of one page, where every chunk but the last gives one
+ * entry to the link to the next. Admits the guard page of stock divergence SD-26 only; nv_rs_rmapi_dma_sg_pages(), which
+ * every record reserves for its map, does not count the links. */
+static u64 nv_rs_rmapi_dma_sg_table_pages(u64 nents)
+{
+    const u64 per_chunk = PAGE_SIZE / sizeof(struct scatterlist);
+
+    return nents <= per_chunk ? 1 : DIV_ROUND_UP_ULL(nents - 1, per_chunk - 1);
+}
 #endif
 
 /* stock divergence SD-26: on AMD-Vi translating domains, `iommu_map_nosync` emits `NextLevel=7`
@@ -4331,7 +4342,8 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         struct scatterlist *src, *dst;
         struct page *pad;
         unsigned int i;
-        u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7, peak_charge;
+        u64 total_bytes, bytes_nl7, fast_large = 0, padded_nl7, min_nl7;
+        u64 sg_paid, old_table, new_table, peak_charge, keep_charge;
 
         if (!nv_rs_dev_has_amdv1_8k_iommu(dm->dev) ||
             dm->count < 8192 || dm->count > UINT_MAX - 1 ||
@@ -4356,12 +4368,16 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
             return false;
 
         /* Admit the peak before allocating: two guard-page candidates (both are held while an adjacent PFN is
-         * replaced) and the replacement table, which lives beside `dm->sgt` until that is freed. Only the guard page
-         * stays charged afterwards. The table with one entry more is covered by what the map paid for its table
-         * (nv_rs_rmapi_dma_map_pages): an NL7 run is a segment of two pages or more, so `orig_nents < count`.
+         * replaced) and the replacement table, which lives beside `dm->sgt` until that is freed. What the map paid
+         * beyond its page addresses is for its table and counts towards both; a batched lookup paid for none. Only
+         * the guard page and what the map did not pay of the new table stay charged.
          * Call `nv_rs_alloc_reg_charge_extra` directly so an opportunistic padding miss
          * leaves `nv_rs_rmapi_extra_charge_need` untouched and keeps the unpadded table. */
-        peak_charge = 2 + nv_rs_rmapi_dma_sg_pages((u64)dm->sgt.orig_nents + 1);
+        sg_paid = dm->charge - nv_rs_rmapi_dma_array_pages(dm->count);
+        old_table = nv_rs_rmapi_dma_sg_table_pages(dm->sgt.orig_nents);
+        new_table = nv_rs_rmapi_dma_sg_table_pages((u64)dm->sgt.orig_nents + 1);
+        keep_charge = 1 + (new_table > sg_paid ? new_table - sg_paid : 0);
+        peak_charge = 2 + (old_table + new_table > sg_paid ? old_table + new_table - sg_paid : 0);
         if (!nv_rs_alloc_reg_charge_extra(peak_charge, dm->user_pinned,
                                           nv_rs_rmapi_total_pool_pages(),
                                           nv_rs_rmapi_total_max_pages(),
@@ -4399,7 +4415,8 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         sg_free_table(&dm->sgt);
         dm->sgt = padded;
         dm->sg_pad_page = pad;
-        nv_rs_alloc_reg_uncharge_extra(peak_charge - 1, dm->user_pinned);
+        dm->sg_pad_charge = keep_charge;
+        nv_rs_alloc_reg_uncharge_extra(peak_charge - keep_charge, dm->user_pinned);
         return true;
     }
 #else
@@ -4409,8 +4426,8 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
 #endif
 }
 
-/* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and that
- * page's charge. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
+/* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and
+ * `sg_pad_charge`. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
  * a CPU sync, and the page addresses read back from it are cleared. */
 static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool mapped)
 {
@@ -4426,29 +4443,31 @@ static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool
         memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
 }
 
-/* Reads each page's DMA address back from the mapped scatterlist. One segment over the whole range needs no per-page
- * addresses (nv_rs_rmapi_dma_single_sg_base). False when a segment holds a part of a page or the segments do not cover
- * every page, with the addresses read so far left in `encoded`. Stock divergence SD-26: nv_load_dma_map_scatterlist
- * takes a part of a page as a whole one. */
+/* Reads each page's DMA address back from the mapped scatterlist (nv_load_dma_map_scatterlist, 620.73.04
+ * nv-dma.c:327-354). One segment over the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base).
+ * False when the segments do not cover every page, with the addresses read so far left in `encoded`. Behind a guard
+ * page (stock divergence SD-26), which is the first page of the table and skipped, a segment that is not whole pages is
+ * refused as well: the caller still has the unpadded table to try. */
 static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
 {
-    const u64 bytes = dm->count << PAGE_SHIFT;
-    struct nv_rs_dma_sg_walk walk;
+    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm);
     struct scatterlist *sg;
     unsigned int i;
-    u64 page = 0;
+    u64 off, page = 0;
 
-    /* Every segment, also one that the walk skips because it holds only the guard page: whole pages from here on. */
-    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-        if ((sg_dma_address(sg) | sg_dma_len(sg)) & ~PAGE_MASK)
-            return false;
+    if (lead) {
+        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+            if ((sg_dma_address(sg) | sg_dma_len(sg)) & ~PAGE_MASK)
+                return false;
+        }
     }
-    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= bytes + nv_rs_rmapi_dma_sg_lead_bytes(dm))
+    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT) + lead)
         return true;
-    if (!nv_rs_dma_sg_walk_start(&walk, dm, 0, bytes))
-        return false;
-    while (nv_rs_dma_sg_walk_next(&walk))
-        dm->encoded[page++] = (u64)walk.addr + 1;
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        for (off = lead; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
+            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
+        lead = 0;
+    }
     return page == dm->count;
 }
 
@@ -4506,25 +4525,6 @@ static struct nv_rs_rmapi_dma_map *nv_rs_rmapi_dma_map_alloc(u64 count)
     if (dm)
         memset(dm, 0, sizeof(*dm));
     return dm;
-}
-
-/* A new map without a whole-allocation scatterlist: none of its pages has an address yet, and what it paid for the
- * table (nv_rs_rmapi_dma_map_pages) goes back, so the map holds what it uses and the record can map its next GPU with it.
- * What the record had reserved returns to it; what the fresh budget paid returns to the budget. Returning all of it to
- * the record would leave the fresh portion booked to a map that no longer carries it until the allocation is destroyed
- * (CodeRabbit on #566, round 11). */
-static void nv_rs_rmapi_dma_map_without_sgt_locked(struct nv_rs_rmapi_dma_map *dm)
-{
-    u64 sg_pages = nv_rs_rmapi_dma_map_pages(dm->count) - nv_rs_rmapi_dma_array_pages(dm->count);
-    u64 back = sg_pages < dm->reserved ? sg_pages : dm->reserved;
-
-    memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
-    dm->reserved -= back;
-    dm->charge -= sg_pages;
-    if (sg_pages > back)
-        nv_rs_alloc_reg_uncharge_extra(sg_pages - back, dm->user_pinned);
-    if (back)
-        nv_rs_alloc_reg_return_map_charge(dm->alloc_token, back, dm->user_pinned);
 }
 
 /* Discards an unpublished whole-allocation scatterlist mapping without CPU sync so a
@@ -8703,7 +8703,7 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     struct nv_rs_rmapi_dma_map *dm = NULL;
     struct device *dev;
     dma_addr_t dma;
-    u64 map_pages, reserved;
+    u64 map_pages, sg_pages, reserved;
     bool user_pinned, created = false;
     u64 dma_base;
     u32 rc = 0;
@@ -8855,47 +8855,69 @@ retry_lookup:
          * and the per-page fallback can lose the DMA adjacency a display span needs (nv_rs_rmapi_dma_map_pages). When
          * the attempt does not produce a usable scatterlist, the pages reserved for it go back to the record's
          * reservation, so the map holds what it actually uses and the record can still map its next GPU with them. */
-        if (try_whole && nv_rs_rmapi_dma_map_whole(dm, alloc->pages)) {
-            struct nv_rs_dma_check_ctx check_ctx = {
-                .alloc = alloc,
-                .offset = 0,
-                .length = alloc->count << PAGE_SHIFT,
-                .needs_sync = false,
-            };
+        {
+            bool whole_mapped = try_whole && nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
 
-            nv_rs_dma_check_needs_sync(dm, &check_ctx);
-            dm_needs_sync = check_ctx.needs_sync;
-            if (dm_needs_sync) {
-                admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
-                                                                  true);
-                if (admit_rc != 0) {
-                    if (!alloc->contiguous) {
-                        /* A non-contiguous allocation whose optional whole-span mapping
-                         * requires sync and fails whole-span admission (conflict, duplicate
-                         * PFN, or index-allocation OOM) discards the unpublished scatterlist
-                         * and falls back to per-page admission for only the requested page. */
-                        nv_rs_rmapi_dma_unmap_whole_discard(dm);
-                        dm_needs_sync = false;
-                        nv_rs_rmapi_extra_charge_need = 0;
-                    } else {
-                        u64 extra_need = nv_rs_rmapi_extra_charge_need;
-                        bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
-                        u64 fresh_map = dm->charge - dm->reserved;
-                        bool dm_pinned = dm->user_pinned;
+            if (whole_mapped) {
+                struct nv_rs_dma_check_ctx check_ctx = {
+                    .alloc = alloc,
+                    .offset = 0,
+                    .length = alloc->count << PAGE_SHIFT,
+                    .needs_sync = false,
+                };
 
-                        nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm,
-                                                                 DMA_ATTR_SKIP_CPU_SYNC);
-                        if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, fresh_map,
-                                                                 dm_pinned, extra_need,
-                                                                 extra_pinned))
-                            goto retry_dev;
-                        return admit_rc;
+                nv_rs_dma_check_needs_sync(dm, &check_ctx);
+                dm_needs_sync = check_ctx.needs_sync;
+                if (dm_needs_sync) {
+                    admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, 0, alloc->count,
+                                                                      true);
+                    if (admit_rc != 0) {
+                        if (!alloc->contiguous) {
+                            /* A non-contiguous allocation whose optional whole-span mapping
+                             * requires sync and fails whole-span admission (conflict, duplicate
+                             * PFN, or index-allocation OOM) discards the unpublished scatterlist
+                             * and falls back to per-page admission for only the requested page. */
+                            nv_rs_rmapi_dma_unmap_whole_discard(dm);
+                            dm_needs_sync = false;
+                            whole_mapped = false;
+                            nv_rs_rmapi_extra_charge_need = 0;
+                        } else {
+                            u64 extra_need = nv_rs_rmapi_extra_charge_need;
+                            bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+                            u64 fresh_map = dm->charge - dm->reserved;
+                            bool dm_pinned = dm->user_pinned;
+
+                            nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm,
+                                                                     DMA_ATTR_SKIP_CPU_SYNC);
+                            if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, fresh_map,
+                                                                     dm_pinned, extra_need,
+                                                                     extra_pinned))
+                                goto retry_dev;
+                            return admit_rc;
+                        }
                     }
+                }
+            }
+            if (!whole_mapped) {
+                sg_pages = alloc->count < 2 ? 0 : nv_rs_rmapi_dma_sg_pages(alloc->count);
+                if (sg_pages) {
+                    u64 back = sg_pages < dm->reserved ? sg_pages : dm->reserved;
+                    u64 fresh = sg_pages - back;
+
+                    dm->reserved -= back;
+                    dm->charge -= sg_pages;
+                    /* What the record had reserved returns to it; what the fresh budget paid returns to the budget.
+                     * Returning all of `sg_pages` to the record when part of them were fresh would leave the fresh
+                     * portion booked to a map that no longer carries them until the allocation is destroyed
+                     * (CodeRabbit on #566, round 11). */
+                    if (fresh)
+                        nv_rs_alloc_reg_uncharge_extra(fresh, user_pinned);
+                    nv_rs_alloc_reg_return_map_charge(alloc->token, back, user_pinned);
                 }
             }
         }
         if (!dm->sg_mapped)
-            nv_rs_rmapi_dma_map_without_sgt_locked(dm);
+            memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
         insert_rc = nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync);
         if (insert_rc != 0) {
             /* drops the unpublished mapping, the charge and the device reference */
@@ -9306,12 +9328,12 @@ retry_lookup:
                 goto retry_dev;
             return admit_rc;
         }
-        /* A new map pays as in nv_rs_rmapi_os_page_dma, for the scatterlist it tries first as well; a lookup of an
-         * existing one charges nothing. The record's side of the budget is taken now, under the lock: `alloc` carries
+        /* This lookup maps page by page and builds no scatterlist, so it pays for the encoded addresses only; a
+         * lookup above charges nothing. The record's side of the budget is taken now, under the lock: `alloc` carries
          * no reference of its own, so a concurrent final release could free it before a later read. The record's own
          * reservation covers its first map (nv_rs_alloc_reg_charge_map). */
         user_pinned = alloc->user_pinned;
-        map_pages = nv_rs_rmapi_dma_map_pages(alloc->count);
+        map_pages = nv_rs_rmapi_dma_array_pages(alloc->count);
         if (!nv_rs_alloc_reg_charge_map(alloc->token, map_pages, user_pinned, nv_rs_rmapi_total_pool_pages(),
                                         nv_rs_rmapi_total_max_pages(),
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
@@ -9404,7 +9426,7 @@ retry_lookup:
             }
         }
         if (!dm->sg_mapped)
-            nv_rs_rmapi_dma_map_without_sgt_locked(dm);
+            memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
         insert_rc = nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm, dm_needs_sync);
         if (insert_rc != 0) {
             /* drops the unpublished mapping, the charge and the device reference */
