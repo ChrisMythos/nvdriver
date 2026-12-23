@@ -531,9 +531,12 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        // the bind names the GPU VA space that `add_user_channel` entered the channel in
+        assert!(self.instance_table.contains(&(gpu_va_space, channel)));
         let pairs: Vec<String> = bindings
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
@@ -7597,6 +7600,7 @@ mod policy_tests {
         }
         fn bind_channel(
             &mut self,
+            _gpu_va_space: u64,
             _channel: u64,
             _bindings: &[(u32, u64)],
         ) -> Result<NvStatus, Unavailable> {

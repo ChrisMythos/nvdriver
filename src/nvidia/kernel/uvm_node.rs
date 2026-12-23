@@ -3323,23 +3323,6 @@ fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
         .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
-fn find_tree_by_client_and_gpu_mut(
-    client: u32,
-    gpu_id: u32,
-) -> Option<&'static mut SysmemPageTree> {
-    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    let matches_client = |tree: &SysmemPageTree| {
-        tree.active && tree.hold.takes_new_mappings() && (tree.token >> 32) as u32 == client
-    };
-    if let Some(pos) = trees
-        .iter()
-        .position(|t| matches_client(t) && t.gpu_id == gpu_id)
-    {
-        return Some(&mut trees.as_mut_slice()[pos]);
-    }
-    trees.iter_mut().find(|t| matches_client(t))
-}
-
 /// Fetches DMA addresses for `out.len()` pages starting at `start_page`, adaptively halving
 /// the batch size on `NO_MEMORY` (which `nv_rs_rmapi_os_page_dma_batch` returns if the
 /// per-call scan budget is exhausted on a 512-page batch) and propagating exact `NvStatus`.
@@ -4159,11 +4142,11 @@ fn finish_or_rollback_external_map_with(
     err
 }
 
-/// Runs `bind` for a channel of `client` and invalidates the TLB of the GPU VA space it reports. The bind stands when
-/// that invalidate does not complete: it is owed then ([`SysmemPageTree::flush_rollback_tlb`]).
-fn bind_and_invalidate(client: u32, bind: impl FnOnce() -> (NvStatus, u32)) -> NvStatus {
-    let (st, gpu_id) = bind();
-    if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+/// Runs `bind` for a channel of `gpu_va_space` and invalidates the TLB of that VA space. The bind stands when that
+/// invalidate does not complete: it is owed then ([`SysmemPageTree::flush_rollback_tlb`]).
+fn bind_and_invalidate(gpu_va_space: u64, bind: impl FnOnce() -> NvStatus) -> NvStatus {
+    let st = bind();
+    if let Some(tree) = find_tree_mut(gpu_va_space) {
         tree.flush_rollback_tlb();
     }
     st
@@ -5153,13 +5136,13 @@ impl Backend for KernelUvmBackend {
 
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         resources: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        if let Ok(gpu_id) = unsafe { rmapi_node::channel_gpu_id(client, handle) }
-            && let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id)
+        if let Some(tree) = find_tree_mut(gpu_va_space)
             && let Err(st) = tree.ensure_ready()
         {
             return Ok(st);
@@ -5173,7 +5156,7 @@ impl Backend for KernelUvmBackend {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
             // promoting the channel context so OOM leaves channel state untouched and
@@ -5187,7 +5170,8 @@ impl Backend for KernelUvmBackend {
                 tree.globals_mapped = true;
             }
         }
-        Ok(bind_and_invalidate(client, || unsafe {
+        // SAFETY: a UVM ioctl holds `nv_rs_rmapi_node_lock`, which guards the RM node that this looks the channel up in.
+        Ok(bind_and_invalidate(gpu_va_space, || unsafe {
             rmapi_node::bind_channel_context(client, handle, resources)
         }))
     }
@@ -17637,7 +17621,7 @@ mod tests {
                 flushes.set(0);
                 if request == "bind" {
                     // The bind itself needs a live channel; only its status and GPU come back from it.
-                    let bound = bind_and_invalidate(CLIENT, || (status::OK, GPU));
+                    let bound = bind_and_invalidate(TOKEN, || status::OK);
                     assert_eq!(bound, status::OK, "the bind stands");
                 } else if request == "prefetch" {
                     // SAFETY: this test holds `PageTreesTestGuard` and the only reference to the ranges.
@@ -17661,6 +17645,50 @@ mod tests {
                 let _tlb = TlbInvalidateGuard::completes();
                 assert_eq!(next(&mut backend), status::OK, "{request}");
                 assert!(!find_tree_mut(TOKEN).unwrap().is_quarantined());
+            });
+        }
+    }
+
+    /// Two GPU VA spaces of one RM client on one GPU: a channel bind concerns only the one its channel is registered in,
+    /// whichever comes first. What the other one owes neither refuses the bind nor is made up by it.
+    #[test]
+    fn a_channel_bind_concerns_only_the_va_space_it_is_registered_in() {
+        const GPU: u32 = 37;
+        const CLIENT: u64 = 0xc1d0_3701 << 32;
+        const SPACES: [u64; 2] = [CLIENT | 0x3701, CLIENT | 0x3702];
+        const CHANNEL: u64 = CLIENT | 0x3710;
+        let flushes = std::rc::Rc::new(core::cell::Cell::new(0usize));
+        let counted = flushes.clone();
+        let _hook = TlbInvalidateHookGuard::install(move || counted.set(counted.get() + 1));
+        let owes = |space: u64| find_tree_mut(space).unwrap().tlb_rollback_pending;
+        for (space, other) in [(SPACES[0], SPACES[1]), (SPACES[1], SPACES[0])] {
+            locked(|| {
+                let _vid = fake_vid_mem::install(GPU, 1, 16);
+                let page_trees = PageTreesTestGuard::lock();
+                for token in SPACES {
+                    let mut tree = tree_with_root(GPU);
+                    tree.token = token;
+                    page_trees.push(tree);
+                }
+                let mut backend = KernelUvmBackend::default();
+                let _tlb = TlbInvalidateGuard::fails();
+                flushes.set(0);
+
+                // The bind's own invalidate fails: its VA space owes it.
+                assert_eq!(bind_and_invalidate(space, || status::OK), status::OK);
+                assert!(owes(space) && !owes(other));
+                assert_eq!(flushes.get(), 1);
+
+                // A bind in the other one does not try that invalidate; RM does not know this channel.
+                let bound = backend.bind_channel(other, CHANNEL, &[]).unwrap();
+                assert!(bound != status::OK && bound != nv_rs_core::rmapi::status::TIMEOUT);
+                assert_eq!(flushes.get(), 1);
+                assert_eq!(
+                    backend.bind_channel(space, CHANNEL, &[]),
+                    Ok(nv_rs_core::rmapi::status::TIMEOUT)
+                );
+                assert_eq!(flushes.get(), 2);
+                assert!(owes(space) && !owes(other));
             });
         }
     }

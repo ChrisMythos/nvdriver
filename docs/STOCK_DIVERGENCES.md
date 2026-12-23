@@ -263,7 +263,9 @@ a new entry starts at SD-26.
 - **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
   (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
   replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
-  (0x03), which the program sees as `EAGAIN`.
+  (0x03), which the program sees as `EAGAIN`. Or: memory that was mapped as external memory stays allocated after the
+  program freed it. When the unmap, or the rollback of a failed map, is not confirmed, the page tree keeps the memory
+  pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
   `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
   `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).

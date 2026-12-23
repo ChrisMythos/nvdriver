@@ -697,9 +697,10 @@ pub trait Backend {
         Ok(())
     }
     /// `bind_channel_resources` (`BindChannelResources` with one (resource id, VA) pair per
-    /// buffer).
+    /// buffer) of a channel that `add_user_channel` entered in `gpu_va_space`.
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -3272,7 +3273,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = backend.add_user_channel(token, rm, info.token)?;
             if result == status::OK {
                 *added = true;
-                result = backend.bind_channel(info.token, &bindings[..count])?;
+                result = backend.bind_channel(token, info.token, &bindings[..count])?;
             }
         }
         Ok(result)
