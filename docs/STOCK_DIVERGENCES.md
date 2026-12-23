@@ -314,7 +314,9 @@ a new entry starts at SD-26.
     `NV_ERR_INVALID_STATE`. Only the display module's semaphore surface controls that run without the RM API lock
     (`fast_semsurf_control`) still work: they use the surface's own system memory, which stays, and not GSP-RM.
     When the free of such a surface is refused, its waiters with a kernel callback go nevertheless, because the display
-    module releases them whatever the status.
+    module releases them whatever the status. UVM refuses new work in the client's GPU address space, but an `mmap` of
+    managed memory still maps there: it does not hold the lock of the client table, and its pages are freed only after
+    a confirmed invalidate, like all others of the program.
   - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything.

@@ -24189,18 +24189,22 @@ mod tests {
             |node: &Node| WAITS.map(|w| node.classes.oldest_semsurf_waiter_order(client, rec.id, 0, w, 0).is_some());
         assert!(node.server.mark_client_teardown_only(client));
         let mut top = [0u8; 16];
-        wr(&mut top, 0, client);
-        wr(&mut top, 4, 0x102);
-        wr(&mut top, 8, 0x104);
-        assert_eq!(pre(&mut node, &mut engine, owner, true, 0x29, &mut top, &mut [], &mut []), Some(0));
-        assert_eq!(rd(&top, 12), ST_INVALID_STATE);
-        assert_eq!(left(&node), [true; 3]);
-        drop_refused_free_callbacks(&mut node, 0x2a, &top);
-        let mut freed = top;
-        wr(&mut freed, 12, 0);
-        drop_refused_free_callbacks(&mut node, 0x29, &freed);
-        assert_eq!(left(&node), [true; 3]);
+        for (at, value) in [(0, client), (4, 0x102), (8, 0x104)] {
+            wr(&mut top, at, value);
+        }
+        // Another refused call (`RM_CONTROL`) and a free that worked drop nothing.
         drop_refused_free_callbacks(&mut node, 0x29, &top);
+        wr(&mut top, 12, ST_INVALID_STATE);
+        drop_refused_free_callbacks(&mut node, 0x2a, &top);
+        assert_eq!(left(&node), [true; 3]);
+        // The free as kernel modeset sends it: opcode 0, then NVOS00 from +8.
+        let mut op = [0u32, 0, client, 0x102, 0x104, 0];
+        crate::rmapi_node::with_rmapi_node_ptr_for_test(&mut node, || {
+            // SAFETY: `op` holds the opcode and a whole NVOS00; the node pointer names this test's node, and the engine
+            // pool lock is held.
+            unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op.as_mut_ptr().cast()) }
+        });
+        assert_eq!(op[5], ST_INVALID_STATE);
         assert_eq!(left(&node), [false, true, true]);
     }
 
