@@ -802,9 +802,8 @@ struct nv_rs_uvm_handle {
     /* Per-file address_space (stock uvm_open, uvm.c:152-177) so unmap_mapping_range
      * never zaps PTEs of another /dev/nvidia-uvm open sharing the same offset. */
     struct address_space *mapping;
-    /* Leaf rw_semaphore matching stock uvm_va_block_map's vma_wrapper->lock: serializes
-     * restoring vma->vm_page_prot = vm_get_page_prot(vma->vm_flags) against concurrent
-     * inserts/faults (never _PAGE_DIRTY, avoiding x86 CET shadow-stack PTE hazards). */
+    /* Leaf rw_semaphore, as vma_wrapper->lock in stock uvm_cpu_insert_page: serializes
+     * restoring vma->vm_page_prot from vma->vm_flags against concurrent inserts. */
     struct rw_semaphore vma_prot_lock;
     /* VA-space file: the mm the UVM_INITIALIZE that created the VA space grabbed; NULL once its mm file released
      * it, as uvm_release_mm clears va_space_mm.mm (uvm.c:245) */
@@ -813,15 +812,30 @@ struct nv_rs_uvm_handle {
     struct file *mm_uvm_file;
 };
 
-/* Synchronize vma->vm_page_prot with pure vm_get_page_prot(vma->vm_flags) (never _PAGE_DIRTY,
- * preventing x86 CET _PAGE_DIRTY && !_PAGE_RW shadow-stack PTEs on mprotect(PROT_READ)) while
- * returning handle->vma_prot_lock held for reading across vm_insert_page(). Matches stock
- * nvidia-uvm.ko (uvm_va_block_map: down_read -> compare -> up_read/down_write/store/downgrade_write). */
+/* Page protection for the CPU PTEs of a UVM VMA: vm_get_page_prot() as in stock, and on x86
+ * _PAGE_DIRTY for writable PTEs, which saves the hardware dirty-bit update on the first CPU write
+ * to each page. Dirty without _PAGE_RW marks a shadow stack on x86 (pfn_pte() warns about it), so
+ * a read-only protection never gets it. */
+static pgprot_t nv_rs_uvm_page_prot(vm_flags_t flags)
+{
+    pgprot_t prot = vm_get_page_prot(flags);
+
+#ifdef CONFIG_X86
+    if (pgprot_val(prot) & _PAGE_RW)
+        prot = __pgprot(pgprot_val(prot) | _PAGE_DIRTY);
+#endif
+    return prot;
+}
+
+/* Sets vma->vm_page_prot to nv_rs_uvm_page_prot(vma->vm_flags) and returns handle->vma_prot_lock
+ * held for reading, for the caller to keep across vm_insert_page(). Same lock sequence as stock
+ * uvm_cpu_insert_page. The value has to be derived anew for every insert: x86 pgprot_modify()
+ * keeps _PAGE_DIRTY, so mprotect(PROT_READ) leaves it in vm_page_prot without _PAGE_RW. */
 static struct rw_semaphore *nv_rs_uvm_vma_prot_read_lock(struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
     struct rw_semaphore *lock = handle ? &handle->vma_prot_lock : NULL;
-    pgprot_t target_prot = vm_get_page_prot(vma->vm_flags);
+    pgprot_t target_prot = nv_rs_uvm_page_prot(vma->vm_flags);
 
     if (!lock)
         return NULL;

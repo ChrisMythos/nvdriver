@@ -1304,14 +1304,14 @@ class TestNodeLockOrder(unittest.TestCase):
         # 1. C/Rust FFI ABI & mapping-kind contract for nv_rs_uvm_file_mmap kind_out (0u / 2u).
         self.assertEqual(uvm_mmap_kind_abi_errors(uvm_c, uvm_rs, va_space_rs), [])
 
-        # 2. Page-insert helper must never inject _PAGE_DIRTY into vma->vm_page_prot (CET hazard on
-        #    mprotect(PROT_READ)) and must serialize pure vm_get_page_prot(vma->vm_flags) updates
-        #    through nv_rs_uvm_vma_prot_read_lock() held strictly across vm_insert_page().
+        # 2. Page inserts must take vma->vm_page_prot from nv_rs_uvm_page_prot(vma->vm_flags) and
+        #    serialize its update through nv_rs_uvm_vma_prot_read_lock() held strictly across
+        #    vm_insert_page(). The harness below covers which protections get _PAGE_DIRTY.
         prot_helper = c_body(uvm_c, "nv_rs_uvm_vma_prot_read_lock")
-        self.assertNotRegex(prot_helper, r"_PAGE_DIRTY", "must never store _PAGE_DIRTY in vm_page_prot")
+        self.assertNotRegex(prot_helper, r"_PAGE_DIRTY", "nv_rs_uvm_page_prot decides on _PAGE_DIRTY")
         self.assertRegex(
             prot_helper,
-            r"(?s)vm_get_page_prot\s*\(\s*vma->vm_flags\s*\).*down_read\s*\(\s*lock\s*\).*"
+            r"(?s)nv_rs_uvm_page_prot\s*\(\s*vma->vm_flags\s*\).*down_read\s*\(\s*lock\s*\).*"
             r"up_read\s*\(\s*lock\s*\).*down_write\s*\(\s*lock\s*\).*"
             r"vma->vm_page_prot\s*=\s*target_prot\s*;.*downgrade_write\s*\(\s*lock\s*\)",
             "nv_rs_uvm_vma_prot_read_lock must serialize vm_page_prot updates under down_write/downgrade_write",
@@ -1822,6 +1822,14 @@ typedef unsigned long vm_flags_t;
 typedef unsigned int vm_fault_t;
 typedef struct { unsigned long pgprot; } pgprot_t;
 #define pgprot_val(x) ((x).pgprot)
+#ifdef CONFIG_X86
+#define __pgprot(x) ((pgprot_t) { (x) })
+#define _PAGE_RW    0x002UL /* what vm_get_page_prot() below makes of VM_WRITE */
+#define _PAGE_DIRTY 0x040UL
+#define PRESET_DIRTY _PAGE_DIRTY
+#else
+#define PRESET_DIRTY 0UL
+#endif
 
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define PAGE_SHIFT 12
@@ -2220,6 +2228,10 @@ static int vm_insert_pages(struct vm_area_struct *vma, unsigned long addr, struc
 static int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct page *page) {
     struct nv_rs_uvm_handle *h = vma->vm_file ? vma->vm_file->private_data : NULL;
     (void)addr; (void)page;
+#ifdef CONFIG_X86
+    /* as the warning in pfn_pte() */
+    assert((pgprot_val(vma->vm_page_prot) & (_PAGE_DIRTY | _PAGE_RW)) != _PAGE_DIRTY);
+#endif
     g_insert_count++;
     if (h && h->vma_prot_lock.readers == 1 && h->vma_prot_lock.writers == 0)
         g_insert_saw_reader_held++;
@@ -2286,18 +2298,36 @@ int main(void) {
     assert(g_close_calls == 0 && g_unsplit_calls == 1 && g_last_unsplit_boundary == 0);
     assert(v_empty.vm_private_data == NULL);
 
-    /* 3. nv_rs_uvm_insert_page rwsem upgrade + pure vm_get_page_prot + read lock held across insert. */
+    /* 3. nv_rs_uvm_insert_page rwsem upgrade + vm_page_prot from vm_flags + read lock held across insert. */
     reset_trace();
     struct nv_rs_uvm_handle *h2 = f2.private_data;
     v2.vm_page_prot.pgprot = 0xdeadUL;
     assert(nv_rs_uvm_insert_page(&v2, 0x10000, &fake_page) == 0);
     assert(g_insert_count == 1 && g_insert_saw_reader_held == 1);
-    assert(v2.vm_page_prot.pgprot == vm_get_page_prot(v2.vm_flags).pgprot);
+    assert(v2.vm_page_prot.pgprot == (vm_get_page_prot(v2.vm_flags).pgprot | PRESET_DIRTY));
     assert(h2->vma_prot_lock.down_write_calls == 1 && h2->vma_prot_lock.downgrade_calls == 1);
     assert(h2->vma_prot_lock.readers == 0 && h2->vma_prot_lock.writers == 0);
     /* Second insert matches prot: fast read-lock path without write upgrade. */
     assert(nv_rs_uvm_insert_page(&v2, 0x11000, &fake_page) == 0);
     assert(h2->vma_prot_lock.down_write_calls == 1 && g_insert_saw_reader_held == 2);
+
+    /* 3a. mprotect(PROT_READ) keeps the preset dirty bit in vm_page_prot (x86 pgprot_modify()).
+     * The next insert must not use that value; writable again, the preset comes back. */
+    for (int batch = 0; batch < 2; batch++) {
+        struct vm_area_struct v = v2;
+        void *cpu[1] = { NULL };
+
+        g_pages_used = 0;
+        v.vm_flags &= ~VM_WRITE;
+        v.vm_page_prot.pgprot = vm_get_page_prot(v.vm_flags).pgprot | PRESET_DIRTY;
+        assert((batch ? nv_rs_uvm_alloc_insert_pages(&v, v.vm_start, cpu, 1)
+                      : nv_rs_uvm_insert_page(&v, v.vm_start, &fake_page)) == 0);
+        assert(v.vm_page_prot.pgprot == vm_get_page_prot(v.vm_flags).pgprot);
+        v.vm_flags |= VM_WRITE;
+        assert((batch ? nv_rs_uvm_alloc_insert_pages(&v, v.vm_start, cpu, 1)
+                      : nv_rs_uvm_insert_page(&v, v.vm_start, &fake_page)) == 0);
+        assert(v.vm_page_prot.pgprot == (vm_get_page_prot(v.vm_flags).pgprot | PRESET_DIRTY));
+    }
 
     /* 3b. The batch insert follows the same rule: one read lock over all its pages, also when an insert fails.
      * A mapping up to NV_RS_UVM_SINGLE_PAGES_MAX takes single pages, a larger one blocks. */
@@ -2317,7 +2347,7 @@ int main(void) {
             for (int i = 0; i < 9; i++)
                 assert(cpu[i] == &g_pages[i]);
             assert(g_insert_count == (fail_at ? fail_at : 9) && g_insert_saw_reader_held == g_insert_count);
-            assert(v.vm_page_prot.pgprot == vm_get_page_prot(v.vm_flags).pgprot);
+            assert(v.vm_page_prot.pgprot == (vm_get_page_prot(v.vm_flags).pgprot | PRESET_DIRTY));
             assert(h2->vma_prot_lock.down_read_calls == reads + 1);
             assert(h2->vma_prot_lock.readers == 0 && h2->vma_prot_lock.writers == 0);
         }
@@ -2801,11 +2831,11 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "vma_ops_harness.c"
             src.write_text(harness, encoding="utf-8")
-            # the last one also builds the fallback without vm_insert_pages()
+            # the last one also builds the fallback without vm_insert_pages(); one is not x86
             for label, ver_hex, probes in (
-                ("linux-6.12", "0x060c00", ["-DNV_RS_HAVE_VM_INSERT_PAGES"]),
+                ("linux-6.12", "0x060c00", ["-DCONFIG_X86", "-DNV_RS_HAVE_VM_INSERT_PAGES"]),
                 ("linux-6.6-pre69", "0x060600", ["-DNV_RS_HAVE_VM_INSERT_PAGES"]),
-                ("linux-6.1-split-rollback", "0x060100", []),
+                ("linux-6.1-split-rollback", "0x060100", ["-DCONFIG_X86"]),
             ):
                 exe = Path(tmp) / f"vma_ops_{label}"
                 comp = subprocess.run(
