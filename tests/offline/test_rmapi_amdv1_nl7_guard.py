@@ -216,8 +216,9 @@ static unsigned int g_pad_pfn_count;
 #endif
 static bool g_fail_dma_map;
 static bool g_fail_dma_map_when_padded;
-/* How many of the next mappings succeed but leave the last page uncovered. */
+/* How many of the next mappings succeed but leave the trailing page short by g_short_dma_bytes. */
 static unsigned int g_short_dma_maps;
+static u64 g_short_dma_bytes = PAGE_SIZE;
 static unsigned int g_dma_unmap_calls;
 static int g_live_dma_maps;
 static u64 g_peak_extra_charged;
@@ -370,7 +371,7 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
     g_live_dma_maps++;
     if (g_short_dma_maps) {
         g_short_dma_maps--;
-        total -= PAGE_SIZE;
+        total -= g_short_dma_bytes;
     }
     if (!g_multi_dma_seg) {
         sgt->nents = 1;
@@ -860,58 +861,70 @@ int main(void)
     free(dm);
     g_fail_dma_map_when_padded = false;
 
-    /* 8c. The padded table maps but its segments leave the last page uncovered: it is unmapped, the
-     *     addresses already read back are cleared, the guard page and its charge go once, and the
-     *     unpadded table is mapped instead. Both segment layouts read addresses back before failing. */
+    /* 8c. The padded table maps but its segments leave the last page uncovered (by a full page
+     *     or by 1 byte): it is unmapped, the addresses already read back are cleared, the guard
+     *     page and its charge go once, and the unpadded table is mapped instead. Both segment
+     *     layouts read addresses back before failing. */
     for (int multi = 0; multi < 2; multi++) {
-        u64 base = 0;
+        static const u64 short_cases[2] = { PAGE_SIZE, 1ULL };
 
-        g_multi_dma_seg = multi != 0;
-        g_multi_dma_seg0_len = 4 * PAGE_SIZE;
-        g_short_dma_maps = 1;
-        g_dma_map_calls = 0;
-        g_dma_unmap_calls = 0;
-        g_alloc_page_calls = 0;
-        dm = alloc_dm(&dev_amd, N_32M);
         if (multi) {
             /* The stub splits a table only when it has a second entry to put the split in. */
             build_contig_pages(backing + N_32M / 2, ptrs + N_32M / 2, N_32M / 2, 0x300002ULL);
         }
-        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
-        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && g_live_dma_maps == 1);
-        assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 1);
-        assert(dm->sg_mapped == true && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
-               g_extra_charged == 0);
-        if (multi) {
-            assert(dm->encoded[0] == g_dma_iova_base + 1);
-            assert(dm->encoded[4] == g_dma_iova_base + 0x40000000ULL + 1);
-            assert(dm->encoded[N_32M - 1] ==
-                   g_dma_iova_base + 0x40000000ULL + ((N_32M - 5ULL) << PAGE_SHIFT) + 1);
-        } else {
-            assert(all_encoded_clear(dm));
-            assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) && base == g_dma_iova_base);
+        for (int sc = 0; sc < 2; sc++) {
+            u64 base = 0;
+
+            g_multi_dma_seg = multi != 0;
+            g_multi_dma_seg0_len = 4 * PAGE_SIZE;
+            g_short_dma_bytes = short_cases[sc];
+            g_short_dma_maps = 1;
+            g_dma_map_calls = 0;
+            g_dma_unmap_calls = 0;
+            g_alloc_page_calls = 0;
+            dm = alloc_dm(&dev_amd, N_32M);
+            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
+            assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && g_live_dma_maps == 1);
+            assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 1);
+            assert(dm->sg_mapped == true && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+                   g_extra_charged == 0);
+            if (multi) {
+                assert(dm->encoded[0] == g_dma_iova_base + 1);
+                assert(dm->encoded[4] == g_dma_iova_base + 0x40000000ULL + 1);
+                assert(dm->encoded[N_32M - 1] ==
+                       g_dma_iova_base + 0x40000000ULL + ((N_32M - 5ULL) << PAGE_SHIFT) + 1);
+            } else {
+                assert(all_encoded_clear(dm));
+                assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) && base == g_dma_iova_base);
+            }
+            nv_rs_rmapi_dma_unmap_whole_discard(dm);
+            assert(all_encoded_clear(dm) && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
+            free(dm);
         }
-        nv_rs_rmapi_dma_unmap_whole_discard(dm);
-        assert(all_encoded_clear(dm) && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
-        free(dm);
     }
 
-    /* 8d. Both attempts map short: both are unmapped and nothing is left for the per-page fallback
-     *     to trip over. */
+    /* 8d. Both attempts map short (by a full page or by 1 byte): both are unmapped and nothing
+     *     is left for the per-page fallback to trip over. */
     for (int multi = 0; multi < 2; multi++) {
-        g_multi_dma_seg = multi != 0;
-        g_short_dma_maps = 2;
-        g_dma_map_calls = 0;
-        g_dma_unmap_calls = 0;
-        g_alloc_page_calls = 0;
-        dm = alloc_dm(&dev_amd, N_32M);
-        assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-        assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
-        assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 0);
-        assert(dm->sg_mapped == false && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
-               g_extra_charged == 0 && all_encoded_clear(dm));
-        free(dm);
+        static const u64 short_cases[2] = { PAGE_SIZE, 1ULL };
+
+        for (int sc = 0; sc < 2; sc++) {
+            g_multi_dma_seg = multi != 0;
+            g_short_dma_bytes = short_cases[sc];
+            g_short_dma_maps = 2;
+            g_dma_map_calls = 0;
+            g_dma_unmap_calls = 0;
+            g_alloc_page_calls = 0;
+            dm = alloc_dm(&dev_amd, N_32M);
+            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+            assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 2 && g_live_dma_maps == 0);
+            assert(g_alloc_page_calls == 1 && g_live_pad_pages == 0 && g_live_sg_tables == 0);
+            assert(dm->sg_mapped == false && dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 &&
+                   g_extra_charged == 0 && all_encoded_clear(dm));
+            free(dm);
+        }
     }
+    g_short_dma_bytes = PAGE_SIZE;
     g_multi_dma_seg = false;
     g_multi_dma_seg0_len = 0;
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
@@ -1102,15 +1115,24 @@ int main(void)
     (void)nv_rs_rmapi_memory_max_pages;
     (void)nv_rs_alloc_reg_charge_extra;
 
-    /* A short mapping of a table that was never padded is dropped, not retried. */
-    g_short_dma_maps = 1;
-    g_dma_map_calls = 0;
-    g_dma_unmap_calls = 0;
-    dm = alloc_dm(&dev_amd, N_32M);
-    assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
-    assert(g_dma_map_calls == 1 && g_dma_unmap_calls == 1);
-    assert(dm->sg_mapped == false && all_encoded_clear(dm) && g_live_sg_tables == 0);
-    free(dm);
+    /* A short mapping (by a full page or by 1 byte) of a table that was never padded is dropped,
+     * not retried. */
+    {
+        static const u64 short_cases[2] = { PAGE_SIZE, 1ULL };
+
+        for (int sc = 0; sc < 2; sc++) {
+            g_short_dma_bytes = short_cases[sc];
+            g_short_dma_maps = 1;
+            g_dma_map_calls = 0;
+            g_dma_unmap_calls = 0;
+            dm = alloc_dm(&dev_amd, N_32M);
+            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == false);
+            assert(g_dma_map_calls == 1 && g_dma_unmap_calls == 1);
+            assert(dm->sg_mapped == false && all_encoded_clear(dm) && g_live_sg_tables == 0);
+            free(dm);
+        }
+        g_short_dma_bytes = PAGE_SIZE;
+    }
 
     g_dma_map_calls = 0;
     dm = alloc_dm(&dev_amd, N_32M);

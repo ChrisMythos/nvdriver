@@ -4422,7 +4422,8 @@ static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
             skip -= seg_len;
             continue;
         }
-        for (off = skip; off < seg_len && page < dm->count; off += PAGE_SIZE)
+        for (off = skip; off <= seg_len && seg_len - off >= PAGE_SIZE && page < dm->count;
+             off += PAGE_SIZE)
             dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
         skip = 0;
     }
