@@ -2272,7 +2272,7 @@ fn free_obj_fw(g: Option<&mut Ga10xGpu>, client: u32, obj: u32, _class: u32) {
 /// `true` (GSP-RM confirmed the free and backing can be released). When `drop_mappers` is `true`
 /// (firmware confirmed the free, even if display FB flush still pins backing), host-side `0x00fe`
 /// MemoryMappers, pending callbacks, and (when `events` is provided) host event registrations and
-/// nonstall action overrides in the subtree are cleared; unconfirmed device teardown passes
+/// notification action records in the subtree are cleared; unconfirmed device teardown passes
 /// `drop_mappers = false` so failed devices retain their mapper queues and notifications.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -9779,9 +9779,10 @@ pub(crate) fn post_nvpcf_events(node: &Node) {
     );
 }
 
-/// Drops the nonstall action records of `client`, but only on the GPUs this session was `authorized`
-/// on (`None`: on every GPU). The handle alone is not an identity: after it is reused by a session on another GPU, clearing
+/// Drops the nonstall action records of `client`, but only on the GPUs this session was authorized
+/// on. The handle alone is not an identity: after it is reused by a session on another GPU, clearing
 /// by number would wipe that session's records while leaving its firmware state untouched.
+/// `None` clears them on every GPU, for a client the node still has, so that its handle is not free for reuse.
 fn clear_nonstall_actions_client(client: u32, authorized: Option<&[u32]>) {
     clear_nonstall_actions(|e| e.client == client && authorized.is_none_or(|a| a.contains(&e.gpu)));
 }
@@ -11836,7 +11837,7 @@ fn finish_confirmed_gpu_client_root_host_state(
     outcome
 }
 
-/// Releases deferred callbacks, host event registrations, and nonstall action overrides for
+/// Releases deferred callbacks, host event registrations, and notification action records for
 /// firmware-confirmed GPUs of `client` while leaving unconfirmed GPUs untouched.
 fn release_confirmed_gpu_client_events<A: nv_rs_core::rmapi::slab::RmAlloc>(
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
@@ -11847,11 +11848,9 @@ fn release_confirmed_gpu_client_events<A: nv_rs_core::rmapi::slab::RmAlloc>(
         return;
     }
     purge_deferred_kcbs_scoped(client, 0, Some(gpus));
-    // Remove the firmware-confirmed GPUs' host event records BEFORE clearing their
-    // nonstall action overrides: clearing an `action == 0` override while the event
-    // record stays alive would fall back to default `action == 2` and re-enable a
-    // disabled event on both fast and slow dispatch paths while the client waits to retry
-    // a refused GPU or finish local display/VAS retirement.
+    // The events of the firmware-confirmed GPUs and the actions of their subdevices go now, not only
+    // when the client goes: it may still wait to retry a refused GPU or to finish local display/VAS
+    // retirement.
     if let Some(ev) = events {
         ev.release_client_gpus_with(client, gpus, |released| {
             if released.callback_fn != 0 {
@@ -28888,7 +28887,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_root_free_removes_confirmed_gpu_events_without_reenabling_disabled_nonstall() {
+    fn partial_root_free_drops_events_and_actions_only_on_the_confirmed_gpu() {
         let _guard = lock_mirror();
         clear_all_mirrors_for_test();
         test_clear_fast_nonstall_state();
@@ -28919,17 +28918,17 @@ mod tests {
                     gpu_id,
                 });
         }
-        // Disable the nonstall event action on BOTH GPUs (`action == 0`).
-        assert!(set_nonstall_action(client, gpu_a, sub_a, gr0_notifier, 0));
-        assert!(set_nonstall_action(client, gpu_b, sub_b, gr0_notifier, 0));
+        // REPEAT on both GPUs: DISABLE would hold no record.
+        assert!(set_nonstall_action(client, gpu_a, sub_a, gr0_notifier, 2));
+        assert!(set_nonstall_action(client, gpu_b, sub_b, gr0_notifier, 2));
         assert!(
             active_nonstall_slot_mask(&node.classes.events.event(client, ev_a).unwrap()).is_some()
         );
         assert!(
             active_nonstall_slot_mask(&node.classes.events.event(client, ev_b).unwrap()).is_some()
         );
-        assert_eq!(nonstall_action(gpu_a, client, sub_a, gr0_notifier), 0);
-        assert_eq!(nonstall_action(gpu_b, client, sub_b, gr0_notifier), 0);
+        assert_eq!(nonstall_action(gpu_a, client, sub_a, gr0_notifier), 2);
+        assert_eq!(nonstall_action(gpu_b, client, sub_b, gr0_notifier), 2);
 
         for gpu in [gpu_a, gpu_b] {
             assert!(add(Mirror {
@@ -28962,9 +28961,8 @@ mod tests {
             node.classes.events.generation > gen_before,
             "removing confirmed GPU events must advance event generation for fast-snapshot rebuild"
         );
-        // GPU A's event record is removed (so clearing its action cannot default to action==2 and
-        // re-enable it on either fast-snapshot rebuild or slow IRQ dispatch), while GPU B's event
-        // and disabled action remain intact until GPU B completes teardown.
+        // GPU A's event and action records are gone, while GPU B's remain until GPU B completes
+        // teardown.
         assert!(node.classes.events.event(client, ev_a).is_none());
         assert!(!test_has_nonstall_action(client, sub_a, gr0_notifier));
         let remaining_b = node
@@ -28973,7 +28971,7 @@ mod tests {
             .event(client, ev_b)
             .expect("refused GPU B event must remain");
         assert!(active_nonstall_slot_mask(&remaining_b).is_some());
-        assert_eq!(nonstall_action(gpu_b, client, sub_b, gr0_notifier), 0);
+        assert_eq!(nonstall_action(gpu_b, client, sub_b, gr0_notifier), 2);
 
         clear_all_mirrors_for_test();
         test_clear_fast_nonstall_state();
@@ -30132,7 +30130,7 @@ mod tests {
                     nonstall: true,
                     gpu_id,
                 });
-            assert!(set_nonstall_action(client, gpu_id, source, gr0_notifier, 0));
+            assert!(set_nonstall_action(client, gpu_id, source, gr0_notifier, 2));
             assert!(add(Mirror {
                 gpu: gpu_id,
                 owner,
@@ -30161,25 +30159,25 @@ mod tests {
             },
         );
         assert_eq!(res_multi, Err(ST_BUSY_RETRY));
-        // GPU A: event record & action override removed immediately, mirror/backing kept.
+        // GPU A: event and action records removed immediately, mirror/backing kept.
         assert!(node.classes.events.event(client_multi, ev_a).is_none());
         assert!(!test_has_nonstall_action(client_multi, sub_a, gr0_notifier));
         assert!(has_client_root_on_gpu(gpu_a, client_multi));
         assert!(is_client_free_confirmed(gpu_a, client_multi));
         assert!(is_client_unconfirmed_on_gpu(gpu_a, client_multi));
-        // GPU B: refused FREE keeps its event record, disabled action override, and mirror.
+        // GPU B: refused FREE keeps its event record, action record, and mirror.
         let rem_b = node
             .classes
             .events
             .event(client_multi, ev_b)
             .expect("refused GPU B must retain its event record");
         assert!(active_nonstall_slot_mask(&rem_b).is_some());
-        assert_eq!(nonstall_action(gpu_b, client_multi, sub_b, gr0_notifier), 0);
+        assert_eq!(nonstall_action(gpu_b, client_multi, sub_b, gr0_notifier), 2);
         assert!(has_client_root_on_gpu(gpu_b, client_multi));
         assert!(!is_client_free_confirmed(gpu_b, client_multi));
 
         // Single-GPU case (`ncleared == 0`): GPU C confirms firmware FREE but defers local
-        // retirement. Its event record and action override must still be removed while its mirror
+        // retirement. Its event and action records must still be removed while its mirror
         // stays pinned.
         let res_single = free_client_inner_scoped_with(
             &mut node.gpu_nice,
@@ -30706,9 +30704,9 @@ mod tests {
         let now_ns = 10_000_000_000u64;
 
         let mut node = Box::new(Node::new());
-        for (idx, (owner, cl, dev, sub, ev_handle, action)) in [
-            (owner_a, cl_a, dev_a, sub_a, ev_a, 2u32),
-            (owner_b, cl_b, dev_b, sub_b, ev_b, 0u32),
+        for (idx, (owner, cl, dev, sub, ev_handle)) in [
+            (owner_a, cl_a, dev_a, sub_a, ev_a),
+            (owner_b, cl_b, dev_b, sub_b, ev_b),
         ]
         .into_iter()
         .enumerate()
@@ -30752,7 +30750,7 @@ mod tests {
                     nonstall: true,
                     gpu_id: gpu,
                 });
-            assert!(set_nonstall_action(cl, gpu, sub, gr0_notifier, action));
+            assert!(set_nonstall_action(cl, gpu, sub, gr0_notifier, 2));
             mem_mapper_set(
                 idx,
                 MemMapper {
@@ -30845,7 +30843,7 @@ mod tests {
         );
 
         // Client B (firmware FREE NOT confirmed):
-        // - Backing, host event registration, disabled nonstall action, deferred callback, and
+        // - Backing, host event registration, nonstall action, deferred callback, and
         //   MemoryMapper ALL remain intact.
         assert!(is_client_unconfirmed_on_gpu(gpu, cl_b));
         assert!(!is_client_disp_fb_flush_pending(gpu, cl_b));
@@ -30855,7 +30853,7 @@ mod tests {
             .event(cl_b, ev_b)
             .expect("unconfirmed device FREE must retain host event registration");
         assert!(active_nonstall_slot_mask(&rem_b).is_some());
-        assert_eq!(nonstall_action(gpu, cl_b, sub_b, gr0_notifier), 0);
+        assert_eq!(nonstall_action(gpu, cl_b, sub_b, gr0_notifier), 2);
         assert!(
             mem_mappers()[1].used,
             "unconfirmed device FREE must retain subtree MemoryMapper"
@@ -31061,7 +31059,7 @@ mod tests {
 
         // 2. Confirmed early channel-group FREE (`rm_free_confirmed(Ok(0))` or
         //    `rm_free_confirmed(Ok(ST_OBJECT_NOT_FOUND))`) removes child channel mirror,
-        //    its host event registration, and its nonstall action override, leaving sibling intact.
+        //    its host event registration, and its action record, leaving sibling intact.
         assert!(rm_free_confirmed(Ok(0)));
         assert!(rm_free_confirmed(Ok(
             crate::ga10x_objects::ST_OBJECT_NOT_FOUND
@@ -31956,7 +31954,7 @@ mod tests {
 
         // Tick 2: GPU A's async firmware FREE confirms, but local VAS retirement returns EBUSY
         // (keeping the root parked); GPU B's firmware FREE is refused. GPU A's kernel nonstall
-        // registration and action override must be released immediately while GPU B's stay live.
+        // registration and action record must be released immediately while GPU B's stay live.
         let mut budget2 = objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
         let _ = step_retained_clients_async_budgeted_events_with(
             &mut node.gpu_nice,
@@ -31989,7 +31987,7 @@ mod tests {
         );
         assert!(
             !test_has_nonstall_action(client, ch_a, notifier),
-            "confirmed GPU A nonstall action override must be cleared"
+            "confirmed GPU A action record must be cleared"
         );
         assert!(
             node.classes.events.event(client, ev_b).is_some(),
@@ -31997,8 +31995,29 @@ mod tests {
         );
         assert!(
             test_has_nonstall_action(client, ch_b, notifier),
-            "unconfirmed GPU B nonstall action override must stay live"
+            "unconfirmed GPU B action record must stay live"
         );
+
+        // Tick 3, after GPU B's wait: both GPUs let the root go, so the client is reclaimed. Its last
+        // record goes with it, and the table gives its memory back.
+        let mut budget3 = objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        let _ = step_retained_clients_async_budgeted_events_with(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            &mut budget3,
+            || 3_000 + RETRY_COOLDOWN_NS,
+            |_gpu, _cl, _b| Ok(None),
+            |_gpu, _cl, _seq, _b| crate::ga10x_gsp::AsyncFreePoll::Pending,
+            |_gpu, _seq| {},
+        );
+        assert!(!has_client_root(client));
+        assert!(!test_has_nonstall_action(client, ch_b, notifier));
+        // SAFETY: test only, under the mirror lock; the borrow ends with the statement.
+        assert_eq!(unsafe { nonstall_actions_mut() }.cap(), 0);
 
         clear_all_mirrors_for_test();
         test_clear_fast_nonstall_state();
