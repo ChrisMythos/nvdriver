@@ -297,9 +297,8 @@ pub(crate) struct Objects {
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
-    /// GR context backing buffers whose `tsg_release` unmap/TLB invalidation failed while their
-    /// `ctx_map_root` was still held or quarantined; reclaimed inside `retire_vas(root)` right
-    /// before `root` is freed for reuse (or during `release_all` at stop).
+    /// GR context backing buffers whose `tsg_release` unmap/TLB invalidation failed; reclaimed inside
+    /// `retire_vas(root)` right before their `ctx_map_root` is freed for reuse, or during `release_all` at stop.
     unretired_gr_backing: KernelVec<UnretiredGrBacking>,
     chids: [u64; CHIDS / 64],
     next_chan_seq: u64,
@@ -1482,12 +1481,9 @@ fn record_unretired_gr_backing(
     if root == 0 || pages.iter().zip(sizes).all(|(&p, s)| p == 0 || s == 0) {
         return true;
     }
-    // Bind deferred reclamation strictly to a held (live or retained) or quarantined VAS root so
-    // `retire_vas(root)` drains these buffers before `root` can be recycled; buffers of untracked roots stay
-    // reserved until stop.
-    if !vas_root_held(g, root) && !is_vas_space_unretired(g, root, 0) {
-        return true;
-    }
+    // `retire_vas(root)` frees these buffers after a confirmed TLB invalidation and before `root` can be recycled.
+    // A root that no VA-space entry holds any more (`keep_kernel_vas`) is not retired: its buffers wait for
+    // `release_all`.
     let entry = UnretiredGrBacking { root, pages, sizes };
     for slot in g.objs.unretired_gr_backing.iter_mut() {
         if slot.root == 0 {
@@ -6364,9 +6360,10 @@ mod tests {
 
     /// Targeted MMU v3 (`V3RootTables::alloc_table()`) OOM coverage:
     /// 1. Outer `self.vas_pages.reserve_one()` failure on v3 frees the inner list and all 5 PD pages.
-    /// 2. Tracking-vector growth OOM during `v3_set_4k` (`map4k_flags`) and during a v3 sparse split
-    ///    (`unsparsify_range`) returns `ENOMEM`, unwinds newly allocated tables, leaves existing
-    ///    mappings intact, and subsequent teardown reclaims every committed v3 table exactly once.
+    /// 2. Tracking-vector growth OOM during a single-page map (`map4k_flags`), a v3 sparse split
+    ///    (`unsparsify_range`) and a range map (`v3_set_4k`) returns `ENOMEM`, unwinds newly allocated
+    ///    tables, leaves existing mappings intact, and subsequent teardown reclaims every committed v3
+    ///    table exactly once.
     #[test]
     fn mmu_v3_tracking_growth_and_registration_oom_unwind_cleanly() {
         with_ram_backed_test_gpu(0x0007_006au32, 0x560_0000, 256, true, |g, bitmap, _| {
@@ -6422,8 +6419,8 @@ mod tests {
             let tracked_at_cap = g.mem.test_vas_page_count(root).unwrap();
             let used_at_cap = g.mem.int_used;
 
-            // 2a. `v3_set_4k` tracking-growth OOM returns `ENOMEM`, unwinds temp table, and keeps
-            //     existing mappings and tracking intact.
+            // 2a. `map4k_flags` (`pde_child_v3`) tracking-growth OOM returns `ENOMEM`, unwinds temp table, and
+            //     keeps existing mappings and tracking intact.
             let va_fail_4k = va_keep + next_slot * 0x20_0000;
             crate::ga10x_mem::test_reset_pt_counters();
             {
@@ -6456,8 +6453,34 @@ mod tests {
             assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
             assert_eq!(g.mem.probe4k(root, va_keep).1, pte_keep_before);
 
-            // 3. After OOM clears, both operations succeed and tracked teardown reclaims every
+            // 2c. The range mapper (`v3_set_4k`) crosses from the last mapped 2 MiB window into one without a
+            //     table: the two pages before the boundary are mapped and reported, the two after it are not.
+            let va_range = va_fail_4k - 0x2000;
+            let pa_range = 0x4600_0000u64;
+            crate::ga10x_mem::test_reset_pt_counters();
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(
+                    g.mem.map4k_range_vram_flags_tracked(root, va_range, pa_range, 4, 0, false, false),
+                    Err((ENOMEM, 2))
+                );
+            }
+            assert_eq!(g.mem.int_used, used_at_cap);
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_at_cap));
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.probe4k(root, va_keep).1, pte_keep_before);
+            for page in 0..4u64 {
+                let pte = g.mem.probe4k(root, va_range + page * 0x1000).1;
+                let want = fw::v3_range_pte(pa_range + page * 0x1000, false, 0, false, false);
+                assert_eq!(pte, if page < 2 { want } else { 0 }, "page {page}");
+            }
+
+            // 3. After OOM clears, all three operations succeed and tracked teardown reclaims every
             //    committed v3 table exactly once with zero PT reads.
+            g.mem
+                .map4k_range_vram_flags_tracked(root, va_range, pa_range, 4, 0, false, false)
+                .expect("v3 range map succeeds after OOM");
             g.mem
                 .map4k_flags(root, va_fail_4k, 0x4500_0000, false, 0, false, false)
                 .expect("v3 map succeeds after OOM");
@@ -6746,8 +6769,13 @@ mod tests {
                 g.mem.int_used, used_before_tsg_rel,
                 "failed TLB invalidation must prevent caller from freeing context backing"
             );
-            // Free the retained backing cleanly before checking VAS teardown.
-            g.mem.free(ctx_backing, 0x1000);
+            // No VA-space entry holds this test's root, so the backing is recorded until the stop drains it.
+            assert!(g.objs.unretired_gr_backing.iter().any(|e| e.pages[0] == ctx_backing));
+            {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                drain_unretired_gr_backing_for_root(g, 0);
+            }
 
             assert!(g.mem.free_tracked_vas_pages(root));
             assert_eq!(g.mem.int_used, 0);
@@ -6961,6 +6989,65 @@ mod tests {
         }
     }
 
+    /// The GR backing of a root that `keep_kernel_vas` took out of the tables: retiring another root leaves it
+    /// alone, and the stop frees it, also when it could only stay on the dead TSG slot.
+    #[test]
+    fn unreclaimed_gr_backing_of_a_kept_root_is_freed_at_stop() {
+        for (gpu, oom) in [(0x0007_006f, false), (0x0007_0070, true)] {
+            with_ram_backed_test_gpu(gpu, 0x840_0000, 128, false, |g, bitmap, _| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                let client = 0xc1d0_5003u32;
+                let (kept_vas, other_vas) = (0x5003_0001u32, 0x5003_0003u32);
+                let mut params = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut params).expect("kept root");
+                let other = g.mem.vas_server_pdes(&mut params).expect("other root");
+                seed_test_vas(g, 0, client, 0, kept_vas, root, 0);
+                seed_test_vas(g, 1, client, 0, other_vas, other, 0);
+                let backing = seed_tsg_with_gr_backing(g, client, 0x5003_0002, kept_vas, root);
+
+                keep_kernel_vas(g, client, kept_vas);
+                assert!(!vas_root_held(g, root) && !is_vas_space_unretired(g, root, 0));
+                let used = g.mem.int_used;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                {
+                    let _oom = oom.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
+                    tsg_release(g, 0);
+                }
+                assert_eq!(g.objs.unretired_gr_backing.iter().any(|e| e.pages[0] == backing), !oom);
+                assert_eq!(g.objs.tsg[0].ctx[0], if oom { backing } else { 0 });
+                assert_eq!(g.mem.int_used, used);
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                assert!(release_kernel_vas(g, client, other_vas));
+                let kept_tables = g.mem.test_vas_page_count(root).unwrap() as u64 * 0x1000;
+                assert_eq!(g.mem.int_used, kept_tables + 0x1000, "the kept root's tables and its backing");
+
+                release_all(g);
+                assert!(g.objs.unretired_gr_backing.is_empty());
+                assert_eq!((g.objs.tsg[0].ctx[0], g.objs.tsg_end), (0, 0));
+                assert_eq!(g.mem.int_used, kept_tables, "only the kept root's tables go with `mem.fini`");
+                assert!(g.mem.free_tracked_vas_pages(root));
+                assert!(bitmap.iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// Puts a channel group with one mapped page of GR backing into TSG slot 0 and returns the page.
+    fn seed_tsg_with_gr_backing(g: &mut Ga10xGpu, client: u32, tsg: u32, vas: u32, root: u64) -> u64 {
+        let pa = g.mem.alloc(0x1000, 0x1000).expect("alloc gr buf");
+        let va = KERNEL_CTX_TSG_VA_BASE;
+        g.mem.map4k_flags(root, va, pa, false, 0, true, false).expect("map gr buf");
+        let t = &mut g.objs.tsg[0];
+        t.client = client;
+        t.handle = tsg;
+        t.vas = vas;
+        t.ctx_promoted = true;
+        t.retain_gr_backing([pa, 0, 0], [0x1000, 0, 0], root, [va, 0, 0], [0x1000, 0, 0]);
+        g.objs.note_tsg_used(0);
+        pa
+    }
+
     fn unreclaimed_gr_backing_waits_for_vas_root(gpu: u32, retained: bool, oom: bool) {
         with_ram_backed_test_gpu(gpu, 0x800_0000, 128, false, |g, bitmap, _| {
             let _regs = TestGspRegsGuard::enable();
@@ -6972,23 +7059,7 @@ mod tests {
             let vas_h = 0x5002_0001u32;
             seed_test_vas(g, 0, client, 0, vas_h, root, 0);
 
-            let p0 = g.mem.alloc(0x1000, 0x1000).expect("alloc gr buf");
-            let va0 = KERNEL_CTX_TSG_VA_BASE;
-            g.mem
-                .map4k_flags(root, va0, p0, false, 0, true, false)
-                .expect("map gr buf");
-            g.objs.tsg[0].client = client;
-            g.objs.tsg[0].handle = 0x5002_0002;
-            g.objs.tsg[0].vas = vas_h;
-            g.objs.tsg[0].ctx_promoted = true;
-            g.objs.tsg[0].retain_gr_backing(
-                [p0, 0, 0],
-                [0x1000, 0, 0],
-                root,
-                [va0, 0, 0],
-                [0x1000, 0, 0],
-            );
-            g.objs.note_tsg_used(0);
+            seed_tsg_with_gr_backing(g, client, 0x5002_0002, vas_h, root);
             let used_with_backing = g.mem.int_used;
 
             if retained {
