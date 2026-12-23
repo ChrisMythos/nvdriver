@@ -1081,9 +1081,10 @@ impl SysmemPageTree {
 
     /// A deferred invalidate is still open ([`Self::tlb_flush_needed`]). A kept tree's mappings
     /// stay as they are, so it is never flushed for one; an `Unstopped` tree still serves a live
-    /// process and keeps its flushes.
+    /// process and keeps its flushes. Neither is a tree that lost its tables: its GPU's runtime ended, so no
+    /// invalidate settles it.
     fn owes_tlb_flush(&self) -> bool {
-        self.active && self.tlb_flush_needed && self.hold != TreeHold::Kept
+        self.active && self.tlb_flush_needed && self.hold != TreeHold::Kept && !self.vid_lost
     }
 
     fn removal_pending(&self) -> bool {
@@ -2650,6 +2651,7 @@ fn rollback_managed_map_cpu_gpu(
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            in_lost_tree: false,
             owner,
             closed_owner: 0,
             base,
@@ -4846,6 +4848,7 @@ impl Backend for KernelUvmBackend {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            in_lost_tree: false,
             owner,
             closed_owner: 0,
             base,
@@ -5097,6 +5100,9 @@ struct ManagedRange {
     /// not be removed yet: the drain retries that removal (and flushes) without waiting for the
     /// hold, which only keeps the backing.
     unheld_unmap_pending: bool,
+    /// Made before a tree of its file lost its tables ([`SysmemPageTree::vid_lost`]), which can still name its
+    /// pages. A range made since was never mapped there.
+    in_lost_tree: bool,
     owner: usize,
     closed_owner: u16,
     base: u64,
@@ -5111,6 +5117,7 @@ impl ManagedRange {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            in_lost_tree: false,
             owner: 0,
             closed_owner: 0,
             base: 0,
@@ -5128,6 +5135,9 @@ impl ManagedRange {
     }
 
     fn matches_tree(&self, tree: &SysmemPageTree) -> bool {
+        if tree.vid_lost && !self.in_lost_tree {
+            return false;
+        }
         if self.closed_owner != 0 {
             tree.closed_owner == self.closed_owner
         } else {
@@ -5401,12 +5411,15 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
 /// after an unconfirmed stop ([`TreeHold::Unstopped`]) and once the tree is kept whole
 /// ([`TreeHold::Kept`]). The range then stays pending with its backing pages, the fail-safe
 /// `channel_stop` describes, instead of losing PTEs under a running channel (#2089).
+///
+/// The same goes for a tree that lost its video memory tables ([`SysmemPageTree::vid_lost`]): PTEs
+/// in them cannot be removed any more, so the backing waits until the tree is gone.
 fn managed_teardown_blocked(tree: &SysmemPageTree) -> bool {
-    matches!(tree.hold, TreeHold::Unstopped | TreeHold::Kept)
+    tree.vid_lost || matches!(tree.hold, TreeHold::Unstopped | TreeHold::Kept)
 }
 
-/// A pending range that waits only for a held tree: no invalidate can make progress on it, so
-/// it neither asks for TLB flushes nor keeps the global flush flag set.
+/// A pending range that waits for a held or lost tree ([`managed_teardown_blocked`]): no invalidate
+/// can make progress on it, so it neither asks for TLB flushes nor keeps the global flush flag set.
 fn managed_slot_held(slot: &ManagedRange, trees: &[SysmemPageTree]) -> bool {
     trees
         .iter()
@@ -5417,7 +5430,6 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     if !slot.active {
         return;
     }
-    let owner = slot.owner;
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
@@ -5432,7 +5444,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let mut all_unmapped = true;
     let mut unheld_failed = false;
     for tree in trees.iter_mut() {
-        if !tree.active || tree.owner != owner {
+        if !tree.active || !slot.matches_tree(tree) {
             continue;
         }
         if managed_teardown_blocked(tree) {
@@ -5452,7 +5464,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let mut flush_failed = false;
     for tree in trees.iter_mut() {
         if tree.active
-            && tree.owner == owner
+            && slot.matches_tree(tree)
             && !managed_teardown_blocked(tree)
             && !managed_tlb_flushed(tree, rmapi_lock_held)
         {
@@ -5944,7 +5956,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
 
 /// Returns `true` when `owner` (or `other_owner`, if non-zero) still has an unconfirmed
 /// deferred TLB flush on one of its active page trees or a `pending_free` managed range.
-/// A range that waits only for a held tree does not count: the RM lock cannot lift the hold.
+/// A range that waits only for a held or lost tree does not count: the RM lock cannot end that wait.
 ///
 /// Unrelated files whose own trees and managed ranges have no pending flushes return `false`
 /// so a persistent flush failure on file A never forces file B's RM-free fast paths (such as
@@ -6036,7 +6048,16 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         // Safe on the pass without the RM node lock too: the profile and the module parameters are set
         // before `/dev/nvidia-uvm` exists, and each file's negotiated major is latched before its open
         // returns (`nv_rs_uvm_file_init`, under the RM node lock); nothing changes them afterwards.
-        let env = environment(&*file);
+        let mut env = environment(&*file);
+        // Still owed here: the drain above failed with the RM node lock held too. Until the file's owed PTE
+        // removals and invalidates are done it gets only its teardown through; the status stands where
+        // stock's fatal error does (stock divergence SD-92).
+        if env.global_status == status::OK
+            && !ioctl::is_teardown(command)
+            && owner_has_pending_deferred_flush(file as usize, other_owner)
+        {
+            env.global_status = status::BUSY_RETRY;
+        }
         let target_environment = other.as_deref().map(environment);
         let rc = if !rm_lock_held
             && let Some(fast) = (&mut *file).try_ioctl_without_rm(
@@ -6541,6 +6562,11 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
+        // SAFETY: the caller holds `nv_rs_uvm_lock`, which serializes `MANAGED_RANGES`; `trees` is no part of it.
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        for slot in ranges.iter_mut().filter(|slot| slot.active || slot.pending_free) {
+            slot.in_lost_tree |= slot.matches_tree(tree);
+        }
         tree.vid = None;
         tree.vid_lost = true;
         #[cfg(not(nv_rs_edu_guest))]
@@ -6585,8 +6611,8 @@ unsafe fn cleanup() {
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);
-        // A range whose unmap or flush still failed in that drain stays pending; with every tree
-        // destroyed nothing maps its pages any more, so they are freed before the records go.
+        // A range whose unmap or flush still failed in that drain, or that a lost tree still named,
+        // stays pending; with every tree destroyed nothing maps its pages any more, so they are freed before the records go.
         let _ = free_ranges_left_at_unload(ranges);
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
@@ -8752,14 +8778,15 @@ mod tests {
 
     /// The adapter's call of `command`, with `mm_live` as after a successful `mmget_not_zero`: what the
     /// ioctl returns and the status at `status_at`.
-    fn file_ioctl<const N: usize>(
+    fn file_ioctl(
         file: &FreeUvmFile,
         command: u32,
-        mut block: [u8; N],
+        mut block: impl AsMut<[u8]>,
         status_at: usize,
         other: *mut UvmFile,
         rm_lock_held: bool,
     ) -> (i32, u32) {
+        let block = block.as_mut();
         let mut diagnostic = ExternalMapDiagnostic::default();
         // SAFETY: both files are initialized and distinct, and the block and the diagnostic are writable.
         let rc = unsafe {
@@ -8767,7 +8794,7 @@ mod tests {
                 file.0,
                 command,
                 block.as_mut_ptr(),
-                N,
+                block.len(),
                 false,
                 other,
                 true,
@@ -8775,11 +8802,12 @@ mod tests {
                 rm_lock_held,
             )
         };
-        (rc, nv_rs_core::le::idx::u32(&block, status_at))
+        (rc, nv_rs_core::le::idx::u32(block, status_at))
     }
 
     /// The mm of a VA space (HMM H2) beside a flush its file still owes. `UVM_MM_INITIALIZE`, which runs
-    /// without the RM node lock, is sent to it and has bound nothing by then, so the second pass binds once.
+    /// without the RM node lock, is sent to it, and refused there while the flush of the VA space's file fails
+    /// again. Neither pass has bound anything by then, so the call that finds the flush confirmed binds once.
     /// The shutdown when the mm file closes runs under that lock: it makes the flush up, or, when that fails
     /// again, leaves it owed, so the file's next ioctl still goes to the lock.
     #[test]
@@ -8806,9 +8834,16 @@ mod tests {
                 // SAFETY: as above.
                 (result, unsafe { nv_rs_uvm_file_is_mm(mm_file.0) })
             };
-            assert_eq!(bind(false), ((1, UNSET), false));
+            for _ in 0..2 {
+                assert_eq!(bind(false), ((1, UNSET), false));
+                assert_eq!(bind(true), ((0, status::BUSY_RETRY.0), false));
+            }
+            TLB_FLUSH_OK.with(|ok| ok.set(true));
             assert_eq!(bind(true), ((0, status::OK.0), true));
+            assert!(!managed_range(slot).pending_free);
 
+            TLB_FLUSH_OK.with(|ok| ok.set(false));
+            let slot = push_unmapped_page(va_space.0 as usize, 0x2_0000_0000);
             TLB_FLUSH_OK.with(|ok| ok.set(flush_ok));
             taken_flushes();
             // SAFETY: as above; the test stands in for the holder of both locks.
@@ -8819,6 +8854,170 @@ mod tests {
             assert_eq!(initialize().0, i32::from(!flush_ok));
             release_real_flush_fixture();
         }
+    }
+
+    /// SD-92: while a file's flush fails in both passes, the second one refuses every command with `BUSY_RETRY`
+    /// except teardown, which reaches its handler. Another file gets its answers meanwhile.
+    #[test]
+    fn an_unconfirmed_flush_lets_only_teardown_through() {
+        const UNSET: u32 = 0xdead_beef;
+        const TEARDOWN: [u32; 8] = [0x18, 0x1a, 0x1c, 0x1e, 0x22, 0x26, 0x42, 0x45];
+        let _guard = RealFlushGuard;
+        let (busy, other) = (alloc_uvm_file(), alloc_uvm_file());
+        for file in [&busy, &other] {
+            assert_eq!(
+                file_ioctl(file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), true),
+                (0, 0)
+            );
+        }
+        let owner = busy.0 as usize;
+        push_tree(owner, 3, TreeHold::Normal);
+        TLB_FLUSH_FAIL_OWNER.with(|o| o.set(Some(owner)));
+        let slot = push_unmapped_page(owner, 0x2_0000_0000);
+        let call = |file: &FreeUvmFile, route: &ioctl::Route, rm_lock_held| {
+            let mut block = std::vec![0u8; route.size];
+            nv_rs_core::le::idx::put_u32(&mut block, route.status, UNSET);
+            file_ioctl(file, route.command, block, route.status, ptr::null_mut(), rm_lock_held)
+        };
+        let tools = ioctl::TOOLS_NODE_COMMANDS.iter().filter_map(|&command| ioctl::route_of(command));
+        for route in ioctl::ROUTES.iter().chain(tools) {
+            assert_eq!(call(&busy, route, false), (1, UNSET), "{}", route.name);
+            let (rc, answer) = call(&busy, route, true);
+            assert_eq!(rc, 0, "{}", route.name);
+            assert_ne!(answer, UNSET, "{}", route.name);
+            assert_eq!(
+                answer != status::BUSY_RETRY.0,
+                TEARDOWN.contains(&route.command),
+                "{}: {answer:#x}",
+                route.name
+            );
+            let (rc, answer) = call(&other, route, true);
+            assert_eq!(rc, 0, "{}", route.name);
+            assert_ne!(answer, status::BUSY_RETRY.0, "{}", route.name);
+        }
+        assert!(managed_range(slot).pending_free);
+    }
+
+    /// `command` on one 2 MiB range in both passes, as the adapter makes them: the answer, and whether the
+    /// second pass gave it because the first asked for it.
+    fn range_ioctl(file: &FreeUvmFile, command: u32) -> ((i32, u32), bool) {
+        let mut block = [0; 0x18];
+        nv_rs_core::le::idx::put_u64(&mut block, 0, 0x4_0000_0000);
+        nv_rs_core::le::idx::put_u64(&mut block, 8, PAGE_2M);
+        let first = file_ioctl(file, command, block, 0x10, ptr::null_mut(), false);
+        if first.0 != 1 {
+            return (first, false);
+        }
+        (file_ioctl(file, command, block, 0x10, ptr::null_mut(), true), true)
+    }
+
+    /// SD-92 for one range: with the flush failing, neither pass creates or validates it, but the program can
+    /// free it. Once the flush is confirmed the same calls succeed. A range that waits only for a held tree
+    /// refuses nothing.
+    #[test]
+    fn a_range_is_refused_until_the_flush_is_confirmed() {
+        let _guard = RealFlushGuard;
+        let file = alloc_uvm_file();
+        let owner = file.0 as usize;
+        let ioctl = |command| range_ioctl(&file, command);
+        let ok = |second_pass| ((0, status::OK.0), second_pass);
+        let refused = ((0, status::BUSY_RETRY.0), true);
+        assert_eq!(
+            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
+            (0, 0)
+        );
+        assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), ok(false));
+
+        push_tree(owner, 3, TreeHold::Normal);
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let slot = push_unmapped_page(owner, 0x2_0000_0000);
+        for _ in 0..2 {
+            assert_eq!(ioctl(ioctl::UVM_VALIDATE_VA_RANGE), refused);
+        }
+        assert_eq!(ioctl(ioctl::UVM_FREE), ok(true));
+        assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), refused);
+        assert!(managed_range(slot).pending_free);
+
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), ok(false));
+        assert_eq!(ioctl(ioctl::UVM_VALIDATE_VA_RANGE), ok(false));
+        assert!(!managed_range(slot).pending_free);
+
+        KernelUvmBackend::default().keep_gpu_va_space(3).unwrap();
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let held = push_unmapped_page(owner, 0x2_0000_0000);
+        assert_eq!(ioctl(ioctl::UVM_VALIDATE_VA_RANGE), ok(false));
+        assert!(managed_range(held).pending_free, "waits for the hold");
+    }
+
+    /// A tree that lost its video memory tables refuses nothing: no invalidate removes the PTEs in them. Its
+    /// file goes on with its other GPU, a range made before the loss keeps its backing until the tree is gone,
+    /// and one made since is freed at once.
+    #[test]
+    fn a_tree_that_lost_its_tables_does_not_refuse_its_files_ioctls() {
+        const LOST_GPU: u32 = 7;
+        const GPU: u32 = 9;
+        let ok = ((0, status::OK.0), false);
+        let _guard = RealFlushGuard;
+        let _vid = fake_vid_mem::install(LOST_GPU, 1, 16);
+        let file = alloc_uvm_file();
+        let owner = file.0 as usize;
+        assert_eq!(
+            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
+            (0, 0)
+        );
+        // SAFETY: single-threaded test, which stands in for the holder of both locks; each reference ends with
+        // its use.
+        let before = unsafe {
+            with_rmapi_lock(|| {
+                for gpu in [LOST_GPU, GPU] {
+                    let tree = push_tree(owner, gpu, TreeHold::Normal);
+                    let tree = &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[tree];
+                    assert!(tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+                    // An invalidate both still owe when the video memory goes.
+                    tree.tlb_flush_needed = true;
+                }
+                let (before, _) =
+                    push_managed_page(&mut *ptr::addr_of_mut!(MANAGED_RANGES), owner, 0x2_0000_0000);
+                nv_rs_uvm_vid_area_lost(LOST_GPU);
+                before
+            })
+        };
+        publish_and_schedule_deferred_tlb_drain();
+        assert_eq!(range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE), ok);
+        assert_eq!(taken_flushes(), [GPU]);
+
+        {
+            // SAFETY: as above, for this block.
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            free_managed_range_slot(&mut ranges.as_mut_slice()[before], false);
+        }
+        // Beside the first one, so the lost tree has directories, but no PTE, for it.
+        let since = push_unmapped_page(owner, 0x2_0020_0000);
+        assert_eq!(taken_flushes(), [GPU, GPU]);
+        assert!(!managed_range(since).pending_free && !managed_range(since).active);
+        for _ in 0..2 {
+            assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ok);
+            assert!(managed_range(before).pending_free && !managed_range(before).cpu_pages.is_null());
+        }
+        assert!(taken_flushes().is_empty() && !flush_flag());
+
+        // The program unregisters the lost GPU VA space. Its tree stays until the detached root is invalidated,
+        // which needs the GPU, so the test retires it as that does; the next drain frees the range.
+        KernelUvmBackend::default().destroy_gpu_va_space(u64::from(LOST_GPU)).unwrap();
+        assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ok);
+        assert!(managed_range(before).pending_free && taken_flushes().is_empty());
+        // SAFETY: as above.
+        unsafe {
+            with_rmapi_lock(|| {
+                let trees = (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice();
+                let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+                retire_page_trees(trees, pools, |tree| tree.gpu_id == LOST_GPU);
+            })
+        };
+        assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ok);
+        assert_eq!(taken_flushes(), [GPU]);
+        assert!(!managed_range(before).pending_free);
     }
 
     /// Without a profile, each file's own negotiated RM major decides about the mm (#2376), also in the pass
@@ -8953,6 +9152,7 @@ mod tests {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            in_lost_tree: false,
             owner: 1,
             closed_owner: 0,
             base: 0x2_0000_0000,
@@ -9686,6 +9886,7 @@ mod tests {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            in_lost_tree: false,
             owner,
             closed_owner: 0,
             base,
@@ -12255,6 +12456,7 @@ mod tests {
                     pending_free: true,
                     unmap_pending: true,
                     unheld_unmap_pending: false,
+                    in_lost_tree: false,
                     owner: OWNER,
                     closed_owner: 0,
                     base,

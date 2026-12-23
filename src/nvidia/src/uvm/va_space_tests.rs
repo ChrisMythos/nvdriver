@@ -9689,6 +9689,55 @@ fn try_unmap_external_without_rm_matches_locked_handler_on_all_boundaries() {
     );
 }
 
+/// The pass without the RM node lock and the ordinary one decide the same, in the same order, before a handler
+/// runs: the size of the block, then the global status, then the VA space.
+#[test]
+fn both_dispatchers_admit_a_command_alike() {
+    let broken = Environment {
+        global_status: NvStatus(0x71),
+        ..ENV
+    };
+    for command in [
+        ioctl::UVM_FREE,
+        ioctl::UVM_UNMAP_EXTERNAL,
+        ioctl::UVM_SET_RANGE_GROUP,
+    ] {
+        let route = ioctl::route_of(command).unwrap();
+        for (environment, extra, expected) in [
+            (&broken, 1, None),
+            (&broken, 0, Some(0x71)),
+            (&ENV, 0, Some(status::ILLEGAL_ACTION.0)),
+        ] {
+            let mut file = KernelFile::<16, 4>::new();
+            let mut mock = Mock::default();
+            let answer = |returned: Result<i32, Unavailable>, block: &[u8]| {
+                returned.ok().map(|rc| {
+                    assert_eq!(rc, 0);
+                    ioctl::get32(block, route.status)
+                })
+            };
+            let mut block = vec![0u8; route.size + extra];
+            let fast = file
+                .try_ioctl_without_rm(environment, command, &mut block)
+                .expect("a two-phase command")
+                .map(|rc| rc.expect("answered without the RM node lock"));
+            assert_eq!(answer(fast, &block), expected, "{}", route.name);
+            let mut block = vec![0u8; route.size + extra];
+            let ordinary = file.ioctl(
+                environment,
+                &mut mock,
+                command,
+                &mut block,
+                false,
+                None,
+                None,
+                false,
+            );
+            assert_eq!(answer(ordinary, &block), expected, "{}", route.name);
+        }
+    }
+}
+
 #[test]
 fn two_phase_try_ioctl_without_rm_fast_paths_and_escalations() {
     let (mut kfile, mut mock) = setup_initialized_gpu_a_vas_file();

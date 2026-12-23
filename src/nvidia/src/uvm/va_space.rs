@@ -2433,6 +2433,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         op_res
     }
 
+    /// `UVM_FREE` and `UVM_UNREGISTER_CHANNEL` come with 615's parameter blocks ([`ioctl::route_for_file`]).
+    fn has_615_blocks(&self) -> bool {
+        self.r615_uvm_free || crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc
+    }
+
     /// The range 615's `uvm_free(va_space, base)` frees, as `(base, length)`: the one that starts at `base`.
     fn resolve_free_615(&self, block: &[u8]) -> Result<(u64, u64), NvStatus> {
         let base = get64(block, 0);
@@ -3509,12 +3514,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         // UVM_UNREGISTER_CHANNEL_PARAMS: 580 { gpuUuid, hClient +0x10, hChannel +0x14 }, 615 { hClient, hChannel }
         // (the UUID was never read); the handler is the same in both (uvm_unregister_channel)
-        let at =
-            if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc || self.r615_uvm_free {
-                0
-            } else {
-                0x10
-            };
+        let at = if self.has_615_blocks() { 0 } else { 0x10 };
         let (client, object) = (get32(block, at), get32(block, at + 4));
         let Some(index) = self.channels.iter().position(|channel| {
             channel
@@ -4430,19 +4430,12 @@ impl<const R: usize, const C: usize> File<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
+        let has_va_space = self.va_space().is_some();
+        let r615 = self.r615_uvm_free();
+        let Some((route, mut result)) = admit(r615, has_va_space, environment, command, block)?
+        else {
             return Ok(-errno::ENOSYS);
         };
-        if block.len() != route.size {
-            return Err(Unavailable(
-                "the adapter passed a parameter block of the wrong size",
-            ));
-        }
-        let mut result = environment.global_status;
-        if result == status::OK && route.needs_va_space && self.va_space().is_none() {
-            result = status::ILLEGAL_ACTION;
-        }
         if result == status::OK {
             result = match command {
                 ioctl::UVM_INITIALIZE => self.initialize(get64(block, 0)),
@@ -4518,6 +4511,29 @@ impl<const R: usize, const C: usize> File<R, C> {
         *self = Self::open();
         Ok(())
     }
+}
+
+/// What `UVM_ROUTE_CMD_*` (580.178.04 `uvm_api.h`) decides before a handler runs, in its order: the route,
+/// the global status, the VA space. None: no route (`uvm_test_ioctl` without `uvm_enable_builtin_tests`),
+/// the system call returns `-ENOSYS`. Otherwise the route and the status so far; the handler runs on `OK`.
+fn admit(
+    r615_uvm_free: bool,
+    has_va_space: bool,
+    environment: &Environment,
+    command: u32,
+    block: &[u8],
+) -> Result<Option<(&'static ioctl::Route, NvStatus)>, Unavailable> {
+    let Some(route) = ioctl::route_for_file(r615_uvm_free, command) else {
+        return Ok(None);
+    };
+    if block.len() != route.size {
+        return Err(Unavailable("wrong parameter block size"));
+    }
+    let mut result = environment.global_status;
+    if result == status::OK && route.needs_va_space && !has_va_space {
+        result = status::ILLEGAL_ACTION;
+    }
+    Ok(Some((route, result)))
 }
 
 /// Kernel-safe in-place wrapper around [`VaSpace`] that never constructs a `VaSpace`
@@ -4649,26 +4665,19 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         ) {
             return None;
         }
-        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
-            return Some(Ok(Some(-errno::ENOSYS)));
+        let r615 = self.r615_uvm_free();
+        let (route, mut result) = match admit(r615, self.is_va_space(), environment, command, block)
+        {
+            Ok(Some(admitted)) => admitted,
+            Ok(None) => return Some(Ok(Some(-errno::ENOSYS))),
+            Err(error) => return Some(Err(error)),
         };
-        if block.len() != route.size {
-            return Some(Err(Unavailable("wrong parameter block size")));
-        }
-        let mut result = environment.global_status;
-        if result == status::OK && route.needs_va_space && self.kind != 1 {
-            result = status::ILLEGAL_ACTION;
-        }
         if result == status::OK {
-            let r615 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc;
             let fast = match command {
-                ioctl::UVM_FREE => {
-                    if r615 || self.va_space.r615_uvm_free {
-                        self.va_space.try_free_615_without_rm(block)
-                    } else {
-                        self.va_space.try_free_without_rm(block)
-                    }
+                ioctl::UVM_FREE if self.va_space.has_615_blocks() => {
+                    self.va_space.try_free_615_without_rm(block)
                 }
+                ioctl::UVM_FREE => self.va_space.try_free_without_rm(block),
                 ioctl::UVM_UNMAP_EXTERNAL => self.va_space.try_unmap_external_without_rm(block),
                 ioctl::UVM_SET_RANGE_GROUP => self.va_space.try_set_range_group_without_rm(block),
                 _ => None,
@@ -4696,16 +4705,12 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
+        let r615 = self.r615_uvm_free();
+        let Some((route, mut result)) =
+            admit(r615, self.is_va_space(), environment, command, block)?
+        else {
             return Ok(-errno::ENOSYS);
         };
-        if block.len() != route.size {
-            return Err(Unavailable("wrong parameter block size"));
-        }
-        let mut result = environment.global_status;
-        if result == status::OK && route.needs_va_space && self.kind != 1 {
-            result = status::ILLEGAL_ACTION;
-        }
         if result == status::OK {
             result = match command {
                 ioctl::UVM_INITIALIZE => {
@@ -4829,7 +4834,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
             // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
             0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
-            ioctl::UVM_FREE if r615 || self.r615_uvm_free => self.free_615(backend, block)?,
+            ioctl::UVM_FREE if self.has_615_blocks() => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported (620.73.04 uvm.c:1007: pageable.access_enabled).
                 block[0] = u8::from(self.pageable_access(environment));

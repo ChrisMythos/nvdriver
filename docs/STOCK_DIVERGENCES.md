@@ -221,6 +221,39 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-92: an unmap that cannot be completed on the GPU refuses the file's UVM calls, except teardown
+
+- **Stock**: a TLB invalidate is a push, and whoever depends on it waits for its tracker without a limit
+  (`uvm_tracker_wait`, 580.178.04 `uvm_tracker.c:331`). The wait ends early only on a global fatal error
+  (`uvm_tracker_check_errors`, `uvm_tracker.c:388`); a channel error becomes one (`uvm_channel_check_errors`,
+  `uvm_channel.c`; `uvm_global_set_fatal_error`, `uvm_global.h`). From then on every command of every process gets that
+  status in `rmStatus` before its handler runs, also `UVM_FREE` and the unregister commands (`UVM_ROUTE_CMD_*`,
+  `uvm_api.h:45-107`), `uvm_open` and `uvm_mmap` fail with its errno (`uvm.c`), and only `UVM_DEINITIALIZE`, munmap and
+  the file close go on. It is never cleared without the builtin tests.
+- **nvdriver**: an invalidate that fails after an munmap or an eager managed mapping stays owed by the file, and so
+  does the removal of an unmapped managed range's PTEs when it fails (no memory for a split, a table write). The file's
+  next UVM command tries both again, with the RM node lock if needed. If something is still owed then, `rmStatus` is
+  `NV_ERR_BUSY_RETRY` (0x3) and the handler does not run. The system call returns 0.
+  - Only the file that owes something is refused, and `UVM_MM_INITIALIZE` when its target file does.
+  - Teardown (`ioctl::is_teardown`) runs: `UVM_FREE`, `UVM_UNMAP_EXTERNAL`, `UVM_UNREGISTER_CHANNEL`,
+    `UVM_UNREGISTER_GPU_VASPACE`, `UVM_UNREGISTER_GPU`, `UVM_DISABLE_PEER_ACCESS`, `UVM_DESTROY_RANGE_GROUP`,
+    `UVM_CLEAN_UP_ZOMBIE_RESOURCES`.
+  - The refusal ends when every removal and invalidate the file owes is done, on all its GPUs, or the GPU VA spaces
+    that owe them are gone.
+  - A range that waits for a held page tree (a channel that did not stop), or for one whose tables went with the GPU's
+    video memory (after a system sleep, SD-48), refuses nothing: no retry can help. It keeps its pages until the tree
+    is gone.
+  - mmap is not refused: it runs under `mmap_lock`, where a busy RM node lock is normal and leaves an invalidate owed.
+- **Why**: a failed invalidate here is a timeout of one GPU and is retried, so it need not end UVM for every program. As
+  it is not final, the program must be able to clean up. `BUSY_RETRY` says that the same call can succeed later; a
+  mapping that overlaps a range still to be unmapped already gets it.
+- **Stock's likely reason**: "the driver should refuse to do anything other than try and clean up as much as possible"
+  (comment at `uvm_global_set_fatal_error`).
+- **Suspect it when**: UVM commands of one program keep returning `BUSY_RETRY` while others work, or a program runs on
+  after a UVM error that would have stopped every program with stock.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_ioctl`), `src/nvidia/src/uvm/ioctl.rs` (`is_teardown`).
+- **Status**: open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
