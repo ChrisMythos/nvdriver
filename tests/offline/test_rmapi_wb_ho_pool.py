@@ -2879,6 +2879,38 @@ int main(void)
         CHECK(g_ledger_live == 0 && check_invariants("sc12j done") == 0, "sc12j invariants");
     }
 
+    /* 12k. 544 pages with one pooled order-5 chunk. A reuse claim covers the whole request or nothing, so this
+     * request has none and its fresh order-9 chunk comes first, at index 0. With room for the pool as well (576) the
+     * chunk fills the tail; with room for the request alone (544) the admission trims it, and the tail is fresh. */
+    for (unsigned int c = 0; c < 4; c++) {
+        const u32 cache = (c & 1) ? 2 : 0;
+        const bool pooled = c < 2;
+        struct nv_rs_ho_pool *pool = cache ? &nv_rs_pat_pool : &nv_rs_wb_ho_pool;
+        struct nv_rs_rmapi_alloc *a;
+        u64 tok = 0;
+
+#ifndef CONFIG_X86
+        if (cache)
+            continue;
+#endif
+        reset_all();
+        g_ledger_memory_max = pooled ? 576 : 544;
+        push_chunk(pool, 0, 32);
+        CHECK(!nv_rs_ho_pool_can_reuse(pool, 544, 0), "sc12k: 32 pooled pages do not cover the request");
+        CHECK(nv_rs_rmapi_os_alloc_pages(544, PAGE_SIZE, false, cache, &tok) == 0, "sc12k: 544p alloc succeeds");
+        a = g_reg_allocs[tok];
+        for (u32 i = 0; i < 544; i++)
+            CHECK(a->pages[i] == (pooled && i >= 512 ? &g_pages[i - 512] : &g_fresh_pages[i]),
+                  "sc12k: fresh order-9 chunk at 0, the order-5 chunk or fresh pages behind it");
+        CHECK(g_o9_alloc_calls == 1, "sc12k: one order-9 allocation");
+        CHECK(nv_rs_rmapi_total_pool_pages() == 0 && freed_times(&g_pages[0], 32, !pooled),
+              "sc12k: the order-5 chunk is used or freed once");
+        CHECK(g_ledger_live == 544 && g_ledger_reserved == 0 && g_ledger_pool_claim == 0,
+              "sc12k: 544 pages live, no reservation or claim left");
+        nv_rs_rmapi_alloc_destroy(a, 544);
+        CHECK(g_ledger_live == 0 && check_invariants("sc12k done") == 0, "sc12k invariants");
+    }
+
     /* =========================================================================
      * Scenario 13: NR_KERNEL_MISC_RECLAIMABLE per-node accounting symmetry
      * across push, failed push, background scrub, clean pop, dirty pop,
