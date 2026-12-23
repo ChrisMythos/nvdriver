@@ -4434,17 +4434,21 @@ static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
 {
     const u64 bytes = dm->count << PAGE_SHIFT;
     struct nv_rs_dma_sg_walk walk;
+    struct scatterlist *sg;
+    unsigned int i;
     u64 page = 0;
 
+    /* Every segment, also one that the walk skips because it holds only the guard page: whole pages from here on. */
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        if ((sg_dma_address(sg) | sg_dma_len(sg)) & ~PAGE_MASK)
+            return false;
+    }
     if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= bytes + nv_rs_rmapi_dma_sg_lead_bytes(dm))
         return true;
     if (!nv_rs_dma_sg_walk_start(&walk, dm, 0, bytes))
         return false;
-    while (nv_rs_dma_sg_walk_next(&walk)) {
-        if (walk.len != PAGE_SIZE)
-            return false;
+    while (nv_rs_dma_sg_walk_next(&walk))
         dm->encoded[page++] = (u64)walk.addr + 1;
-    }
     return page == dm->count;
 }
 
