@@ -3963,6 +3963,16 @@ fn pre_free_in_gsp(
     refused
 }
 
+/// After [`pre`] answered an escape of the kernel modeset client: a semaphore surface whose `RM_FREE` was refused (stock
+/// divergence SD-73) stays, but the modeset side releases its waiters whatever the status, so their callbacks must not
+/// run any more. Those already queued were cancelled before the free.
+#[inline(never)]
+pub(crate) fn drop_refused_free_callbacks(node: &mut Node, escape: u32, top: &[u8]) {
+    if escape == 0x29 && rd(top, 12) != 0 {
+        node.classes.remove_semsurf_callback_waiters(rd(top, 0), rd(top, 8));
+    }
+}
+
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
 /// kernel side's own. `Some(ioctl result)` when handled. Also enforces teardown-only gating while any unconfirmed or
 /// DMA-quarantined client root remains live.
@@ -24167,6 +24177,31 @@ mod tests {
             }
             assert!(!node.classes.has_semsurf_waiters());
         }
+
+        // F. A free of the surface that is refused (the client is teardown-only) leaves the surface and its waiters, but
+        //    kernel modeset releases its waiters all the same: only the callbacks of this handle go.
+        const WAITS: [u64; 3] = [u64::MAX, u64::MAX - 1, u64::MAX - 2];
+        for (wait_val, (handle, callback_fn)) in WAITS.into_iter().zip([(0x104, 1), (0x104, 0), (0x105, 1)]) {
+            let waiter = SemSurfWaiter { handle, callback_fn, ..mk_rm_waiter(wait_val, 0) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        }
+        let left =
+            |node: &Node| WAITS.map(|w| node.classes.oldest_semsurf_waiter_order(client, rec.id, 0, w, 0).is_some());
+        assert!(node.server.mark_client_teardown_only(client));
+        let mut top = [0u8; 16];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, 0x102);
+        wr(&mut top, 8, 0x104);
+        assert_eq!(pre(&mut node, &mut engine, owner, true, 0x29, &mut top, &mut [], &mut []), Some(0));
+        assert_eq!(rd(&top, 12), ST_INVALID_STATE);
+        assert_eq!(left(&node), [true; 3]);
+        drop_refused_free_callbacks(&mut node, 0x2a, &top);
+        let mut freed = top;
+        wr(&mut freed, 12, 0);
+        drop_refused_free_callbacks(&mut node, 0x29, &freed);
+        assert_eq!(left(&node), [true; 3]);
+        drop_refused_free_callbacks(&mut node, 0x29, &top);
+        assert_eq!(left(&node), [false, true, true]);
     }
 
     std::thread_local! {

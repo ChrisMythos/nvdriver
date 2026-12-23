@@ -9437,6 +9437,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 )
                 .is_some()
                 {
+                    crate::gsp_route::drop_refused_free_callbacks(&mut *node, escape, top);
                     return;
                 }
             }

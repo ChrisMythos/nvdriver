@@ -303,6 +303,8 @@ a new entry starts at SD-26.
     partial teardown accepts only the free of the client itself and the close of its file; every other call on it answers
     `NV_ERR_INVALID_STATE`. Only the display module's semaphore surface controls that run without the RM API lock
     (`fast_semsurf_control`) still work: they use the surface's own system memory, which stays, and not GSP-RM.
+    When the free of such a surface is refused, its waiters with a kernel callback go nevertheless, because the display
+    module releases them whatever the status.
   - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything.

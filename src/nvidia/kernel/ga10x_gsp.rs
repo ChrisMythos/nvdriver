@@ -2639,9 +2639,8 @@ impl Ga10xGsp {
         if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
         }
-        if let Some(deadline) = deadline_ns
-            && now_ns() >= deadline
-        {
+        let expired = || deadline_ns.is_some_and(|deadline| now_ns() >= deadline);
+        if expired() {
             return Err(ETIMEDOUT);
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -2658,9 +2657,7 @@ impl Ga10xGsp {
             let default_end = now_ns().saturating_add(1_000_000_000);
             let end = deadline_ns.map_or(default_end, |d| d.min(default_end));
             let free = loop {
-                if let Some(deadline) = deadline_ns
-                    && now_ns() >= deadline
-                {
+                if expired() {
                     return Err(ETIMEDOUT);
                 }
                 let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
@@ -2669,11 +2666,6 @@ impl Ga10xGsp {
                     free -= cnt;
                 }
                 if free >= 1 {
-                    if let Some(deadline) = deadline_ns
-                        && now_ns() >= deadline
-                    {
-                        return Err(ETIMEDOUT);
-                    }
                     break free;
                 }
                 if no_wait || now_ns() > end {
@@ -2691,6 +2683,10 @@ impl Ga10xGsp {
             }
             off += size;
             left -= size;
+        }
+        // The copies take time too: what they wrote stays unseen until the write pointer moves.
+        if expired() {
+            return Err(ETIMEDOUT);
         }
         self.shm_wr32(q.cmdq_write_ptr(), wptr)?;
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);

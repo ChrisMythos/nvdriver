@@ -6799,6 +6799,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         first.is_some()
     }
 
+    /// Removes the waiters with a kernel callback that `client` registered through its surface `handle`.
+    pub fn remove_semsurf_callback_waiters(&mut self, client: u32, handle: u32) {
+        for slot in self.semsurf_waiters.iter_mut() {
+            if slot.is_some_and(|w| w.client == client && w.handle == handle && w.callback_fn != 0)
+            {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn has_semsurf_waiters(&self) -> bool {
         self.has_semsurf_waiters_matching(|_| true)
     }

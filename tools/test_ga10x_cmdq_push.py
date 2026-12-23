@@ -209,7 +209,7 @@ fn oversize_payload_keeps_cmdq_seq() {
 #[test]
 fn deadline_that_passes_before_the_copy_publishes_nothing() {
     // The clock moves 400 ms per reading. The queue has room, so without a deadline each push succeeds.
-    // 400 ms: passed on entry. 1200 ms: on entering the wait for room. 1600 ms: with room found.
+    // 400 ms: passed on entry. 1200 ms: on entering the wait for room. 1600 ms: once the message is copied.
     for ms in [400, 1200, 1600] {
         CLOCK.with(|clock| clock.set(0));
         let mut g = G::new();
