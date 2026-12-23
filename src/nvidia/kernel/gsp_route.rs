@@ -24447,7 +24447,7 @@ mod tests {
             let before = gsp.test_cmdq_writes();
             gsp.test_owe_ecc_ack();
             gsp.test_owe_ecc_ack();
-            gsp.flush_async_until(Some(0));
+            gsp.flush_async_until(Some(0), false);
             assert!(gsp.ecc_ack_owed());
             assert_eq!(gsp.test_cmdq_writes(), before);
             gsp.flush_new_ecc_acks();
@@ -24466,7 +24466,7 @@ mod tests {
             gsp.test_owe_ecc_ack();
             gsp.test_set_cmdq_full(true);
             for _ in 0..10 {
-                gsp.flush_async_until(Some(now_ns() + 3_000_000));
+                gsp.flush_async_until(Some(now_ns() + 3_000_000), false);
                 assert!(gsp.ecc_ack_owed());
             }
             gsp.test_set_cmdq_full(false);
@@ -24476,7 +24476,7 @@ mod tests {
 
             gsp.test_owe_ecc_ack();
             gsp.test_set_cmdq_full(true);
-            gsp.flush_async_until(Some(now_ns() + 60_000_000_000)); // the send gives up after 1 s
+            gsp.flush_async_until(Some(now_ns() + 60_000_000_000), false); // the send gives up after 1 s
             gsp.test_set_cmdq_full(false);
             gsp.flush_new_ecc_acks();
             assert!(gsp.ecc_ack_owed());
