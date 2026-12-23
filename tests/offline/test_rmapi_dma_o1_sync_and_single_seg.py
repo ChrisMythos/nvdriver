@@ -8,8 +8,8 @@ Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi
 `nv_rs_rmapi_dma_try_single_span`, `nv_rs_rmapi_dma_read_mapped`,
 `nv_rs_rmapi_os_page_dma`, `nv_rs_rmapi_os_page_dma_peek_batch`,
 `nv_rs_rmapi_os_page_dma_batch_impl`, `nv_rs_rmapi_os_page_dma_batch`,
-`nv_rs_rmapi_os_dma_single_seg`, and the cleanup of a failed attempt behind
-`nv_rs_rmapi_dma_map_unmap_pending_unlock`) against minimal host stubs, under both
+`nv_rs_rmapi_os_dma_single_seg`, `nv_rs_rmapi_dma_unmap_whole_discard`, and the cleanup of a
+failed attempt behind `nv_rs_rmapi_dma_map_unmap_pending_unlock`) against minimal host stubs, under both
 `NV_RS_HAVE_DMA_DEV_NEED_SYNC` (Linux 6.10+) and pre-6.10 builds.
 """
 
@@ -375,6 +375,7 @@ static int g_reg_insert_calls;
 static int g_reg_remove_calls;
 static int g_unmap_pending_calls;
 static int g_mapped_tables; /* scatterlists mapped now */
+static int g_live_tables;   /* scatterlists allocated now */
 static int g_discard_calls;
 static int g_per_page_calls;
 static u64 nv_rs_rmapi_extra_charge_need;
@@ -544,6 +545,7 @@ static int sg_alloc_table_from_pages_segment(struct sg_table *sgt, struct page *
     sgt->sgl = g_mock_sgl;
     sgt->nents = g_mock_nents;
     sgt->orig_nents = g_mock_nents;
+    g_live_tables++;
     return 0;
 }
 
@@ -552,17 +554,6 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt, int dir, un
     (void)dev; (void)sgt; (void)dir; (void)attrs;
     g_mapped_tables++;
     return 0;
-}
-
-static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
-{
-    g_discard_calls++;
-    g_mapped_tables--;
-    dm->sg_mapped = false;
-    dm->needs_sync = false;
-    dm->sg_sync_verified = false;
-    memset(&dm->sgt, 0, sizeof(dm->sgt));
-    memset(dm->encoded, 0, (size_t)dm->count * sizeof(dm->encoded[0]));
 }
 
 static u32 nv_rs_dma_reg_insert(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_id,
@@ -619,7 +610,8 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir,
     (void)dir;
     assert(dev->refcnt > 1 && sgt->nents != 0 && attrs == DMA_ATTR_SKIP_CPU_SYNC);
     if (nv_rs_rmapi_alloc_lock.locked) {
-        /* `nv_rs_rmapi_dma_map_whole` drops a table it does not use, before anyone else can see the record */
+        /* `nv_rs_rmapi_dma_map_whole` or `nv_rs_rmapi_dma_unmap_whole_discard` drops a table that is not used, before
+         * anyone else can see the record */
         assert(nv_rs_rmapi_total_pending_dma_unmaps == 0 && g_reg_dm == NULL && g_mapped_tables == 1);
         g_mapped_tables--;
         return;
@@ -633,7 +625,9 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir,
 
 static void sg_free_table(struct sg_table *sgt)
 {
-    memset(sgt, 0, sizeof(*sgt)); /* g_mock_sgl is static */
+    assert(sgt->sgl == g_mock_sgl && g_live_tables > 0);
+    sgt->sgl = NULL; /* all the kernel clears; g_mock_sgl is static */
+    g_live_tables--;
 }
 
 static bool nv_rs_alloc_reg_retain_ptr(struct nv_rs_rmapi_alloc *alloc)
@@ -760,10 +754,11 @@ static u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(
 }
 """
 
-# From here on a call of the cleanup is counted; the macro does not expand inside itself.
+# From here on a call of the cleanup or of the discard is counted; a macro does not expand inside itself.
 COUNT_CLEANUPS = r"""
 #define nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, attrs) \
     (g_unmap_pending_calls++, nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, attrs))
+#define nv_rs_rmapi_dma_unmap_whole_discard(dm) (g_discard_calls++, nv_rs_rmapi_dma_unmap_whole_discard(dm))
 """
 
 HARNESS_MAIN = r"""
@@ -815,6 +810,7 @@ static void reset_lifecycle(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
     g_reg_remove_calls = 0;
     g_unmap_pending_calls = 0;
     g_mapped_tables = 0;
+    g_live_tables = 0;
     g_discard_calls = 0;
     g_per_page_calls = 0;
 }
@@ -988,6 +984,7 @@ static void check_table_cases(struct device *dev, struct nv_rs_rmapi_alloc *allo
         rc = nv_rs_rmapi_os_dma_single_seg(0, alloc->token, 0, TABLE_PAGES, &one);
         assert(rc == table_cases[c].probe_rc && one == (rc ? CANARY : table_cases[c].seg[0].dma_address));
         assert((g_reg_dm != NULL) == used && g_mapped_tables == used && dev->refcnt == 1 + used);
+        assert(g_live_tables == used);
         assert(g_charged_fresh == (used ? 2 : 0) && g_charged_reserved == used);
 
         assert(nv_rs_rmapi_os_page_dma_batch(0, alloc->token, 0, TABLE_PAGES, out) == 0);
@@ -1061,6 +1058,43 @@ static void check_contiguous_creation(struct device *dev, struct nv_rs_rmapi_all
         }
     }
     alloc->contiguous = false;
+}
+
+/* A discarded record holds nothing of its scatterlist, also not that every page of it was found clean: with other pages
+ * bounced, the next mapping of the same record is walked again. */
+static void check_discard(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
+{
+    struct nv_rs_rmapi_dma_map *dm;
+
+    reset_lifecycle(dev, alloc);
+    dev->dma_need_sync = true;
+    dm = alloc_dm(TABLE_PAGES);
+    dm->dev = nv_rs_rmapi_gpu_device_get(0);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+
+    g_whole_mode = WHOLE_MULTI_SG;
+    reset_probes(U64_MAX);
+    assert(nv_rs_rmapi_dma_map_whole(dm, alloc->pages) && g_mapped_tables == 1);
+    assert(!nv_rs_dma_check_whole_sg_sync(alloc, dm) && dm->sg_sync_verified);
+    dm->needs_sync = true;
+
+    for (int again = 0; again < 2; again++) { /* a record without a scatterlist is left alone */
+        nv_rs_rmapi_dma_unmap_whole_discard(dm);
+        assert(g_mapped_tables == 0 && g_live_tables == 0 && !dm->sg_mapped && !dm->needs_sync && !dm->sg_sync_verified);
+        assert(dm->sgt.sgl == NULL && dm->sgt.nents == 0);
+        for (u64 i = 0; i < TABLE_PAGES; i++)
+            assert(dm->encoded[i] == 0);
+    }
+
+    reset_probes(alloc->pages[TABLE_PAGES - 1]->pfn);
+    assert(nv_rs_rmapi_dma_map_whole(dm, alloc->pages));
+    assert(nv_rs_dma_check_whole_sg_sync(alloc, dm) && g_sync_probe_calls == TABLE_PAGES);
+
+    nv_rs_rmapi_dma_unmap_whole_discard(dm);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    put_device(dm->dev);
+    free(dm);
+    dev->dma_need_sync = false;
 }
 
 int main(void)
@@ -1596,7 +1630,7 @@ int main(void)
                 } else {
                     assert(g_last_charged_token == 0 && g_returned_token == 0);
                 }
-                assert(g_mapped_tables == 0 && life_alloc.refs == 0);
+                assert(g_mapped_tables == 0 && g_live_tables == 0 && life_alloc.refs == 0);
                 assert(nv_rs_rmapi_total_pending_dma_unmaps == 0);
                 assert(nv_rs_rmapi_pending_unmap_list.next == &nv_rs_rmapi_pending_unmap_list);
                 assert(g_map_whole_calls == call * oom_cases[c].unmaps);
@@ -1623,6 +1657,7 @@ int main(void)
     check_table_cases(&pdev.dev, &life_alloc);
     check_refusal_cases(&pdev.dev, &life_alloc);
     check_contiguous_creation(&pdev.dev, &life_alloc);
+    check_discard(&pdev.dev, &life_alloc);
 
     reset_lifecycle(NULL, NULL);
     assert(pdev.dev.refcnt == 1);
@@ -1644,6 +1679,7 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_dma_map_unmap_hw",
             "nv_rs_rmapi_dma_map_free_unmapped",
             "nv_rs_rmapi_dma_map_unmap_pending_unlock",
+            "nv_rs_rmapi_dma_unmap_whole_discard",
         )
         static_fns = (
             "nv_rs_rmapi_dma_sg_lead_bytes",

@@ -2746,6 +2746,26 @@ enum SysmemDmaSource<F> {
     Batched(F),
 }
 
+/// The DMA address of page `page` of a window: an offset into the single segment `contig_dma`, the window's base in it,
+/// or else the entry the batched lookup stored in `dma_buf`.
+#[inline]
+fn window_page_dma(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> u64 {
+    match contig_dma {
+        Some(base) => base + (page as u64) * PAGE_4K,
+        None => dma_buf[page],
+    }
+}
+
+/// Whether the 16 pages from `page` of a window are one 64 KiB-aligned run. The caller makes sure they lie in the
+/// window: inside a single segment only the alignment is left to check.
+#[inline]
+fn window_is_64k_run(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> bool {
+    match contig_dma {
+        Some(_) => window_page_dma(contig_dma, dma_buf, page).is_multiple_of(PAGE_64K),
+        None => mmu_v2::is_64k_contiguous_sysmem(dma_buf, page),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn map_external_sysmem_runs_source<F>(
@@ -2803,7 +2823,7 @@ where
                 None => mmu_v2::is_2m_contiguous_sysmem(dma_buf),
             };
         if can_2m {
-            let d0 = win_contig_dma.unwrap_or(dma_buf[0]);
+            let d0 = window_page_dma(win_contig_dma, dma_buf, 0);
             let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             // the new 2 MiB PTE maps every page, so a record of unmapped pages goes ([`pde0_split::write_2m`])
             let mut entry = Pde0Slot::new(tree, p0, i0, SplitTlb::Unavailable);
@@ -2831,30 +2851,21 @@ where
         let mut allow_reserved_big = small_pt.is_none()
             && (page_in_pt & 0xf) == 0
             && (n & 0xf) == 0
-            && match win_contig_dma {
-                Some(d0) => d0.is_multiple_of(PAGE_64K),
-                None => (0..n)
-                    .step_by(16)
-                    .all(|off| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], off)),
-            };
+            && (0..n)
+                .step_by(16)
+                .all(|off| window_is_64k_run(win_contig_dma, &dma_buf[..n], off));
         let mut k = 0usize;
         let mut batch_start: Option<usize> = None;
         while k < n {
             let cur_ip = (page_in_pt as usize) + k;
             let chunk_va = va + (k as u64) * PAGE_4K;
-            let dma_k = match win_contig_dma {
-                Some(d0) => d0 + (k as u64) * PAGE_4K,
-                None => dma_buf[k],
-            };
             let can_64k = (cur_ip & 0xf) == 0
                 && k + 16 <= n
-                && match win_contig_dma {
-                    Some(_) => dma_k.is_multiple_of(PAGE_64K),
-                    None => mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], k),
-                }
+                && window_is_64k_run(win_contig_dma, &dma_buf[..n], k)
                 && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
             if can_64k {
                 let big_idx = (cur_ip >> 4) as u32;
+                let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
                 let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
                 let promoted = if let Some(bp) = big_pt {
                     if !tree.write64(bp, big_idx * 8, pte_64k) {
@@ -2925,10 +2936,7 @@ where
             }
             let count = (16 - (cur_ip & 0xf)).min(n - k);
             for j in 0..count {
-                let page_dma = match win_contig_dma {
-                    Some(d0) => d0 + ((k + j) as u64) * PAGE_4K,
-                    None => dma_buf[k + j],
-                };
+                let page_dma = window_page_dma(win_contig_dma, dma_buf, k + j);
                 dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, page_dma, tree_v3);
             }
             if batch_start.is_none() {
