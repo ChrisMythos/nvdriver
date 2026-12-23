@@ -2048,6 +2048,8 @@ static u64 g_close_oom_enc_start;
 static u64 g_close_oom_enc_end;
 static int g_remap_calls;
 static int g_remap_rc;
+static void *g_last_remap_vma;
+static u64 g_last_remap_start, g_last_remap_end;
 static u8 g_mmap_kind;
 static int g_mmap_rc;
 static int g_release_calls;
@@ -2112,6 +2114,8 @@ static void reset_trace(void) {
     g_close_oom_enc_end = 0;
     g_remap_calls = 0;
     g_remap_rc = 0;
+    g_last_remap_vma = NULL;
+    g_last_remap_start = g_last_remap_end = 0;
     g_mmap_kind = NV_RS_UVM_VMA_EAGER;
     g_mmap_rc = 0;
     g_lock_interruptible_fail = 0;
@@ -2213,9 +2217,12 @@ static void nv_rs_uvm_file_vma_unsplit(void *file, u64 boundary) {
 }
 __attribute__((unused))
 static int nv_rs_uvm_file_vma_remap_cpu(void *file, void *vma, u64 start, u64 end) {
-    (void)file; (void)vma; (void)start; (void)end;
+    (void)file;
     assert(nv_rs_uvm_lock.locked);
     g_remap_calls++;
+    g_last_remap_vma = vma;
+    g_last_remap_start = start;
+    g_last_remap_end = end;
     return g_remap_rc;
 }
 
@@ -2455,6 +2462,8 @@ int main(void) {
     assert(v_parent.vm_ops == &nv_rs_uvm_vm_ops_eager);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
     assert(g_zap_count == 1 && g_remap_calls == 1 && g_close_calls == 0);
+    assert(g_last_remap_vma == &v_parent);
+    assert(g_last_remap_start == 0x40000 && g_last_remap_end == 0x44000);
     /* 7c. Pre-6.9 remap failure disables parent BEFORE Rust close. */
     reset_trace();
     g_remap_rc = -ENOMEM;
