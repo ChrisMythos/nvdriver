@@ -6599,20 +6599,26 @@ pub(crate) fn post(
                         }
                     }
                 }
-                // The native free also took the context DMAs below `object`: their display bindings go
-                // with them. Those of context DMAs that name it as their memory went before the free already
-                // (`pre_free`, `pre_free_in_gsp`).
-                if disp_bind_may_have_client(root) {
-                    let node = &*node;
-                    ga10x::each_active(|g| {
-                        if unbind_freed_ctxdmas(g, node, root) == DispUnbindOutcome::FlushPending {
-                            disp_flush_pending = true;
-                        }
-                    });
-                }
                 if disp_flush_pending {
                     let _ = node.server.mark_client_teardown_only(root);
                     wr(top, 12, ST_INVALID_STATE);
+                }
+                // The native free also took the context DMAs below `object`: their display bindings go
+                // with them. Those of context DMAs that name it as their memory went before the free already
+                // (`pre_free`, `pre_free_in_gsp`). `object` is gone, so the free has worked whatever becomes of the
+                // FB flush here: without one the client keeps what it still has until its own free gets one, and
+                // accepts only its teardown (stock divergence SD-73).
+                if disp_bind_may_have_client(root) {
+                    let mut flush_owed = false;
+                    ga10x::each_active(|g| {
+                        if unbind_freed_ctxdmas(g, node, root) == DispUnbindOutcome::FlushPending {
+                            record_client_disp_fb_flush_pending(g.gpu_id, root);
+                            flush_owed = true;
+                        }
+                    });
+                    if flush_owed {
+                        let _ = node.server.mark_client_teardown_only(root);
+                    }
                 }
             }
             clear_pre_unmapped_dma();
@@ -24344,6 +24350,55 @@ mod tests {
         assert_eq!(bound, [true, false, true]);
     }
 
+    /// The free of a device took a context DMA that was bound to a display channel of the client's other device. The
+    /// binding goes after the native free, which has worked by then: it stays a success if the FB flush fails, and the
+    /// client owes the flush.
+    #[test]
+    fn free_that_took_a_bound_context_dma_succeeds_without_its_display_flush() {
+        use nv_rs_core::rmapi::{channel::NoEngine, memory::NoOs};
+        let _guard = lock_mirror();
+        let (gpu, owner, client) = (0xd09u32, 0x9998u64, 0xc1d0_0081u32);
+        let (freed_dev, other_dev, gone) = (0x5c00_0e01u32, 0x5c00_0e02u32, 0x5c00_0e03u32);
+        for flushed in [true, false] {
+            clear_all_mirrors_for_test();
+            let mut node = Node::new();
+            assert!(add(teardown_root(gpu, owner, client)));
+            let mut top = [0u8; 0x10];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, client);
+            wr(&mut top, 8, freed_dev);
+            let mut flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+            wr(&mut flush, 12, if flushed { 0 } else { ST_TIMEOUT });
+            let bound = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &flush)], |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.zero_fb = true;
+                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                    g.disp_instmem_pa = 0x10_0000;
+                    g.disp_binds[0] = crate::ga10x::DispInstBind {
+                        used: true,
+                        client,
+                        device: other_dev,
+                        ctxdma: gone,
+                        chn_num: 1,
+                        hash_slot: 0,
+                        inst_32b_idx: 0,
+                    };
+                    g.disp_binds_hi = 1;
+                    disp_bind_track_mark(gpu, client);
+                    post(&mut node, &mut NoOs, &mut NoEngine, 0x29, &mut top, &mut [], owner, 0);
+                    disp_bind_track_remove_gpu(gpu);
+                    g.disp_binds[0].used
+                })
+            });
+            assert!(!bound);
+            assert_eq!(rd(&top, 12), 0, "the device is gone");
+            assert_eq!(is_client_disp_fb_flush_pending(gpu, client), !flushed);
+            assert_eq!(is_client_teardown_only(&node, client), !flushed);
+        }
+        clear_all_mirrors_for_test();
+    }
+
     /// A free of memory unbinds the context DMAs that name it from the display before the native walk takes both. If the
     /// FB flush for that fails, the free stops there: memory and context DMA stay, and the client accepts only its
     /// teardown. A context DMA of other memory keeps its binding.
@@ -33998,6 +34053,7 @@ mod tests {
         let alloc_bytes = 0x0200_0000u64; // 32 MiB
         const TOTAL_PT_PAGES: usize = 256;
 
+        let _guard = lock_mirror();
         let mut node = Box::new(Node::new());
         let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x10de_1660, 0xa1);
         facts.video = Some(VideoRegion {

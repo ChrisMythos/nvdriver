@@ -3171,12 +3171,16 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
 
 /// R580 kmemsysCacheOp_GH100 / kmemsysDoCacheOp_GH100, FB_CACHE_SYSTEM_MEMORY.
 /// Each read starts one operation. Wait for its ticket before the next
-/// read (bounded by `deadline_ns` when supplied). The VF register pair is
-/// relative to FULL_PHYS_OFFSET (dev_vm.h).
+/// read (bounded by `deadline_ns` when supplied). Past the deadline no further
+/// operation is started. The VF register pair is relative to
+/// FULL_PHYS_OFFSET (dev_vm.h).
 fn evict_sysmem_l2_until(mut read: impl FnMut(u32) -> u32, deadline_ns: Option<u64>) -> bool {
     const FLUSH_DIRTY: u32 = 0x10_f810;
     const INVALIDATE_SYSMEM: u32 = 0xb8_0000 + 0x0f10;
     for reg in [fw::XAL_UFLUSH_FB_FLUSH, FLUSH_DIRTY, INVALIDATE_SYSMEM] {
+        if deadline_ns.is_some_and(|deadline| crate::ga10x_gsp::now_ns() >= deadline) {
+            return false;
+        }
         if !fw::xal_fb_flush_wait_until(
             read(reg),
             || read(reg + 4),
@@ -3233,24 +3237,24 @@ mod tests {
             assert_eq!(i, (fail_at + 1).min(expected.len()));
         }
 
-        // An already-expired retirement deadline stops L2 eviction promptly without spinning.
-        let mut polls = 0usize;
-        let expired = evict_sysmem_l2_until(
+        // A deadline that has passed starts no operation.
+        assert!(!evict_sysmem_l2_until(|reg| panic!("read of {reg:#x}"), Some(0)));
+
+        // One that passes during an operation lets it complete and starts no other.
+        let deadline = crate::ga10x_gsp::now_ns() + 20_000_000;
+        let mut reads = std::vec::Vec::new();
+        let done = evict_sysmem_l2_until(
             |reg| {
-                polls += 1;
-                if reg == fw::XAL_UFLUSH_FB_FLUSH {
-                    7
-                } else {
-                    0x8000_0007
+                reads.push(reg);
+                while reads.len() == 2 && crate::ga10x_gsp::now_ns() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                8
             },
-            Some(0),
+            Some(deadline),
         );
-        assert!(!expired);
-        assert!(
-            polls <= 16,
-            "expired deadline must bound ZERO_FB L2 eviction wait, got {polls} polls"
-        );
+        assert!(!done);
+        assert_eq!(reads, expected[..2]);
     }
 
     #[test]

@@ -379,8 +379,9 @@ a new entry starts at SD-26.
   unless a record that may hide the reply is still waiting to be read, or a request that waited meanwhile was counted:
   stock waits for one RPC at a time, so the same 10 s of silence count once there and here. An FB flush on a short
   budget that goes through GSP-RM (GH100, GB100, GB102) counts by the same rule, 10 s after it was sent, when the next
-  such flush looks for its reply. The waits for GSP-RM's init answer and for its suspend do not count: that GSP-RM
-  ends with them.
+  such flush looks for its reply. With 580 framing the wait for `GSP_INIT_DONE` counts once when it expires, but that
+  boot has failed then and the next one starts from zero. The waits for the `GSP_INIT` answer of 615 framing and for
+  the suspend do not count: that GSP-RM ends with them.
 - **Why**: this is the part that ends the 10 s wait of each later request under the RM API lock.
 - **Stock's likely reason**: (guess) the dump and the event serve bug reports and monitoring tools.
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
@@ -444,7 +445,9 @@ a new entry starts at SD-26.
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything. If GSP-RM refuses the free of the
     memory after a confirmed flush, both objects stay without their bindings, and the client accepts only its teardown
-    too.
+    too. The free of an object above a context DMA, such as its device, can take one that is bound to a channel of the
+    client's other device. That binding goes after the free, which answers OK also when the flush is not confirmed,
+    because the object is gone; the client then accepts only its teardown.
   - *Scanout memory:* if the free of a framebuffer's memory object or context DMA is not confirmed, the display module
     does not free its video memory but parks it in `nvidia_rs`. It is freed when the free of the display's client is
     confirmed, or GSP-RM was confirmed stopped. The next open of the GPU by the display module looks for the stop and
@@ -470,8 +473,8 @@ a new entry starts at SD-26.
     it stays retained while the GSP-RM of another GPU still has it, or a channel there still uses its memory.
   - *Teardown of the GPU* (system sleep, AER, removal, SD-48): before GSP-RM is unloaded, every client it may still have
     gets one free, retained ones too and without their wait after a refusal. A client whose free it confirmed before
-    is left out. The cooldown does not apply here. After an RPC error or timeout the rest is not sent. The host side of
-    the clients then follows the stop of GSP-RM: confirmed, the retained ones are released, unless another GPU still
+    is left out. The cooldown does not apply here. After an RPC error, an RPC without a reply included, the rest is not
+    sent. An answer of `NV_ERR_TIMEOUT` is a reply: the walk goes on with the next client. The host side of the clients then follows the stop of GSP-RM: confirmed, the retained ones are released, unless another GPU still
     keeps them as above; not confirmed, all are quarantined, including those GSP-RM has just freed.
 - **Why:** a channel that GSP-RM did not stop can still write through its page tables and to its USERD and notifiers.
   Unmapping them gives an IOMMU fault, and reusing the pages is memory corruption. The cooldown keeps one GPU that does
@@ -844,7 +847,9 @@ a new entry starts at SD-26.
   memory only if the function then answers with bus mastering off and no transaction pending, and BAR0 shows no sign
   of GSP-RM: WPR2 is clear (`0x1fa828` bits 31:4, `kgspIsWpr2Up_TU102`) and the GSP RISC-V core is not active
   (`kflcnIsRiscvActive_HAL`). The config checks alone prove nothing, they held before the reset too. Both states are
-  logged before and after. Display buffers parked for the GPU are freed when the module unloads.
+  logged before and after. Display buffers and scanout memory parked for the GPU (SD-73) are not freed by the switch.
+  At module unload they are freed only if the stop of GSP-RM was confirmed. Otherwise they stay allocated until the
+  next reboot, with `leaving ... parked buffer(s) and backing(s) allocated` in dmesg.
 - **What the check proves:** if WPR2 was set before the reset (`before the FLR: WPR2 hi`), a clear WPR2 proves the
   reset. If it was already clear, the check is only a consistency check: it could pass although the FLR did nothing.
   The core bit covers only RISC-V mode, and copy engines, host, SEC2 and PMU are not looked at. As a second sign the
@@ -910,7 +915,9 @@ a new entry starts at SD-26.
   when only another client's duplicate of the space is left. After a failed invalidation they wait for a later one that
   succeeds, with the retries of SD-73. After a failed unmap (no memory for the page table that a split needs) the
   tables still map them, so they wait for the root itself: `retire_vas` frees them after a confirmed invalidation of the
-  root and before the root's tables. Their client does not wait for that. Buffers of a root that never retires go in
+  root and before the root's tables. Their client does not wait for that. Without video memory (`ZERO_FB`) the free
+  also needs an L2 eviction: if that fails or runs out of time, the tables go all the same, and the buffer stays
+  recorded without a root for a later retry. Buffers of a root that never retires go in
   `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
