@@ -182,10 +182,11 @@ const GONE_CHECK_US: u64 = 100_000;
 /// retained-root retry worker (never sleeps under `nv_rs_rmapi_lock`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsyncFreePoll {
-    /// No reply, and the status queue is read empty.
+    /// No reply, and nothing left to read in the status queue: it is empty, or GSP-RM has not published its head
+    /// record whole.
     Pending,
-    /// No reply yet, but status records are still queued: one that only the event pass may handle (it can sleep or
-    /// allocate), no room for more posts, or a record not yet whole. The reply may be behind them.
+    /// No reply yet, but status records are still queued that the event pass takes: one that only it may handle (it can
+    /// sleep or allocate), no room for more posts, or more than one poll reads. The reply may be behind them.
     Deferred,
     Ready(Result<u32, i32>),
 }
@@ -2589,7 +2590,12 @@ impl Ga10xGsp {
     /// 615+ framing the queue's head is a BAR0 register, which does not read once the GPU is removed: a reply behind
     /// the head read last is then not found.
     fn rpc_refused(&self) -> bool {
-        !self.running || self.fatal || self.gpu_gone()
+        !self.running || self.lost()
+    }
+
+    /// [`Self::rpc_refused`] for a request that is queued before GSP-RM runs.
+    fn lost(&self) -> bool {
+        self.fatal || self.gpu_gone()
     }
 
     #[inline(never)]
@@ -2741,10 +2747,7 @@ impl Ga10xGsp {
             return Ok(None);
         }
         // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
-        let pages = match fw::element_pages(&head, abi) {
-            Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
-            _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
-        };
+        let pages = Self::message_pages(&head, &rpc);
         if timeout_us == 0 {
             let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
             if self.msgq_used_from(rptr) < pages {
@@ -2766,6 +2769,26 @@ impl Ga10xGsp {
         }
         self.shm_wr32(q.msgq_read_ptr(), (rptr + pages) % q.count)?;
         Ok(Some(rpc))
+    }
+
+    /// The queue pages of the message whose element and RPC headers are in `head`.
+    fn message_pages(head: &MsgqHead, rpc: &fw::RpcReply) -> u32 {
+        let bytes = fw::element_header_bytes(RPC_ABI) + rpc.length as usize;
+        match fw::element_pages(head, RPC_ABI) {
+            Ok(p) if (p as usize) * GSP_PAGE as usize >= bytes => p,
+            _ => bytes.div_ceil(GSP_PAGE as usize) as u32,
+        }
+    }
+
+    /// The next message is not in the queue whole: neither a non-sleeping read nor the event pass takes it before
+    /// GSP-RM publishes the rest.
+    fn msgq_head_partial(&mut self) -> bool {
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        let Ok(Some(rptr)) = self.msgq_head(0, &mut head) else {
+            return false;
+        };
+        fw::parse_reply_abi(&head, RPC_ABI)
+            .is_ok_and(|rpc| self.msgq_used_from(rptr) < Self::message_pages(&head, &rpc))
     }
 
     /// A message whose RPC header is no good (length out of range, or longer than what GSP-RM wrote): skipped by the
@@ -4541,7 +4564,7 @@ impl Ga10xGsp {
                         m.result, reply,
                     )));
                 }
-                Ok(false) if out.empty => return AsyncFreePoll::Pending,
+                Ok(false) if out.empty || out.incomplete => return AsyncFreePoll::Pending,
                 Ok(false) => return AsyncFreePoll::Deferred,
                 Err(e) => {
                     self.async_free_active = false;
@@ -4581,7 +4604,7 @@ impl Ga10xGsp {
                 return AsyncFreePoll::Ready(Err(e));
             }
         }
-        if self.has_pending_msgq() {
+        if self.has_pending_msgq() && !self.msgq_head_partial() {
             AsyncFreePoll::Deferred
         } else {
             AsyncFreePoll::Pending
@@ -4600,9 +4623,12 @@ impl Ga10xGsp {
         }
     }
 
-    /// A request whose reply is not waited for (it is dropped when it comes).
+    /// A request whose reply is not waited for (it is dropped when it comes). The boot queues some before GSP-RM runs.
     #[inline(never)]
     fn send(&mut self, function: u32, tx: &[u8]) -> Result<(), i32> {
+        if self.lost() {
+            return Err(ENODEV);
+        }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, tx, seq)?;
@@ -6262,6 +6288,8 @@ struct DrainOut {
     records: u32,
     /// The drain ended on an empty queue (not on a record still being published, nor on its deadline).
     empty: bool,
+    /// The drain ended on a head record that GSP-RM has not published whole.
+    incomplete: bool,
     /// The drain's error came from reading the queue head (`recv_gmc`), not from handling a record.
     rx_failed: bool,
     /// Stopped early because `POSTED_EVENT_RING` reached capacity so unread firmware records stay intact.
@@ -6668,6 +6696,7 @@ impl Ga10xGsp {
             if expected != u32::MAX {
                 if let Some(rx) = self.posted_room_for_gmc_read(expected, seq)? {
                     out.empty = rx == GmcRx::Empty;
+                    out.incomplete = rx == GmcRx::Incomplete;
                     return Ok(false);
                 }
             }
@@ -6677,7 +6706,10 @@ impl Ga10xGsp {
                     out.empty = true;
                     return Ok(false);
                 }
-                GmcRx::Incomplete => return Ok(false),
+                GmcRx::Incomplete => {
+                    out.incomplete = true;
+                    return Ok(false);
+                }
                 GmcRx::Deferred => {
                     // Hand the queued EXEC_HS_BINARY to the event worker (the drain that services
                     // GMCAPI requests on the stall interrupt) so it is processed even when no
@@ -8053,6 +8085,23 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
     };
     // nothing below may ring GSP-RM's doorbell: that aborts
     with_test_pci(|pci| {
+        // the head record of the 580 queue is not there whole
+        with_test_rm_replies(&[(function::FREE, &[0; 0x1800])], |gsp| {
+            gsp.pci = pci;
+            let write_ptr = gsp.queues.msgq_write_ptr();
+            gsp.shm_wr32(write_ptr, 1).unwrap();
+            (gsp.async_free_active, gsp.async_free_seq) = (true, 0);
+            assert_eq!(gsp.read_async_rm_free(0), AsyncFreePoll::Pending);
+            assert_eq!(gsp.drain_events(), 0);
+            let lost = TestDmaRevoked::now();
+            assert_eq!(gsp.read_async_rm_free(0), AsyncFreePoll::Ready(Err(ENODEV)));
+            drop(lost);
+            // the rest came after all: the late reply is dropped
+            gsp.shm_wr32(write_ptr, 2).unwrap();
+            assert_eq!(gsp.drain_events(), 0);
+            assert!(!gsp.has_pending_msgq());
+            gsp.pci = ptr::null_mut();
+        });
         with_test_running_no_send_transport(|gsp| {
             gsp.pci = pci;
             ends(gsp, "580 reply", &|gsp| gsp.wait(function::FREE, 1, &mut [], RPC_TIMEOUT_MS).map(|_| ()));
@@ -8064,6 +8113,10 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             assert_eq!(gsp.rpc(function::FREE, &[0; 16], &mut []), Err(ENODEV));
             assert_eq!(gsp.rpc_inplace_staged(function::FREE, &mut [0; 16], 16), Err((ENODEV, false)));
             assert_eq!(gsp.send_async_until(function::FREE, &[0; 16], None), Err((ENODEV, false)));
+            // what the boot queues before GSP-RM runs
+            gsp.running = false;
+            assert_eq!(gsp.send(function::GSP_SET_SYSTEM_INFO, &[0; 16]), Err(ENODEV));
+            gsp.running = true;
             // the next record of a large request
             assert_eq!(fw::LargeRpcIo::push_record(gsp, function::FREE, &[0; 16], 1), Err(ENODEV));
             gsp.pci = ptr::null_mut();
@@ -8099,6 +8152,19 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
         ends(gsp, "stalled head", &|gsp| {
             gsp.gmc_rx_stalls = GMC_RX_STALL_RETRIES;
             gsp.gmc_head_settled_until(None)
+        });
+        // the poll reads no record while the ring is full
+        while gsp.take_posted_event().is_some() {}
+        ends(gsp, "free in flight", &|gsp| {
+            (gsp.async_free_active, gsp.async_free_seq) = (true, 1);
+            // until the GPU goes, the poll finds nothing that it or the event pass could take
+            loop {
+                match gsp.read_async_rm_free(1) {
+                    AsyncFreePoll::Pending => sleep_us(1_000),
+                    AsyncFreePoll::Ready(r) => return r.map(|_| ()),
+                    AsyncFreePoll::Deferred => panic!("nothing can take a record that is not there whole"),
+                }
+            }
         });
         // not a removed GPU: its registers refuse the send anyway
         let _lost = TestDmaRevoked::now();
