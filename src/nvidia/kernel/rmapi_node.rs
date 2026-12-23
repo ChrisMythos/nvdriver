@@ -3317,6 +3317,10 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
+/// Tesla P40 VBIOS clock tables (`GpuFacts::vbios_tesla_clocks`), indexed like `GP100_INFOROM`.
+#[cfg(not(nv_rs_edu_guest))]
+static mut TESLA_CLOCKS: [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks; GP100_INFOROM_SLOTS] =
+    [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks::EMPTY; GP100_INFOROM_SLOTS];
 
 /// Per-GPU decoded VBIOS Thermal Device Table slots, guarded by `nv_rs_rmapi_node_lock`
 /// across activation publication (`publish_vbios_thermal_device`), RM control reads, and GPU
@@ -3494,7 +3498,7 @@ unsafe fn apply_live_inforom_retired_pages(
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
-    if scratch.pbl_entry_count == 0 && try_gp100_block_fs {
+    if scratch.pbl.count == 0 && try_gp100_block_fs {
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
@@ -3503,34 +3507,77 @@ unsafe fn apply_live_inforom_retired_pages(
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
         {
-            if let Ok((_, n)) =
-                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                    &scratch.obj_buf[..len],
-                    false,
-                    &mut scratch.pbl_ecc_on_pages,
-                    &mut scratch.pbl_ecc_off_pages,
-                    &mut scratch.pbl_sources,
-                )
-            {
-                scratch.pbl_entry_count = n;
-            }
+            let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                &scratch.obj_buf[..len],
+                false,
+                &mut scratch.pbl,
+            );
         }
     }
     let count = scratch
-        .pbl_entry_count
+        .pbl
+        .count
         .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
-    if count == 0 {
-        return Ok(());
-    }
-    let pfns = if ecc_enabled {
-        &scratch.pbl_ecc_on_pages[..count]
+    let excluded = if count == 0 {
+        Ok(())
     } else {
-        &scratch.pbl_ecc_off_pages[..count]
+        let pfns = if ecc_enabled {
+            &scratch.pbl.ecc_on[..count]
+        } else {
+            &scratch.pbl.ecc_off[..count]
+        };
+        node.classes
+            .memory
+            .set_retired_pfns(gpu_id, pfns)
+            .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
     };
-    node.classes
-        .memory
-        .set_retired_pfns(gpu_id, pfns)
-        .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+    // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
+    // that the allocator now excludes. Without entries the control keeps its zero reply.
+    if excluded.is_err() {
+        scratch.pbl.count = 0;
+    }
+    node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
+    excluded
+}
+
+/// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list
+/// that the allocator refuses fails the activation and is not published.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retired_pages_that_the_allocator_refuses_are_not_published() {
+    unsafe extern "C" {
+        fn nv_rs_test_rmapi_alloc_fails(fails: bool);
+    }
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1b38, 0x1320_00a1);
+    let apply = |count: usize, fails: bool| {
+        // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch. No
+        // PCI handle is used without the GP100 fallback.
+        unsafe {
+            let scratch = &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH);
+            scratch.pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            scratch.pbl.count = count;
+            for index in 0..count {
+                scratch.pbl.ecc_on[index] = 0x1000 + index as u32;
+                scratch.pbl.ecc_off[index] = 0x2000 + index as u32;
+            }
+            let node = &mut *test_node.node;
+            nv_rs_test_rmapi_alloc_fails(fails);
+            let result = apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false);
+            nv_rs_test_rmapi_alloc_fails(false);
+            let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
+            (result, listed)
+        }
+    };
+    const MAX: usize = nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
+
+    assert_eq!(apply(2, true), (Err(nv_rs_core::rmapi::system::ENOMEM), None));
+    assert_eq!(apply(2, false), (Ok(()), Some(2)));
+    // A longer list that does not fit also removes the list of the activation before it.
+    assert_eq!(apply(MAX, true), (Err(nv_rs_core::rmapi::system::ENOMEM), None));
+    assert_eq!(apply(MAX, false), (Ok(()), Some(MAX)));
+    assert_eq!(apply(0, false), (Ok(()), None));
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3891,7 +3938,7 @@ unsafe fn finish_runtime_activation(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             f.vbios_fan_cooler_built =
-                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
@@ -4313,6 +4360,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_bytes: u64,
     vram_probed: bool,
 ) -> Result<(), i32> {
+    if profile.id.is_kepler() {
+        // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
+        return Err(-95);
+    }
     // SAFETY: The RM API lock keeps the node and PCI registration live. The node guard
     // serializes the facts and engine borrows. Only owned snapshots cross the unlock.
     unsafe {
@@ -4403,7 +4454,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 facts.vbios_fan_cooler_built =
-                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
                 vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             } else {
@@ -4545,18 +4596,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             acpi_cache.try_read32(addr, acpi_fetch)
                         })
                         .or_else(|| decode_vbios_thermal_device(try_rd));
-                        let acpi_fan_coolers =
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(
-                                |addr| acpi_cache.read32(addr, acpi_fetch),
-                            );
-                        let acpi_fan_coolers = if acpi_cache.take_read_failure() {
-                            None
-                        } else {
-                            acpi_fan_coolers
-                        };
-                        facts.vbios_fan_cooler_built = acpi_fan_coolers.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd)
-                        });
+                        facts.vbios_fan_cooler_built =
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(
+                                |addr| acpi_cache.try_read32(addr, acpi_fetch),
+                            )
+                            .or_else(|| {
+                                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(
+                                    try_rd,
+                                )
+                            });
                         if facts.vbios_volt3x_built == Some(false) {
                             facts.volt_legacy_block =
                                 nv_rs_core::rmapi::nvml_ctrl::read_prom_volt_legacy_block(
@@ -4579,7 +4627,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.vbios_volt3x_built =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                     facts.vbios_fan_cooler_built =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_fan_cooler_built(&rd);
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
                     vbios_pwr_limits =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
@@ -4600,6 +4648,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // activation of this record read, so it falls back to "896".
             facts.vbios_chip_sku =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+            facts.vbios_tesla_clocks = None;
+            if facts.is_tesla_p40() {
+                // SAFETY: as for `GP100_INFOROM` below; the slot owner table is shared, one
+                // GPU id per index.
+                if let Some(slot) = gp100_inforom_slot(gpu_id) {
+                    let tables = &mut (*ptr::addr_of_mut!(TESLA_CLOCKS))[slot];
+                    facts.refresh_tesla_clocks(try_rd, tables);
+                }
+            }
             if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
                 facts.gp100_inforom = None;
                 // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
@@ -7568,8 +7625,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_minor(
 }
 
 /// The name stock prints as `Model:` in `/proc/driver/nvidia/gpus/<bdf>/information`
-/// (`rm_get_device_name`, see `nv_rs_core::hardware::device_name`). Returns the start of the
-/// name, which is static and not NUL-terminated, and stores its length in `*out_len`.
+/// (`rm_get_device_name`, see `nv_rs_core::hardware::device_name`), or the overlay name of a
+/// Kepler board (`procfs_model_name`). Returns the start of the name, which is static and not NUL-terminated, and stores its length in `*out_len`.
 ///
 /// # Safety
 /// `out_len` points to a writable `usize`.
@@ -7580,7 +7637,7 @@ pub unsafe extern "C" fn nv_rs_device_name(
     subdevice: u16,
     out_len: *mut usize,
 ) -> *const u8 {
-    let name = nv_rs_core::hardware::device_name(device, subvendor, subdevice);
+    let name = nv_rs_core::hardware::procfs_model_name(device, subvendor, subdevice);
     if !out_len.is_null() {
         unsafe { ptr::write_volatile(out_len, name.len()) };
     }
