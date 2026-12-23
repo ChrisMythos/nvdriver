@@ -1569,8 +1569,7 @@ impl SysmemPageTree {
         if self.find_big_child(p0, i0).is_some() {
             return HugeMapResult::HasSubtable;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        let pte = self.convert_leaf_pte(pte);
         let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
         match pde0_split::write_2m(&mut entry, pte) {
             Write2m::HasTable => HugeMapResult::HasSubtable,
@@ -1604,9 +1603,9 @@ impl SysmemPageTree {
     }
 
     /// Maps up to `max_windows` consecutive empty-subtable 2 MiB PDE0 slots starting at
-    /// 2 MiB-aligned `va`, calling `make_raw_pte(window_idx)` for each slot, applying the
-    /// tree's GA10x/v3 leaf conversion (matching [`Self::write_pte_2m`]), and coalescing
-    /// contiguous writes within each PDE0 page via [`Pde0Batch2m`].
+    /// 2 MiB-aligned `va`, calling `make_raw_pte(window_idx)` for each slot, converting it with
+    /// [`Self::convert_leaf_pte`], and coalescing contiguous writes within each PDE0 page via
+    /// [`Pde0Batch2m`].
     ///
     /// Stops before the first slot that already holds a 4 KiB or 64 KiB subtable, returning
     /// `Ok(mapped_windows)` (`0` when the first slot has a subtable). Returns
@@ -1646,13 +1645,7 @@ impl SysmemPageTree {
                         Err(published)
                     };
                 }
-                let pte = make_raw_pte(done);
-                #[cfg(not(nv_rs_edu_guest))]
-                let pte = if self.ga10x_leaf {
-                    crate::gsp_route::ga10x_kind(pte, self.v3)
-                } else {
-                    pte
-                };
+                let pte = self.convert_leaf_pte(make_raw_pte(done));
                 let published = done - u64::from(batch.count);
                 if !batch.push(self, p0, slot, pte) {
                     return Err(published);
@@ -1765,8 +1758,7 @@ impl SysmemPageTree {
         if !self.active || self.vid_lost {
             return false;
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        let pte = self.convert_leaf_pte(pte);
         self.write_pte_4k_in(va, pte, SplitTlb::Locked)
     }
 
@@ -1798,7 +1790,7 @@ impl SysmemPageTree {
         ) && entry.landed
     }
 
-    /// Writes `ptes` (already converted via `ga10x_kind` if applicable) into contiguous 4 KiB
+    /// Writes `ptes` (already converted, [`Self::convert_leaf_pte`]) into contiguous 4 KiB
     /// PTE slots starting at `va`, all within the same 2 MiB PDE0 window.
     ///
     /// Fast paths batch all writes into ONE [`Self::write64_batch`] call:
@@ -1902,20 +1894,18 @@ impl SysmemPageTree {
         ptes.len()
     }
 
-    fn sysmem_pte_template(&self, prot: Protection, cached: bool, kind: u64) -> u64 {
-        let raw = mmu_v2::make_pte_4k_kind(0, false, prot, cached, kind);
+    /// `raw` in the form this tree's GPU takes for a leaf PTE ([`Self::ga10x_leaf`]).
+    #[inline]
+    fn convert_leaf_pte(&self, raw: u64) -> u64 {
         #[cfg(not(nv_rs_edu_guest))]
-        {
-            if self.ga10x_leaf {
-                crate::gsp_route::ga10x_kind(raw, self.v3)
-            } else {
-                raw
-            }
+        if self.ga10x_leaf {
+            return crate::gsp_route::ga10x_kind(raw, self.v3);
         }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            raw
-        }
+        raw
+    }
+
+    fn sysmem_pte_template(&self, prot: Protection, cached: bool, kind: u64) -> u64 {
+        self.convert_leaf_pte(mmu_v2::make_pte_4k_kind(0, false, prot, cached, kind))
     }
 
     fn map_page_4k_kind(
@@ -1954,9 +1944,13 @@ impl SysmemPageTree {
         cached: bool,
         tlb: SplitTlb,
     ) -> bool {
-        let pte = mmu_v2::make_pte_4k_kind(phys, false, prot, cached, mmu_v2::PTE_KIND_PITCH);
-        #[cfg(not(nv_rs_edu_guest))]
-        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
+        let pte = self.convert_leaf_pte(mmu_v2::make_pte_4k_kind(
+            phys,
+            false,
+            prot,
+            cached,
+            mmu_v2::PTE_KIND_PITCH,
+        ));
         self.write_pte_4k_in(va, pte, tlb)
     }
 
@@ -3716,14 +3710,7 @@ fn map_vram_4k_run(
             } else {
                 mmu_v2::make_pte_4k_kind(p, true, prot, cached, kind)
             };
-            #[cfg(not(nv_rs_edu_guest))]
-            let pte = if tree.ga10x_leaf {
-                crate::gsp_route::ga10x_kind(raw, tree.v3)
-            } else {
-                raw
-            };
-            #[cfg(nv_rs_edu_guest)]
-            let pte = raw;
+            let pte = tree.convert_leaf_pte(raw);
             unsafe { ptr::write(base_ptr.add(i), pte) };
         }
         let vals = unsafe { slice::from_raw_parts(base_ptr.cast_const(), n) };
