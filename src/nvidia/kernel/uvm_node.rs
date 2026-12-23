@@ -8733,11 +8733,12 @@ mod tests {
         }
     }
 
-    /// A 6xx profile on a kernel with MMU notifiers: VA spaces have an mm association. Undone on drop.
+    /// `profile` on a kernel with MMU notifiers: the VA spaces of the open module (a 6xx profile, or a file
+    /// whose process negotiated RM 610 or later) have an mm association. Undone on drop.
     struct MmAssociation;
     impl MmAssociation {
-        fn new() -> Self {
-            nv_rs_core::profile::select(Some(0));
+        fn new(profile: Option<usize>) -> Self {
+            nv_rs_core::profile::select(profile);
             nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
             Self
         }
@@ -8785,7 +8786,7 @@ mod tests {
     fn mm_binding_and_shutdown_beside_an_owed_flush() {
         const UNSET: u32 = 0xdead_beef;
         let _guard = RealFlushGuard;
-        let _mm = MmAssociation::new();
+        let _mm = MmAssociation::new(Some(0));
         for flush_ok in [true, false] {
             let (va_space, mm_file) = (alloc_uvm_file(), alloc_uvm_file());
             let initialize =
@@ -8817,6 +8818,50 @@ mod tests {
             assert_eq!(flush_flag(), !flush_ok);
             assert_eq!(initialize().0, i32::from(!flush_ok));
             release_real_flush_fixture();
+        }
+    }
+
+    /// Without a profile, each file's own negotiated RM major decides about the mm (#2376), also in the pass
+    /// that holds no RM node lock: `UVM_MM_INITIALIZE` binds the VA space under the major of the VA-space
+    /// file, not under the caller's. That major is fixed when the file is opened, so the pass reads no state
+    /// of the RM node, and both passes answer the same.
+    #[test]
+    fn mm_binding_follows_the_va_space_files_rm_major_in_both_passes() {
+        let _guard = RealFlushGuard;
+        let _mm = MmAssociation::new(None);
+        for (va_space_major, caller_major, binds) in [
+            (Some(610), None, true),
+            (Some(610), Some(580), true),
+            (None, Some(610), false),
+            (Some(580), Some(610), false),
+        ] {
+            for rm_lock_held in [false, true] {
+                let case = (va_space_major, caller_major, rm_lock_held);
+                let (va_space, mm_file) = (alloc_uvm_file(), alloc_uvm_file());
+                // SAFETY: both files are initialized, and nothing else uses them; this is the latch of
+                // `nv_rs_uvm_file_init` for a process that negotiated that major.
+                unsafe {
+                    (*va_space.0).latch_init_flags_mask(va_space_major);
+                    (*mm_file.0).latch_init_flags_mask(caller_major);
+                }
+                assert_eq!(
+                    file_ioctl(&va_space, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), rm_lock_held),
+                    (0, 0)
+                );
+                // SAFETY: as above.
+                assert_eq!(unsafe { nv_rs_uvm_file_mm_enabled(va_space.0) }, binds, "{case:?}");
+                let status = if binds { status::OK } else { status::WARN_NOTHING_TO_DO };
+                assert_eq!(
+                    file_ioctl(&mm_file, ioctl::UVM_MM_INITIALIZE, [0; 8], 4, va_space.0, rm_lock_held),
+                    (0, status.0),
+                    "{case:?}"
+                );
+                // SAFETY: as above.
+                unsafe {
+                    assert_eq!(nv_rs_uvm_file_is_mm(mm_file.0), binds, "{case:?}");
+                    assert_eq!(nv_rs_uvm_file_mm_enabled(va_space.0), binds, "{case:?}");
+                }
+            }
         }
     }
 
