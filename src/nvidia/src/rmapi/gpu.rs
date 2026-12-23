@@ -3347,12 +3347,18 @@ impl GpuFacts {
         self.maxwell_pascal_chip().map(|profile| profile.hal_index)
     }
     /// The chip profile of a Maxwell or Pascal GPU (see `maxwell_pascal_chip_index`).
+    /// Kepler profiles share this lookup but are not Maxwell/Pascal: their 470 RM
+    /// caps, clocks and DMA tables have not been ported, so exclude them here.
     pub fn maxwell_pascal_chip(
         &self,
     ) -> Option<&'static crate::gpu::legacy_hal::chip::ChipProfile> {
         let [architecture, implementation, _] = self.arch();
         let architecture = u8::try_from(architecture >> 4).ok()?;
-        crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
+        let profile = crate::gpu::legacy_hal::chip::profile_for_arch_impl(
+            architecture,
+            implementation as u8,
+        )?;
+        (!profile.id.is_kepler()).then_some(profile)
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -5280,6 +5286,8 @@ fn pre_gsp_gr_caps(
         Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
         Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
         Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
         None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;
