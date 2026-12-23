@@ -549,6 +549,8 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
 static bool gsp_regs_on;
+/* A real PCI handle that reaches these registers too; access through any other one aborts. */
+static void *gsp_regs_pci;
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -558,7 +560,10 @@ void fixture_gsp_regs(bool on)
     gsp_regs_on = on;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
+    gsp_regs_pci = NULL;
 }
+void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
+static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
@@ -585,7 +590,7 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
     (void)offset;
     (void)value;
     (void)count;
-    if (pci || !gsp_regs_on) {
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
         abort();
     }
@@ -593,7 +598,7 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (pci || !gsp_regs_on) {
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
     }
@@ -602,7 +607,7 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci)
+    if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_on) {
         if (offset == 0x00070000u)
