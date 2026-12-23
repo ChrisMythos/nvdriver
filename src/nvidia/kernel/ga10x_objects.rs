@@ -119,6 +119,7 @@ impl Tsg {
         self.handle == 0 && self.ctx_map_root == 0
     }
 
+    /// Keeps the GR context buffers on the group because the GPU may still reach them (stock divergence SD-91).
     fn retain_gr_backing(
         &mut self,
         pages: [u64; 3],
@@ -272,7 +273,7 @@ impl Vas {
 }
 
 /// The GR context buffers of one released TSG whose unmap or TLB invalidation failed, so the GPU may still reach
-/// them through `root`. `root == 0`: a free slot.
+/// them through `root` (stock divergence SD-91). `root == 0`: a free slot.
 #[derive(Clone, Copy)]
 struct UnretiredGrBacking {
     root: u64,
@@ -307,7 +308,8 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     /// GR context backing buffers whose `tsg_release` unmap/TLB invalidation failed; reclaimed inside
-    /// `retire_vas(root)` right before their `ctx_map_root` is freed for reuse, or during `release_all` at stop.
+    /// `retire_vas(root)` right before their `ctx_map_root` is freed for reuse, or during `release_all` at stop
+    /// (stock divergence SD-91).
     unretired_gr_backing: KernelVec<UnretiredGrBacking>,
     chids: [u64; CHIDS / 64],
     next_chan_seq: u64,
@@ -1425,6 +1427,8 @@ pub(crate) fn vas_dup(
     Ok(())
 }
 
+/// Keeps the GR context buffers of a released TSG until `root` retires. Stock frees them although the unmap or the TLB
+/// invalidation failed (stock divergence SD-91). `false`: no room, the caller leaves them on the dead TSG slot.
 #[inline(never)]
 fn record_unretired_gr_backing(
     g: &mut Ga10xGpu,
@@ -1448,6 +1452,7 @@ fn record_unretired_gr_backing(
     g.objs.unretired_gr_backing.push(entry).is_some()
 }
 
+/// Frees the GR context buffers kept for `root` (0: for every root), see stock divergence SD-91.
 #[inline(never)]
 fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     let n = g.objs.unretired_gr_backing.len();
@@ -4365,7 +4370,7 @@ pub(crate) fn seed_test_channel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn with_zero_fb_replies(replies: &[(u32, &[u8])], test: impl FnOnce(&mut Ga10xGpu)) {
@@ -5923,7 +5928,7 @@ mod tests {
     /// Shared RAM-backed test GPU fixture owning the allocation bitmap and backing RAM for
     /// the duration of `body` and unconditionally resetting TLB overrides and pool pointers
     /// before releasing backing storage.
-    fn with_ram_backed_test_gpu(
+    pub(crate) fn with_ram_backed_test_gpu(
         gpu_id: u32,
         base: u64,
         pool_pages: usize,
@@ -5976,6 +5981,55 @@ mod tests {
                 assert_eq!(g.mem.alloc(0x1000, 0x1000), Some(root), "the root page is reused");
                 free_space(g, root);
                 assert_eq!(g.mem.int_used, 0x1000, "v3={v3}");
+            });
+        }
+    }
+
+    /// A new table below a root without a table list could never be freed: the mapping fails, the table goes back to the
+    /// pool and no directory entry points to it.
+    #[test]
+    fn a_new_table_under_a_root_without_a_table_list_is_refused() {
+        const VA: u64 = 0x1_0000_0000;
+        for v3 in [false, true] {
+            with_ram_backed_test_gpu(0x0007_0079, 0x900_0000, 64, v3, |g, bitmap, _| {
+                assert_eq!(g.mem.test_register_vas_pages(0, &[]), Err(EINVAL), "0 marks a free slot");
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                g.mem.map4k_range_vram(root, VA, 0x2000_0000, 512, 0).expect("map 2 MiB");
+                // A second root with the same directories below it, which nobody registered.
+                let unlisted = g.mem.alloc(0x1000, 0x1000).expect("unlisted root");
+                for off in [0, 8] {
+                    g.mem.wr64(unlisted + off, g.mem.rd64(root + off));
+                }
+                // every page in use: the pool hands them out from its start
+                let pages = |g: &Ga10xGpu| -> Vec<u64> {
+                    (0..g.mem.int_used / 8).map(|i| g.mem.rd64(0x900_0000 + i * 8)).collect()
+                };
+                let before = (pages(g), g.mem.int_used, g.mem.test_vas_page_count(root));
+
+                // no page table yet at this address
+                assert_eq!(g.mem.map4k(unlisted, VA + 0x20_0000, 0x2100_0000, false), Err(ENOMEM));
+                assert_eq!(g.mem.sparsify_range(unlisted, VA + 0x20_0000, 0x1_0000), Err(ENOMEM));
+                if !v3 {
+                    // `demote_2m_to_64k` records its table itself
+                    assert_eq!(g.mem.map4k_range_vram(unlisted, VA + 0x2_0000, 0x2200_0000, 16, 0), Err(EINVAL));
+                }
+                assert!(
+                    (pages(g), g.mem.int_used, g.mem.test_vas_page_count(root)) == before,
+                    "v3={v3}: nothing linked, nothing kept"
+                );
+
+                g.mem.map4k(root, VA + 0x20_0000, 0x2100_0000, false).expect("the listed root still maps");
+                g.mem.free(unlisted, 0x1000);
+
+                // Root 0 does not match the slot of a retired space either.
+                let other = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("other root");
+                assert!(g.mem.free_tracked_vas_pages(root));
+                let used = g.mem.int_used;
+                assert_eq!(g.mem.map4k(0, VA, 0x2100_0000, false), Err(ENOMEM));
+                assert_eq!(g.mem.int_used, used);
+                assert!(g.mem.free_tracked_vas_pages(other));
+                assert_eq!(g.mem.int_used, 0);
+                assert!(bitmap.iter().all(|&w| w == 0));
             });
         }
     }
@@ -6843,10 +6897,10 @@ mod tests {
         fn fixture_gsp_regs(on: bool);
     }
 
-    struct TestGspRegsGuard;
+    pub(crate) struct TestGspRegsGuard;
 
     impl TestGspRegsGuard {
-        fn enable() -> Self {
+        pub(crate) fn enable() -> Self {
             // SAFETY: enables test-only zero-filled GSP register fixture for XAL UFLUSH reads.
             unsafe { fixture_gsp_regs(true) };
             Self

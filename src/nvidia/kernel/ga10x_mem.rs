@@ -132,7 +132,8 @@ pub(crate) const SPARSE_PTE: u64 = 0x8;
 /// host-heap OOM while registering a VAS (`vas_server_pdes`) or recording a newly allocated table
 /// (`record_vas_page` / `alloc_vas_page` / `demote_2m_to_64k`) fails the operation with `ENOMEM`
 /// and immediately unwinds the newly allocated GPU table page(s) before they are linked into any
-/// parent PDE, preserving the existing tracked VAS intact with zero leaked pages.
+/// parent PDE, preserving the existing tracked VAS intact with zero leaked pages. A new table for a
+/// root without a list is refused and unwound the same way (`record_vas_page`).
 struct VasPageList {
     root: u64,
     pages: crate::kernel_vec::KernelVec<u64>,
@@ -383,10 +384,8 @@ impl Ga10xMem {
 
     #[inline(never)]
     fn register_vas_pages(&mut self, root: u64, initial: &[u64]) -> Result<(), i32> {
-        if root == 0 {
-            return Ok(());
-        }
-        if self.vas_pages.iter().any(|entry| entry.root == root) {
+        // Root 0 marks a free slot.
+        if root == 0 || self.vas_pages.iter().any(|entry| entry.root == root) {
             return Err(EINVAL);
         }
         let mut pages = crate::kernel_vec::KernelVec::new();
@@ -1970,21 +1969,30 @@ impl Ga10xMem {
         Ok(pd[0])
     }
 
+    /// Adds the new table `page` to the list of `root`. Every root that is mapped into comes from `vas_server_pdes` and
+    /// has its list until [`Self::free_tracked_vas_pages`]. A root without one (0 marks a free slot) is refused with
+    /// `EINVAL`: nothing would free the page later. Most callers report that as `ENOMEM`, so it is logged here.
     #[inline(never)]
     fn record_vas_page(&mut self, root: u64, page: u64) -> Result<(), i32> {
-        if root == 0 || page == 0 {
-            return Ok(());
-        }
         for entry in self.vas_pages.iter_mut() {
-            if entry.root == root {
+            if root != 0 && entry.root == root {
                 // Match `580.178.04` `_mmuWalkLevelInstAcquire`: propagate host-heap OOM so the
                 // caller unwinds the newly allocated table instance instead of dropping tracking.
                 return entry.pages.push(page).map(|_| ()).ok_or(ENOMEM);
             }
         }
-        Ok(())
+        crate::ga10x_gsp::error(
+            self.regs.0,
+            b"no table list for a kernel-managed VA space, a new table is refused (root, table)\0",
+            root,
+            page,
+            0,
+            0,
+        );
+        Err(EINVAL)
     }
 
+    /// Records the new, still unlinked table `page` for `root`, or frees it when that fails.
     #[inline(never)]
     fn record_or_free_vas_page(&mut self, root: u64, page: u64) -> Result<u64, i32> {
         if let Err(err) = self.record_vas_page(root, page) {
@@ -3258,8 +3266,11 @@ mod tests {
             let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
             mem.init_zero_fb_sized(pci, info, v3, false, &mut sys_pool, 1 << 20)
                 .expect("init_zero_fb");
-            let root_s = mem.alloc(0x1000, 0x1000).unwrap();
-            let root_b = mem.alloc(0x1000, 0x1000).unwrap();
+            let [root_s, root_b] = [(); 2].map(|()| {
+                let root = mem.alloc(0x1000, 0x1000).unwrap();
+                mem.register_vas_pages(root, &[root]).unwrap();
+                root
+            });
 
             let mut off = 0u64;
             while off < bytes {

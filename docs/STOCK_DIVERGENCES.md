@@ -583,6 +583,31 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
+### SD-91: GR context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
+- **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
+  goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
+  `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
+  (`kernel_channel.c`). Both end in `dmaUnmapBuffer_GM107` (`virt_mem_allocator_gm107.c:2904`), which drops the status
+  of `vaspaceFree`. Below it `gvaspaceUnmap_IMPL` only asserts on a failed `mmuWalkUnmap` (`gpu_vaspace.c:2252`), and
+  the void `kgmmuInvalidateTlb_GM107` gives up silently when the invalidation times out (`kern_gmmu_gm107.c:103`).
+  `kgrctxFreeAssociatedCtxBuffers_IMPL` frees the main, PM and patch buffers with `memdescFree` once the context has no
+  objects left, whatever became of the unmap.
+- **nvdriver:** `tsg_release` frees a group's main, PM and patch buffer only when the unmap and the TLB invalidation
+  succeeded. Otherwise it records them with the root of their VA space, in a slot reserved before they were mapped; if
+  there is none, they stay on the dead TSG slot, which is not reused. `retire_vas` frees them after a confirmed
+  invalidation of the root and before the root's tables are freed. Buffers of a root that never retires wait for
+  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
+  group keeps the buffers, and the next GR object in it gets `EBUSY`.
+- **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
+  go to the next allocation.
+- **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
+  GPU whose TLB invalidation times out is expected to be reset.
+- **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
+  clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredGrBacking`, `record_unretired_gr_backing`,
+  `drain_unretired_gr_backing_for_root`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
+- **Status:** open. Tested on the host only.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
