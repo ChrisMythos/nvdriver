@@ -1632,7 +1632,7 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
          * then vma_adjust() can fail in mas_preallocate(), and the new VMA is emptied and closed.
          * The original VMA still covers both halves, so undo the split .open committed; repeated
          * failures would otherwise fill the fixed-size Rust range table. Linux 6.3 and later
-         * preallocates before .open. stock divergence SD-80.
+         * preallocates before .open. stock divergence SD-88.
          */
         mutex_lock(&nv_rs_uvm_lock);
         nv_rs_uvm_file_vma_unsplit(handle->state, split_boundary);
