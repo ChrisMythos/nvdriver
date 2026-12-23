@@ -5413,16 +5413,14 @@ static u64 nv_rs_alloc_fresh_order9(struct page **out_pages, u64 max_pages,
  * failed retry (preventing repeated compaction stalls on fragmented RAM while matching
  * stock's per-chunk retry semantics on compactable memory), falling back to orders 8..4
  * and order-0 with stock's mask. Without `__GFP_RETRY_MAYFAIL` an order-0 request that
- * cannot be met runs the OOM killer and tries again instead of returning NULL. When
- * `allow_o9_in` is non-NULL, shares the order-9 latch with a prior pass-1
+ * cannot be met runs the OOM killer and tries again instead of returning NULL.
+ * `allow_o9` is the order-9 latch the caller shares with the pass-1
  * `nv_rs_alloc_fresh_order9()` call. */
 static u64 nv_rs_alloc_noncontig_fresh_pages(struct page **pages, u64 start,
-                                             u64 count, bool *allow_o9_in)
+                                             u64 count, bool *allow_o9)
 {
     static const unsigned int sub_orders[] = { 8, 7, 6, 5, 4 };
     const u64 o9_span = 1ULL << NV_RS_HO_MAX_ORDER;
-    bool allow_o9_local = true;
-    bool *allow_o9 = allow_o9_in ? allow_o9_in : &allow_o9_local;
     bool allow_sub[ARRAY_SIZE(sub_orders)] = { true, true, true, true, true };
     u64 index = start;
 

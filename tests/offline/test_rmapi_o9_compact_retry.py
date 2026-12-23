@@ -132,6 +132,14 @@ static struct page *alloc_page(gfp_t gfp)
 
 /* PRODUCTION_SLICE */
 
+/* A fill whose caller has not tried order-9 before. */
+static u64 fill_fresh(struct page **pages, u64 start, u64 count)
+{
+    bool allow_o9 = true;
+
+    return nv_rs_alloc_noncontig_fresh_pages(pages, start, count, &allow_o9);
+}
+
 #define CHECK(cond, msg)                                                       \
     do {                                                                       \
         if (!(cond)) {                                                         \
@@ -175,7 +183,7 @@ int main(void)
         const bool script[] = { false, false };
         memset(pages, 0, sizeof(pages));
         reset_harness(script, ARRAY_SIZE(script), true, -1);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1024, NULL);
+        u64 got = fill_fresh(pages, 0, 1024);
         CHECK(got == 1024, "case 1 filled 1024 pages");
         CHECK(check_filled(pages, 0, 1024) == 0, "case 1 exact page pointers");
         CHECK(g_event_count == 6, "case 1 exact event count (2 o9 + 4 o8)");
@@ -205,7 +213,7 @@ int main(void)
         };
         memset(pages, 0, sizeof(pages));
         reset_harness(script, ARRAY_SIZE(script), true, -1);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 2560, NULL);
+        u64 got = fill_fresh(pages, 0, 2560);
         CHECK(got == 2560, "case 2 filled 2560 pages");
         CHECK(check_filled(pages, 0, 2560) == 0, "case 2 exact page pointers");
         CHECK(count_events(9, GFP_FAST) == 4, "case 2 four o9 fast attempts");
@@ -234,7 +242,7 @@ int main(void)
         };
         memset(pages, 0, sizeof(pages));
         reset_harness(script, ARRAY_SIZE(script), true, -1);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 2560, NULL);
+        u64 got = fill_fresh(pages, 0, 2560);
         CHECK(got == 2560, "case 3 filled 2560 pages");
         CHECK(check_filled(pages, 0, 2560) == 0, "case 3 exact page pointers");
         CHECK(count_events(9, GFP_FAST) == 5, "case 3 five o9 fast attempts");
@@ -257,12 +265,12 @@ int main(void)
         const bool second_script[] = { false, true, false, true, false, true };
         memset(pages, 0, sizeof(pages));
         reset_harness(first_script, ARRAY_SIZE(first_script), true, -1);
-        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 512, NULL) == 512, "case 4a filled");
+        CHECK(fill_fresh(pages, 0, 512) == 512, "case 4a filled");
         CHECK(count_events(9, GFP_RETRY) == 1, "case 4a latched off on immediate fail");
 
         memset(pages, 0, sizeof(pages));
         reset_harness(second_script, ARRAY_SIZE(second_script), true, -1);
-        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 0, 1536, NULL) == 1536, "case 4b filled");
+        CHECK(fill_fresh(pages, 0, 1536) == 1536, "case 4b filled");
         CHECK(count_events(9, GFP_FAST) == 3, "case 4b three o9 fast attempts");
         CHECK(count_events(9, GFP_RETRY) == 3, "case 4b fresh call allowed all 3 chunk retries");
         CHECK(count_events(8, GFP_FAST) == 0, "case 4b no fallback needed");
@@ -274,7 +282,7 @@ int main(void)
     {
         memset(pages, 0, sizeof(pages));
         reset_harness(NULL, 0, true, -1);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 511, NULL);
+        u64 got = fill_fresh(pages, 0, 511);
         CHECK(got == 511, "case 5a filled 511 pages");
         CHECK(check_filled(pages, 0, 511) == 0, "case 5a all non-null");
         CHECK(count_events(9, GFP_FAST) == 0 && count_events(9, GFP_RETRY) == 0,
@@ -289,7 +297,7 @@ int main(void)
         /* Also verify full lower-order failure cascade down to order-0 (orders 8..4 fail). */
         memset(pages, 0, sizeof(pages));
         reset_harness(NULL, 0, false, -1);
-        got = nv_rs_alloc_noncontig_fresh_pages(pages, 0, 300, NULL);
+        got = fill_fresh(pages, 0, 300);
         CHECK(got == 300, "case 5b filled 300 pages via order-0 fallback");
         CHECK(count_events(9, GFP_FAST) == 0 && count_events(9, GFP_RETRY) == 0,
               "case 5b never tries order-9");
@@ -307,7 +315,7 @@ int main(void)
         for (size_t i = 0; i < 10; i++)
             pages[i] = &sentinel;
         reset_harness(NULL, 0, false, 3);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 10, 20, NULL);
+        u64 got = fill_fresh(pages, 10, 20);
         CHECK(got == 13, "case 6a returns exact partial fill index on OOM");
         for (size_t i = 0; i < 10; i++)
             CHECK(pages[i] == &sentinel, "case 6a preserves pooled prefix");
@@ -329,7 +337,7 @@ int main(void)
         for (size_t i = 0; i < 512; i++)
             pages[i] = &sentinel;
         reset_harness(script, ARRAY_SIZE(script), false, 3);
-        u64 got = nv_rs_alloc_noncontig_fresh_pages(pages, 512, 1042, NULL);
+        u64 got = fill_fresh(pages, 512, 1042);
         CHECK(got == 1027, "case 6b returns exact partial fill index (512 + 512 + 3)");
         for (size_t i = 0; i < 512; i++)
             CHECK(pages[i] == &sentinel, "case 6b preserves pooled prefix");
@@ -367,7 +375,7 @@ int main(void)
         for (size_t i = 0; i < 768; i++)
             pages[i] = &sentinel;
         reset_harness(script_ok, ARRAY_SIZE(script_ok), true, -1);
-        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 768, 1536, NULL) == 1536,
+        CHECK(fill_fresh(pages, 768, 1536) == 1536,
               "case 8a filled 768..1536");
         CHECK(g_event_count == 2, "case 8a exact 2 events (o8 align + o9 aligned)");
         CHECK(g_events[0].order == 8 && g_events[0].gfp == GFP_FAST && g_events[0].succeeded,
@@ -385,7 +393,7 @@ int main(void)
         for (size_t i = 0; i < 784; i++)
             pages[i] = &sentinel;
         reset_harness(script_ok, ARRAY_SIZE(script_ok), true, -1);
-        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 784, 1536, NULL) == 1536,
+        CHECK(fill_fresh(pages, 784, 1536) == 1536,
               "case 8b filled 784..1536");
         CHECK(g_event_count == 5, "case 8b exact 5 events (o7+o6+o5+o4 + o9)");
         CHECK(g_events[0].order == 7 && g_events[1].order == 6 &&
@@ -401,7 +409,7 @@ int main(void)
         for (size_t i = 0; i < 10; i++)
             pages[i] = &sentinel;
         reset_harness(script_ok, ARRAY_SIZE(script_ok), true, -1);
-        CHECK(nv_rs_alloc_noncontig_fresh_pages(pages, 10, 540, NULL) == 540,
+        CHECK(fill_fresh(pages, 10, 540) == 540,
               "case 8c filled 10..540");
         CHECK(count_events(9, GFP_FAST) == 0 && count_events(9, GFP_RETRY) == 0,
               "case 8c skips unaligned order-9 when no aligned 2 MiB window fits");
