@@ -8645,11 +8645,12 @@ fn async_free_and_a_request_that_waits_meanwhile_count_one_timeout() {
 #[cfg(test)]
 #[test]
 fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
-    let send = |gsp: &mut Ga10xGsp| {
+    let send_within = |gsp: &mut Ga10xGsp, budget_ns: u64| {
         assert_eq!(gsp.short_wait_settled(), Ok(()));
-        let end = now_ns() + 500_000;
+        let end = now_ns() + budget_ns;
         gsp.rpc_inplace_staged_until(function::GSP_RM_CONTROL, &mut [0u8; 64], 24, Some(end)).map(|_| ())
     };
+    let send = |gsp: &mut Ga10xGsp| send_within(gsp, 500_000);
     let silent = |gsp: &mut Ga10xGsp| {
         for (count, free) in [(1, true), (2, false), (3, false)] {
             assert_eq!(send(gsp), Err((ETIMEDOUT, true)));
@@ -8671,6 +8672,25 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
         // a full posted ring hides what is behind it
         gsp.posted_count = 0;
         silent(gsp);
+    });
+
+    // a reply within the budget: nothing is on the way after it, and the next request goes out at once
+    let answered = |gsp: &mut Ga10xGsp| {
+        for _ in 0..3 {
+            assert_eq!(send_within(gsp, 1_000_000_000), Ok(()));
+            assert_eq!(gsp.short_wait_settled(), Ok(()));
+            assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
+        }
+    };
+    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[][..]); 3], answered);
+    let replies = [0, 1, 2].map(|seq| {
+        let mut reply = test_gmc_rpc_header(function::GSP_RM_CONTROL, seq);
+        fw::wr32(&mut reply, 8, 32).unwrap(); // length: the header alone
+        reply
+    });
+    with_test_gmc_pci(&replies.each_ref().map(|r| (nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, &r[..])), |gsp| {
+        gsp.posted_count = 0;
+        answered(gsp);
     });
 
     let rc_fn = nv_rs_core::gpu::gsp_event::active().event("RC_TRIGGERED").unwrap();

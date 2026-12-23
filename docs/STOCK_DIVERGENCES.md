@@ -301,7 +301,9 @@ a new entry starts at SD-26.
     200 ms. While a flush has no reply, no other one is sent on such a budget; later passes look for the reply. Without
     one after 10 s the flush counts as unanswered (SD-40) and the GPU gets the cooldown above, in which no such flush is
     sent either. A reply that comes late only makes room for the next flush, since memory may have been written after
-    the one it answers.
+    the one it answers. A GSP-RM that always needs more than 0.5 ms therefore never lets the worker finish such a client:
+    it stays, with a flush every 100 ms, until a close on that GPU gets a reply in its 200 ms or GSP-RM is stopped. How
+    long this request takes on these chips has not been measured.
   - *GSP-RM given up:* after the third RPC without an answer (SD-40), the retry worker's frees and flushes included,
     or another fatal error, no free is sent any more and the worker stops. Only a client whose free was confirmed before
     still gets the rest of its cleanup, unless its FB flush needs GSP-RM. The others stay retained until GSP-RM is
