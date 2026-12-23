@@ -4447,33 +4447,45 @@ static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool
         memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
 }
 
+/* The one place that turns a DMA segment and a page range into an address. True, with the address of `start_page` in
+ * `*base_out`, only when `dma_base` is page-aligned and `dma_base + ((start_page + count) << PAGE_SHIFT)`, the end of
+ * the range, fits in 64 bits; neither the shift nor the sum can wrap. Whether the pages belong to the segment is the
+ * caller's check. `*base_out` is left alone otherwise. */
+static bool nv_rs_rmapi_dma_span_base(u64 dma_base, u64 start_page, u64 count, u64 *base_out)
+{
+    u64 max_pages = (U64_MAX - dma_base) >> PAGE_SHIFT;
+
+    if ((dma_base & ~PAGE_MASK) != 0 || start_page > max_pages || count > max_pages - start_page)
+        return false;
+    *base_out = dma_base + (start_page << PAGE_SHIFT);
+    return true;
+}
+
 /* Reads each page's DMA address back from the mapped scatterlist (nv_load_dma_map_scatterlist, 620.73.04
  * nv-dma.c:327-354). One segment over the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base).
- * False when the segments do not cover every page, with the addresses read so far left in `encoded`. Behind a guard
- * page (stock divergence SD-26), which is the first page of the table and skipped, a segment has to be one or more whole
- * pages that end below 2^64: an empty first one would leave the guard page to the next, and an address past the end
- * would wrap. Anything else is refused as well: the caller still has the unpadded table to try. */
+ * False, with the addresses read so far left in `encoded`, unless every DMA segment is one or more whole pages that end
+ * within 64 bits and together they cover every page. The rule is the same with and without a guard page (stock divergence
+ * SD-26). That page is the first one of the table, so no segment being empty puts it into the first segment, where it is
+ * skipped: it neither gets an address in `encoded` nor counts as one of the allocation's pages. */
 static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
 {
-    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm);
+    u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm) >> PAGE_SHIFT;
     struct scatterlist *sg;
     unsigned int i;
-    u64 off, page = 0;
+    u64 page = 0;
 
-    if (lead) {
-        for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-            u64 addr = sg_dma_address(sg), len = sg_dma_len(sg);
-
-            if (((addr | len) & ~PAGE_MASK) || !len || len > U64_MAX - addr)
-                return false;
-        }
-    }
-    if (dm->sgt.nents == 1 && (u64)sg_dma_len(dm->sgt.sgl) >= (dm->count << PAGE_SHIFT) + lead)
-        return true;
     for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
-        for (off = lead; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
-            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
+        u64 n, base, len = sg_dma_len(sg), pages = len >> PAGE_SHIFT;
+
+        if (!len || (len & ~PAGE_MASK) != 0 ||
+            !nv_rs_rmapi_dma_span_base((u64)sg_dma_address(sg), lead, pages - lead, &base))
+            return false;
+        pages -= lead;
         lead = 0;
+        if (dm->sgt.nents == 1)
+            return pages >= dm->count;
+        for (n = 0; n < pages && page < dm->count; n++)
+            dm->encoded[page++] = base + (n << PAGE_SHIFT) + 1;
     }
     return page == dm->count;
 }
@@ -4507,7 +4519,7 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
                      dm->count, dm->sgt.orig_nents, dm->sgt.nents, padded ? 1u : 0u, bytes_nl7);
             return true;
         }
-        /* Not mapped, or mapped short: page-aligned segments cover every page, and a table that does not
+        /* Not mapped, or mapped short: page-aligned segments of whole pages cover every page, and a table that does not
          * is never used. The guard page is optional, so a padded table that failed is retried once
          * without it before the caller degrades to per-page mappings. */
         nv_rs_rmapi_dma_drop_sgt_locked(dm, mapped);
@@ -4522,6 +4534,37 @@ static inline bool nv_rs_rmapi_dma_single_sg_base(const struct nv_rs_rmapi_dma_m
     if (!dm->sg_mapped || dm->sgt.nents != 1)
         return false;
     *base_out = (u64)sg_dma_address(dm->sgt.sgl) + nv_rs_rmapi_dma_sg_lead_bytes(dm);
+    return true;
+}
+
+/* Resolves `[start_page, start_page + count)` of a record whose pages all lie in one DMA segment. False when they do
+ * not (several segments, or pages mapped one by one): the caller reads `encoded[]`. True when the request is answered:
+ * `*rc_out` is 0 with `start_page`'s address in `*base_out`, NV_RS_STATUS_INVALID_ARGUMENT for no pages or pages
+ * outside the record, or NV_RS_STATUS_INVALID_ADDRESS for a segment nv_rs_rmapi_dma_span_base refuses. `*base_out` is
+ * written on success only. */
+static bool nv_rs_rmapi_dma_try_single_span(const struct nv_rs_rmapi_dma_map *dm,
+                                            u64 start_page, u64 count,
+                                            u64 *base_out, u32 *rc_out)
+{
+    u64 dma_base, pages = dm->map_bytes ? dm->map_bytes >> PAGE_SHIFT : dm->count;
+
+    if (!count || start_page >= pages || count > pages - start_page) {
+        *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
+        return true;
+    }
+    if (dm->map_bytes || (dm->contiguous && !dm->sg_mapped)) {
+        /* One coherent allocation, or one whole-range `dma_map_page(dev, pages[0], 0, count << PAGE_SHIFT, dir)`:
+         * `encoded[0]` is the base of every page. */
+        if (!dm->count || !dm->encoded[0]) {
+            *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
+            return true;
+        }
+        dma_base = dm->encoded[0] - 1;
+    } else if (!nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
+        return false;
+    }
+    *rc_out = nv_rs_rmapi_dma_span_base(dma_base, start_page, count, base_out) ?
+              0 : NV_RS_STATUS_INVALID_ADDRESS;
     return true;
 }
 
@@ -8779,7 +8822,6 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
     dma_addr_t dma;
     u64 map_pages, sg_pages, reserved;
     bool user_pinned, created = false;
-    u64 dma_base;
     u32 rc = 0;
     int attempt = 0;
 
@@ -8992,17 +9034,8 @@ retry_lookup:
         }
         dm->needs_sync = dm_needs_sync;
     }
-    if (dm->map_bytes) {
-        if (!dm->count || !dm->encoded[0] ||
-            page_index >= (dm->map_bytes >> PAGE_SHIFT)) {
-            rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            *dma_out = (dm->encoded[0] - 1) + (page_index << PAGE_SHIFT);
-        }
-    } else if (page_index >= dm->count) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
-        *dma_out = dma_base + (page_index << PAGE_SHIFT);
+    if (nv_rs_rmapi_dma_try_single_span(dm, page_index, 1, dma_out, &rc)) {
+        /* `rc` says whether the record's single segment has the page */
     } else if (!dm->encoded[page_index]) {
         u64 req_start = alloc->contiguous ? 0 : page_index;
         u64 req_count = alloc->contiguous ? alloc->count : 1;
@@ -9044,7 +9077,7 @@ retry_lookup:
                     dm->contiguous = true;
                     for (idx = 0; idx < alloc->count; idx++)
                         dm->encoded[idx] = (u64)dma + (idx << PAGE_SHIFT) + 1;
-                    *dma_out = (u64)dma + (page_index << PAGE_SHIFT);
+                    (void)nv_rs_rmapi_dma_try_single_span(dm, page_index, 1, dma_out, &rc);
                 }
             }
         } else {
@@ -9181,52 +9214,9 @@ static inline void nv_rs_rmapi_dma_fill_contiguous(u64 base, u64 count, u64 *dma
         dmas_out[i] = base + (i << PAGE_SHIFT);
 }
 
-/* Resolves a single contiguous DMA span `[start_page, start_page + count)` from `dm`.
- * Returns true when `dm` handled the request (setting `*rc_out = 0` and `*base_out` to
- * `start_page`'s DMA address, or `*rc_out = NV_RS_STATUS_INVALID_ARGUMENT` on bounds error);
- * returns false when `dm` is multi-segment or per-page mapped. */
-static bool nv_rs_rmapi_dma_try_single_span(const struct nv_rs_rmapi_dma_map *dm,
-                                            u64 start_page, u64 count,
-                                            u64 *base_out, u32 *rc_out)
-{
-    u64 dma_base;
-
-    if (dm->map_bytes) {
-        u64 mapped_pages = dm->map_bytes >> PAGE_SHIFT;
-
-        if (!dm->count || !dm->encoded[0] ||
-            start_page > mapped_pages || count > mapped_pages - start_page) {
-            *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            *base_out = (dm->encoded[0] - 1) + (start_page << PAGE_SHIFT);
-            *rc_out = 0;
-        }
-        return true;
-    }
-    if (start_page > dm->count || count > dm->count - start_page) {
-        *rc_out = NV_RS_STATUS_INVALID_ARGUMENT;
-        return true;
-    }
-    if (nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
-        *base_out = dma_base + (start_page << PAGE_SHIFT);
-        *rc_out = 0;
-        return true;
-    }
-    /* `dm->contiguous && !dm->sg_mapped` is set exclusively after a single whole-range
-     * `dma_map_page(dev, pages[0], 0, count << PAGE_SHIFT, dir)` (mutually exclusive with
-     * `dm->sg_mapped`, which uses `nv_rs_rmapi_dma_single_sg_base` above), so every
-     * `dm->encoded[i] - 1` equals `(dm->encoded[0] - 1) + (i << PAGE_SHIFT)`. */
-    if (!dm->sg_mapped && dm->contiguous && dm->count && dm->encoded[0]) {
-        *base_out = (dm->encoded[0] - 1) + (start_page << PAGE_SHIFT);
-        *rc_out = 0;
-        return true;
-    }
-    return false;
-}
-
 /* Reads DMA addresses from an already-existing `dm` without creating or publishing any new
- * mappings. Returns true and sets `*rc_out` (0 or INVALID_ARGUMENT) when every requested page
- * is already mapped (or out of bounds); returns false when per-page mapping is still required. */
+ * mappings. Returns true and sets `*rc_out` when every requested page is already mapped, or the
+ * request is refused as in nv_rs_rmapi_dma_try_single_span; returns false when per-page mapping is still required. */
 static bool nv_rs_rmapi_dma_read_mapped(const struct nv_rs_rmapi_dma_map *dm,
                                         u64 start_page, u64 count, u64 *dmas_out,
                                         bool check_per_page, u32 *rc_out)
@@ -9305,10 +9295,8 @@ out_unlock:
     return rc;
 }
 
-/* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock.
- * When `single_seg_only` is true, writes only `*dmas_out` (the DMA base of `start_page`) when
- * `[start_page, start_page + count)` is backed by one contiguous DMA segment, or returns
- * `NV_RS_STATUS_NOT_SUPPORTED` so the caller can fall back to the per-window batched path. */
+/* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock. `single_seg_only` is
+ * the probe of nv_rs_rmapi_os_dma_single_seg, which states the contract. */
 static u32 nv_rs_rmapi_os_page_dma_batch_impl(u32 gpu_id, u64 token, u64 start_page,
                                               u64 count, u64 *dmas_out, bool single_seg_only)
 {
@@ -9600,7 +9588,7 @@ retry_lookup:
             }
         }
         if (rc == 0 && dm->contiguous) {
-            nv_rs_rmapi_dma_copy_encoded(dm, start_page, count, dmas_out);
+            (void)nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc);
         } else {
             if (rc == 0 && !created) {
                 bool any_unmapped = false;
@@ -9707,6 +9695,26 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dmas_out, false);
 }
 
+/* Asks for the one DMA segment behind pages `[start_page, start_page + count)`; the consumer is
+ * map_external_sysmem_runs_with (uvm_node.rs). A page is PAGE_SIZE and an address belongs to a page's first byte.
+ *
+ * Returns:
+ *   0                `*dma_base_out` is `start_page`'s address, page-aligned, and page `i` of the range is at
+ *                    `*dma_base_out + (i << PAGE_SHIFT)`; `*dma_base_out + (count << PAGE_SHIFT)` fits in 64 bits.
+ *   NOT_SUPPORTED    optional path declined, use nv_rs_rmapi_os_page_dma_batch: several segments, pages mapped one by
+ *                    one, a one-page allocation without a record, imported pages, no device, an unmap pending in the
+ *                    range, the whole range not admitted (sync conflict or no memory for its PFN index).
+ *   NO_MEMORY        no memory for the map, its charge or its registry slot; the batched lookup may still succeed in
+ *                    smaller windows.
+ *   INVALID_ARGUMENT no output pointer, `count == 0`, unknown token, pages outside the allocation or its record,
+ *                    another GPU's imported pages, or a device that is going away. Final.
+ *   INVALID_ADDRESS  the segment is not page-aligned or ends beyond 64 bits (nv_rs_rmapi_dma_span_base). Final: the
+ *                    batched lookup reads the same record.
+ * The caller falls back on NOT_SUPPORTED and NO_MEMORY and returns every other status.
+ *
+ * `*dma_base_out` is written on success only. A failed call leaves no mapping, record, charge or device reference
+ * behind that it created, except that a new scatterlist of several segments stays published when the call returns
+ * NOT_SUPPORTED, so the batched lookup does not map it again. A record that existed before is never changed. */
 u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out)
 {
     return nv_rs_rmapi_os_page_dma_batch_impl(gpu_id, token, start_page, count, dma_base_out, true);

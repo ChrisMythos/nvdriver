@@ -1,10 +1,12 @@
 """Host C verification of rmapi_node O(1) needs-sync and single-segment DMA lifecycle.
 
 Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi_node.c`
-(`nv_rs_rmapi_dma_single_sg_base`, `nv_rs_dev_dma_skip_sync_safe`,
+(`nv_rs_rmapi_dma_span_base`, `nv_rs_rmapi_dma_map_whole`,
+`nv_rs_rmapi_dma_single_sg_base`, `nv_rs_dev_dma_skip_sync_safe`,
 `nv_rs_dma_check_needs_sync`, `nv_rs_dma_check_whole_sg_sync`,
 `nv_rs_rmapi_dma_copy_encoded`, `nv_rs_rmapi_dma_fill_contiguous`,
 `nv_rs_rmapi_dma_try_single_span`, `nv_rs_rmapi_dma_read_mapped`,
+`nv_rs_rmapi_os_page_dma`, `nv_rs_rmapi_os_page_dma_peek_batch`,
 `nv_rs_rmapi_os_page_dma_batch_impl`, `nv_rs_rmapi_os_page_dma_batch`,
 `nv_rs_rmapi_os_dma_single_seg`, and the cleanup of a failed attempt behind
 `nv_rs_rmapi_dma_map_unmap_pending_unlock`) against minimal host stubs, under both
@@ -95,6 +97,7 @@ def extract_c_struct(source: str, name: str) -> str:
 
 HARNESS_PREFIX = r"""
 #include <assert.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -116,10 +119,14 @@ typedef uint64_t dma_addr_t;
 #define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
 
 #define NV_RS_STATUS_BUSY_RETRY       0x00000003u
+#define NV_RS_STATUS_INVALID_ADDRESS  0x0000001eu
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x0000001fu
 #define NV_RS_STATUS_NO_MEMORY        0x00000051u
 #define NV_RS_STATUS_NOT_SUPPORTED    0x00000056u
+#define NV_RS_STATUS_OBJECT_NOT_FOUND 0x00000057u
 #define NV_RS_DMA_SCAN_BUDGET         256u
+#define NV_RS_DMA_MAX_SEGMENT_SIZE    0x80000000u
+#define pr_debug(...) ((void)0)
 
 struct list_head {
     struct list_head *next, *prev;
@@ -332,12 +339,15 @@ enum mock_whole_mode {
     WHOLE_FAIL = 0,
     WHOLE_SINGLE_SG = 1,
     WHOLE_MULTI_SG = 2,
+    WHOLE_GIVEN = 3, /* the test filled g_mock_sgl and g_mock_nents */
 };
 
 static struct nv_rs_rmapi_alloc *g_active_alloc;
 static struct device *g_active_dev;
 static struct nv_rs_rmapi_dma_map *g_reg_dm;
 static struct scatterlist g_mock_sgl[2];
+static unsigned int g_mock_nents;
+static bool g_dev_gone;
 static enum mock_whole_mode g_whole_mode = WHOLE_SINGLE_SG;
 /* The step that runs out of memory, and how many more times it does. */
 enum mock_oom_site {
@@ -355,6 +365,10 @@ static u32 g_per_page_rc;
 static int g_pending_unmap_rc;
 static u64 g_pending_first, g_pending_end; /* pages the pending unmap covers */
 static u32 g_whole_sync_admit_rc;
+static u32 g_admit_rc;
+static bool g_page_dma_set;
+static dma_addr_t g_page_dma; /* what dma_map_page returns when g_page_dma_set */
+static u64 g_mapped_page_bytes; /* bytes dma_map_page has mapped now */
 static int g_charge_map_calls;
 static int g_map_whole_calls;
 static int g_reg_insert_calls;
@@ -401,7 +415,7 @@ static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
 static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
 {
     (void)gpu_id;
-    return dev != NULL && dev == g_active_dev;
+    return dev != NULL && dev == g_active_dev && !g_dev_gone;
 }
 
 static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
@@ -433,6 +447,8 @@ static u32 nv_rs_rmapi_dma_can_admit_range_budget_locked(const struct nv_rs_rmap
                                                          bool needs_sync, size_t *budget)
 {
     (void)exclude; (void)budget;
+    if (g_admit_rc != 0)
+        return g_admit_rc;
     /* Simulate full-allocation sorted-PFN index budget exhaustion for sync-required whole-range
      * admission (`start == 0 && count == alloc->count`), while subrange admission succeeds. */
     if (needs_sync && start == 0 && count == alloc->count && g_whole_sync_admit_rc != 0)
@@ -503,41 +519,39 @@ static int nv_rs_rmapi_alloc_dma_dir(const struct nv_rs_rmapi_alloc *alloc)
     return 0;
 }
 
-static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct page **pages)
+/* What the production `nv_rs_rmapi_dma_map_whole` works on. */
+static int sg_alloc_table_from_pages_segment(struct sg_table *sgt, struct page **pages, unsigned int count,
+                                             unsigned int offset, unsigned long size,
+                                             unsigned int max_segment, unsigned int gfp)
 {
-    (void)pages;
+    (void)pages; (void)max_segment; (void)gfp;
+    assert(offset == 0 && size == (unsigned long)count << PAGE_SHIFT);
     g_map_whole_calls++;
     if (g_whole_mode == WHOLE_FAIL)
-        return false;
-    g_mapped_tables++;
+        return -1;
     if (g_whole_mode == WHOLE_SINGLE_SG) {
+        g_mock_nents = 1;
         g_mock_sgl[0].dma_address = 0x80000000ULL;
-        g_mock_sgl[0].dma_length = (unsigned int)(dm->count << PAGE_SHIFT);
-        dm->sgt.sgl = g_mock_sgl;
-        dm->sgt.nents = 1;
-        dm->sgt.orig_nents = 1;
-        dm->sg_mapped = true;
-        return true;
-    }
-    /* WHOLE_MULTI_SG: split evenly across 2 non-adjacent DMA segments. */
-    assert(dm->count >= 4 && (dm->count % 2) == 0);
-    {
-        u64 half = dm->count / 2;
-        u64 i;
+        g_mock_sgl[0].dma_length = (unsigned int)size;
+    } else if (g_whole_mode == WHOLE_MULTI_SG) {
+        /* split evenly across 2 non-adjacent DMA segments */
+        assert(count >= 4 && count % 2 == 0);
+        g_mock_nents = 2;
         g_mock_sgl[0].dma_address = 0x40000000ULL;
-        g_mock_sgl[0].dma_length = (unsigned int)(half << PAGE_SHIFT);
         g_mock_sgl[1].dma_address = 0x50000000ULL;
-        g_mock_sgl[1].dma_length = (unsigned int)(half << PAGE_SHIFT);
-        dm->sgt.sgl = g_mock_sgl;
-        dm->sgt.nents = 2;
-        dm->sgt.orig_nents = 2;
-        for (i = 0; i < half; i++)
-            dm->encoded[i] = 0x40000000ULL + (i << PAGE_SHIFT) + 1;
-        for (i = 0; i < half; i++)
-            dm->encoded[half + i] = 0x50000000ULL + (i << PAGE_SHIFT) + 1;
-        dm->sg_mapped = true;
-        return true;
+        g_mock_sgl[0].dma_length = g_mock_sgl[1].dma_length = (unsigned int)(size / 2);
     }
+    sgt->sgl = g_mock_sgl;
+    sgt->nents = g_mock_nents;
+    sgt->orig_nents = g_mock_nents;
+    return 0;
+}
+
+static int dma_map_sgtable(struct device *dev, struct sg_table *sgt, int dir, unsigned long attrs)
+{
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+    g_mapped_tables++;
+    return 0;
 }
 
 static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
@@ -579,6 +593,13 @@ static void nv_rs_dma_reg_clear_needs_sync(const struct nv_rs_rmapi_alloc *alloc
 }
 
 /* No mapping of this harness gets the guard page of SD-26 (test_rmapi_amdv1_nl7_guard.py covers those). */
+static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm, struct page **pages, u64 *bytes_nl7_out)
+{
+    (void)dm; (void)pages;
+    *bytes_nl7_out = 0;
+    return false;
+}
+
 static void __free_page(struct page *page)
 {
     (void)page;
@@ -597,6 +618,12 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir,
 {
     (void)dir;
     assert(dev->refcnt > 1 && sgt->nents != 0 && attrs == DMA_ATTR_SKIP_CPU_SYNC);
+    if (nv_rs_rmapi_alloc_lock.locked) {
+        /* `nv_rs_rmapi_dma_map_whole` drops a table it does not use, before anyone else can see the record */
+        assert(nv_rs_rmapi_total_pending_dma_unmaps == 0 && g_reg_dm == NULL && g_mapped_tables == 1);
+        g_mapped_tables--;
+        return;
+    }
     /* unlocked, and visible to lookups that would alias these pages */
     assert(nv_rs_rmapi_alloc_lock.locked == 0 && nv_rs_rmapi_total_pending_dma_unmaps == 1);
     assert(nv_rs_rmapi_pending_unmap_list.next != &nv_rs_rmapi_pending_unmap_list);
@@ -646,8 +673,9 @@ static bool nv_rs_rmapi_extra_charge_try_reclaim(u32 rc, int *attempt, u64 fresh
 static dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t off,
                                size_t size, int dir)
 {
-    (void)dev; (void)off; (void)size; (void)dir;
-    return page_to_phys(page);
+    (void)dev; (void)off; (void)dir;
+    g_mapped_page_bytes += size;
+    return g_page_dma_set ? g_page_dma : page_to_phys(page);
 }
 
 static bool dma_mapping_error(struct device *dev, dma_addr_t addr)
@@ -659,7 +687,9 @@ static bool dma_mapping_error(struct device *dev, dma_addr_t addr)
 static void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size,
                                  int dir, unsigned long attrs)
 {
-    (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+    (void)dev; (void)dir; (void)attrs;
+    assert(size <= g_mapped_page_bytes && (!g_page_dma_set || addr == g_page_dma));
+    g_mapped_page_bytes -= size;
 }
 
 static u32 nv_rs_rmapi_dma_mark_needs_sync_range_peers_locked(
@@ -668,6 +698,38 @@ static u32 nv_rs_rmapi_dma_mark_needs_sync_range_peers_locked(
 {
     (void)alloc; (void)gpu_id; (void)dm; (void)start; (void)count; (void)bits; (void)budget;
     return 0;
+}
+
+/* The scalar lookup's variants of the helpers above. */
+static int nv_rs_rmapi_has_pending_dma_unmap_locked(const struct nv_rs_rmapi_alloc *alloc, u64 start, u64 count)
+{
+    return nv_rs_rmapi_has_pending_dma_unmap_budget_locked(alloc, start, count, NULL);
+}
+
+static u32 nv_rs_rmapi_dma_can_admit_range_locked(const struct nv_rs_rmapi_alloc *alloc,
+                                                  struct nv_rs_rmapi_dma_map *exclude,
+                                                  u64 start, u64 count, bool needs_sync)
+{
+    return nv_rs_rmapi_dma_can_admit_range_budget_locked(alloc, exclude, start, count, needs_sync, NULL);
+}
+
+static u32 nv_rs_rmapi_dma_mark_needs_sync_range_locked(const struct nv_rs_rmapi_alloc *alloc, u32 gpu_id,
+                                                        struct nv_rs_rmapi_dma_map *dm, u64 start, u64 count)
+{
+    return nv_rs_rmapi_dma_mark_needs_sync_range_peers_locked(alloc, gpu_id, dm, start, count, NULL, NULL);
+}
+
+static u64 nv_rs_rmapi_dma_sg_pages(u64 count) { return count ? 1 : 0; }
+static u64 nv_rs_rmapi_dma_map_pages(u64 count)
+{
+    return nv_rs_rmapi_dma_array_pages(count) + nv_rs_rmapi_dma_sg_pages(count);
+}
+
+static void nv_rs_rmapi_dma_map_note_page_mapped(struct nv_rs_rmapi_dma_map *dm,
+                                                 const struct nv_rs_rmapi_alloc *alloc, u64 page)
+{
+    (void)alloc; (void)page;
+    dm->mapped_pages_count++;
 }
 
 static void nv_rs_rmapi_dma_map_drop_pfn_bits(struct nv_rs_rmapi_dma_map *dm)
@@ -743,6 +805,10 @@ static void reset_lifecycle(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
     g_pending_first = 0;
     g_pending_end = U64_MAX;
     g_whole_sync_admit_rc = 0;
+    g_admit_rc = 0;
+    g_dev_gone = false;
+    g_page_dma_set = false;
+    g_mapped_page_bytes = 0;
     g_charge_map_calls = 0;
     g_map_whole_calls = 0;
     g_reg_insert_calls = 0;
@@ -751,6 +817,247 @@ static void reset_lifecycle(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
     g_mapped_tables = 0;
     g_discard_calls = 0;
     g_per_page_calls = 0;
+}
+
+enum { TABLE_PAGES = 8 };
+#define P(n) ((u64)(n) << PAGE_SHIFT)
+#define SEG  0x80000000ULL
+
+/* The address contract: a range of a record's single DMA segment at `base`, through every lookup. */
+static const struct {
+    u64 base, record_pages, start, count;
+    u32 rc;
+} span_cases[] = {
+    { SEG, 8, 0, 8, 0 },
+    { SEG, 8, 0, 1, 0 },
+    { SEG, 8, 3, 4, 0 },
+    { SEG, 8, 7, 1, 0 },
+    { 0, 8, 0, 8, 0 },
+    /* no pages */
+    { SEG, 8, 0, 0, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, 8, 0, NV_RS_STATUS_INVALID_ARGUMENT },
+    /* outside the allocation, also where start + count or start << PAGE_SHIFT wraps */
+    { SEG, 8, 0, 9, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, 7, 2, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, 8, 1, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, 9, 1, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, 1, U64_MAX, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, U64_MAX, 1, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, U64_MAX, U64_MAX, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 8, 1ULL << 52, 1, NV_RS_STATUS_INVALID_ARGUMENT },
+    /* inside the allocation, outside the record */
+    { SEG, 4, 3, 1, 0 },
+    { SEG, 4, 3, 2, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SEG, 4, 4, 1, NV_RS_STATUS_INVALID_ARGUMENT },
+    /* the end of the range is the last address that fits */
+    { 0 - P(9), 8, 0, 8, 0 },
+    { 0 - P(9), 8, 7, 1, 0 },
+    { 0 - P(8), 8, 0, 7, 0 },
+    { 0 - P(8), 8, 6, 1, 0 },
+    /* the end is 2^64 */
+    { 0 - P(8), 8, 0, 8, NV_RS_STATUS_INVALID_ADDRESS },
+    { 0 - P(8), 8, 7, 1, NV_RS_STATUS_INVALID_ADDRESS },
+    { 0 - P(1), 8, 0, 1, NV_RS_STATUS_INVALID_ADDRESS },
+    /* the start wraps: to 0, and to an aligned address behind it */
+    { 0 - P(1), 8, 1, 1, NV_RS_STATUS_INVALID_ADDRESS },
+    { 0 - P(1), 8, 5, 2, NV_RS_STATUS_INVALID_ADDRESS },
+    /* only the end wraps */
+    { 0 - P(4), 8, 2, 4, NV_RS_STATUS_INVALID_ADDRESS },
+    /* not page-aligned */
+    { SEG + 1, 8, 0, 1, NV_RS_STATUS_INVALID_ADDRESS },
+    { SEG + 0x800, 8, 3, 4, NV_RS_STATUS_INVALID_ADDRESS },
+    { SEG + 0x800, 8, 8, 1, NV_RS_STATUS_INVALID_ARGUMENT },
+};
+
+/* The scatterlists a whole-allocation mapping can come back with. One that does not give every page an address is
+ * dropped, and the pages are mapped one by one. */
+static const struct {
+    struct scatterlist seg[2];
+    unsigned int nents;
+    bool used;
+    u32 probe_rc;
+} table_cases[] = {
+    { { { SEG, P(8) } }, 1, true, 0 },
+    { { { SEG, P(9) } }, 1, true, 0 },
+    { { { 0 - P(9), P(8) } }, 1, true, 0 },
+    { { { 0 - P(8), P(8) } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { 0 - P(1), P(8) } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG + 0x800, P(8) } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(7) } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(7) + 0x800 } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(4) }, { 2 * SEG, P(4) } }, 2, true, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(4) }, { 0 - P(5), P(4) } }, 2, true, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(4) }, { 0 - P(1), P(4) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(4) }, { 2 * SEG + 8, P(4) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(4) }, { 2 * SEG, P(3) + 0x800 } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+};
+
+/* The statuses decided before a record is read. */
+enum refusal {
+    NO_OUTPUT, UNKNOWN_TOKEN, IMPORTED, IMPORTED_BY_OTHER_GPU, NO_DEVICE, DEVICE_GONE, SYNC_CONFLICT,
+};
+static const struct {
+    enum refusal why;
+    u32 probe_rc, batch_rc;
+} refusal_cases[] = {
+    { NO_OUTPUT, NV_RS_STATUS_INVALID_ARGUMENT, NV_RS_STATUS_INVALID_ARGUMENT },
+    { UNKNOWN_TOKEN, NV_RS_STATUS_INVALID_ARGUMENT, NV_RS_STATUS_INVALID_ARGUMENT },
+    { IMPORTED, NV_RS_STATUS_NOT_SUPPORTED, 0 },
+    { IMPORTED_BY_OTHER_GPU, NV_RS_STATUS_INVALID_ARGUMENT, NV_RS_STATUS_INVALID_ARGUMENT },
+    { NO_DEVICE, NV_RS_STATUS_NOT_SUPPORTED, 0 },
+    { DEVICE_GONE, NV_RS_STATUS_INVALID_ARGUMENT, NV_RS_STATUS_INVALID_ARGUMENT },
+    { SYNC_CONFLICT, NV_RS_STATUS_NOT_SUPPORTED, NV_RS_STATUS_NOT_SUPPORTED },
+};
+
+enum record_kind { RECORD_SG, RECORD_CONTIGUOUS, RECORD_COHERENT, RECORD_KINDS };
+#define CANARY 0xfeedfacecafebeefULL
+
+static void check_span_cases(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
+{
+    for (size_t c = 0; c < ARRAY_SIZE(span_cases); c++) {
+        const u64 base = span_cases[c].base, start = span_cases[c].start, count = span_cases[c].count;
+        const u64 first = base + P(start);
+        const u32 want = span_cases[c].rc;
+
+        for (int kind = 0; kind < RECORD_KINDS; kind++) {
+            struct scatterlist segment = { base, (unsigned int)P(span_cases[c].record_pages) };
+            u64 one = CANARY, out[TABLE_PAGES];
+            struct nv_rs_rmapi_dma_map *dm;
+            u32 rc = 99;
+
+            reset_lifecycle(dev, alloc);
+            dm = alloc_dm(TABLE_PAGES);
+            dm->dev = nv_rs_rmapi_gpu_device_get(0);
+            dm->alloc_token = alloc->token;
+            dm->count = kind == RECORD_COHERENT ? 1 : span_cases[c].record_pages;
+            if (kind == RECORD_SG) {
+                dm->sg_mapped = true;
+                dm->sgt = (struct sg_table){ .sgl = &segment, .nents = 1, .orig_nents = 1 };
+            } else {
+                dm->contiguous = kind == RECORD_CONTIGUOUS;
+                dm->map_bytes = kind == RECORD_COHERENT ? P(span_cases[c].record_pages) : 0;
+                for (u64 i = 0; i < dm->count; i++)
+                    dm->encoded[i] = base + P(i) + 1;
+            }
+            g_reg_dm = dm;
+
+            assert(nv_rs_rmapi_dma_try_single_span(dm, start, count, &one, &rc));
+            assert(rc == want && one == (want ? CANARY : first));
+
+            one = CANARY;
+            assert(nv_rs_rmapi_os_dma_single_seg(0, alloc->token, start, count, &one) == want);
+            assert(one == (want ? CANARY : first));
+
+            for (int peek = 0; peek < 2; peek++) {
+                for (u64 i = 0; i < TABLE_PAGES; i++)
+                    out[i] = CANARY;
+                rc = peek ? nv_rs_rmapi_os_page_dma_peek_batch(0, alloc->token, start, count, out) :
+                            nv_rs_rmapi_os_page_dma_batch(0, alloc->token, start, count, out);
+                assert(rc == want);
+                for (u64 i = 0; i < TABLE_PAGES; i++)
+                    assert(out[i] == (!want && i < count ? first + P(i) : CANARY));
+            }
+            if (count == 1) {
+                one = CANARY;
+                assert(nv_rs_rmapi_os_page_dma(0, alloc->token, start, &one) == want);
+                assert(one == (want ? CANARY : first));
+            }
+            /* the record that was there is still there */
+            assert(g_reg_dm == dm && g_reg_remove_calls == 0 && g_charge_map_calls == 0);
+            assert(dev->refcnt == 2 && nv_rs_rmapi_alloc_lock.locked == 0);
+        }
+    }
+}
+
+static void check_table_cases(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
+{
+    for (size_t c = 0; c < ARRAY_SIZE(table_cases); c++) {
+        const bool used = table_cases[c].used;
+        u64 one = CANARY, out[TABLE_PAGES];
+        u32 rc;
+
+        reset_lifecycle(dev, alloc);
+        reset_probes(U64_MAX);
+        g_whole_mode = WHOLE_GIVEN;
+        g_mock_nents = table_cases[c].nents;
+        memcpy(g_mock_sgl, table_cases[c].seg, sizeof(g_mock_sgl));
+
+        rc = nv_rs_rmapi_os_dma_single_seg(0, alloc->token, 0, TABLE_PAGES, &one);
+        assert(rc == table_cases[c].probe_rc && one == (rc ? CANARY : table_cases[c].seg[0].dma_address));
+        assert((g_reg_dm != NULL) == used && g_mapped_tables == used && dev->refcnt == 1 + used);
+        assert(g_charged_fresh == (used ? 2 : 0) && g_charged_reserved == used);
+
+        assert(nv_rs_rmapi_os_page_dma_batch(0, alloc->token, 0, TABLE_PAGES, out) == 0);
+        assert(g_map_whole_calls == (used ? 1 : 2) && g_per_page_calls == !used);
+        assert(g_reg_dm != NULL && g_reg_dm->sg_mapped == used && g_mapped_tables == used);
+        for (u64 i = 0, seg = 0, left = 0, addr = 0; used && i < TABLE_PAGES; i++, left--, addr += PAGE_SIZE) {
+            if (left == 0) {
+                addr = table_cases[c].seg[seg].dma_address;
+                left = table_cases[c].seg[seg++].dma_length >> PAGE_SHIFT;
+            }
+            assert(out[i] == addr);
+        }
+    }
+}
+
+static void check_refusal_cases(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
+{
+    static u64 imported[TABLE_PAGES];
+
+    for (size_t c = 0; c < ARRAY_SIZE(refusal_cases); c++) {
+        const enum refusal why = refusal_cases[c].why;
+        const u64 token = alloc->token + (why == UNKNOWN_TOKEN);
+        u64 one = CANARY, out[TABLE_PAGES];
+
+        reset_lifecycle(why == NO_DEVICE ? NULL : dev, alloc);
+        g_dev_gone = why == DEVICE_GONE;
+        g_admit_rc = why == SYNC_CONFLICT ? NV_RS_STATUS_NOT_SUPPORTED : 0;
+        alloc->external_dma = why == IMPORTED || why == IMPORTED_BY_OTHER_GPU;
+        alloc->external_gpu_id = why == IMPORTED_BY_OTHER_GPU;
+        alloc->external_dma_addrs = imported;
+        assert(nv_rs_rmapi_os_dma_single_seg(0, token, 0, TABLE_PAGES, why == NO_OUTPUT ? NULL : &one) ==
+               refusal_cases[c].probe_rc);
+        assert(one == CANARY);
+        assert(nv_rs_rmapi_os_page_dma_batch(0, token, 0, TABLE_PAGES, why == NO_OUTPUT ? NULL : out) ==
+               refusal_cases[c].batch_rc);
+        assert(g_reg_dm == NULL && g_charge_map_calls == 0 && g_map_whole_calls == 0);
+        assert(dev->refcnt == 1 && nv_rs_rmapi_alloc_lock.locked == 0);
+    }
+    alloc->external_dma = false;
+    alloc->external_dma_addrs = NULL;
+}
+
+/* A physically contiguous allocation whose one `dma_map_page` ends at 2^64: page 0 has an address, the last page has
+ * none. A lookup that made the record for the refused range takes it down again. */
+static void check_contiguous_creation(struct device *dev, struct nv_rs_rmapi_alloc *alloc)
+{
+    static const struct { u64 start, count; u32 rc; } cases[] = {
+        { 0, TABLE_PAGES, NV_RS_STATUS_INVALID_ADDRESS },
+        { TABLE_PAGES - 1, 1, NV_RS_STATUS_INVALID_ADDRESS },
+        { 0, 1, 0 },
+    };
+
+    alloc->contiguous = true;
+    for (size_t c = 0; c < ARRAY_SIZE(cases); c++) {
+        for (int scalar = 0; scalar < 1 + (cases[c].count == 1); scalar++) {
+            const bool kept = cases[c].rc == 0;
+            u64 out[TABLE_PAGES] = { CANARY };
+            u32 rc;
+
+            reset_lifecycle(dev, alloc);
+            reset_probes(U64_MAX);
+            g_whole_mode = WHOLE_FAIL;
+            g_page_dma_set = true;
+            g_page_dma = 0 - P(TABLE_PAGES);
+            rc = scalar ? nv_rs_rmapi_os_page_dma(0, alloc->token, cases[c].start, out) :
+                          nv_rs_rmapi_os_page_dma_batch(0, alloc->token, cases[c].start, cases[c].count, out);
+            assert(rc == cases[c].rc && out[0] == (rc ? CANARY : g_page_dma));
+            assert((g_reg_dm != NULL) == kept && dev->refcnt == 1 + kept);
+            assert(g_mapped_page_bytes == (kept ? P(TABLE_PAGES) : 0));
+            assert(kept || (g_charged_fresh == 0 && g_charged_reserved == 0));
+        }
+    }
+    alloc->contiguous = false;
 }
 
 int main(void)
@@ -1308,6 +1615,12 @@ int main(void)
         }
     }
 
+    /* 5. The contract stated at `nv_rs_rmapi_os_dma_single_seg`, case by case. */
+    check_span_cases(&pdev.dev, &life_alloc);
+    check_table_cases(&pdev.dev, &life_alloc);
+    check_refusal_cases(&pdev.dev, &life_alloc);
+    check_contiguous_creation(&pdev.dev, &life_alloc);
+
     reset_lifecycle(NULL, NULL);
     assert(pdev.dev.refcnt == 1);
     return 0;
@@ -1320,6 +1633,7 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         cleanup_fns = (
             "nv_rs_rmapi_dma_free_sg_pad",
+            "nv_rs_rmapi_dma_drop_sgt_locked",
             "nv_rs_rmapi_return_map_charge",
             "nv_rs_rmapi_dma_map_free_locked",
             "nv_rs_rmapi_uncharge_extra",
@@ -1332,6 +1646,9 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_dma_sg_lead_bytes",
             "nv_rs_dma_sg_walk_start",
             "nv_rs_dma_sg_walk_next",
+            "nv_rs_rmapi_dma_span_base",
+            "nv_rs_rmapi_dma_load_segments",
+            "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
             "nv_rs_dev_dma_skip_sync_safe",
             "nv_rs_dma_check_needs_sync",
@@ -1343,6 +1660,8 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
             "nv_rs_rmapi_os_page_dma_batch_impl",
         )
         public_fns = (
+            "nv_rs_rmapi_os_page_dma",
+            "nv_rs_rmapi_os_page_dma_peek_batch",
             "nv_rs_rmapi_os_page_dma_batch",
             "nv_rs_rmapi_os_dma_single_seg",
         )

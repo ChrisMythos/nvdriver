@@ -5,7 +5,7 @@ Compiles the exact production functions extracted from `kernel-open/nvidia/rmapi
 `nv_rs_dev_translating_domain`, `nv_rs_dev_iommu_is_amd_vi`,
 `nv_rs_dev_has_amdv1_8k_iommu`, `nv_rs_sg_amdv1_nl7_bytes`, `nv_rs_rmapi_dma_sg_table_pages`,
 `nv_rs_rmapi_dma_try_pad_amdv1_sgt`, `nv_rs_rmapi_dma_drop_sgt_locked`,
-`nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
+`nv_rs_rmapi_dma_span_base`, `nv_rs_rmapi_dma_load_segments`, `nv_rs_rmapi_dma_map_whole`,
 `nv_rs_rmapi_dma_single_sg_base`, `nv_rs_rmapi_dma_unmap_whole_discard`,
 `nv_rs_dma_sg_walk_start`, `nv_rs_dma_sg_walk_next`, `nv_rs_dma_sync_range`,
 `nv_rs_dev_dma_skip_sync_safe`, `nv_rs_dma_check_needs_sync`,
@@ -266,7 +266,10 @@ static bool g_dma_offset_map; /* every CPU segment is a DMA segment at its physi
 #define DMA_OFFSET 0x800000000ULL
 static u64 g_multi_dma_seg0_len;
 static bool g_multi_dma_seg0_empty;
-static dma_addr_t g_dma_iova_base = 0x100000000ULL;
+#define USUAL_IOVA 0x100000000ULL
+static dma_addr_t g_dma_iova_base = USUAL_IOVA;
+/* Not 0: after this many mappings the segments are the usual ones again, one from USUAL_IOVA on. */
+static unsigned int g_layout_maps;
 
 static u64 nv_rs_rmapi_total_pool_pages(void) { return 0; }
 static u64 nv_rs_rmapi_total_max_pages(void) { return g_budget_limit; }
@@ -475,6 +478,11 @@ static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
         sgt->sgl[1].dma_address = g_dma_iova_base + 0x40000000ULL;
         sgt->sgl[1].dma_length = (unsigned int)(total - first_len);
     }
+    if (g_layout_maps && --g_layout_maps == 0) {
+        g_multi_dma_seg = g_multi_dma_seg0_empty = false;
+        g_multi_dma_seg0_len = 0;
+        g_dma_iova_base = USUAL_IOVA;
+    }
     return 0;
 }
 
@@ -586,6 +594,7 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
 
 /* What the two lookups need besides the functions above. The registry holds one map. */
 #define NV_RS_STATUS_BUSY_RETRY       0x00000003u
+#define NV_RS_STATUS_INVALID_ADDRESS  0x0000001eu
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x0000001fu
 #define NV_RS_STATUS_NO_MEMORY        0x00000051u
 #define NV_RS_STATUS_NOT_SUPPORTED    0x00000056u
@@ -1476,11 +1485,12 @@ int main(void)
         free(dm);
     }
 
-    /* 8e. An unusable DMA segment refuses a table with a guard page, and the unpadded one is mapped instead. */
+    /* 8e. An unusable DMA segment refuses a table with a guard page, and the unpadded one is mapped instead. One
+     *     without a guard page is held to the same rule: when its segments are no better, nothing stays mapped. */
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
     build_contig_pages(backing + N_32M / 2, ptrs + N_32M / 2, N_32M / 2, 0x300002ULL);
     {
-        const dma_addr_t usual = g_dma_iova_base, last_page = 0 - (dma_addr_t)PAGE_SIZE;
+        const dma_addr_t usual = USUAL_IOVA, last_page = 0 - (dma_addr_t)PAGE_SIZE;
         const struct { bool multi, empty; u64 seg0_len; dma_addr_t base; } unusable[] = {
             { true, false, 4 * PAGE_SIZE + 0x800ULL, usual }, /* two that meet inside a page */
             /* two that meet inside the guard page: the first real page would start at an unaligned address */
@@ -1492,26 +1502,30 @@ int main(void)
         };
 
         for (size_t c = 0; c < ARRAY_SIZE(unusable); c++) {
-            g_multi_dma_seg = unusable[c].multi;
-            g_multi_dma_seg0_len = unusable[c].seg0_len;
-            g_multi_dma_seg0_empty = unusable[c].empty;
-            g_dma_iova_base = unusable[c].base;
-            g_dma_map_calls = 0;
-            g_dma_unmap_calls = 0;
-            g_alloc_page_calls = 0;
-            dm = alloc_dm(&dev_amd, N_32M);
-            assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == true);
-            assert(g_dma_map_calls == 2 && g_dma_unmap_calls == 1 && g_alloc_page_calls == 1);
-            assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_live_pad_pages == 0);
-            assert(g_extra_charged == 0 && g_live_sg_tables == 1);
-            nv_rs_rmapi_dma_unmap_whole_discard(dm);
-            free(dm);
+            for (unsigned int refused = 1; refused <= 2; refused++) {
+                const bool used = refused == 1; /* the unpadded table */
+                u64 base = 0;
+
+                g_multi_dma_seg = unusable[c].multi;
+                g_multi_dma_seg0_len = unusable[c].seg0_len;
+                g_multi_dma_seg0_empty = unusable[c].empty;
+                g_dma_iova_base = unusable[c].base;
+                g_layout_maps = refused;
+                g_dma_map_calls = 0;
+                g_dma_unmap_calls = 0;
+                g_alloc_page_calls = 0;
+                dm = alloc_dm(&dev_amd, N_32M);
+                assert(nv_rs_rmapi_dma_map_whole(dm, ptrs) == used && dm->sg_mapped == used);
+                assert(g_dma_map_calls == 2 && g_dma_unmap_calls == refused && g_alloc_page_calls == 1);
+                assert(dm->sg_pad_page == NULL && dm->sg_pad_charge == 0 && g_live_pad_pages == 0);
+                assert(g_extra_charged == 0 && g_live_sg_tables == used && g_live_dma_maps == used);
+                assert(all_encoded_clear(dm));
+                assert(nv_rs_rmapi_dma_single_sg_base(dm, &base) == used && base == (used ? USUAL_IOVA : 0));
+                nv_rs_rmapi_dma_unmap_whole_discard(dm);
+                free(dm);
+            }
         }
-        g_dma_iova_base = usual;
-        g_multi_dma_seg0_empty = false;
     }
-    g_multi_dma_seg = false;
-    g_multi_dma_seg0_len = 0;
     assert(g_live_dma_maps == 0 && g_live_sg_tables == 0 && g_live_pad_pages == 0 && g_extra_charged == 0);
     build_contig_pages(backing, ptrs, N_32M, 0x100002ULL);
 
@@ -1758,6 +1772,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
         fns.extend([
             "nv_rs_rmapi_dma_try_pad_amdv1_sgt",
             "nv_rs_rmapi_dma_drop_sgt_locked",
+            "nv_rs_rmapi_dma_span_base",
             "nv_rs_rmapi_dma_load_segments",
             "nv_rs_rmapi_dma_map_whole",
             "nv_rs_rmapi_dma_single_sg_base",
