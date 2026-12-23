@@ -8506,6 +8506,18 @@ mod tests {
         slot
     }
 
+    /// A managed page of `owner` whose PTEs munmap could not remove yet; returns its slot.
+    fn push_page_to_unmap(owner: usize, base: u64) -> usize {
+        // SAFETY: as in `push_unmapped_page`.
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let (slot, _) = push_managed_page(ranges, owner, base);
+        let range = &mut ranges.as_mut_slice()[slot];
+        range.active = false;
+        range.pending_free = true;
+        range.unmap_pending = true;
+        slot
+    }
+
     fn managed_range(slot: usize) -> ManagedRange {
         // SAFETY: as in `push_tree`; the record is copied out.
         unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice()[slot]
@@ -8613,17 +8625,7 @@ mod tests {
             push_tree(OWNER, 4, TreeHold::Normal);
             TLB_FLUSH_OK.with(|ok| ok.set(false));
             let slot = if failed_in_drain {
-                // munmap flushed both trees but could not remove the PTEs yet.
-                let slot = {
-                    // SAFETY: single-threaded test; the reference ends with this block.
-                    let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-                    let (slot, _) = push_managed_page(ranges, OWNER, 0x2_0000_0000);
-                    let range = &mut ranges.as_mut_slice()[slot];
-                    range.active = false;
-                    range.pending_free = true;
-                    range.unmap_pending = true;
-                    slot
-                };
+                let slot = push_page_to_unmap(OWNER, 0x2_0000_0000);
                 drain_deferred_tlb_and_frees(false);
                 slot
             } else {
@@ -8637,6 +8639,134 @@ mod tests {
             assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, true));
             assert_eq!(taken_flushes(), [3, 4]);
             assert!(managed_range(slot).pending_free && !flush_flag(), "waits for the hold");
+            release_real_flush_fixture();
+        }
+    }
+
+    /// An eager managed mapping whose invalidate could not be confirmed under `mmap_lock` leaves it owed by
+    /// its tree, so the next drain makes it up; the flag alone would flush nothing.
+    #[test]
+    fn an_unconfirmed_eager_flush_stays_owed_until_the_drain_confirms_it() {
+        const OWNER: usize = 1;
+        let _guard = RealFlushGuard;
+        push_tree(OWNER, 0x2900, TreeHold::Normal);
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        {
+            // SAFETY: single-threaded test; the reference ends with this block.
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            flush_eager_managed_trees_trylock(trees.as_mut_slice(), OWNER);
+        }
+        assert_eq!(taken_flushes(), [0x2900]);
+        assert!(flush_flag());
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, true));
+        assert_eq!(taken_flushes(), [0x2900]);
+        assert!(!flush_flag());
+    }
+
+    /// A held range sends its file to the RM node lock only while PTEs of a tree that is not held are
+    /// still to be removed: that is what the lock can finish, not the hold.
+    #[test]
+    fn a_held_range_needs_the_rm_lock_only_for_the_trees_that_are_not_held() {
+        const OWNER: usize = 1;
+        let _guard = RealFlushGuard;
+        push_tree(OWNER, 3, TreeHold::Unstopped);
+        push_tree(OWNER, 4, TreeHold::Normal);
+        let slot = push_page_to_unmap(OWNER, 0x2_0000_0000);
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        for unheld_left in [true, false] {
+            {
+                // SAFETY: single-threaded test; the reference ends with this block.
+                let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+                ranges.as_mut_slice()[slot].unheld_unmap_pending = unheld_left;
+            }
+            assert_eq!(owner_has_pending_deferred_flush(OWNER, 0), unheld_left);
+        }
+    }
+
+    /// A 6xx profile on a kernel with MMU notifiers: VA spaces have an mm association. Undone on drop.
+    struct MmAssociation;
+    impl MmAssociation {
+        fn new() -> Self {
+            nv_rs_core::profile::select(Some(0));
+            nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
+            Self
+        }
+    }
+    impl Drop for MmAssociation {
+        fn drop(&mut self) {
+            nv_rs_core::profile::select(None);
+            nv_rs_uvm_set_module_config(0);
+        }
+    }
+
+    /// The adapter's call of `command`, with `mm_live` as after a successful `mmget_not_zero`: what the
+    /// ioctl returns and the status at `status_at`.
+    fn file_ioctl<const N: usize>(
+        file: &FreeUvmFile,
+        command: u32,
+        mut block: [u8; N],
+        status_at: usize,
+        other: *mut UvmFile,
+        rm_lock_held: bool,
+    ) -> (i32, u32) {
+        let mut diagnostic = ExternalMapDiagnostic::default();
+        // SAFETY: both files are initialized and distinct, and the block and the diagnostic are writable.
+        let rc = unsafe {
+            nv_rs_uvm_file_ioctl(
+                file.0,
+                command,
+                block.as_mut_ptr(),
+                N,
+                false,
+                other,
+                true,
+                &mut diagnostic,
+                rm_lock_held,
+            )
+        };
+        (rc, nv_rs_core::le::idx::u32(&block, status_at))
+    }
+
+    /// The mm of a VA space (HMM H2) beside a flush its file still owes. `UVM_MM_INITIALIZE`, which runs
+    /// without the RM node lock, is sent to it and has bound nothing by then, so the second pass binds once.
+    /// The shutdown when the mm file closes runs under that lock: it makes the flush up, or, when that fails
+    /// again, leaves it owed, so the file's next ioctl still goes to the lock.
+    #[test]
+    fn mm_binding_and_shutdown_beside_an_owed_flush() {
+        const UNSET: u32 = 0xdead_beef;
+        let _guard = RealFlushGuard;
+        let _mm = MmAssociation::new();
+        for flush_ok in [true, false] {
+            let (va_space, mm_file) = (alloc_uvm_file(), alloc_uvm_file());
+            let initialize =
+                || file_ioctl(&va_space, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false);
+            assert_eq!(initialize(), (0, 0));
+            // SAFETY: the files are initialized, and nothing else uses them in this test.
+            assert!(unsafe { nv_rs_uvm_file_mm_enabled(va_space.0) });
+            push_tree(va_space.0 as usize, 3, TreeHold::Normal);
+            TLB_FLUSH_OK.with(|ok| ok.set(false));
+            let slot = push_unmapped_page(va_space.0 as usize, 0x2_0000_0000);
+
+            let bind = |rm_lock_held| {
+                let mut block = [0; 8];
+                nv_rs_core::le::idx::put_u32(&mut block, 4, UNSET);
+                let result =
+                    file_ioctl(&mm_file, ioctl::UVM_MM_INITIALIZE, block, 4, va_space.0, rm_lock_held);
+                // SAFETY: as above.
+                (result, unsafe { nv_rs_uvm_file_is_mm(mm_file.0) })
+            };
+            assert_eq!(bind(false), ((1, UNSET), false));
+            assert_eq!(bind(true), ((0, status::OK.0), true));
+
+            TLB_FLUSH_OK.with(|ok| ok.set(flush_ok));
+            taken_flushes();
+            // SAFETY: as above; the test stands in for the holder of both locks.
+            unsafe { nv_rs_uvm_file_mm_shutdown(va_space.0) };
+            assert_eq!(TLB_FLUSHES.with(|flushes| flushes.take()), [(3, true)]);
+            assert_eq!(managed_range(slot).pending_free, !flush_ok);
+            assert_eq!(flush_flag(), !flush_ok);
+            assert_eq!(initialize().0, i32::from(!flush_ok));
             release_real_flush_fixture();
         }
     }
@@ -8788,30 +8918,31 @@ mod tests {
         trees.clear_and_free();
     }
 
+    struct FreeUvmFile(*mut UvmFile);
+    impl Drop for FreeUvmFile {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was allocated by `nv_rs_uvm_kvzalloc` below and is freed once.
+            unsafe { nv_rs_uvm_kvfree(self.0.cast()) };
+        }
+    }
+    fn alloc_uvm_file() -> FreeUvmFile {
+        // Heap-allocate `UvmFile` (as the kernel C driver does via `kvzalloc`) so we do not
+        // overflow the test thread's stack.
+        // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed storage of `nv_rs_uvm_file_size()`
+        // bytes (matching `UvmFile`'s alignment) freed once in `FreeUvmFile::drop`.
+        let f = unsafe { nv_rs_uvm_kvzalloc(nv_rs_uvm_file_size()) }.cast::<UvmFile>();
+        assert!(!f.is_null());
+        // SAFETY: `f` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes, which the
+        // template also has; the copy is what the C driver hands to `nv_rs_uvm_file_init`.
+        unsafe {
+            ptr::copy_nonoverlapping(nv_rs_uvm_file_template(), f, 1);
+            assert_eq!(nv_rs_uvm_file_init(f), 0);
+        }
+        FreeUvmFile(f)
+    }
+
     #[test]
     fn uvm_ioctl_without_rm_lock_escalates_when_deferred_tlb_flush_remains_pending() {
-        struct FreeUvmFile(*mut UvmFile);
-        impl Drop for FreeUvmFile {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` was allocated by `nv_rs_uvm_kvzalloc` below and is freed once.
-                unsafe { nv_rs_uvm_kvfree(self.0.cast()) };
-            }
-        }
-        let alloc_uvm_file = || -> FreeUvmFile {
-            // Heap-allocate `UvmFile` (as the kernel C driver does via `kvzalloc`) so we do not
-            // overflow the test thread's stack.
-            // SAFETY: `nv_rs_uvm_kvzalloc` returns zeroed storage of `nv_rs_uvm_file_size()`
-            // bytes (matching `UvmFile`'s alignment) freed once in `FreeUvmFile::drop`.
-            let f = unsafe { nv_rs_uvm_kvzalloc(nv_rs_uvm_file_size()) }.cast::<UvmFile>();
-            assert!(!f.is_null());
-            // SAFETY: `f` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes, which the
-            // template also has; the copy is what the C driver hands to `nv_rs_uvm_file_init`.
-            unsafe {
-                ptr::copy_nonoverlapping(nv_rs_uvm_file_template(), f, 1);
-                assert_eq!(nv_rs_uvm_file_init(f), 0);
-            }
-            FreeUvmFile(f)
-        };
         let file_uninit = alloc_uvm_file();
         let file_init = alloc_uvm_file();
         let owner_uninit = file_uninit.0 as usize;
