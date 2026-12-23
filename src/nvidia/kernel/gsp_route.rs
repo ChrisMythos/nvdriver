@@ -18597,6 +18597,7 @@ mod tests {
     #[test]
     fn timer_get_time_stays_host_side_and_timer_schedule_is_refused() {
         use nv_rs_core::rmapi::channel::NoEngine;
+        let _guard = lock_mirror();
 
         unsafe extern "C" {
             fn fixture_gsp_regs(on: bool);
@@ -19276,6 +19277,7 @@ mod tests {
     /// and the GPU is not touched: the kernel-unit adapter aborts on a register access through a real handle.
     #[test]
     fn channels_of_a_lost_gpu_are_told_without_touching_it() {
+        let _guard = lock_mirror();
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut core::ffi::c_void;
             fn fixture_pci_remove(pci: *mut core::ffi::c_void);
@@ -19383,6 +19385,7 @@ mod tests {
 
     #[test]
     fn teardown_frees_every_client_of_its_gpu_until_an_rpc_error() {
+        let _guard = lock_mirror();
         unsafe extern "C" {
             fn fixture_gsp_regs(on: bool);
         }
@@ -32563,6 +32566,7 @@ mod tests {
 
     #[test]
     fn kcb_and_client_ref_trackers_fast_skip_and_recover() {
+        let _guard = lock_mirror();
         // KcbTracker: empty -> false; add -> exact GPU/client/handle match; remove clears.
         let mut kcb = KcbTracker::EMPTY;
         assert!(!kcb.may_exist(0xc1, 0x10));
@@ -35167,6 +35171,7 @@ mod tests {
 
     #[test]
     fn sparse_virtual_free_retains_range_until_tlb_invalidate_succeeds() {
+        let _guard = lock_mirror();
         unsafe extern "C" {
             fn fixture_gsp_regs(on: bool);
             fn fixture_tlb_invalidate_stuck(stuck: bool);
@@ -35360,6 +35365,7 @@ mod tests {
     fn clock_offset_controls_pre_copy_back_gsp_rm_replies() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
         use nv_rs_core::rmapi::channel::NoEngine;
+        let _guard = lock_mirror();
 
         let gpu = 0x0007_0e01u32;
         // 0x2080_9029 GET_INFO and 0x2080_9030 GET_CONTROL are non-privileged;
@@ -35522,6 +35528,7 @@ mod tests {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
         use nv_rs_core::gpu::mig_partitions as mp;
         use nv_rs_core::rmapi::channel::NoEngine;
+        let _guard = lock_mirror();
 
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;

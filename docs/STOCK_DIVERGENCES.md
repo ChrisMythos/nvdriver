@@ -910,14 +910,14 @@ a new entry starts at SD-26.
   objects left, whatever became of the unmap. `kflcnFreeContext_IMPL` (`kernel_falcon.c:332`) does the same with a falcon
   context buffer.
 - **nvdriver:** a released channel group's main, PM and patch buffer, and the falcon context buffer of a video channel, are
-  freed only when the unmap and the TLB invalidation succeeded. Otherwise they are recorded with the root of their VA
-  space, in room reserved before they were mapped. That root is noted when the buffer is mapped, so it is also found
-  when only another client's duplicate of the space is left. After a failed invalidation they wait for a later one that
-  succeeds, with the retries of SD-73. After a failed unmap (no memory for the page table that a split needs) the
-  tables still map them, so they wait for the root itself: `retire_vas` frees them after a confirmed invalidation of the
-  root and before the root's tables. Their client does not wait for that. Without video memory (`ZERO_FB`) the free
-  also needs an L2 eviction: if that fails or runs out of time, the tables go all the same, and the buffer stays
-  recorded without a root for a later retry. Buffers of a root that never retires go in
+  freed at once only when the unmap and the TLB invalidation succeeded. Otherwise they are recorded with the root of
+  their VA space, in room reserved before they were mapped, and freed later. That root is noted when the buffer is
+  mapped, so it is also found when only another client's duplicate of the space is left. After a failed invalidation
+  they wait for a later one that succeeds, with the retries of SD-73. After a failed unmap (no memory for the page
+  table that a split needs) the tables still map them, so they wait for the root itself: `retire_vas` frees them after
+  a confirmed invalidation of the root and before the root's tables. Their client does not wait for that. Without
+  video memory (`ZERO_FB`) the free also needs an L2 eviction: if that fails or runs out of time, the tables go all
+  the same, and the buffer stays recorded without a root for a later retry. Buffers of a root that never retires go in
   `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
