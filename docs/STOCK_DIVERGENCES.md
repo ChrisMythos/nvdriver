@@ -210,7 +210,7 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
-### SD-74: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
+### SD-84: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
 
 - **Stock**: 580.178.04 `uvm_map_external.c`. `uvm_pte_buffer_get` (`:133-210`) queries as many PTEs from RM as fit in
   its buffer (`MAX_PTE_BUFFER_SIZE`, 96 KiB) or as the mapping still needs, in one call: 12,288 4 KiB PTEs (48 MiB)
@@ -241,7 +241,7 @@ a new entry starts at SD-26.
 - **Suspect it when**: A failed `UVM_MAP_EXTERNAL_ALLOCATION` of system memory returns another status than stock or
   leaves DMA mappings of pages after the failed window.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_with`, `map_external_sysmem_runs_source`,
-  comment `stock divergence SD-74`; `Pde0Batch2m`).
+  comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
 ## GSP
