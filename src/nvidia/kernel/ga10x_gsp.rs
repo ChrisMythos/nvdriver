@@ -2884,6 +2884,7 @@ impl Ga10xGsp {
                         (msg_r << 32) | msg_w,
                     );
                     self.dump(b"rpc timeout regs\0");
+                    // not at the end of a shorter budget of the caller: GSP-RM did not get stock's time to answer
                     self.rpc_timed_out();
                 }
                 self.mark_stale(function, seq);
@@ -3490,7 +3491,7 @@ impl Ga10xGsp {
     /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
     /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
     /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.
-    fn rpc_timed_out(&mut self) {
+    pub(crate) fn rpc_timed_out(&mut self) {
         self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
             self.error(
@@ -7848,6 +7849,11 @@ fn third_unanswered_request_stops_all_further_rpcs() {
             assert_eq!(gsp.wait(function::GSP_RM_CONTROL, seq, &mut rx, 0), Err(ETIMEDOUT));
             gsp.fatal
         };
+        // the end of a caller's shorter budget is no timeout of stock's
+        for seq in 4..7 {
+            let end = now_ns();
+            assert_eq!(gsp.wait_until(function::GSP_RM_CONTROL, seq, &mut [0u8; 4], end, true), Err(ETIMEDOUT));
+        }
         assert!(!unanswered(gsp, 7));
         assert!(!unanswered(gsp, 8));
         // an answer in between does not restart the count, as in stock
@@ -7860,6 +7866,15 @@ fn third_unanswered_request_stops_all_further_rpcs() {
         assert_eq!(gsp.test_cmdq_writes(), sent);
         // SAFETY: as above
         unsafe { fixture_gsp_regs(false) };
+    });
+    // the wait of the 615+ framing counts the same
+    with_test_gmc_pci(&[], |gsp| {
+        for (quiet, fatal) in [(true, [false; 3]), (false, [false, false, true])] {
+            for fatal in fatal {
+                let r = gsp.wait_gmc_record_inner(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, 0, quiet);
+                assert_eq!((r, gsp.fatal), (Err(ETIMEDOUT), fatal));
+            }
+        }
     });
 }
 

@@ -411,8 +411,8 @@ fn deliver_gsp_post<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
 ) {
     let events = &classes.events;
     // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same (hClient, hEvent) can name
-    // another owner's event on another GPU: a client whose free this GSP-RM refused keeps its firmware events (and
-    // their posts) after `close` forgets it, and its handles are free for reuse.
+    // another owner's event on another GPU. A client kept after `close` because this GSP-RM did not confirm its free
+    // (stock divergence SD-73) still has its firmware events, but none here: their posts are dropped.
     let Some(ev) = events
         .events
         .iter()
@@ -1233,7 +1233,9 @@ static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
 
 /// Cooldown before retrying retained-client `rm_free` on a GPU whose GSP-RM RPC recently failed,
 /// bounding unrelated `nv_rs_rmapi_close` / `nv_rs_rmapi_gpu_release` calls to zero RPC wait
-/// during the cooldown and at most one probe per GPU when the cooldown elapses (stock divergence SD-73).
+/// during the cooldown and at most one probe per GPU when the cooldown elapses (stock divergence SD-73). The third
+/// unanswered RPC ends all RPCs to that GSP-RM (SD-40); this keeps the ones before it apart, so that a GSP-RM that is
+/// only late is not given up by three closes in a row.
 const RETRY_COOLDOWN_NS: u64 = 30_000_000_000;
 const MAX_RETRY_BACKOFF_GPUS: usize = 8;
 
@@ -12863,6 +12865,8 @@ impl Drop for ScopedUnmapDeadlineGuard {
 }
 
 trait RetainedDropTarget {
+    /// The free in flight on `gpu` got no reply until its deadline, and nothing GSP-RM sent waits to be read.
+    fn probe_unanswered(&mut self, _gpu: u32) {}
     fn release_gpu_client_events(&mut self, client: u32, gpu: u32);
     /// Retires skipped native objects and scoped pending DMA cleanups for a confirmed bystander on
     /// `gpu` within `retire_budget`. Returns `true` when complete, or `false` when scoped pending
@@ -12884,6 +12888,12 @@ struct NodeRetainedDropTarget<'a> {
 }
 
 impl RetainedDropTarget for NodeRetainedDropTarget<'_> {
+    fn probe_unanswered(&mut self, gpu: u32) {
+        if let Some(g) = ga10x::get(gpu) {
+            g.async_rm_free_timed_out();
+        }
+    }
+
     fn release_gpu_client_events(&mut self, client: u32, gpu: u32) {
         release_confirmed_gpu_client_events(Some(&mut self.node.classes.events), client, &[gpu]);
     }
@@ -13346,8 +13356,11 @@ where
                 slot.deadline_ns = now.saturating_add(probe_timeout_ns);
                 slot.extended = true;
             }
-            AsyncFreePoll::Pending | AsyncFreePoll::Deferred => {
+            poll @ (AsyncFreePoll::Pending | AsyncFreePoll::Deferred) => {
                 if now >= p.deadline_ns {
+                    if poll == AsyncFreePoll::Pending {
+                        target.probe_unanswered(p.gpu);
+                    }
                     cancel_probe(p.gpu, p.seq);
                     pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
                     note_gpu_retry_backoff(p.gpu, now, cooldown_ns);
@@ -13822,6 +13835,8 @@ fn next_retained_retry_delay_ms_with(
         }
         let gpu_wait = if m.free_confirmed {
             None
+        } else if ga10x::get(m.gpu).is_some_and(|g| !g.transport_running()) {
+            continue;
         } else {
             retry_backoff()
                 .iter()
@@ -13847,7 +13862,8 @@ fn next_retained_retry_delay_ms_with(
 }
 
 /// Returns the delay in milliseconds until the next non-quarantined `retained_owner` root is due
-/// for a background retry (`100` ms while an async probe is in flight), or `0` when none remain.
+/// for a background retry (`100` ms while an async probe is in flight), or `0` when none remain that a retry can
+/// free: not one whose GSP-RM takes no RPC until it is stopped, which then settles the client.
 #[cfg(not(feature = "host"))]
 pub(crate) fn next_retained_retry_delay_ms(retained_owner: u64) -> u32 {
     next_retained_retry_delay_ms_with(retained_owner, crate::ga10x_gsp::now_ns(), &[])
@@ -19475,6 +19491,52 @@ mod tests {
         assert_eq!(writes.errors().len(), 1);
 
         ga10x::reset_slots_for_test();
+        clear_all_mirrors_for_test();
+    }
+
+    /// The retry worker's frees count towards the three unanswered RPCs that end all RPCs to a GSP-RM, unless a record
+    /// waits to be read that may hide the reply. After the third the worker stops; the client stays retained until
+    /// GSP-RM is stopped.
+    #[test]
+    fn unanswered_frees_of_a_retained_client_end_the_retries() {
+        use crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER as RETAINED;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let _guard = lock_mirror();
+        let (gpu, client) = (0x0200u32, 0xc1d0_0001u32);
+        let rc_fn = nv_rs_core::gpu::gsp_event::active().event("RC_TRIGGERED").unwrap();
+        // without a spare `rc_notify` slot only the event pass takes the RC
+        let hidden: [(u32, &[u8]); 1] = [(rc_fn, &[0; 0x30])];
+        for (records, counted) in [(&hidden[..], false), (&[], true)] {
+            clear_all_mirrors_for_test();
+            assert!(add(teardown_root(gpu, RETAINED, client)));
+            assert!(mark_client_unconfirmed_on_gpu(gpu, client));
+            let mut node = Box::new(Node::new());
+            let mut os = TrackOs { freed: Vec::new(), next_tok: 100 };
+            crate::ga10x_gsp::with_test_rm_replies(records, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut step = || step_retained_clients_async(&mut node, &mut os, &mut NoEngine, RETAINED);
+                    for last in [false, false, counted] {
+                        assert_eq!(step(), RETAINED_PROBE_POLL_MS);
+                        let probe = &mut pending_retained_probes()[0];
+                        (probe.deadline_ns, probe.extended) = (0, true);
+                        let pause = (RETRY_COOLDOWN_NS / 1_000_000) as u32;
+                        assert_eq!(step(), if last { 0 } else { pause });
+                        assert!(!any_pending_retained_probe());
+                        clear_gpu_retry_backoff(gpu);
+                    }
+                    if counted {
+                        assert_eq!(step(), 0);
+                        assert!(!any_pending_retained_probe());
+                        // what is left to do without GSP-RM goes on
+                        mark_client_free_confirmed(gpu, client);
+                        assert_eq!(next_retained_retry_delay_ms_with(RETAINED, 0, &[]), RETAINED_PROBE_POLL_MS);
+                    }
+                });
+                assert_eq!((gsp.fatal, gsp.test_cmdq_writes()), (counted, 3));
+                gsp.drain_events();
+            });
+            assert!(is_client_unconfirmed_on_gpu(gpu, client) && !has_quarantined_client_root(client));
+        }
         clear_all_mirrors_for_test();
     }
 

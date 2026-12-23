@@ -235,11 +235,16 @@ a new entry starts at SD-26.
   (on by default).
 - **nvdriver**: the same count, mark and refusal, but no core dump, no `GPU_UNAVAILABLE` event and neither registry
   key. The mark is written only on chips with `gpuWritePBusScratch_TU102` (not GB10x and later). The count starts
-  again when GSP-RM is booted again; stock keeps it as long as the `OBJRPC` lives.
+  again when GSP-RM is booted again; stock keeps it as long as the `OBJRPC` lives. As in stock, a wait that ends
+  because GSP-RM cannot answer any more does not count. A wait on a budget shorter than the RPC timeout does not count
+  either; stock has none. The free that the retry worker of SD-73 sends counts after the same 10 s without a reply,
+  unless a record that may hide the reply is still waiting to be read. The waits for GSP-RM's init answer and for its
+  suspend do not count: that GSP-RM ends with them.
 - **Why**: this is the part that ends the 10 s wait of each later request under the RM API lock.
 - **Stock's likely reason**: (guess) the dump and the event serve bug reports and monitoring tools.
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
-- **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
+- **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`, `probe_unanswered` in
+  `src/nvidia/kernel/gsp_route.rs`.
 - **Status**: Open.
 
 ### SD-73: a client whose GSP-RM teardown is not confirmed keeps its memory and is freed later
@@ -260,7 +265,10 @@ a new entry starts at SD-26.
   - *Retained:* when a file or the last file of a GPU closes and GSP-RM does not confirm the free of a client, the client
     moves to `RETAINED_UNCONFIRMED_OWNER` with its DMA mappings and memory.
   - *Quarantined:* when the stop of GSP-RM itself is not confirmed, the clients that depend on the GPU move to
-    `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed: their memory stays allocated.
+    `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed: their memory stays allocated until the next reboot.
+    `release_retained` (SD-49) does not free it either, only GSP-RM's own memory. Nothing uses the memory after that,
+    and it does not pin `nvidia_rs`, which can be unloaded then. The exception is a client that holds a dma-buf imported
+    through the display module: that module stays in use, and `nvidia_rs` with it.
   - *Lost GPU:* a GPU found lost (SD-56) counts as not confirmed stopped, so all its clients are quarantined, retained
     ones too. A GPU that is removed or whose DMA was revoked gets no RPC any more, nor does a GSP-RM that reported a
     fatal error (`rpc_refused`). The waits for a reply, for the answer to `GSP_INIT` and, on the 615+ framing, for the
@@ -285,6 +293,10 @@ a new entry starts at SD-26.
     (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
     without waiting for the reply under the RM API lock, and frees the client when GSP-RM confirms.
+  - *GSP-RM given up:* after the third RPC without an answer (SD-40), the retry worker's included, or another fatal
+    error, no free is sent any more and the worker stops. The clients stay retained until GSP-RM is stopped: they are
+    released if the stop is confirmed and quarantined if not. So none is left when GSP-RM boots again and the count of
+    unanswered RPCs starts from zero.
   - *Teardown of the GPU* (system sleep, AER, removal, SD-48): before GSP-RM is unloaded, every client it may still have
     gets one free, retained ones too and without their wait after a refusal. A client whose free it confirmed before
     is left out. The cooldown does not apply here. After an RPC error or timeout the rest is not sent. The host side of
@@ -292,7 +304,8 @@ a new entry starts at SD-26.
     quarantined, including those GSP-RM has just freed.
 - **Why:** a channel that GSP-RM did not stop can still write through its page tables and to its USERD and notifiers.
   Unmapping them gives an IOMMU fault, and reusing the pages is memory corruption. The cooldown keeps one GPU that does
-  not answer from holding the shared RM API lock for 10 s in every close.
+  not answer from holding the shared RM API lock for 10 s in every close. SD-40 limits that to three RPCs, but without
+  the cooldown three closes in a row would use them up in 30 s, also with a GSP-RM that is only late.
 - **Stock's likely reason:** Guess: a refused free is a bug in stock's own object tracking, hence the assertion, and a
   GSP-RM that times out needs a GPU reset, which stops DMA anyway.
 - **Suspect it when:** memory of a program that has exited stays allocated, a GPU stays pinned after its last user, a
@@ -612,8 +625,9 @@ a new entry starts at SD-26.
   reset, and so are a GPU whose BAR0 reads all ones and a GPU in D3hot without `No_Soft_Reset`. The companion
   functions (audio, USB, USB-C) are not checked: unbind them first (docs/INSTALL.md). A teardown worker can give up
   more memory after a release; that needs another write and another FLR. The GPU stays refused until the module is
-  reloaded. Memory kept while the module already unloads is lost until the next reboot. Not freed: client and UVM
-  pages given up with `nv_rs_rmapi_os_abandon_pages` (they do not pin the module), a DMA context whose PCI lease could
+  reloaded. Memory kept while the module already unloads is lost until the next reboot. Not freed: the memory of the
+  clients that were quarantined with the GPU (SD-73), client and UVM pages given up with
+  `nv_rs_rmapi_os_abandon_pages` (they do not pin the module), a DMA context whose PCI lease could
   not be released because its transactions never drained (`PCIe DMA quiesce failed, keeping PCI lease`), and memory
   kept for a device that was since removed from the bus and found again.
 - **Why:** firmware that still runs may write to freed memory. Without the switch the pinned module needs a reboot. A

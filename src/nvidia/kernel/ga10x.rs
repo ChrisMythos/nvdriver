@@ -2513,9 +2513,10 @@ impl Ga10xGpu {
     }
 
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
-    /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
-    /// of bring-up. Teardown reads `running` itself.
-    fn transport_running(&self) -> bool {
+    /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown, too many RPC timeouts; every later RPC gives
+    /// `ENODEV`): the readiness of bring-up, and whether a retained client's free can still be sent. Teardown reads
+    /// `running` itself.
+    pub(crate) fn transport_running(&self) -> bool {
         // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
         // null; two plain `bool` fields are read through it, no reference outlives the expression.
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
@@ -2864,6 +2865,15 @@ impl Ga10xGpu {
             return crate::ga10x_gsp::AsyncFreePoll::Ready(Err(ENODEV));
         }
         unsafe { &mut *self.gsp }.poll_async_rm_free(seq)
+    }
+
+    /// Counts an async free that got no reply in the time a waiting RPC gives GSP-RM, as that wait counts its timeout.
+    pub fn async_rm_free_timed_out(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
+            // to null; the reference ends with the call, and `&mut self` keeps every other user out.
+            unsafe { &mut *self.gsp }.rpc_timed_out();
+        }
     }
 
     pub fn cancel_async_rm_free(&mut self, seq: u32) {
