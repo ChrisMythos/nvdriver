@@ -262,8 +262,14 @@ a new entry starts at SD-26.
   - *Quarantined:* when the stop of GSP-RM itself is not confirmed, the clients that depend on the GPU move to
     `QUARANTINED_UNCONFIRMED_OWNER`. They are not reclaimed: their memory stays allocated.
   - *Lost GPU:* a GPU found lost (SD-56) counts as not confirmed stopped, so all its clients are quarantined, retained
-    ones too. It gets no RPC any more, and a wait for a reply ends when the GPU goes, as in stock
-    (`_kgspRpcSanityCheck`, `kernel_gsp.c:281`, which returns `NV_ERR_GPU_IS_LOST`).
+    ones too. A GPU that is removed or whose DMA was revoked gets no RPC any more, nor does a GSP-RM that reported a
+    fatal error (`rpc_refused`). The waits for a reply, for the answer to `GSP_INIT` and, on the 615+ framing, for the
+    suspend at the unload and for a stalled head of the status queue end on the same test, after a round that did not
+    find what they wait for in the queue: a reply already there is taken. Stock tests the same in this order
+    (`_kgspRpcSanityCheck`, `kernel_gsp.c:281`, called at `:409` and, after the queue is drained, at `:2458`). The wait
+    for the suspend on the 580 framing (2 s) ends when the GPU is gone, not on a fatal error, as stock's `timeoutCheck`
+    (`gpu_timeout.c:408`). Waits of at most a few seconds for something else keep their limit: room in the command
+    queue, the rest of a record, the link of the status queue at boot, a falcon to halt.
   - *Teardown-only:* `NV_ESC_RM_FREE` returns GSP-RM's refusal instead of freeing the object anyway. A client left with a
     partial teardown accepts only the free of the client itself and the close of its file; every other call on it answers
     `NV_ERR_INVALID_STATE`.

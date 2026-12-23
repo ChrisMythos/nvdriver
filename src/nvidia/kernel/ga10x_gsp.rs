@@ -2584,7 +2584,7 @@ impl Ga10xGsp {
     }
 
     /// `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c`): nothing is sent to a GSP-RM that is not running or marked
-    /// fatal, or on a GPU that is gone. A wait for a reply ends on it too, in a round that found the awaited message not
+    /// fatal, or on a GPU that is gone. A wait for GSP-RM ends on it too, in a round that found the awaited message not
     /// in the status queue: as in `_kgspRpcRecvPoll`, the queue is read first, so a reply already there is taken.
     fn rpc_refused(&self) -> bool {
         !self.running || self.fatal || self.gpu_gone()
@@ -2956,6 +2956,10 @@ impl fw::LargeRpcIo for Ga10xGsp {
         payload: &[u8],
         seq: u32,
     ) -> core::result::Result<(), i32> {
+        // `_issueRpcLarge` sends each record with `_kgspRpcSendMessage`, which starts with this test
+        if self.rpc_refused() {
+            return Err(ENODEV);
+        }
         Ga10xGsp::push(self, function, payload, seq)
     }
 
@@ -3548,7 +3552,7 @@ impl Ga10xGsp {
 
     /// Whether an `ECC_NOTIFIER_WRITE_ACK` is owed and can be sent now ([`Self::flush_async`]).
     pub(crate) fn ecc_ack_owed(&self) -> bool {
-        self.ecc_acks_owed != 0 && self.running && !self.fatal
+        self.ecc_acks_owed != 0 && !self.rpc_refused()
     }
 
     /// A request whose reply is not waited for, on either framing (`_issueRpcAsync`; the reply is dropped when it
@@ -4201,19 +4205,13 @@ impl Ga10xGsp {
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
         let start = now_ns();
         loop {
-            match self.drain_gmc_inner(function, seq, end, quiet_timeout, &mut DrainOut::default())
-            {
+            match self.poll_gmc(function, seq, end, quiet_timeout) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => {
                     self.mark_stale(function, seq);
                     return Err(e);
                 }
-            }
-            // as in [`Self::wait_until`]
-            if self.gpu_gone() {
-                self.mark_stale(function, seq);
-                return Err(ENODEV);
             }
             let now = now_ns();
             if now > end || (quiet_timeout && now >= end) {
@@ -4415,8 +4413,7 @@ impl Ga10xGsp {
                     Ok(_)
                         if (out.records > 0 || out.empty)
                             && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES
-                            && self.running
-                            && !self.fatal => {}
+                            && !self.rpc_refused() => {}
                     _ => return Err(ETIMEDOUT),
                 }
                 if now_ns() > deadline {
@@ -5963,7 +5960,8 @@ impl Ga10xGsp {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
             let mut none = [0u8; 0];
             let r = self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none);
-            if !poll_sleep(2_000_000, || self.frd(GSP, 0x040) == 0x8000_0000) {
+            // `timeoutCheck` (gpu_timeout.c) ends the wait on a GPU that is gone
+            if !poll_sleep(2_000_000, || self.gpu_gone() || self.frd(GSP, 0x040) == 0x8000_0000) {
                 self.error(
                     b"unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000)\0",
                     u64::from(self.frd(GSP, 0x040)),
@@ -6356,10 +6354,9 @@ impl Ga10xGsp {
         size: u32,
         deadline: Option<u64>,
     ) -> Result<(), i32> {
-        // `kgspSendRpc` -> `_kgspRpcSanityCheck`: nothing is sent to a GSP-RM marked fatal (PMU_HALTED,
-        // FORCED_DRIVER_SHUTDOWN), GMCAPI commands included (`gpuSendGmcRpc_KERNEL`; 615.71.09 kernel_gsp.c:364-377,
-        // 488)
-        if self.fatal {
+        // `kgspSendRpc` -> `_kgspRpcSanityCheck`, for GMCAPI commands and each record of a large RPC too
+        // (`gpuSendGmcRpc_KERNEL`, `_issueRpcLarge`; 615.71.09 kernel_gsp.c:364-377, 488)
+        if self.rpc_refused() {
             return Err(ENODEV);
         }
         struct DeadlineRegs<'a> {
@@ -6573,7 +6570,8 @@ impl Ga10xGsp {
     /// passes ([`GMC_RX_STALL_RETRIES`]) is drained again. A head still being published is waited for up to one
     /// receive poll timeout; a head whose read fails is retried [`GMC_HEAD_READ_RETRIES`] times only. When it still
     /// yields no record and no empty queue, the transport is taken out of service (`ENODEV`, nothing published), so
-    /// callers do not publish behind it and wait out their RPC deadline one after another under the RM lock.
+    /// callers do not publish behind it and wait out their RPC deadline one after another under the RM lock. A GSP-RM
+    /// that gets no RPC any more ([`Self::rpc_refused`]) is not waited for.
     #[cold]
     #[inline(never)]
     fn gmc_head_settled_until(&mut self, deadline_ns: Option<u64>) -> Result<(), i32> {
@@ -6588,6 +6586,9 @@ impl Ga10xGsp {
             let r = self.drain_gmc(u32::MAX, 0, end, &mut out);
             if r.is_ok() && (out.records > 0 || out.empty) {
                 return Ok(());
+            }
+            if self.rpc_refused() {
+                return Err(ENODEV);
             }
             if r.is_err() && out.rx_failed {
                 read_failures += 1;
@@ -6630,6 +6631,16 @@ impl Ga10xGsp {
         out: &mut DrainOut,
     ) -> Result<bool, i32> {
         self.drain_gmc_inner(expected, seq, end, false, out)
+    }
+
+    /// One round of a wait for the record `(expected, seq)` (`kgspRecvPoll`): the status queue is drained, then
+    /// `ENODEV` ends the wait if GSP-RM cannot answer any more ([`Self::rpc_refused`]).
+    fn poll_gmc(&mut self, expected: u32, seq: u32, end: u64, non_blocking: bool) -> Result<bool, i32> {
+        let got = self.drain_gmc_inner(expected, seq, end, non_blocking, &mut DrainOut::default())?;
+        if !got && self.rpc_refused() {
+            return Err(ENODEV);
+        }
+        Ok(got)
     }
 
     fn drain_gmc_inner(
@@ -7190,38 +7201,7 @@ impl Ga10xGsp {
             0,
             0,
         );
-        let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
-        loop {
-            match self.drain_gmc(
-                nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT,
-                seq,
-                end,
-                &mut DrainOut::default(),
-            ) {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(e) => {
-                    self.running = false;
-                    self.dump(b"gmc: status queue failed during GSP_INIT\0");
-                    self.dump_gmc();
-                    return Err(e);
-                }
-            }
-            if now_ns() > end {
-                self.error(
-                    b"gmc: no GSP_INIT answer (ms)\0",
-                    INIT_DONE_TIMEOUT_MS,
-                    0,
-                    0,
-                    0,
-                );
-                self.dump(b"gmc: GSP_INIT timeout\0");
-                self.dump_gmc();
-                self.running = false;
-                return Err(ETIMEDOUT);
-            }
-            sleep_us(100);
-        }
+        self.wait_gsp_init_gmc(seq)?;
         *answered = true;
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let (status, len) = gsp_gmc::finish_gmc_response(
@@ -7308,9 +7288,42 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Waits for the answer to the `GSP_INIT` sent with `seq`; it is then in the element scratch. Without one GSP-RM is
+    /// taken out of service.
+    #[inline(never)]
+    fn wait_gsp_init_gmc(&mut self, seq: u32) -> Result<(), i32> {
+        let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
+        loop {
+            match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, end, false) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    self.running = false;
+                    self.dump(b"gmc: status queue failed or GSP-RM gone during GSP_INIT\0");
+                    self.dump_gmc();
+                    return Err(e);
+                }
+            }
+            if now_ns() > end {
+                self.error(
+                    b"gmc: no GSP_INIT answer (ms)\0",
+                    INIT_DONE_TIMEOUT_MS,
+                    0,
+                    0,
+                    0,
+                );
+                self.dump(b"gmc: GSP_INIT timeout\0");
+                self.dump_gmc();
+                self.running = false;
+                return Err(ETIMEDOUT);
+            }
+            sleep_us(100);
+        }
+    }
+
     /// `kgspUnloadRm_IMPL`, normal unload: GMCAPI `GSP_SUSPEND` (flags 0, fire-and-forget), then
     /// `kgspWaitForProcessorSuspend(TRUE)`: GSP-RM's events are handled until `MAILBOX0 & 0x80000000`. With GSP-RM
-    /// marked fatal the request is not sent ([`Self::send_gmc_until`]) and the wait ends after one drain
+    /// marked fatal or the GPU gone ([`Self::rpc_refused`]) the request is not sent and the wait ends after one drain
     /// (`kgspRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`; 615.71.09 kernel_gsp.c:3366-3402).
     #[inline(never)]
     fn suspend_gmc(&mut self) {
@@ -7326,8 +7339,8 @@ impl Ga10xGsp {
             0,
         ) {
             Ok(n) => {
-                if self.fatal {
-                    self.note(b"gmc: GSP-RM fatal: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                if self.rpc_refused() {
+                    self.note(b"gmc: GSP-RM fatal or GPU gone: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
                 } else if self
                     .send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n)
                     .is_err()
@@ -7376,10 +7389,10 @@ impl Ga10xGsp {
                 );
                 break;
             }
-            // GSP-RM marked fatal, before this pass or by a record it drained: no reply-dependent wait
-            if self.fatal {
+            // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone: no reply-dependent wait
+            if self.rpc_refused() {
                 self.note(
-                    b"gmc: GSP-RM fatal: suspend not waited for (mailbox0)\0",
+                    b"gmc: GSP-RM fatal or GPU gone: suspend not waited for (mailbox0)\0",
                     u64::from(self.frd(GSP, 0x040)),
                     0,
                     0,
@@ -8009,57 +8022,82 @@ fn with_test_gmc_pci(pci: *mut c_void, records: &[(u8, &[u8])], run: impl FnOnce
     });
 }
 
-/// A GPU that is gone gets no RPC, and a wait for a reply ends as soon as the GPU goes, not after the RPC timeout
-/// (`_kgspRpcSanityCheck` in `kgspSendRpc` and `_kgspRpcRecvPoll`).
+/// A GPU that is gone and a GSP-RM marked fatal get no RPC, and every wait for GSP-RM ends soon after, not at its
+/// timeout (`_kgspRpcSanityCheck` in `kgspSendRpc` and in each round of `kgspRecvPoll`).
 #[cfg(test)]
 #[test]
 fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
+    use nv_rs_core::gpu::gsp_rpc::{NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC};
     unsafe extern "C" {
-        fn fixture_pci_create() -> *mut c_void;
-        fn fixture_pci_remove(pci: *mut c_void);
-        fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs_of(pci: *mut c_void);
+        fn fixture_gsp_regs(on: bool);
     }
-    let waits_briefly = |wait: &mut dyn FnMut() -> Result<(u32, usize), i32>| {
-        let start = now_ns();
-        let lost = TestDmaRevoked::from(20);
-        assert_eq!(wait(), Err(ENODEV));
-        assert!(now_ns() - start < 5_000_000_000, "the wait went on after the GPU was gone");
-        drop(lost);
+    let ends = |gsp: &mut Ga10xGsp, what: &str, wait: &dyn Fn(&mut Ga10xGsp) -> Result<(), i32>| {
+        for fatal in [false, true] {
+            gsp.fatal = fatal;
+            let start = now_ns();
+            let lost = (!fatal).then(|| TestDmaRevoked::from(20));
+            assert_eq!(wait(gsp), Err(ENODEV), "{what}, fatal {fatal}");
+            assert!(now_ns() - start < 5_000_000_000, "{what}, fatal {fatal}: waited on");
+            drop(lost);
+            gsp.running = true;
+        }
+        gsp.fatal = false;
     };
-    // a register access through this handle aborts, so nothing below may ring GSP-RM's doorbell
-    // SAFETY: the handle is owned here until the close below
-    let pci = unsafe { fixture_pci_create() };
-    with_test_running_no_send_transport(|gsp| {
-        gsp.pci = pci;
-        waits_briefly(&mut || gsp.wait(function::FREE, 1, &mut [], RPC_TIMEOUT_MS));
-        gsp.async_free_active = true;
-        // SAFETY: as above
-        unsafe { fixture_pci_remove(pci) };
-        assert_eq!(gsp.read_async_rm_free(0), AsyncFreePoll::Ready(Err(ENODEV)));
-        assert!(!gsp.async_free_active);
-        assert_eq!(gsp.start_async_rm_free(1, 0, 1), Err(ENODEV));
-        assert_eq!(gsp.rpc(function::FREE, &[0; 16], &mut []), Err(ENODEV));
-        assert_eq!(gsp.rpc_inplace_staged(function::FREE, &mut [0; 16], 16), Err((ENODEV, false)));
-        assert_eq!(gsp.send_async_until(function::FREE, &[0; 16], None), Err((ENODEV, false)));
-        gsp.pci = ptr::null_mut();
+    // nothing below may ring GSP-RM's doorbell: that aborts
+    with_test_pci(|pci| {
+        with_test_running_no_send_transport(|gsp| {
+            gsp.pci = pci;
+            ends(gsp, "580 reply", &|gsp| gsp.wait(function::FREE, 1, &mut [], RPC_TIMEOUT_MS).map(|_| ()));
+            gsp.async_free_active = true;
+            test_pci_remove(pci);
+            assert_eq!(gsp.read_async_rm_free(0), AsyncFreePoll::Ready(Err(ENODEV)));
+            assert!(!gsp.async_free_active);
+            assert_eq!(gsp.start_async_rm_free(1, 0, 1), Err(ENODEV));
+            assert_eq!(gsp.rpc(function::FREE, &[0; 16], &mut []), Err(ENODEV));
+            assert_eq!(gsp.rpc_inplace_staged(function::FREE, &mut [0; 16], 16), Err((ENODEV, false)));
+            assert_eq!(gsp.send_async_until(function::FREE, &[0; 16], None), Err((ENODEV, false)));
+            // the next record of a large request
+            assert_eq!(fw::LargeRpcIo::push_record(gsp, function::FREE, &[0; 16], 1), Err(ENODEV));
+            gsp.pci = ptr::null_mut();
+        });
+        // the unload: its RPC is refused, and the mailbox does not say that GSP-RM suspended
+        with_test_enodev_transport(false, |gsp| {
+            (gsp.pci, gsp.running) = (pci, true);
+            // SAFETY: a switch of the single-threaded test adapter
+            unsafe { fixture_gsp_regs(true) };
+            let start = now_ns();
+            assert!(gsp.unload());
+            assert!(now_ns() - start < 1_000_000_000, "580 unload: waited on");
+            // SAFETY: as above
+            unsafe { fixture_gsp_regs(false) };
+            gsp.pci = ptr::null_mut();
+        });
     });
-    // SAFETY: nothing holds the handle any more
-    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 
-    // 615: the head register still reads, no record comes
-    // SAFETY: as above
-    let pci = unsafe { fixture_pci_create() };
-    with_test_gmc_status(&[], |gsp| {
-        // SAFETY: the fixture's registers are this handle's too until they are switched off
-        unsafe { fixture_gsp_regs_of(pci) };
-        gsp.pci = pci;
-        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
-        waits_briefly(&mut || gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end));
-        gsp.pci = ptr::null_mut();
+    with_test_pci(|pci| {
+        // the head register still reads, no record comes
+        with_test_gmc_pci(pci, &[], |gsp| {
+            ends(gsp, "615 reply", &|gsp| {
+                let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+                gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
+            });
+            ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
+            ends(gsp, "GSP_SUSPEND", &|gsp| {
+                gsp.suspend_gmc();
+                Err(ENODEV)
+            });
+        });
+        // the head record is never published whole
+        with_test_gmc_pci(pci, &[(NVDM_TYPE_RM_RPC, &[0; 0x1800])], |gsp| {
+            ends(gsp, "stalled head", &|gsp| {
+                gsp.gmc_rx_stalls = GMC_RX_STALL_RETRIES;
+                gsp.gmc_head_settled_until(None)
+            });
+            test_pci_remove(pci);
+            assert_eq!(gsp.send_gmc(NVDM_TYPE_GMCAPI, 8), Err(ENODEV));
+            assert_eq!(Regs(ptr::null_mut()).rd(msgq_gmc::gsp_queue_head(0)), 0);
+        });
     });
-    // SAFETY: as above
-    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
 }
 
 /// A reply that GSP-RM wrote before the GPU went is taken, also from behind an event; only then does the wait end
