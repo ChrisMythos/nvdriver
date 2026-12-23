@@ -362,8 +362,8 @@ a new entry starts at SD-26.
     If another tree of the file still owes the range a PTE removal or an invalidate, that refuses as above.
   - Such a range keeps its pages until the hold ends or the tree is gone. The hold can end first: when a GPU VA space
     whose channels have stopped is unregistered and RM does not confirm the removal of its page directory
-    (`TreeHold::PendingUnset`), the drain removes the PTEs and frees the pages while the removal is retried. A tree
-    that lost its tables has to go first.
+    (`TreeHold::PendingUnset`), the drain removes the PTEs from that tree while the removal is retried, and frees the
+    pages once no other tree holds the range. A tree that lost its tables has to go first.
   - `UVM_DEINITIALIZE` returns success before any of this, as in stock. `NV_RS_UVM_EXPORT_DMABUF`, nvdriver's own
     command, has its own handler and is not refused: it changes no mapping, and RM checks the caller's right to the
     memory.

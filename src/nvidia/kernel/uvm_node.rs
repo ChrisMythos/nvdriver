@@ -410,6 +410,9 @@ struct SysmemPageTree {
     closed_owner: u16,
     /// Scratch flag set during `drain_deferred_tlb_and_frees` when this tree's flush failed.
     drain_flush_failed: bool,
+    /// The PTE removal of a pending managed range passed over this tree while it was held
+    /// ([`managed_teardown_blocked`]). The first drain after the hold makes it up.
+    managed_unmap_skipped: bool,
     /// An invalidate of this tree could not be confirmed (an eager managed mapping, a removed
     /// managed range), or PTEs were removed from it for a range that stays held: the drain
     /// flushes the trees that owe one, not every tree ([`Self::owes_tlb_flush`]).
@@ -448,6 +451,7 @@ impl SysmemPageTree {
             quarantine_unset_pending: false,
             closed_owner: 0,
             drain_flush_failed: false,
+            managed_unmap_skipped: false,
             tlb_flush_needed: false,
         }
     }
@@ -779,6 +783,7 @@ impl SysmemPageTree {
         self.vid_loss = 0;
         self.closed_owner = 0;
         self.drain_flush_failed = false;
+        self.managed_unmap_skipped = false;
         self.tlb_flush_needed = false;
         self.channel_tlb_dirty = false;
         if let Some(root) = self.alloc_page(0) {
@@ -923,6 +928,7 @@ impl SysmemPageTree {
         // the slot's next tree belongs to another file: it must not carry this retirement id.
         self.closed_owner = 0;
         self.drain_flush_failed = false;
+        self.managed_unmap_skipped = false;
         self.tlb_flush_needed = false;
         self.gsp_backed = false;
         self.gpu_id = 0;
@@ -5124,7 +5130,8 @@ struct ManagedRange {
     unmap_pending: bool,
     /// Held for one tree (`managed_slot_held`), and its PTEs in another, non-blocked tree could
     /// not be removed yet: the drain retries that removal (and flushes) without waiting for the
-    /// hold, which only keeps the backing.
+    /// hold, which only keeps the backing. The drain also sets it when the hold of one of several
+    /// held trees ends ([`SysmemPageTree::managed_unmap_skipped`]).
     unheld_unmap_pending: bool,
     /// [`VID_LOSSES`] when the range was made. A tree that lost its tables later ([`SysmemPageTree::vid_loss`]) can
     /// still name its pages; in one that had lost them before, it was never mapped.
@@ -5337,58 +5344,47 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     };
     let mut unheld_left = false;
     if has_pending_free {
+        // A tree whose hold has ended still has the PTEs of the ranges that were unmapped during it, also of a range
+        // that another tree holds.
+        for tree in trees.iter_mut() {
+            if tree.managed_unmap_skipped && !managed_teardown_blocked(tree) {
+                tree.managed_unmap_skipped = false;
+                for slot in ranges.iter_mut() {
+                    slot.unheld_unmap_pending |=
+                        slot.pending_free && slot.unmap_pending && tree.active && slot.matches_tree(tree);
+                }
+            }
+        }
         for slot in ranges.iter_mut() {
             if !slot.pending_free || !slot.unmap_pending {
                 continue;
             }
-            if managed_slot_held(slot, trees.as_slice()) {
-                // The hold keeps the backing and the held trees' PTEs; a non-blocked tree's
-                // removal that failed before is retried now. A removal that fails again can have
-                // cleared part of the range, so the tree is flushed below either way.
-                if slot.unheld_unmap_pending {
-                    let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
-                    let mut done = true;
-                    for tree in trees.iter_mut() {
-                        if tree.active
-                            && slot.matches_tree(tree)
-                            && !managed_teardown_blocked(tree)
-                        {
-                            done &= tree.unmap_range_for_free(slot.base, total_len, split_tlb);
-                            tree.tlb_flush_needed = true;
-                        }
-                    }
-                    if done {
-                        slot.unheld_unmap_pending = false;
-                    } else {
-                        unheld_left = true;
-                    }
-                }
+            // A hold keeps the backing and the PTEs in the held tree. PTEs still to be removed from the other trees
+            // do not wait for it.
+            let held = managed_slot_held(slot, trees.as_slice());
+            if held && !slot.unheld_unmap_pending {
                 continue;
             }
             let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
-            let mut all_unmapped = true;
             let mut unheld_failed = false;
             for tree in trees.iter_mut() {
                 if !tree.active || !slot.matches_tree(tree) {
                     continue;
                 }
                 if managed_teardown_blocked(tree) {
-                    all_unmapped = false;
+                    tree.managed_unmap_skipped = true;
                     continue;
                 }
-                if !tree.unmap_range_for_free(slot.base, total_len, split_tlb) {
-                    all_unmapped = false;
-                    unheld_failed = true;
-                }
+                // A removal that fails can have cleared part of the range, so the tree is flushed below either way.
+                unheld_failed |= !tree.unmap_range_for_free(slot.base, total_len, split_tlb);
                 tree.tlb_flush_needed = true;
             }
-            if all_unmapped {
+            // Kept also without a hold: one that appears before the next pass must not postpone the retry.
+            slot.unheld_unmap_pending = unheld_failed;
+            unheld_left |= unheld_failed;
+            if !held && !unheld_failed {
                 slot.unmap_pending = false;
-                slot.unheld_unmap_pending = false;
                 slot.base = 0;
-            } else {
-                // A hold that appears before the next pass must not postpone this retry.
-                slot.unheld_unmap_pending = unheld_failed;
             }
         }
     }
@@ -5476,6 +5472,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         }
         if managed_teardown_blocked(tree) {
             all_unmapped = false;
+            tree.managed_unmap_skipped = true;
         } else if !tree.unmap_range_for_free(base, total_len, split_tlb) {
             all_unmapped = false;
             unheld_failed = true;
@@ -9269,6 +9266,55 @@ mod tests {
             assert_eq!(managed_range(slot).pending_free, !flush_ok);
             assert_eq!(flush_flag(), !flush_ok);
             assert_eq!(drains_scheduled(), scheduled + 1 + u32::from(!flush_ok));
+            release_real_flush_fixture();
+        }
+    }
+
+    /// Two held trees keep a range. When the hold of one ends, the next drain removes the range from that tree and
+    /// invalidates it, and the backing waits for the other one. The same when the removal had failed in the first
+    /// tree before both were held.
+    #[test]
+    fn a_tree_whose_hold_ends_is_unmapped_while_another_one_holds_the_range() {
+        const OWNER: usize = 1;
+        const VA: u64 = 0x2_0000_0000;
+        let _guard = RealFlushGuard;
+        // SAFETY: single-threaded test; each reference ends with its statement.
+        let trees = || unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.as_mut_slice();
+        for failed_before in [false, true] {
+            let held = [3, 4].map(|gpu| push_tree(OWNER, gpu, TreeHold::Unstopped));
+            for tree in held {
+                assert!(trees()[tree].map_page_4k(VA, PAGE_2M, false, Protection::ReadWrite, true));
+            }
+            let mapped = || held.map(|tree| read_pte(&trees()[tree], VA) != 0);
+            let slot = if failed_before {
+                let slot = push_page_to_unmap(OWNER, VA);
+                // SAFETY: as above, for `MANAGED_RANGES`.
+                unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[slot].unheld_unmap_pending = true;
+                slot
+            } else {
+                push_unmapped_page(OWNER, VA)
+            };
+            assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, false));
+            assert_eq!((mapped(), taken_flushes()), ([true, true], std::vec![]));
+
+            // No RM client owns the token, so UNSET fails and the tree goes on as `PendingUnset`.
+            KernelUvmBackend::default().destroy_gpu_va_space(3).unwrap();
+            assert_eq!(trees()[held[0]].hold, TreeHold::PendingUnset);
+            for flush_ok in [false, true] {
+                TLB_FLUSH_OK.with(|ok| ok.set(flush_ok));
+                assert_eq!(drain_deferred_tlb_needs_escalation(OWNER, 0, false), !flush_ok);
+                assert_eq!((mapped(), taken_flushes()), ([false, true], std::vec![3]));
+                assert!(managed_range(slot).pending_free && flush_flag() != flush_ok);
+            }
+            drain_deferred_tlb_and_frees(true);
+            assert!(taken_flushes().is_empty() && managed_range(slot).pending_free);
+
+            // With the last hold the range goes from every tree, once more from the first one.
+            KernelUvmBackend::default().destroy_gpu_va_space(4).unwrap();
+            assert_eq!(trees()[held[1]].hold, TreeHold::PendingUnset);
+            drain_deferred_tlb_and_frees(true);
+            assert_eq!((mapped(), taken_flushes()), ([false, false], std::vec![3, 4]));
+            assert!(!managed_range(slot).pending_free && !flush_flag(), "failed_before {failed_before}");
             release_real_flush_fixture();
         }
     }

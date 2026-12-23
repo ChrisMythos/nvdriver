@@ -2498,6 +2498,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         false
     }
 
+    /// Whether a `UVM_FREE` of `range` has work for the backend; `false` when only its record goes. `Err` is the status
+    /// that refuses the free.
+    fn free_needs_backend(&self, range: &Range) -> Result<bool, NvStatus> {
+        match range.kind {
+            RangeKind::External => Ok(self.has_external_maps_in(range.start, range.end)),
+            // The user mapping must be gone before the pool can be freed.
+            RangeKind::SemaphorePool {
+                cpu_mapped: true, ..
+            } => Err(status::INVALID_ARGUMENT),
+            RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. } => Ok(true),
+            RangeKind::SkedReflected { gpu } => {
+                Ok(gpu.and_then(|g| self.gpu_va_space(g)).is_some())
+            }
+            RangeKind::Managed { .. } | RangeKind::Channel { .. } => Err(status::INVALID_ADDRESS),
+        }
+    }
+
     /// Fast path for `UVM_FREE` without `nv_rs_rmapi_node_lock`: completes validation errors
     /// and empty `External` ranges (the common case right after `UVM_UNMAP_EXTERNAL`) or
     /// unmapped `SkedReflected` ranges directly, returning `None` with zero state mutated
@@ -2507,26 +2524,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Ok(v) => v,
             Err(st) => return Some(st),
         };
-        match range.kind {
-            RangeKind::External => {
-                if self.has_external_maps_in(range.start, range.end) {
-                    return None;
-                }
+        match self.free_needs_backend(&range) {
+            Ok(true) => None,
+            Ok(false) => {
                 self.remove_range(index);
                 Some(status::OK)
             }
-            RangeKind::SemaphorePool {
-                cpu_mapped: true, ..
-            } => Some(status::INVALID_ARGUMENT),
-            RangeKind::SemaphorePool { .. } | RangeKind::RetiringSemaphorePool { .. } => None,
-            RangeKind::SkedReflected { gpu } => {
-                if gpu.and_then(|g| self.gpu_va_space(g)).is_some() {
-                    return None;
-                }
-                self.remove_range(index);
-                Some(status::OK)
-            }
-            RangeKind::Managed { .. } | RangeKind::Channel { .. } => Some(status::INVALID_ADDRESS),
+            Err(st) => Some(st),
         }
     }
 
@@ -2567,6 +2571,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Ok(v) => v,
             Err(st) => return Ok(st),
         };
+        if let Err(st) = self.free_needs_backend(&range) {
+            return Ok(st);
+        }
         match range.kind {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
@@ -2587,10 +2594,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 }
             }
-            // The user mapping must be gone before the pool can be freed.
-            RangeKind::SemaphorePool {
-                cpu_mapped: true, ..
-            } => return Ok(status::INVALID_ARGUMENT),
             RangeKind::SemaphorePool { .. } => {
                 self.ranges[index] = Some(Range {
                     kind: RangeKind::RetiringSemaphorePool {
@@ -2608,9 +2611,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     backend.unmap_sked_reflected(token, base, length)?;
                 }
             }
-            RangeKind::Managed { .. } | RangeKind::Channel { .. } => {
-                return Ok(status::INVALID_ADDRESS)
-            }
+            // refused above
+            RangeKind::Managed { .. } | RangeKind::Channel { .. } => {}
         }
         self.remove_range(index);
         Ok(status::OK)
