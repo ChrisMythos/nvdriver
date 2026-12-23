@@ -2619,7 +2619,6 @@ fn flush_eager_managed_trees_trylock(trees: &mut [SysmemPageTree], owner: usize)
     let mut deferred = false;
     for tree in trees.iter_mut() {
         if takes_eager_managed_mappings(tree, owner) && !managed_tlb_flushed(tree, false) {
-            tree.tlb_flush_needed = true;
             deferred = true;
         }
     }
@@ -5245,27 +5244,35 @@ fn free_managed_backing_pages(pages: usize, ptr_array: *mut *mut c_void) {
     }
 }
 
-/// Flushes `tree`'s TLB before managed backing goes back to Linux. False: not confirmed
-/// (`nv_rs_rmapi_lock` busy, a GA10x flush timed out, or this GPU has no flush that succeeded),
-/// so the backing stays `pending_free` for the next drain.
-fn managed_tlb_flushed(tree: &SysmemPageTree, rmapi_lock_held: bool) -> bool {
+/// Flushes `tree`'s TLB, before managed backing goes back to Linux or after eager managed mappings.
+/// False: not confirmed (`nv_rs_rmapi_lock` busy, a GA10x flush timed out, or this GPU has no flush
+/// that succeeded), so the backing stays `pending_free` for the next drain.
+///
+/// Records the outcome in [`SysmemPageTree::tlb_flush_needed`]: an unconfirmed invalidate stays owed,
+/// and a confirmed one also settles what the tree owed from before. It invalidates the whole tree
+/// (`root_phys`), and every PTE store a debt stands for came earlier under `nv_rs_uvm_lock`, which the
+/// caller holds. No caller passes a kept tree.
+fn managed_tlb_flushed(tree: &mut SysmemPageTree, rmapi_lock_held: bool) -> bool {
     #[cfg(test)]
-    {
-        if tests::REAL_GPU_TLB_FLUSH.with(core::cell::Cell::get) {
-            // The drain holds the RM API lock. `flush_gpu_tlb_trylock` needs a host stub this
-            // crate does not link, and the tests do not take that path.
-            return unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        }
-        return tests::managed_tlb_flush(tree.owner, tree.gpu_id, rmapi_lock_held);
-    }
+    let flushed = if tests::REAL_GPU_TLB_FLUSH.with(core::cell::Cell::get) {
+        // SAFETY: the drain holds the RM API lock. `flush_gpu_tlb_trylock` needs a host stub this
+        // crate does not link, and the tests do not take that path.
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+    } else {
+        tests::managed_tlb_flush(tree.owner, tree.gpu_id, rmapi_lock_held)
+    };
     #[cfg(not(test))]
-    unsafe {
+    // SAFETY: `flush_gpu_tlb` needs `nv_rs_rmapi_lock`, which the caller holds when `rmapi_lock_held`;
+    // `flush_gpu_tlb_trylock` takes it itself.
+    let flushed = unsafe {
         if rmapi_lock_held {
             rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys)
         } else {
             rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
         }
-    }
+    };
+    tree.tlb_flush_needed = !flushed;
+    flushed
 }
 
 fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
@@ -5357,14 +5364,11 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         if !needed {
             continue;
         }
-        if managed_tlb_flushed(tree, rmapi_lock_held) {
-            tree.tlb_flush_needed = false;
-        } else {
+        if !managed_tlb_flushed(tree, rmapi_lock_held) {
             // The debt stays on the tree: a hold on another tree of the file can take the range
             // that asked for this flush out of the next pass.
             all_flushed = false;
             tree.drain_flush_failed = true;
-            tree.tlb_flush_needed = true;
         }
     }
     let mut any_pending_failed = false;
@@ -5452,7 +5456,6 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
             && !managed_teardown_blocked(tree)
             && !managed_tlb_flushed(tree, rmapi_lock_held)
         {
-            tree.tlb_flush_needed = true;
             all_flushed = false;
             flush_failed = true;
         }
@@ -8662,6 +8665,52 @@ mod tests {
         assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, true));
         assert_eq!(taken_flushes(), [0x2900]);
         assert!(!flush_flag());
+    }
+
+    /// A confirmed invalidate settles what its tree owed from before, whichever caller makes it: the file
+    /// keeps its ioctls off the RM node lock, and the next drain has nothing to flush. The debt is that of
+    /// a range held for another tree, which itself goes on waiting for the hold. A kept tree gets no flush
+    /// and keeps its debt.
+    #[test]
+    fn a_confirmed_flush_settles_an_older_debt_of_its_tree() {
+        const OWNER: usize = 1;
+        let _guard = RealFlushGuard;
+        for by_munmap in [false, true] {
+            let kept = push_tree(OWNER, 3, TreeHold::Kept);
+            let healthy = push_tree(OWNER, 4, TreeHold::Normal);
+            let owes = |tree: usize| {
+                // SAFETY: single-threaded test; the reference ends with this closure.
+                unsafe { &*ptr::addr_of!(PAGE_TREES) }.as_slice()[tree].tlb_flush_needed
+            };
+            {
+                // SAFETY: as above, for this block.
+                let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+                trees.as_mut_slice()[kept].tlb_flush_needed = true;
+            }
+            TLB_FLUSH_OK.with(|ok| ok.set(false));
+            let held = push_unmapped_page(OWNER, 0x2_0000_0000);
+            assert_eq!(taken_flushes(), [4]);
+            assert!(owes(healthy) && flush_flag());
+            assert!(owner_has_pending_deferred_flush(OWNER, 0));
+
+            TLB_FLUSH_OK.with(|ok| ok.set(true));
+            if by_munmap {
+                push_unmapped_page(OWNER, 0x2_0020_0000);
+            } else {
+                // SAFETY: as above, for this block.
+                let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+                flush_eager_managed_trees_trylock(trees.as_mut_slice(), OWNER);
+            }
+            assert_eq!(taken_flushes(), [4]);
+            assert!(!owes(healthy) && owes(kept), "by_munmap={by_munmap}");
+            assert!(!owner_has_pending_deferred_flush(OWNER, 0));
+
+            assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, false));
+            assert!(taken_flushes().is_empty(), "by_munmap={by_munmap}");
+            assert!(!flush_flag());
+            assert!(managed_range(held).pending_free, "waits for the hold");
+            release_real_flush_fixture();
+        }
     }
 
     /// A held range sends its file to the RM node lock only while PTEs of a tree that is not held are
