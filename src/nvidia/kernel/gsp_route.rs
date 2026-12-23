@@ -3911,7 +3911,8 @@ fn pre_free_owned_client_root(
         ) {
             // Latch teardown-only on the host client too so a subsequent clean stop
             // that erases the last firmware mirror cannot reopen ordinary ops while
-            // the host client remains alive.
+            // the host client remains alive. Also after a definite refusal that left all in
+            // place: the program gave the client up, and stock would have freed it.
             let _ = node.server.mark_client_teardown_only(client);
             return Some(st);
         }
@@ -26409,10 +26410,12 @@ mod tests {
                 );
             }
         }
-        // nothing went: the client stays usable
-        let (answer, _, teardown_only) =
-            pre_free_with_channel_group(0x29, false, &[refused, refused]);
-        assert_eq!((answer, teardown_only), (Some(refused), false));
+        // nothing went: the client stays usable after the free of a device, but not after its own
+        for whole_client in [false, true] {
+            let (answer, _, teardown_only) =
+                pre_free_with_channel_group(0x29, whole_client, &[refused, refused]);
+            assert_eq!((answer, teardown_only), (Some(refused), whole_client));
+        }
     }
 
     #[test]

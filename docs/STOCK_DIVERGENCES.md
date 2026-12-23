@@ -429,7 +429,8 @@ a new entry starts at SD-26.
   - *Teardown-only:* `NV_ESC_RM_FREE` returns GSP-RM's refusal instead of freeing the object anyway. A client left with a
     partial teardown, or with a possible one (a device stays, but the free of it or of a channel group below it got no
     reply), accepts only the free of the client itself and the close of its file; every other call on it answers
-    `NV_ERR_INVALID_STATE`. Only the display module's semaphore surface controls that run without the RM API lock
+    `NV_ERR_INVALID_STATE`. So does a client whose own free was refused, also when nothing went yet: its program gave
+    it up, and with stock it would be gone. Only the display module's semaphore surface controls that run without the RM API lock
     (`fast_semsurf_control`) still work: they use the surface's own system memory, which stays, and not GSP-RM.
     When the free of such a surface is refused, its waiters with a kernel callback go nevertheless, because the display
     module releases them whatever the status. UVM refuses new work in the client's GPU address space, but an `mmap` of
