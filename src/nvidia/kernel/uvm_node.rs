@@ -2237,11 +2237,12 @@ impl SysmemPageTree {
         self.unmap_range_in(base, length, SplitTlb::Locked)
     }
 
-    /// Unmaps `[base, base + length)`: whole 2 MiB windows ([`pde0_split::unmap_2m`], and every PTE of a 64 KiB
-    /// table), 64 KiB chunks of a window with a 64 KiB or 4 KiB table, and 4 KiB pages ([`Self::unmap_page_4k_in`]).
-    /// A 64 KiB PTE the range covers only in part is split first using `tlb`; a 2 MiB PTE is not split here, its
-    /// pages are recorded instead. `false` when a 4 KiB table, intermediate 64 KiB split invalidate, or record failed:
-    /// any 64 KiB split failing leaves the range unchanged, a record failing leaves the pages before it unmapped.
+    /// Unmaps `[base, base + length)`: whole 2 MiB windows, all those of one PDE0 directory together
+    /// ([`Self::unmap_pde0_2m_run`]), 64 KiB chunks of a window with a 64 KiB or 4 KiB table, and 4 KiB pages
+    /// ([`Self::unmap_page_4k_in`]). A 64 KiB PTE the range covers only in part is split first using `tlb`; a 2 MiB PTE
+    /// is not split here, its pages are recorded instead. `false` when a 4 KiB table, intermediate 64 KiB split
+    /// invalidate, clear, or record failed: any 64 KiB split failing leaves the range unchanged, a clear or record
+    /// failing leaves the part before it unmapped.
     fn unmap_range_in(&mut self, base: u64, length: u64, tlb: SplitTlb) -> bool {
         if self
             .prepare_unmap_boundaries_opt(base, length, false, tlb)
@@ -9134,11 +9135,9 @@ mod tests {
         ));
         assert!(tree.pending_split_slot(p0, slot_a));
 
-        // A table-less `unmap_2m` on unrelated slot C clears only slot C, leaving slot A pending.
-        {
-            let mut entry_c = Pde0Slot::new(&mut tree, p0, slot_c, SplitTlb::Unavailable);
-            pde0_split::unmap_2m(&mut entry_c);
-        }
+        // Unmapping the whole window of unrelated slot C, which has no table, leaves slot A pending.
+        assert!(tree.unmap_range_in(va_c, PAGE_2M, SplitTlb::Unavailable));
+        assert_eq!(tree.read64(p0, u32::from(slot_c) * 16), Some(0));
         assert!(tree.pending_split_slot(p0, slot_a));
 
         // A successful root-level invalidate clears all pending split slots together.
