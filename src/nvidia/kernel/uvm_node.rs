@@ -2525,9 +2525,9 @@ impl SysmemPageTree {
         self.unmap_range_with(base, length, SplitTlb::Locked, true)
     }
 
-    /// Unmaps `[va, va + length)` of a channel resource or global context buffer. No caller can retry the clear, so one
-    /// that is not confirmed latches `channel_unmap_failed` (which a later TLB flush alone cannot clear) and the GPU
-    /// VA space stays quarantined until teardown/replacement (stock divergence SD-82).
+    /// Unmaps `[va, va + length)` of a channel resource, global context buffer or SKED-reflected range. No caller can
+    /// retry the clear, so one that is not confirmed latches `channel_unmap_failed` (which a later TLB flush alone
+    /// cannot clear) and the GPU VA space stays quarantined until teardown/replacement (stock divergence SD-82).
     fn clear_channel_range(&mut self, va: u64, length: u64) {
         if length > 0 && !self.unmap_range_best_effort(va, length) {
             self.channel_unmap_failed = true;
@@ -2889,7 +2889,7 @@ impl SysmemPageTree {
 
     /// [`Self::flush_tlb_checked`] for a caller that cannot fail or roll back any further (a rollback, an unmap, a
     /// finished bind): an invalidate that does not complete is latched, and [`Self::ensure_tlb_clean`] retries it
-    /// before the next request (stock divergence SD-82).
+    /// when a later request asks whether the VA space is ready (stock divergence SD-82).
     fn flush_rollback_tlb(&mut self) {
         if self.flush_tlb_checked().is_err() {
             self.tlb_rollback_pending = true;
@@ -5290,18 +5290,14 @@ impl Backend for KernelUvmBackend {
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
                 if i > 0 {
-                    for j in 0..i {
-                        tree.unmap_page_4k(base + j * PAGE_4K);
-                    }
+                    tree.clear_channel_range(base, i * PAGE_4K);
                     tree.flush_rollback_tlb();
                 }
                 return Ok(status::NO_MEMORY);
             }
         }
         if let Err(st) = tree.flush_tlb_checked() {
-            for i in 0..pages {
-                tree.unmap_page_4k(base + i * PAGE_4K);
-            }
+            tree.clear_channel_range(base, length);
             tree.flush_rollback_tlb();
             return Ok(st);
         }
@@ -5315,9 +5311,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            for i in 0..(length / PAGE_4K) {
-                tree.unmap_page_4k(base + i * PAGE_4K);
-            }
+            tree.clear_channel_range(base, (length / PAGE_4K) * PAGE_4K);
             tree.flush_rollback_tlb();
         }
         Ok(())
@@ -15805,6 +15799,56 @@ mod tests {
                 let _tlb = TlbInvalidateGuard::completes();
                 assert_eq!(next(&mut backend), status::OK, "prefetch {prefetch}");
                 assert!(!find_tree_mut(TOKEN).unwrap().is_quarantined());
+            });
+        }
+    }
+
+    /// A SKED-reflected page whose clear is refused may keep its translation, and nothing clears it again: the VA space
+    /// takes no new mapping, also after a TLB invalidate that completed.
+    #[test]
+    fn a_refused_sked_clear_quarantines_the_va_space() {
+        const GPU: u32 = 35;
+        const TOKEN: u64 = 0x3501;
+        const VA: u64 = 0x3_0000_0000;
+        const LENGTH: u64 = 3 * PAGE_4K;
+        // refused while: unmapping, rolling back a failed page, rolling back a failed invalidate
+        for case in 0..3 {
+            locked(|| {
+                let _vid = fake_vid_mem::install(GPU, 1, 16);
+                let page_trees = PageTreesTestGuard::lock();
+                let mut tree = tree_with_root(GPU);
+                tree.token = TOKEN;
+                // the 4 KiB table is there already, so every SKED page is one scalar write
+                assert!(tree.map_page_4k(VA + PAGE_64K, PAGE_2M, true, Protection::ReadWrite, true));
+                page_trees.push(tree);
+                let mut backend = KernelUvmBackend::default();
+                let refuse = || fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
+                match case {
+                    0 => {
+                        let _tlb = TlbInvalidateGuard::completes();
+                        assert_eq!(backend.map_sked_reflected(TOKEN, VA, LENGTH), Ok(status::OK));
+                        refuse();
+                        assert_eq!(backend.unmap_sked_reflected(TOKEN, VA, LENGTH), Ok(()));
+                    }
+                    1 => {
+                        let _tlb = TlbInvalidateGuard::completes();
+                        fake_vid_mem::with(|f| f.fail_nth_scalar_write = Some(f.scalar_writes + 2));
+                        refuse();
+                        let st = backend.map_sked_reflected(TOKEN, VA, LENGTH);
+                        assert_eq!(st, Ok(status::NO_MEMORY));
+                    }
+                    _ => {
+                        let _tlb = TlbInvalidateGuard::fails();
+                        refuse();
+                        let st = backend.map_sked_reflected(TOKEN, VA, LENGTH);
+                        assert_eq!(st, Ok(nv_rs_core::rmapi::status::TIMEOUT));
+                    }
+                }
+                let _tlb = TlbInvalidateGuard::completes();
+                let tree = find_tree_mut(TOKEN).unwrap();
+                assert!(live_ptes(tree, VA, 3)[0], "case {case}: the refused clear left the page");
+                assert_eq!(tree.flush_tlb_checked(), Ok(()));
+                assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE), "case {case}");
             });
         }
     }
