@@ -319,7 +319,9 @@ a new entry starts at SD-26.
     a confirmed invalidate, like all others of the program.
   - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
-    client accepts only its teardown as above. GSP-RM need not have refused anything.
+    client accepts only its teardown as above. GSP-RM need not have refused anything. If GSP-RM refuses the free of the
+    memory after a confirmed flush, both objects stay without their bindings, and the client accepts only its teardown
+    too.
   - *Scanout memory:* if the free of a framebuffer's memory object or context DMA is not confirmed, the display module
     does not free its video memory but parks it in `nvidia_rs`. It is freed when the free of the display's client is
     confirmed, or GSP-RM was confirmed stopped. The next open of the GPU by the display module looks for the stop and

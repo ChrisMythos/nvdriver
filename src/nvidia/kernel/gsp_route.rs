@@ -3945,9 +3945,10 @@ fn pre_free_in_gsp(
     let m = find(client, object)?;
     // The context DMAs that name mirrored memory go with it in the native free, as those of native memory do
     // (`pre_free`): their display bindings go before GSP-RM frees the memory, and it stays without a confirmed flush.
-    if let Some(st) = pre_unbind_native_disp_object_with(node, owner, client, object, unbind_ctxdmas_of_memory) {
-        return Some(st);
-    }
+    let unbound = match unbind_ctxdmas_before_free(node, client, object) {
+        Ok(unbound) => unbound,
+        Err(st) => return Some(st),
+    };
     let groups_freed = free_channel_groups_first(
         node,
         engine,
@@ -3961,8 +3962,9 @@ fn pre_free_in_gsp(
         return Some(ST_INVALID_STATE);
     }
     let refused = pre_free_mirrored_object(node, client, parent, object, m);
-    if refused.is_some() && groups_freed {
-        // the device stays, but native channels below it have no GSP-RM channel any more
+    if refused.is_some() && (groups_freed || unbound) {
+        // the object stays, but native channels below it have no GSP-RM channel any more, or its context DMAs no display
+        // binding
         let _ = node.server.mark_client_teardown_only(client);
     }
     refused
@@ -7319,6 +7321,10 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
                         )
                     })
                 {
+                    let unbound = match unbind_ctxdmas_before_free(node, client, object) {
+                        Ok(unbound) => unbound,
+                        Err(st) => return Some(st),
+                    };
                     if let Some(res) = rm_free_object(
                         &mut node.gpu_nice,
                         Some(&mut node.classes.events),
@@ -7332,6 +7338,9 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
                             return Some(ST_INVALID_STATE);
                         }
                         if !rm_free_confirmed(res.rm) {
+                            if unbound {
+                                let _ = node.server.mark_client_teardown_only(client);
+                            }
                             return Some(err(res.rm));
                         }
                     }
@@ -7359,7 +7368,7 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     // destroy the handle cleanly.
     pre_unbind_native_disp_object_with(node, owner, client, object, |node, client, object| {
         let own_pending = unbind_non_mirrored_disp_object(client, object);
-        unbind_ctxdmas_of_memory(node, client, object) || own_pending
+        unbind_ctxdmas_of_memory(node, client, object) == DispUnbindOutcome::FlushPending || own_pending
     })
 }
 
@@ -9279,10 +9288,10 @@ fn unbind_non_mirrored_disp_object(client: u32, object: u32) -> bool {
 }
 
 /// Unbinds the display bindings of the context DMAs that name `client`'s memory `memory`, before the native free takes
-/// them with it (`ctxdmaConstruct`'s `refAddDependant`; stock's `_ctxdmaDestruct` starts with the same unbind). Returns
-/// whether a cleared binding has no confirmed FB flush, latched as in [`unbind_non_mirrored_disp_object`].
-fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> bool {
-    let mut flush_pending = false;
+/// them with it (`ctxdmaConstruct`'s `refAddDependant`; stock's `_ctxdmaDestruct` starts with the same unbind). A GPU
+/// without a confirmed FB flush makes the outcome `FlushPending`, latched as in [`unbind_non_mirrored_disp_object`].
+fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> DispUnbindOutcome {
+    let mut all = DispUnbindOutcome::NoFlush;
     if disp_bind_may_have_client(client) {
         ga10x::each_active(|g| {
             let outcome = disp_instmem_unbind_ctxdmas(g, client, |h_ctxdma| {
@@ -9290,11 +9299,26 @@ fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> bool {
             });
             if outcome == DispUnbindOutcome::FlushPending {
                 record_client_disp_fb_flush_pending(g.gpu_id, client);
-                flush_pending = true;
+            }
+            if all != DispUnbindOutcome::FlushPending {
+                all = combine_disp_unbind(all, outcome);
             }
         });
     }
-    flush_pending
+    all
+}
+
+/// [`unbind_ctxdmas_of_memory`] before GSP-RM is asked to free `memory`. `Err(status)` ends the free, with the client
+/// teardown-only: a flush is not confirmed. `Ok(true)`: bindings went, so the client also becomes teardown-only if
+/// GSP-RM refuses the free (stock divergence SD-73).
+fn unbind_ctxdmas_before_free(node: &mut Node, client: u32, memory: u32) -> Result<bool, u32> {
+    match unbind_ctxdmas_of_memory(node, client, memory) {
+        DispUnbindOutcome::FlushPending => {
+            let _ = node.server.mark_client_teardown_only(client);
+            Err(ST_INVALID_STATE)
+        }
+        outcome => Ok(outcome == DispUnbindOutcome::FlushConfirmed),
+    }
 }
 
 /// Validates that `(owner, client, object)` names a live native object owned by `owner` and runs
@@ -24340,9 +24364,25 @@ mod tests {
         let (gpu, owner) = (0xd08u32, 0x9997u64);
         let (client, mem, other_mem) = (0xc1d0_0080u32, 0x5c00_0d01u32, 0x5c00_0d02u32);
         let (ctxdma, other_ctxdma) = (0x5c00_0c11u32, 0x5c00_0c12u32);
-        let cases = [(0x29, true), (0x29, false), (0x4a, true), (0x4a, false)];
-        // Memory of this driver alone, and memory GSP-RM has too: that one is freed there only after the flush.
-        for (mirrored, (escape, flushed)) in [false, true].into_iter().flat_map(|m| cases.map(|case| (m, case))) {
+        /// Memory of this driver alone, memory GSP-RM has too (freed there only after the flush), and user pages of
+        /// kernel modeset, which GSP-RM has as well and which are freed on a path of their own.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Memory {
+            Native,
+            Mirrored,
+            Modeset,
+        }
+        let refusal = nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        let kinds = [Memory::Native, Memory::Mirrored, Memory::Modeset];
+        // the flush is confirmed, and GSP-RM's answer to the free
+        let answers = [(true, 0), (true, refusal), (false, 0)];
+        let cases = kinds.into_iter().flat_map(|k| [0x29, 0x4a].map(|e| (k, e))).flat_map(|c| answers.map(|a| (c, a)));
+        for ((kind, escape), (flushed, freed)) in cases {
+            let mirrored = kind != Memory::Native;
+            if !mirrored && freed != 0 {
+                continue;
+            }
+            let case = std::format!("{kind:?} {escape:#x} flushed {flushed} freed {freed:#x}");
             clear_all_mirrors_for_test();
             let mut node = Node::new();
             let caller = Caller {
@@ -24367,6 +24407,9 @@ mod tests {
             if mirrored {
                 assert!(add(Mirror { parent: client, object: mem, class: 0x40, ..teardown_root(gpu, owner, client) }));
             }
+            if kind == Memory::Modeset {
+                assert!(record_modeset_mem(gpu, client, client, mem, false, 0x1000, 0x1000, 0));
+            }
             for (memory, handle) in [(mem, ctxdma), (other_mem, other_ctxdma)] {
                 for (mut new, class) in [(memory, 0x40), (handle, 0x0002)] {
                     assert!(node
@@ -24381,12 +24424,10 @@ mod tests {
                         handle: memory,
                         gpu,
                         size: 0x1000,
-                        backing: Backing::Video {
-                            offset: 0,
-                            bytes: 0x1000,
-                            page: 0x1000,
-                            pte_kind: 0,
-                            scatter_id: 0,
+                        backing: if kind == Memory::Modeset {
+                            Backing::UserPages { lock: 1, pages: 1, writable: true, gpu_cacheable: false }
+                        } else {
+                            Backing::Video { offset: 0, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 }
                         },
                         p2p: 0,
                         device_read_only: false,
@@ -24410,7 +24451,9 @@ mod tests {
             };
             let mut flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
             wr(&mut flush, 12, if flushed { 0 } else { ST_TIMEOUT });
-            let replies = [(fw::function::GSP_RM_CONTROL, &flush[..]), (fw::function::FREE, &[0u8; 16][..])];
+            let mut free = [0u8; 16];
+            wr(&mut free, 12, freed);
+            let replies = [(fw::function::GSP_RM_CONTROL, &flush[..]), (fw::function::FREE, &free[..])];
             let (answered, bound) = crate::ga10x_gsp::with_test_rm_replies(
                 &replies[..if mirrored && flushed { 2 } else { 1 }],
                 |gsp| {
@@ -24447,15 +24490,17 @@ mod tests {
                     })
                 },
             );
-            assert_eq!(bound, [false, true], "{escape:#x} {flushed} {mirrored}");
+            assert_eq!(bound, [false, true], "{case}");
             let answer = answered.map(|_| rd(&top, status_at));
-            assert_eq!(answer, (!flushed).then_some(ST_INVALID_STATE), "{escape:#x} {flushed} {mirrored}");
-            assert_eq!(is_client_teardown_only(&node, client), !flushed);
-            assert_eq!(is_client_disp_fb_flush_pending(gpu, client), !flushed);
-            assert_eq!(find(client, mem).is_some(), mirrored && !flushed);
+            let refused = if flushed { freed } else { ST_INVALID_STATE };
+            assert_eq!(answer, (refused != 0).then_some(refused), "{case}");
+            assert_eq!(is_client_teardown_only(&node, client), refused != 0, "{case}");
+            assert_eq!(is_client_disp_fb_flush_pending(gpu, client), !flushed, "{case}");
+            assert_eq!(find(client, mem).is_some(), mirrored && refused != 0, "{case}");
             // nothing native is gone yet either way: the walk follows only after a confirmed flush
             assert!(node.server.object(client, mem).is_some());
             assert_eq!(node.classes.context_dma_memory(client, ctxdma), Some(mem));
+            let _ = purge_and_unbind_modeset(None, client, mem);
         }
         clear_all_mirrors_for_test();
     }
