@@ -590,7 +590,7 @@ static bool g_reclaim_stalled;
 static size_t mock_direct_reclaim(gfp_t gfp);
 static int g_fail_o9_after = -1;
 static int g_o9_alloc_calls;
-static int g_o9_attempts;
+static int g_o9_attempts __attribute__((unused));
 static bool g_fail_sub_orders;
 static int g_fail_o0_after = -1;
 static int g_o0_alloc_calls;
@@ -2328,7 +2328,8 @@ int main(void)
               "sc12d-5: restore attempted on exactly pat_o9 and pat_sub");
         CHECK(split_slices_freed(!bad_o9, true, bad_o9, 44),
               "sc12d-5: leaked exactly the unrestorable PAT slice");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-5: reservation rolled back");
+        CHECK(g_ledger_reserved == (bad_o9 ? 512 : 32) && g_ledger_live == 0,
+              "sc12d-5: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-5") == 0, "sc12d-5 invariants");
     }
 
@@ -2356,7 +2357,8 @@ int main(void)
               "sc12d-6: restored WB on pat_sub(32) and pat_o9(512)");
         CHECK(split_slices_freed(!bad_o9, false, true, 44),
               "sc12d-6: leaked exactly fresh_a and an unrestorable pat_o9");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-6: reservation rolled back");
+        CHECK(g_ledger_reserved == (bad_o9 ? 1024 : 512) && g_ledger_live == 0,
+              "sc12d-6: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-6") == 0, "sc12d-6 invariants");
     }
 
@@ -2406,7 +2408,7 @@ int main(void)
               "sc12d-8: WB restore attempted once on contiguous [0..1056)");
         CHECK(split_slices_freed(false, false, false, 44),
               "sc12d-8: freed exactly fresh_b(44), leaked [0..1056)");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-8: reservation rolled back");
+        CHECK(g_ledger_reserved == 1056 && g_ledger_live == 0, "sc12d-8: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-8") == 0, "sc12d-8 invariants");
     }
 
@@ -2429,7 +2431,7 @@ int main(void)
               "sc12d-9: restored WB on contiguous [0..1056)");
         CHECK(split_slices_freed(true, true, true, 0),
               "sc12d-9: freed exactly [0..1056), leaked only fresh_b(44)");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-9: reservation rolled back");
+        CHECK(g_ledger_reserved == 44 && g_ledger_live == 0, "sc12d-9: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-9") == 0, "sc12d-9 invariants");
     }
 
@@ -2458,7 +2460,8 @@ int main(void)
         CHECK(split_slices_freed(!bad_o9, true, true, 3),
               "sc12d-10: freed exactly the populated, restorable pages");
         CHECK(g_leak_warned == (bad_o9 ? 512 : 0), "sc12d-10: the warning counts the leaked slice");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-10: reservation rolled back");
+        CHECK(g_ledger_reserved == (bad_o9 ? 512 : 0) && g_ledger_live == 0,
+              "sc12d-10: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-10") == 0, "sc12d-10 invariants");
     }
 
@@ -2485,8 +2488,8 @@ int main(void)
         CHECK(freed_times(&g_pages[0], 512, !bad_o9) && freed_times(&g_pages[512], 256, 0),
               "sc12d-11: the popped chunk is freed once or leaked");
         CHECK(g_leak_warned == (bad_o9 ? 512 : 0), "sc12d-11: the warning counts the leaked chunk");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0 && g_ledger_pool_claim == 0,
-              "sc12d-11: reservation rolled back");
+        CHECK(g_ledger_reserved == (bad_o9 ? 512 : 0) && g_ledger_live == 0 && g_ledger_pool_claim == 0,
+              "sc12d-11: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-11") == 0, "sc12d-11 invariants");
     }
 
@@ -2502,8 +2505,32 @@ int main(void)
         CHECK(nv_rs_rmapi_os_alloc_pages(16, PAGE_SIZE, false, 2, &tok) == NV_RS_STATUS_NO_MEMORY,
               "sc12d-12: refused registration returns NO_MEMORY");
         CHECK(g_free_page_calls == 0 && g_leak_warned == 16, "sc12d-12: all 16 pages leaked and reported");
-        CHECK(g_ledger_reserved == 0 && g_ledger_live == 0, "sc12d-12: reservation rolled back");
+        CHECK(g_ledger_reserved == 16 && g_ledger_live == 0, "sc12d-12: only the leaked pages stay reserved");
         CHECK(check_invariants("sc12d-12") == 0, "sc12d-12 invariants");
+    }
+
+    /* 12d-13: a freed WC allocation pools an order-5 chunk and leaks the other 8 pages. They stay in the budget, so
+     * of a ceiling of 40 pages 32 are left. */
+    {
+        static const bool rel_rc[] = { false };
+        u64 tok = 0;
+
+        reset_all();
+        g_ledger_memory_max = 40;
+        CHECK(nv_rs_rmapi_os_alloc_pages(40, PAGE_SIZE, false, 2, &tok) == 0, "sc12d-13: WC alloc succeeds");
+        g_may_release_script = rel_rc;
+        g_may_release_script_len = ARRAY_SIZE(rel_rc);
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], 40);
+        CHECK(nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) == 32 && g_free_page_calls == 0 && g_leak_warned == 8,
+              "sc12d-13: 32 pages pooled, 8 leaked and reported");
+        CHECK(g_ledger_live == 8 && g_ledger_reserved == 0, "sc12d-13: only the leaked pages stay charged");
+        CHECK(nv_rs_rmapi_os_alloc_pages(33, PAGE_SIZE, false, 0, &tok) == NV_RS_STATUS_NO_MEMORY,
+              "sc12d-13: the leaked pages count against the ceiling");
+        CHECK(nv_rs_rmapi_os_alloc_pages(32, PAGE_SIZE, false, 0, &tok) == 0,
+              "sc12d-13: the rest of the ceiling is still usable");
+        nv_rs_rmapi_alloc_destroy(g_reg_allocs[tok], 32);
+        CHECK(g_ledger_live == 8, "sc12d-13: a clean free returns its whole charge");
+        CHECK(check_invariants("sc12d-13") == 0, "sc12d-13 invariants");
     }
 
     /* 12e. Tight memory_max reuse (`local_claim > 0`): 1x o9 (512p) + 2x o8 (512p)
@@ -2770,7 +2797,8 @@ int main(void)
             CHECK(st == (cases[c].exit == DONE ? 0 : NV_RS_STATUS_NO_MEMORY), "sc12i: status");
             CHECK(g_o9_alloc_calls == 2, "sc12i: two fresh order-9 chunks, none after the exchange");
             CHECK(nv_rs_rmapi_total_pool_pages() == 0, "sc12i: no chunk is stranded in the pool");
-            CHECK(g_ledger_reserved == 0 && g_ledger_live == (st ? 0 : count), "sc12i: reservation settled");
+            CHECK(g_ledger_reserved == (st ? g_leak_warned : 0) && g_ledger_live == (st ? 0 : count),
+                  "sc12i: only leaked pages stay reserved");
             CHECK(check_invariants("sc12i alloc") == 0, "sc12i alloc invariants");
             CHECK(g_make_wc_calls == cases[c].wc_calls, "sc12i: attribute calls");
             if (cases[c].wc_calls > 0)

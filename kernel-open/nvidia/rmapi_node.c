@@ -4394,7 +4394,8 @@ static void nv_rs_rmapi_free_page_array(struct page **pages, u64 count)
 
 /* Reports pages whose write-back attribute could not be restored. nv_free_system_pages restores write-back first
  * (580.178.04 nv-vm.c:619-620), so pages that may still be uncached are leaked: never pooled, never handed back to
- * the page allocator. */
+ * the page allocator. They stay allocated, so the caller keeps them counted in the budget, as AllocLedger::abandon and
+ * the high-order pools (`leaked_total`) do. */
 static void nv_rs_rmapi_warn_leaked(u64 leaked)
 {
     if (leaked > 0)
@@ -4487,6 +4488,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         if (leftover > 0) {
             if (!nv_rs_sysmem_may_release(alloc->pages, leftover, alloc->kernel_uc)) {
                 nv_rs_rmapi_warn_leaked(leftover);
+                charge -= min_t(u64, charge, leftover);
             } else {
                 int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
                 if (retain_mb != 0)
@@ -5359,10 +5361,16 @@ static void nv_rs_rmapi_unreserve_alloc_parts(u64 page_res, u64 map_pages,
         nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
 }
 
-static void nv_rs_rmapi_unreserve_alloc(u64 count, enum nv_rs_pool_kind claim_kind, u64 *local_claim)
+/* Ends a failed allocation: `alloc` is its record or NULL, its pages are already freed except `leaked` of them. Of the
+ * `page_res` pages still reserved the leaked ones stay reserved. Returns NO_MEMORY. */
+static u32 nv_rs_rmapi_fail_alloc(struct nv_rs_rmapi_alloc *alloc, u64 page_res, u64 leaked,
+                                  u64 map_pages, enum nv_rs_pool_kind claim_kind,
+                                  u64 *local_claim)
 {
-    nv_rs_rmapi_unreserve_alloc_parts(count, nv_rs_rmapi_dma_map_pages(count),
-                                      claim_kind, local_claim);
+    nv_rs_rmapi_warn_leaked(leaked);
+    kvfree(alloc);
+    nv_rs_rmapi_unreserve_alloc_parts(page_res - leaked, map_pages, claim_kind, local_claim);
+    return NV_RS_STATUS_NO_MEMORY;
 }
 
 /* Allocates zeroed order-9 (2 MiB) chunks into `out_pages[0..allocated)` using
@@ -5683,10 +5691,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         trimmed_fresh = true;
     }
     alloc = kvmalloc(struct_size(alloc, pages, count), GFP_KERNEL_ACCOUNT);
-    if (!alloc) {
-        nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-        return NV_RS_STATUS_NO_MEMORY;
-    }
+    if (!alloc)
+        return nv_rs_rmapi_fail_alloc(NULL, count, 0, map_pages, claim_kind, &local_claim);
     memset(alloc, 0, sizeof(*alloc));
     if (contiguous && count > 1) {
         unsigned int order = get_order(count << PAGE_SHIFT);
@@ -5698,16 +5704,11 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
 #else
         if (order >= MAX_ORDER) {
 #endif
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-            return NV_RS_STATUS_NO_MEMORY;
+            return nv_rs_rmapi_fail_alloc(alloc, count, 0, map_pages, claim_kind, &local_claim);
         }
         head = nv_rs_alloc_zeroed_order(order, GFP_KERNEL);
-        if (!head) {
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-            return NV_RS_STATUS_NO_MEMORY;
-        }
+        if (!head)
+            return nv_rs_rmapi_fail_alloc(alloc, count, 0, map_pages, claim_kind, &local_claim);
         total_order_pages = 1ULL << order;
         for (index = 0; index < count; index++)
             alloc->pages[index] = head + index;
@@ -5782,12 +5783,10 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 mutex_unlock(&nv_rs_rmapi_alloc_lock);
             }
             if (!short_ok) {
-                nv_rs_rmapi_warn_leaked(nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
-                                                                       fresh_o9, true, pat_sub));
-                kvfree(alloc);
-                nv_rs_rmapi_unreserve_alloc_parts(count - shortfall, map_pages,
-                                                  claim_kind, &local_claim);
-                return NV_RS_STATUS_NO_MEMORY;
+                leaked = nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
+                                                        fresh_o9, true, pat_sub);
+                return nv_rs_rmapi_fail_alloc(alloc, count - shortfall, leaked, map_pages,
+                                              claim_kind, &local_claim);
             }
         }
         tail_start = index;
@@ -5806,11 +5805,10 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
         }
         if (index < count) {
-            nv_rs_rmapi_warn_leaked(nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
-                                                                   fresh_o9, true, pat_sub));
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-            return NV_RS_STATUS_NO_MEMORY;
+            leaked = nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
+                                                    fresh_o9, true, pat_sub);
+            return nv_rs_rmapi_fail_alloc(alloc, count, leaked, map_pages,
+                                          claim_kind, &local_claim);
         }
     }
     alloc->count = count;
@@ -5890,12 +5888,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             }
         }
         /* Every failure above leaks at least one slice and has already freed the others. */
-        if (leaked > 0) {
-            nv_rs_rmapi_warn_leaked(leaked);
-            kvfree(alloc);
-            nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-            return NV_RS_STATUS_NO_MEMORY;
-        }
+        if (leaked > 0)
+            return nv_rs_rmapi_fail_alloc(alloc, count, leaked, map_pages,
+                                          claim_kind, &local_claim);
     }
     {
         bool need_wb_ho_trim = false;
@@ -5909,10 +5904,9 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
     }
     if (!ok) {
-        nv_rs_rmapi_warn_leaked(nv_rs_rmapi_free_or_leak_pages(alloc->pages, count, alloc->kernel_uc));
-        kvfree(alloc);
-        nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
-        return NV_RS_STATUS_NO_MEMORY;
+        leaked = nv_rs_rmapi_free_or_leak_pages(alloc->pages, count, alloc->kernel_uc);
+        return nv_rs_rmapi_fail_alloc(alloc, count, leaked, map_pages,
+                                      claim_kind, &local_claim);
     }
     alloc->token = tok;
     *token = tok;
@@ -15052,7 +15046,8 @@ void nv_rs_rmapi_node_exit(void)
         return;
     }
     /* Every file is released by now, and with it every client and its memory objects: the
-     * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
+     * Rust registry is empty and no record exists. Anything else is a leak: report and drain. That includes pages
+     * leaked for their cached attribute (nv_rs_rmapi_warn_leaked). */
     {
         u64 leaked = nv_rs_alloc_reg_total_pages();
         u64 reserved = nv_rs_alloc_reg_reserved_pages();

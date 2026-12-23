@@ -1217,7 +1217,8 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_claim() -> u64 {
     ledger.pool_claim()
 }
 
-/// Pages admitted and reserved whose record does not exist yet (0 while the driver is idle).
+/// Pages admitted and reserved whose record does not exist yet (while the driver is idle: those failed allocations
+/// leaked, normally 0).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_reserved_pages() -> u64 {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };

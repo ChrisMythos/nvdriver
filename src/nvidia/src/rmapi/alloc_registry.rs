@@ -420,8 +420,8 @@ impl AllocLedger {
         self.account_remove(charge, user_pinned);
     }
 
-    /// Pages admitted and reserved whose record does not exist yet; 0 while the driver is idle, which node exit
-    /// reports (`nv_rs_alloc_reg_reserved_pages`).
+    /// Pages admitted and reserved whose record does not exist yet. While the driver is idle only the pages failed
+    /// allocations had to leak are left, normally 0; node exit reports them (`nv_rs_alloc_reg_reserved_pages`).
     pub const fn reserved_pages(&self) -> u64 {
         self.reserved_pages
     }
