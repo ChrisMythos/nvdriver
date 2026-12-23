@@ -15725,7 +15725,14 @@ mod tests {
         // 6. Sub-2 MiB sysmem window with a 4 KiB staged prefix [0..16) followed by a 64 KiB
         //    promotion [16..32): failing the pre-promotion small-batch flush returns
         //    mapped_bytes == 0 and never publishes the 64 KiB PTE.
+        // The 4 KiB table is attached first here and below: attaching it is a batch write too, and the one that
+        // fails must be that of the staged PTEs.
+        let attach_4k = |tree: &mut SysmemPageTree, va: u64| {
+            let (p0, i0) = tree.pde0_of(va).unwrap();
+            rmapi_locked(|| assert!(tree.attach_small_table(p0, i0).is_some()));
+        };
         let sub_va_a = base + 32 * PAGE_2M;
+        attach_4k(&mut tree, sub_va_a);
         fake_vid_mem::with(|f| {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
@@ -15767,6 +15774,7 @@ mod tests {
         //    4 KiB tail [16..20): failing the final small-batch flush reports mapped_bytes ==
         //    16 * PAGE_4K (excluding the rejected 4 KiB tail).
         let sub_va_b = base + 33 * PAGE_2M;
+        attach_4k(&mut tree, sub_va_b);
         fake_vid_mem::with(|f| {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
@@ -15831,6 +15839,7 @@ mod tests {
         let big_c = tree.find_big_child(p0_c, i0_c).unwrap();
         let old_64k = tree.read64(big_c, 2 * 8).unwrap();
         assert_ne!(old_64k & mmu_v2::PTE_VALID_TRUE, 0);
+        attach_4k(&mut tree, sub_va_c);
         fake_vid_mem::with(|f| {
             f.batch_writes = 0;
             f.fail_on_batch_write = Some(1);
