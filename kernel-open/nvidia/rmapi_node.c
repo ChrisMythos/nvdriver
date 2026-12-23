@@ -4392,6 +4392,16 @@ static void nv_rs_rmapi_free_page_array(struct page **pages, u64 count)
     }
 }
 
+/* Reports pages whose write-back attribute could not be restored. nv_free_system_pages restores write-back first
+ * (580.178.04 nv-vm.c:619-620), so pages that may still be uncached are leaked: never pooled, never handed back to
+ * the page allocator. */
+static void nv_rs_rmapi_warn_leaked(u64 leaked)
+{
+    if (leaked > 0)
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                            leaked);
+}
+
 /* `charge` is what the record held of the budget (nv_rs_alloc_reg_put_ptr, nv_rs_alloc_reg_mark_freed_and_put,
  * nv_rs_alloc_reg_pop_any). It is released last, after the pages it paid for are pooled or freed: the record leaves
  * the registry before its pages are back, and a page that is in neither the budget nor the pool would let an
@@ -4476,11 +4486,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
             leftover = nv_rs_ho_pool_push_pages(ho_pool, alloc->pages, alloc->count);
         if (leftover > 0) {
             if (!nv_rs_sysmem_may_release(alloc->pages, leftover, alloc->kernel_uc)) {
-                /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620).
-                 * Pages that may still be uncached are leaked: never pooled, never handed back
-                 * to the page allocator. */
-                pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
-                                    leftover);
+                nv_rs_rmapi_warn_leaked(leftover);
             } else {
                 int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
                 if (retain_mb != 0)
@@ -5778,8 +5784,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
                 mutex_unlock(&nv_rs_rmapi_alloc_lock);
             }
             if (!short_ok) {
-                (void)nv_rs_rmapi_free_partial_alloc(alloc->pages, index,
-                                                     pat_o9, fresh_o9, true, pat_sub);
+                nv_rs_rmapi_warn_leaked(nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
+                                                                       fresh_o9, true, pat_sub));
                 kvfree(alloc);
                 nv_rs_rmapi_unreserve_alloc_parts(count - shortfall, map_pages,
                                                   claim_kind, &local_claim);
@@ -5802,8 +5808,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             index = nv_rs_alloc_noncontig_fresh_pages(alloc->pages, index, count, &allow_o9);
         }
         if (index < count) {
-            (void)nv_rs_rmapi_free_partial_alloc(alloc->pages, index,
-                                                 pat_o9, fresh_o9, true, pat_sub);
+            nv_rs_rmapi_warn_leaked(nv_rs_rmapi_free_partial_alloc(alloc->pages, index, pat_o9,
+                                                                   fresh_o9, true, pat_sub));
             kvfree(alloc);
             nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
             return NV_RS_STATUS_NO_MEMORY;
@@ -5887,8 +5893,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
         }
         /* Every failure above leaks at least one slice and has already freed the others. */
         if (leaked > 0) {
-            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
-                                leaked);
+            nv_rs_rmapi_warn_leaked(leaked);
             kvfree(alloc);
             nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
             return NV_RS_STATUS_NO_MEMORY;
@@ -5906,7 +5911,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
             nv_rs_ho_pool_maybe_trim_cap(&nv_rs_wb_ho_pool);
     }
     if (!ok) {
-        (void)nv_rs_rmapi_free_or_leak_pages(alloc->pages, count, alloc->kernel_uc);
+        nv_rs_rmapi_warn_leaked(nv_rs_rmapi_free_or_leak_pages(alloc->pages, count, alloc->kernel_uc));
         kvfree(alloc);
         nv_rs_rmapi_unreserve_alloc(count, claim_kind, &local_claim);
         return NV_RS_STATUS_NO_MEMORY;
