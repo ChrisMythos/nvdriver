@@ -239,13 +239,15 @@ a new entry starts at SD-26.
   because GSP-RM cannot answer any more does not count. A wait on a budget shorter than the RPC timeout does not count
   either; stock has none. The free that the retry worker of SD-73 sends counts after the same 10 s without a reply,
   unless a record that may hide the reply is still waiting to be read, or a request that waited meanwhile was counted:
-  stock waits for one RPC at a time, so the same 10 s of silence count once there and here. The waits for GSP-RM's
-  init answer and for its suspend do not count: that GSP-RM ends with them.
+  stock waits for one RPC at a time, so the same 10 s of silence count once there and here. An FB flush on a short
+  budget that goes through GSP-RM (GH100, GB100, GB102) counts by the same rule, 10 s after it was sent, when the next
+  such flush looks for its reply. The waits for GSP-RM's init answer and for its suspend do not count: that GSP-RM
+  ends with them.
 - **Why**: this is the part that ends the 10 s wait of each later request under the RM API lock.
 - **Stock's likely reason**: (guess) the dump and the event serve bug reports and monitoring tools.
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
-- **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`, `probe_unanswered` in
-  `src/nvidia/kernel/gsp_route.rs`.
+- **Code**: `Ga10xGsp::rpc_timed_out` and `short_wait_settled` in `src/nvidia/kernel/ga10x_gsp.rs`, `probe_unanswered`
+  in `src/nvidia/kernel/gsp_route.rs`.
 - **Status**: Open.
 
 ### SD-73: a client whose GSP-RM teardown is not confirmed keeps its memory and is freed later
@@ -294,11 +296,17 @@ a new entry starts at SD-26.
     (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
     without waiting for the reply under the RM API lock, and frees the client when GSP-RM confirms.
-  - *GSP-RM given up:* after the third RPC without an answer (SD-40), the retry worker's included, or another fatal
-    error, no free is sent any more and the worker stops. Only a client whose free was confirmed before still gets the
-    rest of its cleanup, unless its FB flush needs GSP-RM (GH100, GB100, GB102). The others stay retained until GSP-RM
-    is stopped: they are released if the stop is confirmed and quarantined if not. So none is left when GSP-RM boots
-    again and the count of unanswered RPCs starts from zero.
+  - *FB flush through GSP-RM* (GH100, GB100, GB102): what is left of a client whose free was confirmed may need one, for
+    its display bindings or before a TLB invalidate. The worker waits at most 0.5 ms for the reply and a close at most
+    200 ms. While a flush has no reply, no other one is sent on such a budget; later passes look for the reply. Without
+    one after 10 s the flush counts as unanswered (SD-40) and the GPU gets the cooldown above, in which no such flush is
+    sent either. A reply that comes late only makes room for the next flush, since memory may have been written after
+    the one it answers.
+  - *GSP-RM given up:* after the third RPC without an answer (SD-40), the retry worker's frees and flushes included,
+    or another fatal error, no free is sent any more and the worker stops. Only a client whose free was confirmed before
+    still gets the rest of its cleanup, unless its FB flush needs GSP-RM. The others stay retained until GSP-RM is
+    stopped: they are released if the stop is confirmed and quarantined if not. So none is left when GSP-RM boots again
+    and the count of unanswered RPCs starts from zero.
   - *Teardown of the GPU* (system sleep, AER, removal, SD-48): before GSP-RM is unloaded, every client it may still have
     gets one free, retained ones too and without their wait after a refusal. A client whose free it confirmed before
     is left out. The cooldown does not apply here. After an RPC error or timeout the rest is not sent. The host side of
@@ -315,7 +323,8 @@ a new entry starts at SD-26.
   instance memory, or a close takes 10 s once and later closes on the same GPU do not.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`RETRY_COOLDOWN_NS`, `reject_teardown_only`, `pre_free_in_gsp`,
   `pre_unbind_native_disp_object_with`, `close`, `step_retained_clients_async`, `free_firmware_clients`),
-  `src/nvidia/kernel/ga10x_gsp.rs` (`rpc_refused`), `src/nvidia/kernel/rmapi_node.rs`
+  `src/nvidia/kernel/ga10x_gsp.rs` (`rpc_refused`, `short_wait_settled`), `src/nvidia/kernel/ga10x.rs`
+  (`fb_flush_until`), `src/nvidia/kernel/rmapi_node.rs`
   (`RETAINED_UNCONFIRMED_OWNER`, `QUARANTINED_UNCONFIRMED_OWNER`, `nv_rs_rmapi_retry_retained`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_retained_retry_work_fn`).
 - **Status:** open.

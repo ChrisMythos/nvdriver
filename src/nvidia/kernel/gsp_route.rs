@@ -1236,7 +1236,7 @@ static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
 /// during the cooldown and at most one probe per GPU when the cooldown elapses (stock divergence SD-73). The third
 /// unanswered RPC ends all RPCs to that GSP-RM (SD-40); this keeps the ones before it apart, so that a GSP-RM that is
 /// only late is not given up by three closes in a row.
-const RETRY_COOLDOWN_NS: u64 = 30_000_000_000;
+pub(crate) const RETRY_COOLDOWN_NS: u64 = 30_000_000_000;
 const MAX_RETRY_BACKOFF_GPUS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -1441,7 +1441,7 @@ fn clear_gpu_retire_cursor(gpu: u32) {
     }
 }
 
-fn gpu_in_retry_backoff(gpu: u32, now_ns: u64) -> bool {
+pub(crate) fn gpu_in_retry_backoff(gpu: u32, now_ns: u64) -> bool {
     retry_backoff()
         .iter()
         .any(|b| b.used && b.gpu == gpu && now_ns < b.next_retry_ns)
@@ -1529,7 +1529,7 @@ fn is_client_disp_fb_flush_pending(gpu: u32, client: u32) -> bool {
     })
 }
 
-fn note_gpu_retry_backoff(gpu: u32, now_ns: u64, cooldown_ns: u64) {
+pub(crate) fn note_gpu_retry_backoff(gpu: u32, now_ns: u64, cooldown_ns: u64) {
     let next_retry_ns = now_ns.saturating_add(cooldown_ns);
     let armed_gen = next_retry_backoff_gen();
     let slots = retry_backoff();
@@ -13003,8 +13003,9 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
 
     // 1. Advance firmware-confirmed roots per GPU in round-robin order so a stuck root returning
     // `EBUSY` never starves sibling firmware-confirmed roots on later sweeps. Confirmed roots only
-    // perform local display flush / VAS retirement (no firmware RPC), so GPU transport cooldown
-    // does not delay them and finishing local retirement must not clear another root's cooldown.
+    // perform local display flush / VAS retirement (no firmware RPC but the flush of some chips,
+    // which `fb_flush_until` holds back by itself), so GPU transport cooldown does not delay them
+    // and finishing local retirement must not clear another root's cooldown.
     let (confirmed_gpus, confirmed_len) = collect_retained_gpus(retained_owner, only_gpu, true, hi);
     for &gpu in &confirmed_gpus[..confirmed_len] {
         let slot_start = gpu_cursor(gpu, GpuCursorKind::Retire) % hi;
@@ -13374,8 +13375,9 @@ where
         // rotation across passes) within the shared `retire_budget`, charging completed as well as
         // unfinished retirements so N healthy roots share one pass budget and a stuck root
         // returning `EBUSY` cannot starve sibling firmware-confirmed roots. Confirmed roots do not
-        // issue firmware RPCs, so GPU transport cooldown neither delays them nor gets cleared when
-        // their local retirement finishes.
+        // issue firmware RPCs, but for the flush of some chips, which `fb_flush_until` holds back by
+        // itself, so GPU transport cooldown neither delays them here nor gets cleared when their
+        // local retirement finishes.
         let (confirmed_gpus, confirmed_len) =
             collect_retained_gpus(retained_owner, only_gpu, true, hi);
         if confirmed_len > 0 {
@@ -13832,14 +13834,15 @@ fn next_retained_retry_delay_ms_with(
         if !m.used || m.class != CLASS_ROOT || m.owner != retained_owner || m.quarantined {
             continue;
         }
+        let g = ga10x::get(m.gpu);
         // what only the stop of GSP-RM can settle now
-        if ga10x::get(m.gpu).is_some_and(|g| {
+        if g.as_ref().is_some_and(|g| {
             let can_go_on = if m.free_confirmed { g.local_cleanup_can_finish() } else { g.transport_running() };
             !can_go_on
         }) {
             continue;
         }
-        let gpu_wait = if m.free_confirmed {
+        let gpu_wait = if m.free_confirmed && !g.is_some_and(|g| g.flushes_through_gsp()) {
             None
         } else {
             retry_backoff()
@@ -19545,6 +19548,66 @@ mod tests {
                 gsp.drain_events();
             });
             assert!(is_client_unconfirmed_on_gpu(gpu, client) && !has_quarantined_client_root(client));
+        }
+        clear_all_mirrors_for_test();
+    }
+
+    /// What is left of a client whose free GSP-RM confirmed needs an FB flush, and the chip flushes through GSP-RM, which
+    /// is silent: one flush is on the way at a time, the third unanswered one gives GSP-RM up and ends the retries. For
+    /// the pending display flush, and for the flush before the TLB invalidate of a VA space.
+    #[test]
+    fn unanswered_flushes_of_a_confirmed_client_end_the_retries() {
+        use crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER as RETAINED;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let _guard = lock_mirror();
+        let (gpu, client) = (0x0200u32, 0xc1d0_0001u32);
+        for display in [true, false] {
+            clear_all_mirrors_for_test();
+            assert!(add(teardown_root(gpu, RETAINED, client)));
+            assert!(mark_client_unconfirmed_on_gpu(gpu, client));
+            mark_client_free_confirmed(gpu, client);
+            let mut node = Box::new(Node::new());
+            let mut os = TrackOs { freed: Vec::new(), next_tok: 100 };
+            crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    (g.mem.zero_fb, g.mem.flush_mode) = (true, fw::SysmembarFlush::GspControl);
+                    if display {
+                        record_client_disp_fb_flush_pending(gpu, client);
+                    } else {
+                        objs::seed_test_vas(g, 0, client, client, 0x90f1_0001, 0x10_0000, 7);
+                    }
+                    let mut step = || step_retained_clients_async(&mut node, &mut os, &mut NoEngine, RETAINED);
+                    let state = || {
+                        let gsp = ga10x::get(gpu).unwrap().test_gsp();
+                        (gsp.test_cmdq_writes(), gsp.fatal)
+                    };
+                    for sent in 1..=3 {
+                        for _ in 0..5 {
+                            assert_eq!(step(), RETAINED_PROBE_POLL_MS);
+                            assert_eq!(state(), (sent, false));
+                        }
+                        ga10x::get(gpu).unwrap().test_gsp().test_expire_short_wait();
+                        if sent == 3 {
+                            break;
+                        }
+                        // the pause: the worker waits for its end, and nothing sends a flush meanwhile
+                        for _ in 0..2 {
+                            assert!(step() > RETAINED_PROBE_POLL_MS);
+                            assert_eq!(state(), (sent, false));
+                        }
+                        clear_gpu_retry_backoff(gpu);
+                    }
+                    assert_eq!(step(), 0);
+                    assert_eq!(state(), (3, true));
+                    clear_gpu_retry_backoff(gpu);
+                    assert_eq!(step(), 0);
+                    assert_eq!(state(), (3, true));
+                    let g = ga10x::get(gpu).unwrap();
+                    assert_eq!(g.rm_free(client + 1, 0, client + 1), Err(crate::ga10x_gsp::ENODEV));
+                });
+            });
+            assert!(is_client_free_confirmed(gpu, client) && !has_quarantined_client_root(client));
         }
         clear_all_mirrors_for_test();
     }

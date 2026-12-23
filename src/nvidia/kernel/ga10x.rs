@@ -2522,10 +2522,22 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
     }
 
+    /// The GSP-RM transport a test put behind this GPU.
+    #[cfg(test)]
+    pub(crate) fn test_gsp(&mut self) -> &mut Ga10xGsp {
+        // SAFETY: `with_test_control_gpu` keeps the transport alive while the GPU is there; `&mut self` is the only user.
+        unsafe { &mut *self.gsp }
+    }
+
+    /// An FB flush of this chip is a request to GSP-RM ([`Self::fb_flush_until`]).
+    pub(crate) fn flushes_through_gsp(&self) -> bool {
+        self.mem.flush_mode == fw::SysmembarFlush::GspControl
+    }
+
     /// What is left to clean up of a client whose free GSP-RM confirmed can still finish. It may need an FB flush, and
-    /// some chips flush through GSP-RM ([`Self::fb_flush_until`]).
+    /// some chips flush through GSP-RM.
     pub(crate) fn local_cleanup_can_finish(&self) -> bool {
-        self.mem.flush_mode != fw::SysmembarFlush::GspControl || self.transport_running()
+        !self.flushes_through_gsp() || self.transport_running()
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -2727,16 +2739,31 @@ impl Ga10xGpu {
     /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`), bounded by `deadline_ns`
     /// when `Some`:
     /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
-    ///   `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (`0x2080_0a70`, 0-byte payload).
+    ///   `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (`0x2080_0a70`, 0-byte payload). With a deadline at most
+    ///   one is on the way at a time. One without a reply in the time an RPC has counts towards giving GSP-RM up
+    ///   ([`crate::ga10x_gsp::Ga10xGsp::short_wait_settled`]) and pauses the GPU as a free of the retry worker does;
+    ///   during such a pause nothing is sent (`ETIMEDOUT`).
     /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
     ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
     pub fn fb_flush_until(&mut self, deadline_ns: Option<u64>) -> Result<(), i32> {
-        if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
-            if let Some(deadline) = deadline_ns
-                && crate::ga10x_gsp::now_ns() >= deadline
-            {
-                return Err(crate::ga10x_gsp::ETIMEDOUT);
+        if self.flushes_through_gsp() {
+            if let Some(deadline) = deadline_ns {
+                let now = crate::ga10x_gsp::now_ns();
+                if now >= deadline || crate::gsp_route::gpu_in_retry_backoff(self.gpu_id, now) {
+                    return Err(crate::ga10x_gsp::ETIMEDOUT);
+                }
+                if self.gsp.is_null() {
+                    return Err(ENODEV);
+                }
+                // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the
+                // pointer to null; the reference ends with the call, and `&mut self` keeps every other user out.
+                if let Err(timed_out) = unsafe { &mut *self.gsp }.short_wait_settled() {
+                    if timed_out {
+                        crate::gsp_route::note_gpu_retry_backoff(self.gpu_id, now, crate::gsp_route::RETRY_COOLDOWN_NS);
+                    }
+                    return Err(crate::ga10x_gsp::ETIMEDOUT);
+                }
             }
             self.mem.drain_bar1_wc();
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
