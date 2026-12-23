@@ -194,10 +194,11 @@ a new entry starts at SD-26.
   access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
   Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
   map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, the semaphore pool and 2 MiB
-  managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`), `src/nvidia/kernel/uvm_interface_ffi.rs`
-  (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
-  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
+  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
+  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
 ## GSP

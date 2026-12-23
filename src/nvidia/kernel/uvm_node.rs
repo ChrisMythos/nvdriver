@@ -3753,6 +3753,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
+            // Only a GR engine without GSP-RM (before Turing) has these buffers, and there pitch is stock's default kind.
             if let Err(mapped) = tree.map_4k_pages_batched(va, pages, |i| {
                 mmu_v2::make_pte_4k_kind(
                     phys + i * PAGE_4K,
