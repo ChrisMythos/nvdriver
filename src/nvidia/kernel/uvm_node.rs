@@ -3014,11 +3014,11 @@ fn map_external_sysmem_runs_with(
         {
             SysmemDmaSource::Contiguous(dma_base)
         }
-        // The batched lookup computes its addresses from the same DMA mapping: no PTE can hold them either.
+        // `nv_rs_rmapi_os_dma_single_seg` (rmapi_node.c, where the contract is stated) refuses such a segment itself.
+        // Checked again because `dma_base + cur` below must not overflow in the kernel.
         Ok(_) => return refused(status::INVALID_ADDRESS),
-        // Single-segment probing is optional: treat `NO_MEMORY` like `NOT_SUPPORTED` so
-        // `fetch_window_dmas`'s existing batch-halving retry on transient allocation/registry
-        // failures is preserved.
+        // The probe is optional. After `NO_MEMORY` the batched lookup may still succeed: `fetch_window_dmas` halves
+        // its windows.
         Err(status::NOT_SUPPORTED | status::NO_MEMORY) => SysmemDmaSource::Batched(fetch_dma_batch),
         Err(st) => return refused(st),
     };
@@ -12677,7 +12677,7 @@ mod tests {
     }
 
     #[test]
-    fn map_external_sysmem_single_seg_fallback_and_errors() {
+    fn map_external_sysmem_single_seg_fallback_and_empty_lengths() {
         const GPU: u32 = 27;
         let _tlb = TlbInvalidateGuard::completes();
         let _vid = fake_vid_mem::install(GPU, 1, 16);
@@ -12763,74 +12763,7 @@ mod tests {
             );
         }
 
-        // 2. Non-fallback error (e.g. INVALID_ARGUMENT) propagates directly with stage "host-dma"
-        // and 0 batched calls.
-        let mut called_batch = false;
-        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
-        let err = unsafe {
-            with_rmapi_lock(|| {
-                map_external_sysmem_runs_with(
-                    &mut tree,
-                    &mut dma_buf,
-                    base + 4 * PAGE_2M,
-                    4 * PAGE_4K,
-                    0,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |_sp, _cnt| Err(status::INVALID_ARGUMENT),
-                    |_page, _out| {
-                        called_batch = true;
-                        0
-                    },
-                )
-                .unwrap_err()
-            })
-        };
-        assert!(!called_batch);
-        assert_eq!(err.status, status::INVALID_ARGUMENT);
-        assert_eq!(err.stage, c"host-dma");
-        assert_eq!(err.mapped_bytes, 0);
-
-        // 3. A DMA mapping at an unaligned or overflowing base is refused. As in production, both lookups read
-        //    it: the batched one would hand out the same unusable addresses. No page table or PTE is written.
-        for (window, dma_base, pages) in [
-            (2u64, u64::MAX - PAGE_4K + 1, 2u64),
-            (2, u64::MAX - PAGE_2M + 1, 513),
-            (3, 0xb_0000_0800, 2),
-            (3, 1, 1),
-        ] {
-            let va = base + window * PAGE_2M;
-            let before = fake_vid_mem::with(|fake| fake.words.clone());
-            // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
-            let err = unsafe {
-                with_rmapi_lock(|| {
-                    map_external_sysmem_runs_with(
-                        &mut tree,
-                        &mut dma_buf,
-                        va,
-                        pages * PAGE_4K,
-                        0,
-                        Protection::ReadWriteAtomic,
-                        false,
-                        mmu_v2::PTE_KIND_GENERIC_16BX2,
-                        |page, _count| Ok(dma_base.wrapping_add(page * PAGE_4K)),
-                        |page, out| {
-                            for (i, slot) in out.iter_mut().enumerate() {
-                                *slot = dma_base.wrapping_add((page + i as u64) * PAGE_4K);
-                            }
-                            0
-                        },
-                    )
-                    .unwrap_err()
-                })
-            };
-            assert_eq!((err.status, err.mapped_bytes), (status::INVALID_ADDRESS, 0));
-            assert_eq!(err.stage, c"host-dma");
-            assert!(fake_vid_mem::with(|fake| fake.words == before), "{dma_base:#x}");
-        }
-
-        // 4. Zero-length and unaligned lengths never invoke either DMA closure.
+        // 2. Zero-length and unaligned lengths never invoke either DMA closure.
         let mut touched_single = false;
         let mut touched_batch = false;
         // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
@@ -12882,6 +12815,116 @@ mod tests {
 
         // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// What the consumer makes of every answer `nv_rs_rmapi_os_dma_single_seg` can give (the contract at its C
+    /// definition; its side is checked by `tests/offline/test_rmapi_dma_o1_sync_and_single_seg.py`, case 5).
+    #[test]
+    fn map_external_sysmem_single_seg_contract_table() {
+        const GPU: u32 = 29;
+        const DMA: u64 = 0xb_0000_0000;
+        const BATCH_DMA: u64 = 0xd_0000_0000;
+        /// Where the PTEs come from, or the status nothing is mapped with.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Want {
+            Probe,
+            Batch,
+            Refused(NvStatus),
+        }
+        use Want::{Batch, Probe, Refused};
+        // the address `pages` pages below 2^64
+        let below_top = |pages: u64| u64::MAX - pages * PAGE_4K + 1;
+        let cases = [
+            (Ok(DMA), 2, Probe),
+            (Ok(0), 2, Probe),
+            // the end of the span is the last page boundary that fits
+            (Ok(below_top(3)), 2, Probe),
+            (Ok(below_top(514)), 513, Probe),
+            // it is 2^64, or behind it
+            (Ok(below_top(2)), 2, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(513)), 513, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(1)), 1, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(1)), 2, Refused(status::INVALID_ADDRESS)),
+            // not page-aligned
+            (Ok(DMA + 0x800), 2, Refused(status::INVALID_ADDRESS)),
+            (Ok(1), 1, Refused(status::INVALID_ADDRESS)),
+            (Ok(u64::MAX), 1, Refused(status::INVALID_ADDRESS)),
+            // the two statuses that fall back, and all others
+            (Err(status::NOT_SUPPORTED), 2, Batch),
+            (Err(status::NO_MEMORY), 2, Batch),
+            (Err(status::INVALID_ARGUMENT), 2, Refused(status::INVALID_ARGUMENT)),
+            (Err(status::INVALID_ADDRESS), 2, Refused(status::INVALID_ADDRESS)),
+            (Err(status::BUSY_RETRY), 2, Refused(status::BUSY_RETRY)),
+            (Err(NvStatus(u32::MAX)), 2, Refused(NvStatus(u32::MAX))),
+        ];
+        let base = 0x5_0000_0000u64;
+        for (answer, pages, want) in cases {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            let mut dma_buf = [0u64; 512];
+            let mut probes = Vec::new();
+            let mut batch_calls = 0usize;
+            let before = fake_vid_mem::with(|fake| fake.words.clone());
+            // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+            let result = unsafe {
+                with_rmapi_lock(|| {
+                    map_external_sysmem_runs_with(
+                        &mut tree,
+                        &mut dma_buf,
+                        base,
+                        pages * PAGE_4K,
+                        7,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        mmu_v2::PTE_KIND_GENERIC_16BX2,
+                        |start, count| {
+                            probes.push((start, count));
+                            answer
+                        },
+                        |start, out| {
+                            batch_calls += 1;
+                            for (page, slot) in (start - 7..).zip(out.iter_mut()) {
+                                *slot = BATCH_DMA + page * PAGE_4K;
+                            }
+                            0
+                        },
+                    )
+                })
+            };
+            let case = format!("{answer:x?}, {pages} pages");
+            assert_eq!(probes, [(7, pages)], "{case}");
+            assert_eq!(batch_calls, usize::from(want == Batch), "{case}");
+            let first = match want {
+                Probe => answer.unwrap(),
+                Batch => BATCH_DMA,
+                Refused(expected) => {
+                    let err = result.unwrap_err();
+                    assert_eq!(
+                        (err.status, err.stage, err.mapped_bytes),
+                        (expected, c"host-dma", 0),
+                        "{case}"
+                    );
+                    assert!(fake_vid_mem::with(|fake| fake.words == before), "{case}");
+                    // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+                    unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+                    continue;
+                }
+            };
+            result.unwrap();
+            for page in [0, pages - 1] {
+                let (p0, i0) = tree.pde0_of(base + page * PAGE_4K).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                assert_eq!(
+                    tree.read64(sp, (page % 512) as u32 * 8).unwrap(),
+                    expected_sysmem_pte(first + page * PAGE_4K, false),
+                    "{case}, page {page}"
+                );
+            }
+            // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
     }
 
     /// The DMA lookups of a mapping whose whole range is not admitted while its parts are (no memory for the
