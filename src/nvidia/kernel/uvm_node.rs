@@ -14818,6 +14818,50 @@ mod tests {
         });
     }
 
+    /// Maps `pages` pages at `va` to the DMA addresses `dma(0..pages)`: from one single-segment lookup, which passes
+    /// only `dma(0)`, or from the batched lookup. The window buffer starts with addresses that belong to no page.
+    fn map_sysmem_from(
+        tree: &mut SysmemPageTree,
+        va: u64,
+        pages: u64,
+        single_seg: bool,
+        dma: impl Fn(u64) -> u64,
+    ) -> Result<(), ExternalHostMapFailure> {
+        locked(|| {
+            map_external_sysmem_runs_with(
+                tree,
+                &mut [0xdead_0000; 512],
+                va,
+                pages * PAGE_4K,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_, _| if single_seg { Ok(dma(0)) } else { Err(status::NOT_SUPPORTED) },
+                |page, out| {
+                    assert!(!single_seg, "a single segment needs no batched lookup");
+                    for (page, slot) in (page..).zip(out.iter_mut()) {
+                        *slot = dma(page);
+                    }
+                    0
+                },
+            )
+        })
+    }
+
+    /// The PTE that maps `va`, a 64 KiB one as its 4 KiB equivalent, or 0.
+    fn sysmem_pte_at(tree: &SysmemPageTree, va: u64) -> u64 {
+        let Some((p0, i0)) = tree.pde0_of(va) else {
+            return 0;
+        };
+        let page = tree.indices(va).4;
+        let big = tree.find_big_child(p0, i0).map_or(0, |big| table_word(tree, big, page / 16));
+        if big != 0 {
+            return mmu_v2::split_64k_pte(big, usize::from(page % 16), false);
+        }
+        tree.find_child(p0, i0).map_or(0, |small| table_word(tree, small, page))
+    }
+
     /// Which of the `pages` 4 KiB PTEs from `va` are not zero.
     fn live_ptes(tree: &SysmemPageTree, va: u64, pages: u64) -> std::vec::Vec<bool> {
         (0..pages)
@@ -14990,48 +15034,21 @@ mod tests {
         const VA: u64 = 0x3_0000_0000;
         const OLD: u64 = 0x4_0000_0000;
         const NEW: u64 = 0x8_0000_0000;
-        // The DMA address of page `page` of the window: 64 KiB contiguous chunks, except chunk 5.
-        fn dma(phys: u64, page: u64) -> u64 {
+        // The DMA address of page `page` of the window: a single segment, or else 64 KiB contiguous chunks, except
+        // chunk 5.
+        fn dma(single_seg: bool, phys: u64, page: u64) -> u64 {
             let (chunk, sub) = (page / 16, page % 16);
-            phys + chunk * 2 * PAGE_64K + if chunk == 5 { sub * 2 } else { sub } * PAGE_4K
-        }
-        fn map(tree: &mut SysmemPageTree, phys: u64, first: u64, pages: u64) -> Result<(), ExternalHostMapFailure> {
-            locked(|| {
-                map_external_sysmem_runs_into(
-                    tree,
-                    &mut [0u64; 512],
-                    VA + first * PAGE_4K,
-                    pages * PAGE_4K,
-                    first,
-                    Protection::ReadWriteAtomic,
-                    false,
-                    mmu_v2::PTE_KIND_GENERIC_16BX2,
-                    |page, out| {
-                        for (i, slot) in out.iter_mut().enumerate() {
-                            *slot = dma(phys, page + i as u64);
-                        }
-                        0
-                    },
-                )
-            })
-        }
-        /// The PTE that maps page `page` of the window.
-        fn pte(tree: &SysmemPageTree, page: u64) -> u64 {
-            let (p0, i0) = tree.pde0_of(VA).unwrap();
-            let big = tree
-                .find_big_child(p0, i0)
-                .map_or(0, |big| table_word(tree, big, (page / 16) as u16));
-            if big != 0 {
-                return mmu_v2::split_64k_pte(big, (page % 16) as usize, false);
+            if single_seg {
+                return phys + page * PAGE_4K;
             }
-            tree.find_child(p0, i0)
-                .map_or(0, |small| table_word(tree, small, page as u16))
+            phys + chunk * 2 * PAGE_64K + if chunk == 5 { sub * 2 } else { sub } * PAGE_4K
         }
         let _tlb = TlbInvalidateGuard::completes();
 
         // (pages mapped before, first page, pages, entries of the failing batch, entries of it that land, pages that
-        // the failure covers)
-        for (old, first, pages, len, landed, mapped) in [
+        // the failure covers). Chunk 5 of the old mapping has 4 KiB PTEs, which keep it from a 64 KiB PTE also when the
+        // new addresses are a single segment.
+        let cases = [
             // The last batch of the window: chunks 1..5.
             (128, 16, 64, 4, 0, 0),
             (128, 16, 64, 4, 2, 32),
@@ -15042,32 +15059,42 @@ mod tests {
             (128, 8, 40, 8, 5, 5),
             // The same with no old mapping and no 64 KiB table yet.
             (0, 8, 40, 8, 5, 5),
-        ] {
+        ];
+        for (single_seg, (old, first, pages, len, landed, mapped)) in
+            [false, true].into_iter().flat_map(|single_seg| cases.map(|case| (single_seg, case)))
+        {
+            let case = format!("single segment {single_seg}, {landed} of {len} landed");
             let _vid = fake_vid_mem::install(GPU, 1, 32);
             let mut pools = SemaphorePoolTable::new();
             let mut tree = tree_with_root(GPU);
-            assert!(old == 0 || map(&mut tree, OLD, 0, old).is_ok());
+            assert!(
+                old == 0
+                    || map_sysmem_from(&mut tree, VA, old, false, |page| dma(false, OLD, page)).is_ok()
+            );
             let before: std::vec::Vec<u64> =
-                (0..128).map(|page| if old == 0 { 0 } else { pte(&tree, page) }).collect();
+                (0..128).map(|page| sysmem_pte_at(&tree, VA + page * PAGE_4K)).collect();
             assert!(before.iter().all(|&pte| (pte != 0) == (old != 0)));
 
             fail_batch_after(len, landed);
-            let failure = map(&mut tree, NEW, first, pages).unwrap_err();
+            let base = VA + first * PAGE_4K;
+            let failure = map_sysmem_from(&mut tree, base, pages, single_seg, |page| {
+                dma(single_seg, NEW, first + page)
+            })
+            .unwrap_err();
             fake_vid_mem::with(|f| f.fail_batch_write_len = None);
             assert_eq!(failure.status, status::NO_MEMORY);
             assert_eq!(failure.stage, c"host-pte");
-            assert_eq!(failure.mapped_bytes, mapped * PAGE_4K, "{landed} of {len} landed");
+            assert_eq!(failure.mapped_bytes, mapped * PAGE_4K, "{case}");
             let is_mapped = |page: u64| (first..first + mapped).contains(&page);
             for page in 0..128 {
                 let want = if is_mapped(page) {
-                    expected_sysmem_pte(dma(NEW, page), false)
+                    expected_sysmem_pte(dma(single_seg, NEW, page), false)
                 } else {
                     before[page as usize]
                 };
-                assert_eq!(pte(&tree, page), want, "page {page}, {landed} of {len} landed");
+                assert_eq!(sysmem_pte_at(&tree, VA + page * PAGE_4K), want, "page {page}, {case}");
             }
 
-            let base = VA + first * PAGE_4K;
             assert_eq!(
                 locked(|| finish_or_rollback_external_map(
                     &mut tree,
@@ -15079,10 +15106,70 @@ mod tests {
             );
             for page in 0..128 {
                 let want = if is_mapped(page) { 0 } else { before[page as usize] };
-                assert_eq!(pte(&tree, page), want, "page {page}, {landed} of {len} landed");
+                assert_eq!(sysmem_pte_at(&tree, VA + page * PAGE_4K), want, "page {page}, {case}");
             }
             assert!(!tree.is_quarantined());
             locked(|| tree.destroy(&mut pools));
+        }
+    }
+
+    /// The same contiguous addresses from a single-segment and from a batched lookup, over two 2 MiB windows: the same
+    /// PTEs in the same batches, and the same count of mapped pages when one of the batches fails after a prefix.
+    #[test]
+    fn single_segment_and_batched_lookup_write_and_count_the_same_ptes() {
+        const GPU: u32 = 32;
+        const VA: u64 = 0x3_0000_8000;
+        const PAGES: u64 = 504 + 37;
+        // (entries, pages before the batch, pages per entry); no other batch has as many entries
+        type Batch = (usize, u64, u64);
+        let cases: [(u64, &[Batch]); 2] = [
+            // 64 KiB-aligned where the VA is: 8 pages, chunks 1 and 2..32, then chunks 0 and 1 and 5 pages. The first
+            // chunk of a window is written with its new table.
+            (0x5_0001_8000, &[(8, 0, 1), (30, 8 + 16, 16), (1, 504 + 16, 16), (5, 504 + 32, 1)]),
+            // 4 KiB off, so no chunk is
+            (0x5_0001_9000, &[(504, 0, 1), (37, 504, 1)]),
+        ];
+        let _tlb = TlbInvalidateGuard::completes();
+        for (phys, batches) in cases {
+            let mut failures = std::vec![(None, PAGES)];
+            for &(len, before, per_entry) in batches {
+                for landed in [0, len / 2, len] {
+                    failures.push((Some((len, landed)), before + landed as u64 * per_entry));
+                }
+            }
+            for (failure, mapped) in failures {
+                let run = |single_seg| {
+                    let case = format!("{phys:#x}, {failure:?}, single segment {single_seg}");
+                    let _vid = fake_vid_mem::install(GPU, 1, 32);
+                    let mut pools = SemaphorePoolTable::new();
+                    let mut tree = tree_with_root(GPU);
+                    if let Some((len, landed)) = failure {
+                        fail_batch_after(len, landed);
+                    }
+                    let dma = |page| phys + page * PAGE_4K;
+                    let result = map_sysmem_from(&mut tree, VA, PAGES, single_seg, dma);
+                    let counted = result.map_or_else(
+                        |failed| {
+                            assert_eq!((failed.status, failed.stage), (status::NO_MEMORY, c"host-pte"));
+                            failed.mapped_bytes / PAGE_4K
+                        },
+                        |()| PAGES,
+                    );
+                    assert_eq!(counted, mapped, "{case}");
+                    for page in 0..PAGES {
+                        let want =
+                            if page < mapped { expected_sysmem_pte(dma(page), false) } else { 0 };
+                        assert_eq!(sysmem_pte_at(&tree, VA + page * PAGE_4K), want, "page {page}, {case}");
+                    }
+                    let written = fake_vid_mem::with(|f| {
+                        f.fail_batch_write_len = None;
+                        (f.words.clone(), f.scalar_writes, f.batch_writes, f.reads)
+                    });
+                    locked(|| tree.destroy(&mut pools));
+                    written
+                };
+                assert!(run(false) == run(true), "{phys:#x}, {failure:?}");
+            }
         }
     }
 
