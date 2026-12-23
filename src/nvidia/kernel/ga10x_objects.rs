@@ -1115,34 +1115,6 @@ pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
 std::thread_local! {
     static TEST_TLB_INVAL_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
     static TEST_TLB_INVAL_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
-    static TEST_PT_MEM: core::cell::RefCell<std::collections::BTreeMap<u64, u64>> =
-        const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
-    static TEST_PT_RD_CALLS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn uses_test_pt_mem(g: &Ga10xGpu) -> bool {
-    g.mem.regs.0.is_null() && !g.mem.zero_fb
-}
-
-fn pt_rd64(g: &Ga10xGpu, pa: u64) -> u64 {
-    #[cfg(test)]
-    if uses_test_pt_mem(g) {
-        TEST_PT_RD_CALLS.with(|c| c.set(c.get().saturating_add(1)));
-        return TEST_PT_MEM.with(|m| m.borrow().get(&pa).copied().unwrap_or(0));
-    }
-    g.mem.rd64(pa)
-}
-
-#[cfg(test)]
-fn pt_wr64(g: &Ga10xGpu, pa: u64, val: u64) {
-    if uses_test_pt_mem(g) {
-        TEST_PT_MEM.with(|m| {
-            m.borrow_mut().insert(pa, val);
-        });
-        return;
-    }
-    g.mem.wr64(pa, val);
 }
 
 #[cfg(test)]
@@ -1391,50 +1363,23 @@ pub(crate) fn ensure_device_vas_kernel_side(
     }
 }
 
-/// Frees the tables of the kernel-managed space with root `root`: uses the CPU-RAM table list
-/// when tracked (zero PCIe BAR1/BAR0 reads, matching NVIDIA `580.178.04`
-/// `_gvaspaceForceFreePageLevelInstances` / `mmuWalkLevelInstancesForceFree` / `mmuWalkDestroy`),
-/// falling back to [`free_tree`] for untracked trees.
+/// Frees the tables of the kernel-managed space with root `root` from the list [`Ga10xMem`] keeps of them, without a
+/// page-table read. Every root comes from `vas_server_pdes`, which returns none without its list.
+///
+/// [`Ga10xMem`]: crate::ga10x_mem::Ga10xMem
 fn free_space(g: &mut Ga10xGpu, root: u64) {
-    if g.mem.free_tracked_vas_pages(root) {
-        return;
+    if !g.mem.free_tracked_vas_pages(root) {
+        ga10x_gsp::error(
+            g.mem.regs.0,
+            b"no table list for a kernel-managed VA space, its tables stay allocated (root)\0",
+            root,
+            0,
+            0,
+            0,
+        );
     }
-    let level = if g.mem.v3 { 4 } else { 3 };
-    free_tree(g, root, level);
 }
 
-/// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
-/// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level`: 4 = PD4 (the root
-/// in MMU format version 3) .. 0 = PD0.
-#[inline(never)]
-fn free_tree(g: &mut Ga10xGpu, table: u64, level: u32) {
-    if table < g.mem.int_floor || table >= g.mem.int_top {
-        return;
-    }
-    let (entries, stride) = match level {
-        4 => (2u64, 8u64),
-        3 if !g.mem.v3 => (4, 8),
-        1..=3 => (512, 8),
-        0 => (256, 16),
-        _ => (0, 0),
-    };
-    for i in 0..entries {
-        let off = i * stride;
-        // PD0: the small-page table pointer is the upper half; the lower half is a big-page table or a 2 MiB PTE
-        let halves: &[u64] = if level == 0 { &[0, 8] } else { &[0] };
-        for &h in halves {
-            let Some(child) = g.mem.pde_target(pt_rd64(g, table + off + h)) else {
-                continue; // a PTE, or nothing
-            };
-            if level > 0 {
-                free_tree(g, child, level - 1);
-            } else if child >= g.mem.int_floor && child < g.mem.int_top {
-                g.mem.free(child, 0x1000);
-            }
-        }
-    }
-    g.mem.free(table, 0x1000);
-}
 #[inline(never)]
 pub(crate) fn vas_dup(
     g: &mut Ga10xGpu,
@@ -5860,8 +5805,7 @@ mod tests {
     /// `0x90f1` VAS `0xfade0003`) + `C2`, while `fd=13` holds `C3` (duped VAS `0xbeef0300` and
     /// large VRAM mappings creating 2,048 page tables). Closing `fd=3` first preserves `C3`'s
     /// shared root, and closing `fd=13` retires ALL 2,048 tracked tables with ZERO BAR1/PT reads
-    /// — matching stock `mmuWalkDestroy`; registration OOM returns `ENOMEM` without leaving a
-    /// partial entry, and untracked host-synthetic roots fall back cleanly to `free_tree`.
+    /// — matching stock `mmuWalkDestroy`.
     #[test]
     fn vulkan_sigkill_duped_large_tracked_vas_retires_synchronously_with_zero_pt_reads() {
         let gpu_id = 0x0007_0063u32;
@@ -5903,8 +5847,7 @@ mod tests {
                     Ok(())
                 );
 
-                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
-                TEST_PT_RD_CALLS.with(|c| c.set(0));
+                crate::ga10x_mem::test_reset_pt_counters();
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
                 TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
 
@@ -5922,7 +5865,7 @@ mod tests {
                 client_free(g, client_fd13);
                 assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
                 assert_eq!(
-                    TEST_PT_RD_CALLS.with(|c| c.get()),
+                    crate::ga10x_mem::test_rd64_calls(),
                     0,
                     "CPU-tracked VAS teardown must perform zero PCIe/PT reads"
                 );
@@ -5952,40 +5895,11 @@ mod tests {
                 assert_eq!(g.mem.int_used, (TOTAL_PAGES as u64) * 0x1000);
                 assert_eq!(g.mem.test_tracked_vas_count(), 1);
                 client_free(g, client_fd3_a);
-                assert_eq!(TEST_PT_RD_CALLS.with(|c| c.get()), 0);
+                assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
                 assert_eq!(g.mem.int_used, 0);
                 assert_eq!(g.mem.test_tracked_vas_count(), 0);
                 assert!(has_retired_vas(g, root, space_id + 1));
 
-                // 4. Host-heap OOM during registration returns `Err(ENOMEM)` without leaving a
-                //    partial entry, and an untracked (host-synthetic) root falls back cleanly to
-                //    `free_tree`.
-                let mut small_bm = [0b1_1111u64; 1];
-                g.mem.test_set_pool(base, 16, small_bm.as_mut_ptr());
-                g.mem.int_used = 5 * 0x1000;
-                let v2_pde = |pa: u64| ((pa >> 12) << 8) | (1 << 1);
-                pt_wr64(g, base, v2_pde(base + 0x1000));
-                pt_wr64(g, base + 0x1000, v2_pde(base + 0x2000));
-                pt_wr64(g, base + 0x2000, v2_pde(base + 0x3000));
-                pt_wr64(g, base + 0x3000, v2_pde(base + 0x4000));
-                {
-                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
-                    assert_eq!(
-                        g.mem.test_register_vas_pages(base, &[base, base + 0x1000]),
-                        Err(ENOMEM)
-                    );
-                }
-                assert_eq!(g.mem.test_tracked_vas_count(), 0);
-                seed_test_vas_auto(g, client_fd13, 0xbeef_0003, vas_dup_h, base, space_id + 2);
-                client_free(g, client_fd13);
-                assert_eq!(small_bm[0], 0);
-                assert_eq!(g.mem.int_used, 0);
-                assert!(
-                    TEST_PT_RD_CALLS.with(|c| c.get()) > 0,
-                    "untracked host-synthetic root must fall back cleanly to free_tree"
-                );
-
-                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
@@ -6034,6 +5948,22 @@ mod tests {
                 body(guard.g, &mut bitmap, &mut ram);
             });
         });
+    }
+
+    /// A root without a table list frees nothing: once its tables are freed, the pages may belong to someone else.
+    #[test]
+    fn freeing_a_root_without_a_table_list_leaves_the_pool_alone() {
+        for v3 in [false, true] {
+            with_ram_backed_test_gpu(0x0007_0074, 0x400_0000, 64, v3, |g, _, _| {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                free_space(g, root);
+                assert_eq!(g.mem.int_used, 0);
+
+                assert_eq!(g.mem.alloc(0x1000, 0x1000), Some(root), "the root page is reused");
+                free_space(g, root);
+                assert_eq!(g.mem.int_used, 0x1000, "v3={v3}");
+            });
+        }
     }
 
     /// Allocator-driven tests for BOTH MMU v2 (`v3 = false`) and MMU v3 (`v3 = true`): every page
@@ -6125,7 +6055,6 @@ mod tests {
                     Ok(())
                 );
 
-                TEST_PT_RD_CALLS.with(|c| c.set(0));
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
                 TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
                 crate::ga10x_mem::test_reset_pt_counters();
@@ -6138,18 +6067,12 @@ mod tests {
 
                 // Freeing last holder retires all tables with ZERO PT reads and ZERO leaks.
                 crate::ga10x_mem::test_reset_pt_counters();
-                TEST_PT_RD_CALLS.with(|c| c.set(0));
                 client_free(g, client_b);
                 assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
                 assert_eq!(
                     crate::ga10x_mem::test_rd64_calls(),
                     0,
                     "v3={v3} tracked teardown must perform zero Ga10xMem::rd64 calls"
-                );
-                assert_eq!(
-                    TEST_PT_RD_CALLS.with(|c| c.get()),
-                    0,
-                    "v3={v3} tracked teardown must perform zero pt_rd64 calls"
                 );
                 assert_eq!(g.mem.int_used, 0);
                 assert_eq!(g.mem.test_tracked_vas_count(), 0);
@@ -7150,7 +7073,6 @@ mod tests {
                 seed_test_vas_auto(g, client_b, 0xfb01, 0xfb11, root_b, 9702);
 
                 let bitmap_before = bitmap.to_vec();
-                TEST_PT_RD_CALLS.with(|c| c.set(0));
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
                 TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
                 crate::ga10x_mem::test_reset_pt_counters();
@@ -7159,7 +7081,6 @@ mod tests {
                 client_free(g, client_a);
                 assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
                 assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
-                assert_eq!(TEST_PT_RD_CALLS.with(|c| c.get()), 0);
                 assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
                 assert_eq!(g.mem.test_tracked_vas_count(), 1);
                 assert_eq!(g.mem.test_vas_page_count(root_a), None);
@@ -7208,11 +7129,9 @@ mod tests {
                 // Retire both root B and root C cleanly with zero PT reads and zero leaks.
                 seed_test_vas_auto(g, client_c, 0xfc01, 0xfc11, root_c, 9703);
                 crate::ga10x_mem::test_reset_pt_counters();
-                TEST_PT_RD_CALLS.with(|c| c.set(0));
                 client_free(g, client_b);
                 client_free(g, client_c);
                 assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
-                assert_eq!(TEST_PT_RD_CALLS.with(|c| c.get()), 0);
                 assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
                 assert_eq!(g.mem.int_used, 0);
                 assert_eq!(g.mem.test_tracked_vas_count(), 0);

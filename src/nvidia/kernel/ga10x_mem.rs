@@ -2003,9 +2003,8 @@ impl Ga10xMem {
     /// Frees every 4 KiB page-table / directory page tracked in CPU RAM for `root` with zero PCIe
     /// BAR1/BAR0 reads (matching `580.178.04` `_gvaspaceForceFreePageLevelInstances` /
     /// `mmuWalkLevelInstancesForceFree` / `mmuWalkDestroy`). Returns `true` when `root` was tracked
-    /// and all its pages were freed, or `false` when `root` is untracked (e.g. a host-synthetic
-    /// test tree not created through `vas_server_pdes`) and the caller must walk the hardware page
-    /// tree instead.
+    /// and all its pages were freed, or `false` when `root` has no list (`vas_server_pdes` did not
+    /// make it, or its tables were already freed) and nothing was freed.
     #[inline(never)]
     pub fn free_tracked_vas_pages(&mut self, root: u64) -> bool {
         if root == 0 {
