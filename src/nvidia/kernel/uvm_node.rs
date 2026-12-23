@@ -443,6 +443,19 @@ struct PendingBigRestore {
     pte_64k: u64,
 }
 
+/// Deferred clear of an unlinked fresh 4 KiB page table whose `write_pde` failed (possibly after
+/// publishing the PDE in hardware) and whose immediate rollback `zero64_batch` was also refused.
+/// Retried by [`SysmemPageTree::retry_pending_orphan_clear`] (via
+/// [`SysmemPageTree::ensure_tlb_clean`] and [`SysmemPageTree::ensure_ready`]) and kept separate
+/// from `tlb_rollback_pending` so an unrelated TLB flush cannot clear quarantine before the
+/// orphan table's leaf PTEs are confirmed zero (stock divergence SD-82).
+#[derive(Clone, Copy)]
+struct PendingOrphanClear {
+    table: u32,
+    offset: u16,
+    count: u16,
+}
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -489,6 +502,9 @@ struct SysmemPageTree {
     /// A failed 64 KiB split could not complete its `small_pt` clear or `big_pt` restore write:
     /// retry the restore before any checked TLB flush can clear quarantine.
     pending_big_restore: Option<PendingBigRestore>,
+    /// An unpublished 4 KiB table whose `write_pde` failed could not be cleared during rollback:
+    /// retry the clear before any checked TLB flush can clear quarantine.
+    pending_orphan_clear: Option<PendingOrphanClear>,
     /// True after one or more `map_channel_resource` PTE writes until the batched
     /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
     channel_tlb_dirty: bool,
@@ -535,6 +551,7 @@ impl SysmemPageTree {
             has_pending_splits: false,
             tlb_rollback_pending: false,
             pending_big_restore: None,
+            pending_orphan_clear: None,
             channel_tlb_dirty: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
@@ -561,6 +578,7 @@ impl SysmemPageTree {
             ptr::write_volatile(ptr::addr_of_mut!((*dst).hold), TreeHold::Normal);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).vid), None);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).pending_big_restore), None);
+            ptr::write_volatile(ptr::addr_of_mut!((*dst).pending_orphan_clear), None);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).pages), KernelVec::new());
             let reserved_base =
                 ptr::addr_of_mut!((*dst).reserved_pages).cast::<KernelVec<PtPage>>();
@@ -1007,6 +1025,7 @@ impl SysmemPageTree {
         self.has_pending_splits = false;
         self.tlb_rollback_pending = false;
         self.pending_big_restore = None;
+        self.pending_orphan_clear = None;
         self.channel_tlb_dirty = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
@@ -1976,7 +1995,7 @@ impl SysmemPageTree {
     /// every page of the window keeps its translation, and the result is `false`. Beside a 64 KiB table the 4 KiB
     /// table is attached first and a valid 64 KiB PTE covering `va` split into it ([`Self::split_64k_if_valid`]).
     fn write_pte_4k_in(&mut self, va: u64, pte: u64, tlb: SplitTlb) -> bool {
-        if !self.active || self.vid_lost {
+        if !self.active || self.vid_lost || self.pending_orphan_clear.is_some() {
             return false;
         }
         let Some((p0, i0)) = self.pde0_alloc(va) else {
@@ -2020,7 +2039,11 @@ impl SysmemPageTree {
         if ptes.is_empty() {
             return Ok(());
         }
-        if !self.active || self.vid_lost || self.pending_big_restore.is_some() {
+        if !self.active
+            || self.vid_lost
+            || self.pending_big_restore.is_some()
+            || self.pending_orphan_clear.is_some()
+        {
             return Err(0);
         }
         let (_, _, _, i0, ip) = self.indices(va);
@@ -2072,7 +2095,16 @@ impl SysmemPageTree {
             }
             // The PDE may be in place although its write failed. `write_pde` unlinked the table, so the caller's
             // rollback does not find these entries: clear them here, and have the caller invalidate the TLB.
-            self.zero64_batch(table, (start_ip as u32) * 8, ptes.len() as u32);
+            // If that clear is also refused, retain the orphan table so `ensure_tlb_clean` / `ensure_ready`
+            // retries it and keeps the tree quarantined until its PTEs are confirmed zero and flushed.
+            if !self.zero64_batch(table, (start_ip as u32) * 8, ptes.len() as u32) {
+                self.pending_orphan_clear = Some(PendingOrphanClear {
+                    table: table as u32,
+                    offset: (start_ip as u16) * 8,
+                    count: ptes.len() as u16,
+                });
+                self.tlb_rollback_pending = true;
+            }
             return Err(ptes.len());
         }
 
@@ -2749,6 +2781,7 @@ impl SysmemPageTree {
     fn is_quarantined(&self) -> bool {
         self.tlb_rollback_pending
             || self.pending_big_restore.is_some()
+            || self.pending_orphan_clear.is_some()
             || self.pdb_detached
             || self.quarantine_unset_pending
             || self.channel_unmap_failed
@@ -2776,6 +2809,23 @@ impl SysmemPageTree {
             return Err(status::NO_MEMORY);
         }
         self.pending_big_restore = None;
+        self.tlb_rollback_pending = true;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn retry_pending_orphan_clear(&mut self) -> Result<(), NvStatus> {
+        let Some(pending) = self.pending_orphan_clear else {
+            return Ok(());
+        };
+        if !self.zero64_batch(
+            pending.table as usize,
+            u32::from(pending.offset),
+            u32::from(pending.count),
+        ) {
+            return Err(status::NO_MEMORY);
+        }
+        self.pending_orphan_clear = None;
         self.tlb_rollback_pending = true;
         Ok(())
     }
@@ -2837,8 +2887,15 @@ impl SysmemPageTree {
         res
     }
 
+    fn flush_rollback_tlb(&mut self) {
+        if self.flush_tlb_checked().is_err() {
+            self.tlb_rollback_pending = true;
+        }
+    }
+
     fn ensure_tlb_clean(&mut self) -> Result<(), NvStatus> {
         self.retry_pending_big_restore()?;
+        self.retry_pending_orphan_clear()?;
         if !self.tlb_rollback_pending {
             return Ok(());
         }
@@ -4982,8 +5039,7 @@ impl Backend for KernelUvmBackend {
         }) {
             if mapped > 0 {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
-                // SAFETY: `tree` is an active page tree under `nv_rs_rmapi_node_lock` + `nv_rs_uvm_lock`.
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                tree.flush_rollback_tlb();
             }
             return Ok(status::NO_MEMORY);
         }
@@ -5065,7 +5121,7 @@ impl Backend for KernelUvmBackend {
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
@@ -5234,9 +5290,7 @@ impl Backend for KernelUvmBackend {
                     for j in 0..i {
                         tree.unmap_page_4k(base + j * PAGE_4K);
                     }
-                    if tree.flush_tlb_checked().is_err() {
-                        tree.tlb_rollback_pending = true;
-                    }
+                    tree.flush_rollback_tlb();
                 }
                 return Ok(status::NO_MEMORY);
             }
@@ -5245,9 +5299,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..pages {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            if tree.flush_tlb_checked().is_err() {
-                tree.tlb_rollback_pending = true;
-            }
+            tree.flush_rollback_tlb();
             return Ok(st);
         }
         Ok(status::OK)
@@ -5528,8 +5580,11 @@ impl Backend for KernelUvmBackend {
     }
 
     fn external_map_rollback_pending(&self, gpu_va_space: u64) -> bool {
-        find_tree(gpu_va_space)
-            .is_some_and(|tree| tree.tlb_rollback_pending || tree.pending_big_restore.is_some())
+        find_tree(gpu_va_space).is_some_and(|tree| {
+            tree.tlb_rollback_pending
+                || tree.pending_big_restore.is_some()
+                || tree.pending_orphan_clear.is_some()
+        })
     }
 
     fn flush_pending_external_rollback(
@@ -5582,6 +5637,7 @@ impl Backend for KernelUvmBackend {
             if keep_eager
                 && !tree.tlb_rollback_pending
                 && tree.pending_big_restore.is_none()
+                && tree.pending_orphan_clear.is_none()
                 && range_span_fully_kept(table, eff_owner, base, end)
             {
                 return Ok(status::OK);
@@ -15518,5 +15574,176 @@ mod tests {
         assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
         assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
         assert_eq!(flushes.get(), 2);
+    }
+
+    #[test]
+    fn unpublished_table_refused_clear_retains_orphan_and_blocks_readiness() {
+        const GPU: u32 = 30;
+        const TOKEN: u64 = 0x3001;
+        const VA: u64 = 0x5_0000_0000;
+        let page_trees = PageTreesTestGuard::lock();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let _tlb = TlbInvalidateGuard::completes();
+
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        page_trees.push(tree);
+
+        let resource = ChannelResource {
+            id: 1,
+            descriptor: 0xa000_0000,
+            size: 5 * PAGE_4K,
+            alignment: PAGE_4K,
+            page_size: PAGE_4K,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        // Both PDE words land in hardware before write_pde reports failure and unlinks the leaf,
+        // and the immediate rollback zero64_batch of the orphan leaf table is refused.
+        fail_batch_after(2, 2);
+        fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(0));
+        assert_eq!(
+            locked(|| backend.map_channel_resource(TOKEN, &resource, VA)),
+            Ok(status::NO_MEMORY)
+        );
+        fake_vid_mem::with(|f| f.fail_batch_write_len = None);
+
+        let orphan_table = {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(VA).unwrap();
+            assert_eq!(tree.find_child(p0, i0), None);
+            let pending = tree
+                .pending_orphan_clear
+                .expect("refused unpublished-table clear must retain orphan table");
+            assert_eq!(pending.offset, 0);
+            assert_eq!(pending.count, 5);
+            let table = pending.table as usize;
+            for i in 0..5u16 {
+                assert_ne!(table_word(tree, table, i) & mmu_v2::PTE_VALID_TRUE, 0);
+            }
+            assert!(!tree.channel_unmap_failed);
+            assert!(tree.is_quarantined());
+            assert!(backend.external_map_rollback_pending(TOKEN));
+
+            // A standalone TLB flush cannot lift quarantine while orphan leaf PTEs remain valid.
+            assert_eq!(locked(|| tree.flush_tlb_checked()), Ok(()));
+            assert!(tree.pending_orphan_clear.is_some());
+            assert!(tree.is_quarantined());
+
+            // While zero64_batch is still refused, ensure_ready and new maps stay blocked.
+            fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
+            assert_eq!(locked(|| tree.ensure_ready()), Err(status::NO_MEMORY));
+            assert!(tree.pending_orphan_clear.is_some());
+            assert!(tree.is_quarantined());
+            table
+        };
+        fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
+        assert_eq!(
+            locked(|| backend.map_channel_resource(TOKEN, &resource, VA)),
+            Ok(status::NO_MEMORY)
+        );
+
+        // Once the clear lands, quarantine still requires a post-clear checked TLB flush.
+        fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
+        {
+            let _tlb_fail = TlbInvalidateGuard::fails();
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(
+                locked(|| tree.ensure_ready()),
+                Err(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert!(tree.pending_orphan_clear.is_none());
+            assert!(tree.tlb_rollback_pending && tree.is_quarantined());
+            for i in 0..5u16 {
+                assert_eq!(table_word(tree, orphan_table, i), 0);
+            }
+        }
+
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert_eq!(locked(|| tree.ensure_ready()), Ok(()));
+        assert!(!tree.is_quarantined());
+        assert_eq!(
+            locked(|| backend.map_channel_resource(TOKEN, &resource, VA)),
+            Ok(status::OK)
+        );
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert_eq!(live_ptes(tree, VA, 5), [true; 5]);
+        locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
+    }
+
+    #[test]
+    fn map_channel_resource_rollback_tlb_failure_latches_tree() {
+        const GPU: u32 = 31;
+        const TOKEN: u64 = 0x3101;
+        const VA: u64 = 0x5_2000_0000;
+        let page_trees = PageTreesTestGuard::lock();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        page_trees.push(tree);
+
+        let resource = ChannelResource {
+            id: 2,
+            descriptor: 0xb000_0000,
+            size: 5 * PAGE_4K,
+            alignment: PAGE_4K,
+            page_size: PAGE_4K,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        // Map one page first so the 4 KiB leaf table exists, then fail a 5-page batch after 3
+        // PTEs while the rollback TLB flush fails.
+        {
+            let _tlb_ok = TlbInvalidateGuard::completes();
+            let seed = ChannelResource {
+                id: 1,
+                descriptor: 0x9000_0000,
+                size: PAGE_4K,
+                alignment: PAGE_4K,
+                page_size: PAGE_4K,
+            };
+            assert_eq!(
+                locked(|| backend.map_channel_resource(TOKEN, &seed, VA)),
+                Ok(status::OK)
+            );
+        }
+
+        let target_va = VA + 16 * PAGE_4K;
+        fail_batch_after(5, 3);
+        {
+            let _tlb_fail = TlbInvalidateGuard::fails();
+            assert_eq!(
+                locked(|| backend.map_channel_resource(TOKEN, &resource, target_va)),
+                Ok(status::NO_MEMORY)
+            );
+            fake_vid_mem::with(|f| f.fail_batch_write_len = None);
+
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(live_ptes(tree, target_va, 5), [false; 5]);
+            assert!(!tree.channel_unmap_failed);
+            assert!(tree.tlb_rollback_pending && tree.is_quarantined());
+            assert_eq!(
+                locked(|| tree.ensure_ready()),
+                Err(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert_eq!(
+                locked(|| backend.map_channel_resource(TOKEN, &resource, target_va)),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+
+        // Once TLB invalidation recovers, ensure_ready lifts quarantine and the next map succeeds.
+        let _tlb_ok = TlbInvalidateGuard::completes();
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert_eq!(locked(|| tree.ensure_ready()), Ok(()));
+        assert!(!tree.tlb_rollback_pending && !tree.is_quarantined());
+        assert_eq!(
+            locked(|| backend.map_channel_resource(TOKEN, &resource, target_va)),
+            Ok(status::OK)
+        );
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert_eq!(live_ptes(tree, target_va, 5), [true; 5]);
+        locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
     }
 }
