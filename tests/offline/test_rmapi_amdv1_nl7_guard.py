@@ -305,9 +305,7 @@ static void nv_rs_alloc_reg_return_map_charge(u64 token, u64 pages, bool user_pi
 
 static void nv_rs_rmapi_return_map_charge(u64 token, u64 pages, bool user_pinned)
 {
-    (void)token;
-    (void)user_pinned;
-    g_returned_reserved += pages;
+    nv_rs_alloc_reg_return_map_charge(token, pages, user_pinned);
 }
 
 static void put_device(struct device *dev) { dev->refs--; }
@@ -583,6 +581,7 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t addr,
 #define NV_RS_STATUS_BUSY_RETRY       0x00000003u
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x0000001fu
 #define NV_RS_STATUS_NO_MEMORY        0x00000051u
+#define NV_RS_STATUS_NOT_SUPPORTED    0x00000056u
 #define NV_RS_DMA_SCAN_BUDGET         256u
 #define BITS_PER_LONG (sizeof(unsigned long) * 8u)
 #define BITS_TO_LONGS(nr) (((nr) + BITS_PER_LONG - 1u) / BITS_PER_LONG)
@@ -606,6 +605,7 @@ static struct device *g_gpu;
 static struct nv_rs_rmapi_dma_map *g_registered;
 static u64 g_record_reserved; /* map pages the record was admitted with and has not handed to a map */
 static bool g_fail_map_alloc, g_fail_insert;
+static bool g_refuse_whole_sync; /* another map conflicts with a synced one of the whole allocation */
 
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
@@ -717,8 +717,8 @@ static u32 nv_rs_rmapi_dma_can_admit_range_locked(const struct nv_rs_rmapi_alloc
                                                   struct nv_rs_rmapi_dma_map *exclude, u64 start, u64 count,
                                                   bool needs_sync)
 {
-    (void)alloc; (void)exclude; (void)start; (void)count; (void)needs_sync;
-    return 0;
+    (void)exclude; (void)start;
+    return g_refuse_whole_sync && needs_sync && count == alloc->count ? NV_RS_STATUS_NOT_SUPPORTED : 0;
 }
 static u32 nv_rs_rmapi_dma_can_admit_range_budget_locked(const struct nv_rs_rmapi_alloc *alloc,
                                                          struct nv_rs_rmapi_dma_map *exclude, u64 start, u64 count,
@@ -926,6 +926,52 @@ static void check_array_only_headroom(struct device *dev, struct page **pages, u
         drop_registered(0);
         assert(g_extra_charged == 0 && g_returned_reserved == 0);
     }
+    g_budget_limit = 100000;
+}
+
+/* The scatterlist maps, one page of it needs CPU syncs, and that is refused for the whole allocation: the scatterlist
+ * goes with its guard page and what that cost. The lookup maps its own pages one by one then; a contiguous allocation
+ * has no such fallback. */
+static void check_refused_sync(struct device *dev, struct page **pages, u64 count, bool pads)
+{
+    static struct nv_rs_rmapi_alloc alloc;
+    const u64 array = nv_rs_rmapi_dma_array_pages(count), owns[] = { 0, nv_rs_rmapi_dma_map_pages(count) };
+
+    use_alloc(&alloc, dev, pages, count);
+    g_bounced_addr = g_dma_iova_base + (pads ? PAGE_SIZE : 0) + ((count - 1) << PAGE_SHIFT); /* the last page */
+    g_refuse_whole_sync = true;
+    for (int variant = 0; variant < 4; variant++) {
+        const bool batch = variant & 1;
+
+        alloc.contiguous = variant & 2;
+        for (size_t o = 0; o < ARRAY_SIZE(owns); o++) {
+            const u64 looked_up = batch ? 4 : 1;
+            u64 dmas[4] = { 0 };
+            u32 rc;
+
+            g_alloc_page_calls = 0;
+            g_dma_map_calls = 0;
+            g_dma_unmap_calls = 0;
+            rc = look_up(batch, owns[o], 100000, dmas);
+            assert((g_alloc_page_calls != 0) == pads);
+            assert(g_dma_map_calls == 1 && g_dma_unmap_calls == 1);
+            assert(g_live_pad_pages == 0 && g_live_sg_tables == 0 && g_live_sg_chunks == 0);
+            if (alloc.contiguous) {
+                assert(rc == NV_RS_STATUS_NOT_SUPPORTED && g_registered == NULL);
+                check_ledger(owns[o]);
+                continue;
+            }
+            assert(rc == 0 && g_registered != NULL && !g_registered->sg_mapped && !g_registered->needs_sync);
+            assert(g_registered->sg_pad_page == NULL && g_registered->sg_pad_charge == 0);
+            assert(g_registered->charge == array && (u64)g_live_dma_maps == looked_up);
+            for (u64 i = 0; i < looked_up; i++)
+                assert(dmas[i] == DMA_OFFSET + page_to_phys(pages[1 + i]));
+            check_ledger(owns[o]);
+            drop_registered(owns[o]);
+        }
+    }
+    g_bounced_addr = 0;
+    g_refuse_whole_sync = false;
     g_budget_limit = 100000;
 }
 
@@ -1630,6 +1676,10 @@ int main(void)
     check_array_only_headroom(&dev_vtd, ptrs, N_32M);
     check_array_only_headroom(&dev_virtio, ptrs, N_32M);
     check_array_only_headroom(&dev_amd, ptrs, N_32M);
+    check_refused_sync(&dev_vtd, ptrs, N_32M, false);
+#ifdef CONFIG_IOMMU_API
+    check_refused_sync(&dev_amd, ptrs, N_32M, true);
+#endif
 
     free(ptrs);
     free(backing);
