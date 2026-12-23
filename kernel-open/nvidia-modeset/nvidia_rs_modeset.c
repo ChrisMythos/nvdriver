@@ -556,6 +556,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 /* Exact NvDisplay Core / Window / CursorImm method byte offsets (580.178.04 REA). */
 #define NVDISP_CORE_UPDATE             0x0200U
 #define NVDISP_CORE_SOR_SET_CTRL_BASE  0x0300U
+#define NVDISP_SOR_NONE                0xffffffffU
 #define NVDISP_CORE_WIN_SET_CTRL_BASE  0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x0004U
 #define NVDISP_CORE_WIN_MAX_SCALE_OFF  0x000cU
@@ -923,7 +924,7 @@ struct nv_rs_kms_head_state {
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
 	u32  hw_dpy_id;
-	u32  hw_sor;
+	u32  hw_sor; /* NVDISP_SOR_NONE: another head has taken the SOR this head had */
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
@@ -7034,8 +7035,9 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	 * display owns an SOR: an unassigned one still has hw_sor == 0 from its
 	 * initial state, and writing SOR[0] there would detach whatever head
 	 * currently drives it.  hw_dpy_id survives a timed-out disable, so a
-	 * retry still detaches the SOR it was left owning. */
-	if (hs->hw_dpy_id != 0)
+	 * retry still detaches the SOR it was left owning, unless RM has given
+	 * that SOR to another head since (580.178.04 nvkms-evo.c:5614). */
+	if (hs->hw_dpy_id != 0 && hs->hw_sor != NVDISP_SOR_NONE)
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
 	if (firmware_head)
@@ -8200,6 +8202,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 				if (oh_idx != head) {
 					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+					/* SOR_SET_CTRL now names this head alone (stock or.ownerHeadMask). */
+					if (oh->hw_sor == sor)
+						oh->hw_sor = NVDISP_SOR_NONE;
 					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
 						oh->hw_disable_cleanup_pending = false;
 						oh->hw_dpy_id = 0;

@@ -2212,7 +2212,7 @@ DETACH_WINDOW_STUB = "static void kms_hw_detach_window(struct nv_rs_kms_device *
 
 def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
     return "\n".join((
-        "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U",
+        "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n#define NVDISP_SOR_NONE 0xffffffffU",
         detach_window,
         extract_function(source, "static void ca_independent_core_update("),
         extract_function(source, "static bool ca_firmware_head("),
@@ -4925,6 +4925,45 @@ int main(void) {{
         dev.heads[0].hw_win_off = false;
         win_log_n = 0U;
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && win_log_n == 0U);
+    }}
+
+    /* Head 0 on SOR 2 is left with its display by a timed-out disable or a failed link training. Its later detach
+     * clears the SOR (stock nvEvoDetachConnector), also when head 1 has another SOR, but not when it has taken this
+     * one. */
+    for (u32 step = 0; step < 6U; step++) {{
+        const u32 sor = (NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U) / 4U;
+        const u32 display_id = (NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0) / 4U;
+        bool training = (step & 1U) != 0U, successor = step >= 2U && step < 4U;
+
+        memset(&dev.heads[0], 0, 2U * sizeof(dev.heads[0]));
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.sor_index = 2U;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_sor == 2U);
+        if (training) {{
+            dev.heads[0].hw_mode.hdisplay++;
+            mock_link_train_ok = false;
+            assert(kms_commit_head(&dev, &c) == -EIO);
+            mock_link_train_ok = true;
+        }} else {{
+            c.enable = 0U;
+            mock_idle_ok = false;
+            assert(kms_commit_head(&dev, &c) == -EBUSY);
+            mock_idle_ok = true;
+        }}
+        assert(dev.heads[0].hw_dpy_id == 0x2000U);
+        if (step >= 2U) {{
+            c.head = 1U; c.enable = 1U; c.dpy_id = 0x0800U; c.sor_index = successor ? 2U : 1U;
+            assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_sor == c.sor_index);
+        }}
+        clear_logs();
+        c.head = 0U; c.enable = 0U;
+        assert(kms_commit_head(&dev, &c) == 0);
+        assert(core_log[display_id].n == 1U && core_log[sor].n == (successor ? 0U : 1U));
+        assert(core_log[(NVDISP_CORE_SOR_SET_CTRL_BASE - 0x20U) / 4U].n == 0U); /* no SOR is not SOR -1 */
+        if (successor) {{
+            c.head = 1U;
+            assert(kms_commit_head(&dev, &c) == 0);
+        }}
+        assert(core_log[sor].n == 1U && core_log[sor].d == 0U);
     }}
     return 0;
 }}
