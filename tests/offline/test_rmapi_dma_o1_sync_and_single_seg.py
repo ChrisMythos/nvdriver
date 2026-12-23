@@ -885,11 +885,14 @@ static const struct {
     { { { SEG + 0x800, P(8) } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(7) } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(7) + 0x800 } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(8) + 0x800 } }, 1, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(4) }, { 2 * SEG, P(4) } }, 2, true, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(4) }, { 0 - P(5), P(4) } }, 2, true, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(4) }, { 0 - P(1), P(4) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(4) }, { 2 * SEG + 8, P(4) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
     { { { SEG, P(4) }, { 2 * SEG, P(3) + 0x800 } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(4) + 0x800 }, { 2 * SEG, P(4) } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
+    { { { SEG, P(8) }, { 2 * SEG, 0x800 } }, 2, false, NV_RS_STATUS_NOT_SUPPORTED },
 };
 
 /* The statuses decided before a record is read. */

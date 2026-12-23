@@ -4464,9 +4464,10 @@ static bool nv_rs_rmapi_dma_span_base(u64 dma_base, u64 start_page, u64 count, u
 /* Reads each page's DMA address back from the mapped scatterlist (nv_load_dma_map_scatterlist, 620.73.04
  * nv-dma.c:327-354). One segment over the whole range needs no per-page addresses (nv_rs_rmapi_dma_single_sg_base).
  * False, with the addresses read so far left in `encoded`, unless every DMA segment is one or more whole pages that end
- * within 64 bits and together they cover every page. The rule is the same with and without a guard page (stock divergence
- * SD-26). That page is the first one of the table, so no segment being empty puts it into the first segment, where it is
- * skipped: it neither gets an address in `encoded` nor counts as one of the allocation's pages. */
+ * within 64 bits and together they cover every page (stock divergence SD-79). The rule is the same with and without a
+ * guard page (stock divergence SD-26). That page is the first one of the table and an empty segment is refused, so it is
+ * the first page of the first segment. It is skipped there: it gets no address in `encoded` and does not count as a page
+ * of the allocation. */
 static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 lead = nv_rs_rmapi_dma_sg_lead_bytes(dm) >> PAGE_SHIFT;
