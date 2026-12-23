@@ -6744,15 +6744,21 @@ void nv_rs_uvm_unpin_system_root(struct device *dev, u64 phys, u64 dma)
 }
 #endif
 
-/* Returns true only when the Linux kernel's own DMA layer guarantees no sync or SWIOTLB
- * bounce buffer is active on `dev` (`!dma_dev_need_sync(dev)`, Linux 6.10+):
- * `dma_setup_need_sync()` (`kernel/dma/mapping.c`) sets the device's skip-sync flag
- * (`dev->dma_skip_sync`, `DEV_FLAG_DMA_SKIP_SYNC` in later kernels) only for
- * coherent direct/IOMMU (or sync-less) devices, and `swiotlb_tbl_map_single()`
- * (`kernel/dma/swiotlb.c`) clears it via `dma_reset_need_sync(dev)` before returning the first
- * bounced page (interior or endpoint). On kernels without `dma_dev_need_sync()`, returns false
- * so creation-time validation runs the full per-page walk and caches clean spans in
- * `dm->sg_sync_verified`. */
+/* True when the kernel says for all of `dev` that no page mapped so far needs a sync (Linux 6.10+). False on older
+ * kernels: the caller then asks nv_rs_dma_addr_needs_sync() for every page.
+ *
+ * For a mapping made just before, true excludes everything that makes nv_rs_dma_addr_needs_sync() return true for a
+ * page at its own offset (checked against Linux 6.10, 6.12, 6.18, 7.0 and 7.3):
+ *   no device or no page  tested here; a mapping made from a scatterlist has all its pages.
+ *   non-coherent device   tested here.
+ *   dma_need_sync()       is false whenever dma_dev_need_sync() is false (<linux/dma-mapping.h>).
+ *   IOMMU leads elsewhere only for a bounced page. Every bounce goes through swiotlb_tbl_map_single(), which clears the
+ *                         device's skip-sync flag before it returns the bounced address, so dma_dev_need_sync() is true
+ *                         from then on.
+ * Only dma_set_mask() sets the flag again. It does not run between a mapping and its check: every lookup raises the
+ * mask to its final width before it maps (nv_rs_rmapi_gpu_ensure_default_dma()), and after probe only a raise calls it.
+ * The answer may be kept with the mapping: a later bounce clears the flag for the device, but leaves the addresses of
+ * an existing mapping alone. */
 static bool nv_rs_dev_dma_skip_sync_safe(struct device *dev)
 {
     if (!dev || !dev_is_dma_coherent(dev) || is_swiotlb_force_bounce(dev))
@@ -6794,19 +6800,21 @@ static void nv_rs_dma_check_needs_sync(void *dm_ptr, void *ctx_ptr)
             return;
 
         /* `dma_set_mask()` sets the skip-sync flag again, so once the mask was raised (nv_rs_pci_widen_dma()) the
-         * flag says nothing about a mapping that was found to need sync before: walk that one. */
+         * flag says nothing about a mapping that was found to need sync before: walk that one.
+         * Page 0 is asked about all the same, and it answers for its whole DMA segment: the kernel bounces an entry of
+         * the scatterlist completely or not at all, and never merges a bounced entry with another one. */
         if (!dm->needs_sync && nv_rs_dev_dma_skip_sync_safe(dm->dev) &&
             nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
             u64 mapped_bytes = dm->count << PAGE_SHIFT;
 
-            if ((dma_base & ~PAGE_MASK) != 0 ||
-                (u64)sg_dma_len(dm->sgt.sgl) < mapped_bytes + nv_rs_rmapi_dma_sg_lead_bytes(dm)) {
+            if ((u64)sg_dma_len(dm->sgt.sgl) < mapped_bytes + nv_rs_rmapi_dma_sg_lead_bytes(dm)) {
                 ctx->needs_sync = true;
             } else if (req_start < mapped_bytes) {
                 u64 ov_end = req_end < mapped_bytes ? req_end : mapped_bytes;
                 u64 last_pg = (ov_end - 1) >> PAGE_SHIFT;
 
-                if (last_pg >= alloc->count)
+                if (last_pg >= alloc->count ||
+                    nv_rs_dma_addr_needs_sync(dm->dev, dma_base, alloc->pages[0], 0))
                     ctx->needs_sync = true;
             }
             return;
@@ -9296,6 +9304,13 @@ out_unlock:
     return rc;
 }
 
+/* The status of a refused admission. Checking the whole range may run out of memory or scan budget for its PFN index
+ * where the bounded windows of the batched lookup do not, so the single-segment probe declines instead of failing. */
+static u32 nv_rs_rmapi_dma_admit_refusal(u32 admit_rc, bool single_seg_only)
+{
+    return single_seg_only && admit_rc == NV_RS_STATUS_NO_MEMORY ? NV_RS_STATUS_NOT_SUPPORTED : admit_rc;
+}
+
 /* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock. `single_seg_only` is
  * the probe of nv_rs_rmapi_os_dma_single_seg, which states the contract. */
 static u32 nv_rs_rmapi_os_page_dma_batch_impl(u32 gpu_id, u64 token, u64 start_page,
@@ -9431,12 +9446,7 @@ retry_lookup:
             if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, 0, true,
                                                      extra_need, extra_pinned))
                 goto retry_dev;
-            /* Whole-range admission index/scan exhaustion during an optional single-seg probe
-             * declines the fast path so the caller's bounded batching path can proceed without
-             * requiring a charged full-allocation sorted-PFN index. */
-            if (single_seg_only && admit_rc == NV_RS_STATUS_NO_MEMORY)
-                return NV_RS_STATUS_NOT_SUPPORTED;
-            return admit_rc;
+            return nv_rs_rmapi_dma_admit_refusal(admit_rc, single_seg_only);
         }
         /* A new map pays for its encoded addresses only; a lookup above charges nothing. Unlike the scalar lookup
          * (nv_rs_rmapi_dma_map_pages), this one does not charge the scatterlist nv_rs_rmapi_dma_map_whole builds below:
@@ -9523,9 +9533,7 @@ retry_lookup:
                                                                  dm_pinned, extra_need,
                                                                  extra_pinned))
                             goto retry_dev;
-                        if (single_seg_only && admit_rc == NV_RS_STATUS_NO_MEMORY)
-                            return NV_RS_STATUS_NOT_SUPPORTED;
-                        return admit_rc;
+                        return nv_rs_rmapi_dma_admit_refusal(admit_rc, single_seg_only);
                     }
                 }
             }

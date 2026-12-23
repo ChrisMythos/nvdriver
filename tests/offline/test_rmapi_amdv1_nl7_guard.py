@@ -1790,6 +1790,7 @@ class TestRmapiAmdv1Nl7Guard(unittest.TestCase):
             "nv_rs_rmapi_dma_try_single_span",
             "nv_rs_rmapi_dma_read_mapped",
             "nv_rs_rmapi_os_page_dma",
+            "nv_rs_rmapi_dma_admit_refusal",
             "nv_rs_rmapi_os_page_dma_batch_impl",
             "nv_rs_rmapi_os_page_dma_batch",
         ])
