@@ -3188,6 +3188,28 @@ fn takes_eager_managed_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     takes_owner_mappings(tree, owner) && !gpu_can_service_eager_replayable_faults(tree.gpu_id)
 }
 
+/// Whether every tree that takes an eager managed mapping of `owner` accepts one. A quarantined tree gets the retry that
+/// an ioctl gives it ([`SysmemPageTree::ensure_ready`]), because a program may do nothing but repeat its `mmap`. That
+/// needs `nv_rs_rmapi_lock`, which `.mmap` can only try ([`SplitTlb::TryLock`]).
+fn eager_trees_ready_trylock(trees: &mut [SysmemPageTree], owner: usize) -> bool {
+    let waits =
+        |tree: &SysmemPageTree| takes_eager_managed_mappings(tree, owner) && tree.is_quarantined();
+    if !trees.iter().any(waits) {
+        return true;
+    }
+    let Some(locked) = SplitTlb::TryLock.begin() else {
+        return false;
+    };
+    let mut ready = true;
+    for tree in trees.iter_mut() {
+        if waits(tree) {
+            ready &= tree.ensure_ready().is_ok();
+        }
+    }
+    SplitTlb::end(locked);
+    ready
+}
+
 fn flush_eager_managed_trees_trylock(trees: &[SysmemPageTree], owner: usize) {
     for tree in trees.iter() {
         if takes_eager_managed_mappings(tree, owner) && !managed_tlb_flushed(tree, false) {
@@ -4096,8 +4118,10 @@ fn map_vram_4k_run(
 
 /// Runs the final checked TLB invalidate for an external mapping, or rolls back
 /// `[base, base + mapped_bytes)` with a checked rollback invalidate on any failure.
-/// If the rollback invalidate also fails, marks `tree.tlb_rollback_pending` so
-/// further GPU access is blocked until a checked invalidate completes.
+/// If the rollback invalidate also fails or a clear is refused, marks `tree.tlb_rollback_pending`.
+/// `VaSpace::map_external_allocation` then quarantines the GPU VA space and keeps the pin, so an
+/// entry that is still valid reaches no freed memory, and a later invalidate alone does not reopen
+/// the VA space (`pdb_detached`).
 fn finish_or_rollback_external_map_with(
     tree: &mut SysmemPageTree,
     base: u64,
@@ -5357,11 +5381,8 @@ impl Backend for KernelUvmBackend {
         let any_on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         {
             // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before rollback/free.
-            let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-            if trees
-                .iter()
-                .any(|tree| takes_eager_managed_mappings(tree, owner) && tree.is_quarantined())
-            {
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            if !eager_trees_ready_trylock(trees.as_mut_slice(), owner) {
                 return Ok(status::BUSY_RETRY);
             }
         }
@@ -12347,6 +12368,17 @@ mod tests {
         };
         let mut backend = KernelUvmBackend::default();
 
+        // An invalidate of an earlier rollback is outstanding: the call tries it, and maps once it completes.
+        // SAFETY: serialized under `PageTreesTestGuard`.
+        unsafe { (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[0].tlb_rollback_pending = true };
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.managed_map_cpu_gpu(base, PAGES * PAGE_4K),
+                Ok(status::BUSY_RETRY)
+            );
+        }
+        let _tlb = TlbInvalidateGuard::completes();
         assert_eq!(
             backend.managed_map_cpu_gpu(base, PAGES * PAGE_4K),
             Ok(status::OK)
@@ -12382,6 +12414,54 @@ mod tests {
             *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = prev_vma;
             (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
         }
+    }
+
+    #[test]
+    fn eager_mmap_retries_what_a_quarantined_tree_still_owes() {
+        let page_trees = PageTreesTestGuard::lock();
+        const OWNER: usize = 0x77b;
+        const GPUS: [u32; 3] = [0x0000_2905, 0x0000_2906, 0x0000_2907];
+        for (gpu, owner) in GPUS.into_iter().zip([OWNER, OWNER, OWNER + 1]) {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.token = u64::from(gpu);
+            tree.gpu_id = gpu;
+            tree.owner = owner;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            page_trees.push(tree);
+        }
+        let _fb = GPUS.map(|gpu| EagerFaultBufferGuard::set(gpu, false));
+        // SAFETY: serialized under `PageTreesTestGuard`.
+        let trees = unsafe { (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice() };
+        for tree in trees.iter_mut() {
+            tree.tlb_rollback_pending = true;
+        }
+
+        // The invalidate still does not complete.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert!(!eager_trees_ready_trylock(trees, OWNER));
+        }
+        let _tlb = TlbInvalidateGuard::completes();
+        // Another task holds `nv_rs_rmapi_lock`: nothing is tried.
+        rmapi_node::test_locks::TRYLOCK_BUSY.set(true);
+        assert!(!eager_trees_ready_trylock(trees, OWNER));
+        assert!(trees.iter().all(|tree| tree.tlb_rollback_pending));
+
+        // Repeating the call is enough once the GPU answers, for every tree of this owner and no other.
+        assert!(eager_trees_ready_trylock(trees, OWNER));
+        assert!(!trees[0].is_quarantined() && !trees[1].is_quarantined());
+        assert!(trees[2].tlb_rollback_pending);
+
+        // An invalidate alone does not reopen a tree that lost its page directory or keeps a refused clear.
+        trees[0].tlb_rollback_pending = true;
+        trees[0].pdb_detached = true;
+        assert!(!eager_trees_ready_trylock(trees, OWNER));
+        trees[0].pdb_detached = false;
+        trees[1].channel_unmap_failed = true;
+        assert!(!eager_trees_ready_trylock(trees, OWNER));
+        trees[1].channel_unmap_failed = false;
+        assert!(eager_trees_ready_trylock(trees, OWNER));
     }
 
     #[test]

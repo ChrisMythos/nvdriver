@@ -252,8 +252,9 @@ a new entry starts at SD-26.
     quarantine clears only after the clear and a checked TLB invalidate both succeed.
   - A TLB invalidate that does not complete after a rollback, an unmap or a channel bind (`flush_rollback_tlb`): the
     next external map, channel map or bind, prefetch or SKED map tries it again, and the VA space takes no new mapping
-    until one completes. A managed mmap that maps at once is refused without trying. So is a replayable fault, which is
-    cancelled: its handler holds the state that an invalidate needs.
+    until one completes. A managed mmap that maps at once tries it too, unless another task holds the RM API lock,
+    which it cannot wait for. A replayable fault is cancelled without trying: its handler holds the state that an
+    invalidate needs.
 - **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
   not have to stop UVM for every process.
 - **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
