@@ -3652,6 +3652,12 @@ fn is_gsp_rpc_timeout(r: Result<u32, i32>) -> bool {
     )
 }
 
+/// GSP-RM answered this FREE with a refusal, so nothing went. After an RPC error or GSP-RM's own timeout it may have
+/// run.
+fn rm_free_refused(r: Result<u32, i32>) -> bool {
+    matches!(r, Ok(st) if st != ST_TIMEOUT) && !rm_free_confirmed(r)
+}
+
 /// Returns `true` when `escape` targets a GPU where `client` has a bystander-detached
 /// unconfirmed root (or targets non-GPU-bound host memory that could still be mapped on that GPU),
 /// so healthy sibling GPUs remain usable while the unconfirmed GPU stays fenced until it settles.
@@ -3949,7 +3955,7 @@ fn pre_free_in_gsp(
         Ok(unbound) => unbound,
         Err(st) => return Some(st),
     };
-    let groups_freed = free_channel_groups_first(
+    let groups_may_be_gone = free_channel_groups_first(
         node,
         engine,
         Some(owner),
@@ -3962,9 +3968,9 @@ fn pre_free_in_gsp(
         return Some(ST_INVALID_STATE);
     }
     let refused = pre_free_mirrored_object(node, client, parent, object, m);
-    if refused.is_some() && (groups_freed || unbound) {
-        // the object stays, but native channels below it have no GSP-RM channel any more, or its context DMAs no display
-        // binding
+    if refused.is_some() && (groups_may_be_gone || unbound) {
+        // the object stays, but native channels below it may have no GSP-RM channel any more, or its context DMAs no
+        // display binding
         let _ = node.server.mark_client_teardown_only(client);
     }
     refused
@@ -9456,8 +9462,8 @@ impl FailedGpus {
 /// dependants outside the subtree are left to the native walk. A refused free keeps its mirror for the free of the
 /// device or client, which the caller still sends, as stock asserts the status and continues (`clientFreeResource`);
 /// after an RPC error the GPU goes into `failed` (the caller keeps it across devices) and gets no more. `owner`: the
-/// file of the `RM_FREE` (another file's client: none); `None` for the last release of the GPU. Returns whether
-/// GSP-RM confirmed the free of any.
+/// file of the `RM_FREE` (another file's client: none); `None` for the last release of the GPU. Returns whether any
+/// of them may be gone in GSP-RM: its free was confirmed, or its outcome is not known ([`rm_free_refused`]).
 #[inline(never)]
 fn free_channel_groups_first(
     node: &mut Node,
@@ -9485,7 +9491,7 @@ fn free_channel_groups_first(
         .high_priority_free_roots(owner, client, object, &bound);
     // the server's own selection, complete without allocating; nothing below frees in the server
     let mut disp_flush_pending = false;
-    let mut any_freed = false;
+    let mut any_may_be_gone = false;
     for &handle in roots {
         // host-side objects are the native walk's alone
         let Some(m) = find(client, handle) else {
@@ -9501,7 +9507,7 @@ fn free_channel_groups_first(
                 handle,
                 false,
             ) {
-                any_freed |= rm_free_confirmed(res.rm);
+                any_may_be_gone |= !rm_free_refused(res.rm);
                 if res.disp_flush_pending {
                     disp_flush_pending = true;
                 }
@@ -9521,7 +9527,7 @@ fn free_channel_groups_first(
     if disp_flush_pending {
         let _ = node.server.mark_client_teardown_only(client);
     }
-    any_freed
+    any_may_be_gone
 }
 
 /// Before the last release of `gpu`'s device node, which frees every device of the GPU: [`free_channel_groups_first`]
@@ -11888,9 +11894,8 @@ fn reconcile_refused_device_free_cuda_limit(
     disable_effect: DeviceCudaLimitDisableEffect,
     free_res: Result<u32, i32>,
 ) {
-    let definite_refusal = matches!(free_res, Ok(st) if st != ST_TIMEOUT);
     if disable_effect == DeviceCudaLimitDisableEffect::ConfirmedOk
-        && definite_refusal
+        && rm_free_refused(free_res)
         && prev_refcnt > 0
         && !prev_desynced
     {
@@ -11964,6 +11969,10 @@ fn pre_free_mirrored_object(
                     disable_effect,
                     r,
                 );
+            }
+            if is_device && !rm_free_confirmed(r) && !rm_free_refused(r) {
+                // the native device stays, but GSP-RM may have freed it with everything below it
+                let _ = node.server.mark_client_teardown_only(client);
             }
             let server = &mut node.server;
             finish_pre_free_mirrored_object(
@@ -26378,7 +26387,24 @@ mod tests {
                 // the group is gone but the device or client is not: nothing native goes, only teardown is left
                 assert_eq!(
                     pre_free_with_channel_group(escape, whole_client, &[0, refused]),
-                    (Some(refused), order, true),
+                    (Some(refused), order.clone(), true),
+                    "{escape:#x} {whole_client}"
+                );
+                // the same when the group may be gone, but not if the free of what it is below is confirmed
+                assert_eq!(
+                    pre_free_with_channel_group(escape, whole_client, &[ST_TIMEOUT, refused]),
+                    (Some(refused), order.clone(), true),
+                    "{escape:#x} {whole_client}"
+                );
+                assert_eq!(
+                    pre_free_with_channel_group(escape, whole_client, &[ST_TIMEOUT, 0]),
+                    (None, order.clone(), false),
+                    "{escape:#x} {whole_client}"
+                );
+                // the device or client itself may be gone
+                assert_eq!(
+                    pre_free_with_channel_group(escape, whole_client, &[refused, ST_TIMEOUT]),
+                    (Some(ST_TIMEOUT), order, true),
                     "{escape:#x} {whole_client}"
                 );
             }
@@ -26542,6 +26568,7 @@ mod tests {
         assert_eq!(rd(&ok_top, 12), ST_INVALID_STATE);
         assert!(find(cl, dev).is_some());
         assert!(node.server.object(cl, dev).is_some());
+        assert!(is_client_teardown_only(&node, cl), "an RPC error leaves the outcome open");
 
         clear_all_mirrors_for_test();
     }
