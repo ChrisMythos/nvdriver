@@ -194,9 +194,9 @@ pub struct RmCtrlCache {
     /// Tri-state MIG/SMC gate (0 = `Unknown`, so all-zero initialization is safe): MIG is never taken to be off
     /// before boot ([`RmCtrlCache::note_mig_disabled`]) or an answer to `0x2080_0102` index `0x2a` confirms it.
     mig_state: MigState,
-    /// Per-`flags` (< 8) session-static `NV_ERR_NOT_SUPPORTED` (`0x56`) bitmask for
-    /// `0x2080_012f` (`QUERY_ECC_STATUS`, default `grRouteInfo == 0`): enabling ECC requires a
-    /// GPU reset, so non-ECC SKUs stay unsupported for the entire driver session.
+    /// Bit per `flags` (< 8) for which GSP-RM refused `0x2080_012f` (`QUERY_ECC_STATUS`, default
+    /// `grRouteInfo == 0`) with `NV_ERR_NOT_SUPPORTED` (`0x56`). Kept until a later answer
+    /// contradicts it ([`RmCtrlCache::note_answer`]): enabling ECC requires a GPU reset.
     ecc_status_unsupported_mask: u8,
 }
 
