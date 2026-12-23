@@ -2561,9 +2561,10 @@ impl Pde0Batch2m {
     }
 
     /// Stages an already-converted 2 MiB PTE for empty-subtable PDE0 `(p0, slot)`.
-    /// Flushes automatically when `(p0, slot)` is not contiguous with the pending run or when
-    /// the `PDE0_2M_BATCH_SLOTS` staging buffer is full. Returns `false` if an automatic flush
-    /// failed (in which case `converted_pte` was not staged).
+    /// Flushes the pending run first when `(p0, slot)` is not contiguous with it, and flushes
+    /// the run at once when this PTE fills the `PDE0_2M_BATCH_SLOTS` staging buffer, so a full
+    /// batch is never left pending. Returns `false` if a flush failed (in which case neither the
+    /// pending run nor `converted_pte` was written).
     fn push(
         &mut self,
         tree: &mut SysmemPageTree,
@@ -2572,9 +2573,7 @@ impl Pde0Batch2m {
         converted_pte: u64,
     ) -> bool {
         if self.count > 0
-            && (self.p0 != p0
-                || slot != self.first_slot + self.count
-                || usize::from(self.count) == PDE0_2M_BATCH_SLOTS)
+            && (self.p0 != p0 || slot != self.first_slot + self.count)
             && !self.flush(tree)
         {
             return false;
@@ -2585,14 +2584,15 @@ impl Pde0Batch2m {
         }
         let dst = self.buf.as_mut_ptr().cast::<u64>();
         let word_idx = usize::from(self.count) * 2;
-        // SAFETY: `self.count < PDE0_2M_BATCH_SLOTS`, so `word_idx + 1 < PDE0_2M_BATCH_SLOTS * 2`
+        // SAFETY: a full batch is flushed below before `push` returns and `flush` resets `count`, so here
+        // `self.count < PDE0_2M_BATCH_SLOTS` and `word_idx + 1 < PDE0_2M_BATCH_SLOTS * 2`
         // lies strictly within `self.buf`.
         unsafe {
             ptr::write(dst.add(word_idx), converted_pte);
             ptr::write(dst.add(word_idx + 1), 0);
         }
         self.count += 1;
-        true
+        usize::from(self.count) < PDE0_2M_BATCH_SLOTS || self.flush(tree)
     }
 }
 
@@ -3043,17 +3043,15 @@ fn map_external_sysmem_window_sub2m(
             && window_is_64k_run(win_contig_dma, &dma_buf[..n], k)
             && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
         if can_64k {
-            let published = batch_start.unwrap_or(k);
-            if !flush_small_batch(
+            flush_small_batch(
                 tree,
                 small_pt,
                 page_in_pt as usize,
                 dma_buf,
                 &mut batch_start,
                 k,
-            ) {
-                return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
-            }
+                cur,
+            )?;
             let big_idx = (cur_ip >> 4) as u32;
             let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
             let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
@@ -3091,21 +3089,20 @@ fn map_external_sysmem_window_sub2m(
         };
         if let Some(bp) = big_pt {
             let big_idx = (cur_ip >> 4) as u32;
-            let published = batch_start.unwrap_or(k);
             let Some(pte_64k) = tree.read64(bp, big_idx * 8) else {
+                let published = batch_start.unwrap_or(k);
                 return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
             };
             if (pte_64k & mmu_v2::PTE_VALID_TRUE) != 0 {
-                if !flush_small_batch(
+                flush_small_batch(
                     tree,
                     small_pt,
                     page_in_pt as usize,
                     dma_buf,
                     &mut batch_start,
                     k,
-                ) {
-                    return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
-                }
+                    cur,
+                )?;
                 if !tree.split_64k_if_valid(p0, i0, chunk_va, sp, false, SplitTlb::Locked) {
                     return Err(ExternalHostMapFailure {
                         status: nv_rs_core::rmapi::status::TIMEOUT,
@@ -3125,18 +3122,15 @@ fn map_external_sysmem_window_sub2m(
         }
         k += count;
     }
-    let published = batch_start.unwrap_or(n);
-    if !flush_small_batch(
+    flush_small_batch(
         tree,
         small_pt,
         page_in_pt as usize,
         dma_buf,
         &mut batch_start,
         n,
-    ) {
-        return Err(host_pte_no_mem(cur + (published as u64) * PAGE_4K));
-    }
-    Ok(())
+        cur,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3170,10 +3164,10 @@ where
             SysmemDmaSource::Contiguous(dma_base) => Some(dma_base + cur),
             SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
                 let page = start_page + cur / PAGE_4K;
+                // Up to 15 earlier windows can be staged here: a batch is looked up window by window and then written, where
+                // stock queries up to 96 KiB of PTEs in one call and then writes them (stock divergence SD-65).
                 if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
-                    // The staged windows precede this one, so a failure to write them is the one reported. Stock keeps that
-                    // order too: `map_rm_pt_range` has written every PTE it queried (`copy_ptes`) before it queries more
-                    // (580.178.04 uvm_map_external.c:313-349).
+                    // The staged windows precede this one, so they are written first and a failure of that write is reported.
                     if !batch_2m.flush(tree) {
                         return Err(host_pte_no_mem(committed));
                     }
@@ -3309,6 +3303,8 @@ fn map_external_sysmem_runs_with(
     )
 }
 
+/// Writes the staged 4 KiB PTEs `[batch_start, end)` of the window at mapping offset `cur`. When the write fails,
+/// only the pages before the batch count as mapped.
 fn flush_small_batch(
     tree: &mut SysmemPageTree,
     small_pt: Option<usize>,
@@ -3316,11 +3312,14 @@ fn flush_small_batch(
     dma_buf: &[u64; 512],
     batch_start: &mut Option<usize>,
     end: usize,
-) -> bool {
-    if let (Some(start), Some(sp)) = (batch_start.take(), small_pt) {
-        return tree.write64_batch(sp, ((page_in_pt + start) as u32) * 8, &dma_buf[start..end]);
+    cur: u64,
+) -> Result<(), ExternalHostMapFailure> {
+    if let (Some(start), Some(sp)) = (batch_start.take(), small_pt)
+        && !tree.write64_batch(sp, ((page_in_pt + start) as u32) * 8, &dma_buf[start..end])
+    {
+        return Err(host_pte_no_mem(cur + (start as u64) * PAGE_4K));
     }
-    true
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -13557,7 +13556,52 @@ mod tests {
             assert_eq!(f.batch_zeros, 1);
         });
 
-        // 4. Batched sysmem (18 discontiguous order-9 2 MiB chunks) -> 2 write64_batch (16 + 2),
+        // 4. Peer VRAM (20 x 2 MiB = 16 + 4) -> 2 write64_batch calls with peer PTEs, as an
+        //    uncached mapping. Low byte: valid [0], aperture [2:1] = 1 (peer), volatile [3], read-only
+        //    [6], atomic disable [7]; then the address [32:8] and the peer ID [35:33].
+        let pvram_va = vram_va + 192 * PAGE_2M;
+        let pvram_phys = 0x4_0000_0000u64;
+        for (peer_id, prot, low_byte) in [
+            (5u8, Protection::ReadWriteAtomic, 0x0bu64),
+            (6u8, Protection::ReadWrite, 0x8b),
+            (2u8, Protection::ReadOnly, 0xcb),
+        ] {
+            fake_vid_mem::with(|f| {
+                f.scalar_writes = 0;
+                f.batch_writes = 0;
+                f.batch_zeros = 0;
+            });
+            rmapi_locked(|| {
+                map_external_vram_segment(
+                    &mut tree,
+                    pvram_va,
+                    pvram_phys,
+                    20 * PAGE_2M,
+                    true,
+                    peer_id,
+                    prot,
+                    false,
+                    mmu_v2::PTE_KIND_PITCH,
+                )
+                .unwrap();
+            });
+            fake_vid_mem::with(|f| {
+                assert_eq!((f.scalar_writes, f.batch_writes), (0, 2));
+            });
+            for w in 0..20u64 {
+                let (dir, slot) = tree.pde0_of(pvram_va + w * PAGE_2M).unwrap();
+                let phys = pvram_phys + w * PAGE_2M;
+                let want = low_byte | (phys >> 12) << 8 | u64::from(peer_id) << 33;
+                assert_eq!(tree.read64(dir, u32::from(slot) * 16).unwrap(), want);
+                assert_eq!(tree.read64(dir, u32::from(slot) * 16 + 8).unwrap(), 0);
+            }
+            rmapi_locked(|| {
+                assert!(tree.unmap_range(pvram_va, 20 * PAGE_2M));
+            });
+            fake_vid_mem::with(|f| assert_eq!(f.batch_zeros, 1));
+        }
+
+        // 5. Batched sysmem (18 discontiguous order-9 2 MiB chunks) -> 2 write64_batch (16 + 2),
         //    and 1 zero64_batch on unmap.
         let sys_batched_va = vram_va + 96 * PAGE_2M;
         fake_vid_mem::with(|f| {
@@ -13609,7 +13653,7 @@ mod tests {
             assert_eq!(f.batch_zeros, 1);
         });
 
-        // 5. GA10x leaf conversion inside `map_pde0_2m_run`: `PTE_KIND_GENERIC_16BX2` (0xfe)
+        // 6. GA10x leaf conversion inside `map_pde0_2m_run`: `PTE_KIND_GENERIC_16BX2` (0xfe)
         //    maps to Ampere kind 0x06 when `tree.ga10x_leaf` is enabled.
         tree.ga10x_leaf = true;
         let ga10x_va = vram_va + 128 * PAGE_2M;
@@ -13644,7 +13688,7 @@ mod tests {
         }
         tree.ga10x_leaf = false;
 
-        // 6. Unmapping an unallocated PDE0 range skips the whole 512 MiB span with 0 BAR1 ops.
+        // 7. Unmapping an unallocated PDE0 range skips the whole 512 MiB span with 0 BAR1 ops.
         fake_vid_mem::with(|f| {
             f.scalar_writes = 0;
             f.batch_zeros = 0;
@@ -14097,6 +14141,45 @@ mod tests {
             assert!(tree.unmap_range(sub_va_b, err_tail_4k.mapped_bytes));
         });
 
+        // 8. Sub-2 MiB sysmem window over a valid 64 KiB PTE [32..48): [0..16) is published as
+        //    64 KiB, [16..32) is staged as 4 KiB. Failing the flush before the split of [32..48)
+        //    reports mapped_bytes == 16 * PAGE_4K and leaves that 64 KiB PTE as it was.
+        let sub_va_c = base + 34 * PAGE_2M;
+        let mut map_c = |tree: &mut SysmemPageTree, va: u64, pages: u64, contiguous: usize| {
+            rmapi_locked(|| {
+                map_external_sysmem_runs_into(
+                    tree,
+                    &mut dma_buf,
+                    va,
+                    pages * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_, out| {
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            let stride = if i < contiguous { 1 } else { 2 };
+                            *slot = 0xd_0000_0000u64 + (i as u64) * stride * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+            })
+        };
+        assert_eq!(map_c(&mut tree, sub_va_c + 32 * PAGE_4K, 16, 16), Ok(()));
+        let (p0_c, i0_c) = tree.pde0_of(sub_va_c).unwrap();
+        let big_c = tree.find_big_child(p0_c, i0_c).unwrap();
+        let old_64k = tree.read64(big_c, 2 * 8).unwrap();
+        assert_ne!(old_64k & mmu_v2::PTE_VALID_TRUE, 0);
+        fake_vid_mem::with(|f| {
+            f.batch_writes = 0;
+            f.fail_on_batch_write = Some(1);
+        });
+        let err_pre_split = map_c(&mut tree, sub_va_c, 48, 16).unwrap_err();
+        fake_vid_mem::with(|f| f.fail_on_batch_write = None);
+        assert_eq!(err_pre_split, host_pte_no_mem(16 * PAGE_4K));
+        assert_eq!(tree.read64(big_c, 2 * 8), Some(old_64k));
+
         rmapi_locked(|| tree.destroy(&mut pools));
     }
 
@@ -14163,7 +14246,16 @@ mod tests {
         assert_ne!(tree.read64(p0, 15 * 16).unwrap(), 0);
         assert_eq!(tree.read64(p0, 16 * 16).unwrap(), 0);
 
-        // 3. No memory for the next PDE0 directory with a full batch published and four windows
+        // 3. A full batch is written before the next lookup: when that write fails, window 16 is
+        //    never looked up.
+        rmapi_locked(|| assert!(tree.unmap_range(base, 16 * PAGE_2M)));
+        fail_batch(Some(1));
+        let (err, fetched) = map_sysmem(&mut tree, base, 20, u64::MAX);
+        assert_eq!(err, host_pte_no_mem(0));
+        assert_eq!((fetched, batch_writes()), (16, 1));
+        assert_eq!(tree.read64(p0, 0).unwrap(), 0);
+
+        // 4. No memory for the next PDE0 directory with a full batch published and four windows
         //    staged (slots 236..252 and 252..256): only the published batch counts, and the staged
         //    windows are not written. Local video memory first, then system memory.
         let first_slot = 256 - 20u32;

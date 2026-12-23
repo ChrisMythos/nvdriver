@@ -210,6 +210,33 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-65: DMA lookups and 2 MiB PTE writes of an external sysmem mapping alternate in batches of up to 32 MiB
+
+- **Stock**: 580.178.04 `uvm_map_external.c`. `uvm_pte_buffer_get` (`:133-210`) queries as many PTEs from RM as fit in
+  its buffer (`MAX_PTE_BUFFER_SIZE`, 96 KiB) or as the mapping still needs, in one call: 12,288 4 KiB PTEs (48 MiB)
+  or 6,144 2 MiB PTEs of 16 bytes (12 GiB). `map_rm_pt_range` (`:280-352`) writes the queried PTEs chunk by chunk
+  (`copy_ptes`) and queries again only when the next chunk is not fully in the buffer. So a mapping up to one buffer
+  is queried whole before its first PTE is written, a failed query writes none of its PTEs, and a failed write is
+  followed by no further query.
+- **nvdriver**: `map_external_sysmem_runs_into` looks up one 2 MiB window per call. A window that takes a 2 MiB PTE is
+  staged, and the staged run is written when it holds 16 windows (32 MiB), when a window does not continue it, or at the
+  end. A full batch is written before the next lookup. Two things differ on failure:
+  - Up to 15 windows after a window whose write fails have already been looked up, and their pages may stay DMA-mapped
+    until the allocation is freed. Stock looks further ahead inside one buffer, but never past its end.
+  - A failed lookup first writes the windows staged before it. A failure of that write (`NO_MEMORY`) is returned instead
+    of the lookup's status. The caller unmaps the written prefix in both cases.
+- **Why**: Each batch is one BAR1 write-combining run and one `sfence`. A 2 MiB window has one PTE, so writing each
+  window before the next lookup leaves nothing to batch: 512 writes per GiB instead of 32. The DMA scratch buffer
+  holds one window, so a 96 KiB query as in stock does not fit it. Writing the staged windows on a failed lookup
+  reports the first failure in VA order, as with one write per window.
+- **Stock's likely reason**: The comment at `MAX_PTE_BUFFER_SIZE` says it: large enough to amortize the call into RM,
+  small enough for the CPU caches.
+- **Suspect it when**: A failed `UVM_MAP_EXTERNAL_ALLOCATION` of system memory returns another status than stock or
+  leaves DMA mappings of pages after the failed window.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_into`, comment `stock divergence SD-65`;
+  `Pde0Batch2m`).
+- **Status**: Open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
