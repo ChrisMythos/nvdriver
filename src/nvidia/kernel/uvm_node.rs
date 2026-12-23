@@ -2887,6 +2887,9 @@ impl SysmemPageTree {
         res
     }
 
+    /// [`Self::flush_tlb_checked`] for a caller that cannot fail or roll back any further (a rollback, an unmap, a
+    /// finished bind): an invalidate that does not complete is latched, and [`Self::ensure_tlb_clean`] retries it
+    /// before the next request (stock divergence SD-82).
     fn flush_rollback_tlb(&mut self) {
         if self.flush_tlb_checked().is_err() {
             self.tlb_rollback_pending = true;
@@ -5129,7 +5132,7 @@ impl Backend for KernelUvmBackend {
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            tree.flush_rollback_tlb();
         }
         Ok(st)
     }
@@ -5315,7 +5318,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            tree.flush_rollback_tlb();
         }
         Ok(())
     }
@@ -5568,7 +5571,7 @@ impl Backend for KernelUvmBackend {
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    tree.flush_rollback_tlb();
                 }
                 return Ok(status::NO_MEMORY);
             }
@@ -15745,5 +15748,64 @@ mod tests {
         let tree = find_tree_mut(TOKEN).unwrap();
         assert_eq!(live_ptes(tree, target_va, 5), [true; 5]);
         locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
+    }
+
+    /// The TLB invalidate after an unmap or in the rollback of a prefetch does not complete: the GPU may still use what
+    /// was cleared, so the next request repeats the invalidate and is refused until one completes.
+    #[test]
+    fn a_failed_invalidate_after_an_unmap_or_prefetch_is_retried_before_the_next_request() {
+        const GPU: u32 = 34;
+        const TOKEN: u64 = 0x3401;
+        const VA: u64 = 0x3_0000_0000;
+        let flushes = std::rc::Rc::new(core::cell::Cell::new(0usize));
+        let counted = flushes.clone();
+        let _hook = TlbInvalidateHookGuard::install(move || counted.set(counted.get() + 1));
+        let resource = ChannelResource {
+            id: 1,
+            descriptor: 0x9000_0000,
+            size: 5 * PAGE_4K,
+            alignment: PAGE_4K,
+            page_size: PAGE_4K,
+        };
+        for prefetch in [false, true] {
+            let _ranges = RealFlushGuard;
+            locked(|| {
+                let _vid = fake_vid_mem::install(GPU, 1, 16);
+                let page_trees = PageTreesTestGuard::lock();
+                let mut tree = tree_with_root(GPU);
+                tree.token = TOKEN;
+                assert!(tree.map_page_4k(VA + PAGE_64K, PAGE_2M, true, Protection::ReadWrite, true));
+                page_trees.push(tree);
+                let mut backend = KernelUvmBackend::default();
+                let next = |backend: &mut KernelUvmBackend| {
+                    backend.map_channel_resource(TOKEN, &resource, VA + PAGE_2M).unwrap()
+                };
+
+                let tlb = TlbInvalidateGuard::fails();
+                flushes.set(0);
+                if prefetch {
+                    // SAFETY: this test holds `PageTreesTestGuard` and the only reference to the ranges.
+                    let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+                    push_managed_page(ranges, 1, VA);
+                    push_managed_page(ranges, 1, VA + PAGE_4K);
+                    // The first page lands, the second one does not.
+                    fake_vid_mem::with(|f| f.fail_nth_scalar_write = Some(f.scalar_writes + 1));
+                    assert_eq!(
+                        backend.managed_prefetch_gpu(TOKEN, VA, 2 * PAGE_4K),
+                        Ok(status::NO_MEMORY)
+                    );
+                } else {
+                    assert_eq!(backend.unmap_sked_reflected(TOKEN, VA, PAGE_4K), Ok(()));
+                }
+                assert_eq!(flushes.get(), 1, "prefetch {prefetch}");
+
+                assert_eq!(next(&mut backend), nv_rs_core::rmapi::status::TIMEOUT);
+                assert_eq!(flushes.get(), 2, "prefetch {prefetch}");
+                drop(tlb);
+                let _tlb = TlbInvalidateGuard::completes();
+                assert_eq!(next(&mut backend), status::OK, "prefetch {prefetch}");
+                assert!(!find_tree_mut(TOKEN).unwrap().is_quarantined());
+            });
+        }
     }
 }

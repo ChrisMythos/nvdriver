@@ -219,12 +219,14 @@ a new entry starts at SD-26.
   - A fresh 4 KiB table whose PDE write failed and whose rollback clear was refused: the unlinked table and its
     populated PTE range are recorded (`PendingOrphanClear`) and retried before the VA space takes new mappings, and
     quarantine clears only after the clear and a checked TLB invalidate both succeed.
+  - A TLB invalidate that does not complete after a rollback, an unmap or a channel bind (`flush_rollback_tlb`): it is
+    tried again before the next request, and the VA space takes no new mapping until one completes.
 - **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
   not have to stop UVM for every process.
 - **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
   to write the entries.
 - **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
-  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (second and third cases). In all cases
+  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
   replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
   (0x03).
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `PendingBigRestore`, and `PendingOrphanClear`,
