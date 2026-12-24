@@ -9843,16 +9843,12 @@ mod tests {
 
     /// A managed page of `owner` that munmap has just torn down; returns its slot.
     fn push_unmapped_page(owner: usize, base: u64) -> usize {
-        // SAFETY: as in `push_tree`, for `MANAGED_RANGES`.
-        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        let (slot, _) = push_managed_page(ranges, owner, base);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
-        slot
+        push_released_page(owner, base).0
     }
 
     /// A managed page of `owner` whose PTEs munmap could not remove yet; returns its slot.
     fn push_page_to_unmap(owner: usize, base: u64) -> usize {
-        // SAFETY: as in `push_unmapped_page`.
+        // SAFETY: as in `push_released_page`.
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let (slot, _) = push_managed_page(ranges, owner, base);
         let range = &mut ranges.as_mut_slice()[slot];
@@ -9860,6 +9856,15 @@ mod tests {
         range.pending_free = true;
         range.unmap_pending = true;
         slot
+    }
+
+    /// As [`push_unmapped_page`]; returns the page array as well.
+    fn push_released_page(owner: usize, base: u64) -> (usize, *mut *mut c_void) {
+        // SAFETY: as in `push_tree`, for `MANAGED_RANGES`.
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let pushed = push_managed_page(ranges, owner, base);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], true);
+        pushed
     }
 
     fn managed_range(slot: usize) -> ManagedRange {
@@ -10542,8 +10547,6 @@ mod tests {
     #[test]
     fn pci_retirement_frees_ranges_held_for_its_trees() {
         let _guard = RealFlushGuard;
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         // The only tree here: a null device matches it alone (pages are freed without one).
         let dev = ptr::null_mut::<c_void>();
         let mut tree = SysmemPageTree::new();
@@ -10553,12 +10556,13 @@ mod tests {
         tree.dev = dev;
         tree.hold = TreeHold::Kept;
         assert_eq!(tree.alloc_page(0), Some(0));
-        assert_eq!(trees.push(tree), Some(0));
-        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
-        assert!(ranges.as_slice()[slot].pending_free);
+        // SAFETY: as in `push_tree`.
+        assert_eq!(unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.push(tree), Some(0));
+        // the retirement drains both tables itself, so no reference to them is held across it
+        let (slot, _) = push_released_page(1, 0x2_0000_0000);
+        assert!(managed_range(slot).pending_free);
         unsafe { with_rmapi_lock(|| nv_rs_uvm_retire_gpu_page_trees(dev)) };
-        let freed = ranges.as_slice()[slot];
+        let freed = managed_range(slot);
         assert!(!freed.pending_free && freed.cpu_pages.is_null());
         release_real_flush_fixture();
     }
@@ -10608,44 +10612,21 @@ mod tests {
 
     #[test]
     fn managed_backing_stays_pending_until_a_tlb_flush_is_confirmed() {
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        let mut tree = SysmemPageTree::new();
-        tree.active = true;
-        tree.owner = 1;
-        tree.gpu_id = 3;
-        assert_eq!(tree.alloc_page(0), Some(0));
-        assert_eq!(trees.push(tree), Some(0));
-        let cpu_pages = unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()) }.cast::<*mut c_void>();
-        let (mut phys, mut cpu) = (0, ptr::null_mut());
-        assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
-        unsafe { cpu_pages.write(cpu) };
-        let range = ManagedRange {
-            active: true,
-            pending_free: false,
-            unmap_pending: false,
-            unheld_unmap_pending: false,
-            vid_losses: vid_losses(),
-            owner: 1,
-            closed_owner: 0,
-            base: 0x2_0000_0000,
-            pages: 1,
-            cpu_pages,
-        };
-        let slot = ranges.push(range).unwrap();
+        // The drains change both tables, so no reference to them is held across one.
+        assert_eq!(push_tree(1, 3, TreeHold::Normal), 0);
 
         // Release flush times out. The worker's first flush does too, and asks to be run again.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        let (slot, cpu_pages) = push_released_page(1, 0x2_0000_0000);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
-        let kept = ranges.as_slice()[slot];
+        let kept = managed_range(slot);
         assert!(kept.pending_free && kept.cpu_pages == cpu_pages);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
         // A confirmed flush frees the page and tells the worker to stop.
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
-        let freed = ranges.as_slice()[slot];
+        let freed = managed_range(slot);
         assert!(!freed.pending_free && freed.cpu_pages.is_null());
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
         assert_eq!(
@@ -10656,29 +10637,30 @@ mod tests {
 
         // A flush that keeps failing stops the worker after the bound. The page stays.
         TLB_FLUSH_OK.with(|ok| ok.set(false));
-        let (stuck, stuck_pages) = push_managed_page(ranges, 1, 0x2_0000_1000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[stuck], true);
+        let (stuck, stuck_pages) = push_released_page(1, 0x2_0000_1000);
         for _ in 0..MANAGED_FLUSH_WORKER_TRIES {
             assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
         }
         assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
         assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
-        let held = ranges.as_slice()[stuck];
+        let held = managed_range(stuck);
         assert!(held.pending_free && held.cpu_pages == stuck_pages);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
         // A later free arms the worker again. A confirmed flush then frees what was held.
-        let (again, again_pages) = push_managed_page(ranges, 1, 0x2_0000_2000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[again], true);
+        let (again, again_pages) = push_released_page(1, 0x2_0000_2000);
         assert!(unsafe { nv_rs_uvm_drain_deferred_frees() });
-        assert!(ranges.as_slice()[stuck].cpu_pages == stuck_pages);
-        assert!(ranges.as_slice()[again].cpu_pages == again_pages);
+        assert!(managed_range(stuck).cpu_pages == stuck_pages);
+        assert!(managed_range(again).cpu_pages == again_pages);
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
-        assert!(ranges.as_slice()[stuck].cpu_pages.is_null());
-        assert!(ranges.as_slice()[again].cpu_pages.is_null());
+        assert!(managed_range(stuck).cpu_pages.is_null());
+        assert!(managed_range(again).cpu_pages.is_null());
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
+        // SAFETY: as in `push_tree`; nothing below drains the tables.
+        let (trees, ranges) =
+            unsafe { (&mut *ptr::addr_of_mut!(PAGE_TREES), &mut *ptr::addr_of_mut!(MANAGED_RANGES)) };
         ranges.clear_and_free();
         let mut pools = SemaphorePoolTable::new();
         trees.as_mut_slice()[0].destroy(&mut pools);
