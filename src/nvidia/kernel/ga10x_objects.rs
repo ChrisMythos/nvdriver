@@ -222,6 +222,13 @@ struct Chan {
     /// The `ProcessID` the channel was allocated with (`KernelChannel::ProcessID`) and that process's name then: the
     /// process its Xid lines name.
     process: ChannelProcess,
+    /// Live UVM retains of this channel (the GSP counterpart of the RMAPI
+    /// table's `uvm_pin`): while non-zero, `chan_release` defers freeing the
+    /// instance block and ChID so the address published to UVM cannot dangle.
+    uvm_retain_count: u32,
+    /// A free arrived while `uvm_retain_count` was non-zero; the release
+    /// completes when the last retain is unpinned.
+    free_deferred: bool,
     /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
     /// backing memory stays retained until `client_free_with_budget`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
@@ -484,10 +491,13 @@ impl Objects {
         if !self.chan_mem_may_exist(client, memory) {
             return None;
         }
+        // Free-deferred slots are not users: their handles may already name a replacement channel, and
+        // freeing this memory must not free that channel.
         self.active_channels()
             .iter()
             .find(|c| {
                 c.handle != 0
+                    && !c.free_deferred
                     && c.client == client
                     && (c.userd_mem == memory || c.err_mem == memory)
             })
@@ -537,9 +547,14 @@ impl Objects {
     }
 
     fn channel_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        // A free-deferred slot keeps its client/handle for its registration in
+        // UVM's instance table (`channel_gone_registration`), but it is
+        // already retired: skipping it here lets a reused handle allocate while the
+        // deferred release waits for the last unpin, and keeps the pending-release
+        // and obj_free lookups from matching the deferred slot first.
         self.active_channels()
             .iter()
-            .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
+            .position(|c| c.handle != 0 && !c.free_deferred && c.client == client && c.handle == handle)
     }
 
     fn chan(&self, client: u32, handle: u32) -> Option<usize> {
@@ -2285,6 +2300,61 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// An instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet names it
+/// with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both).
+fn inst_aperture(g: &Ga10xGpu) -> nv_rs_core::uvm::r620_faults::Aperture {
+    if g.mem.zero_fb {
+        nv_rs_core::uvm::r620_faults::Aperture::Sys
+    } else {
+        nv_rs_core::uvm::r620_faults::Aperture::Vid
+    }
+}
+
+/// Unmaps the Falcon context of slot `i`, invalidates its translations and takes it out of the slot. `None`: the
+/// deadline passed, the next call goes on where this one stopped. Otherwise the root it was mapped in (0: none), its
+/// pages for the caller to retire, and whether the TLB is known to have dropped it. A context that is still mapped or
+/// may still be in the TLB is recorded ([`record_unretired_ctx_state`]) and leaves no pages to the caller.
+#[inline(never)]
+fn chan_take_falcon_until<T: FnMut() -> u64>(
+    g: &mut Ga10xGpu,
+    i: usize,
+    deadline_ns: Option<u64>,
+    now_fn: &mut T,
+) -> Option<(u64, (u64, u64), bool)> {
+    let c = &g.objs.chan[i];
+    let (client, root, va, mut unmapped) = (c.client, c.flcn_ctx_root, c.flcn_ctx_va, c.flcn_ctx_unmapped);
+    let falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
+    let backed = falcon.0 != 0 && falcon.1 != 0;
+    let mut pages = if backed { falcon } else { (0, 0) };
+    let mut retired = true;
+    if backed && root != 0 {
+        let mut made_progress = false;
+        let unmap =
+            unmap_ctx_range_until(g, root, va, falcon.1, &mut unmapped, &mut made_progress, deadline_ns, now_fn);
+        g.objs.chan[i].flcn_ctx_unmapped = unmapped;
+        match unmap {
+            CtxUnmap::Paused => return None,
+            CtxUnmap::Failed => {
+                record_unretired_ctx_state(g, client, root, falcon.0, falcon.1, false, true);
+                pages = (0, 0);
+            }
+            _ if !flush_and_invalidate_tlb_until(g, root, deadline_ns) => {
+                record_unretired_ctx(g, client, root, falcon.0, falcon.1);
+                (pages, retired) = ((0, 0), false);
+            }
+            _ => {}
+        }
+    }
+    let c = &mut g.objs.chan[i];
+    c.flcn_ctx_pa = 0;
+    c.flcn_ctx_root = 0;
+    c.flcn_ctx_va = 0;
+    c.flcn_ctx_size = 0;
+    c.flcn_ctx_unmapped = 0;
+    c.flcn_ctx_promoted = false;
+    Some((if backed { root } else { 0 }, pages, retired))
+}
+
 #[inline(never)]
 fn chan_release_until<T: FnMut() -> u64>(
     g: &mut Ga10xGpu,
@@ -2292,30 +2362,33 @@ fn chan_release_until<T: FnMut() -> u64>(
     deadline_ns: Option<u64>,
     now_fn: &mut T,
 ) -> bool {
-    let c = g.objs.chan[i];
-    let flcn_root = (c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 && c.flcn_ctx_root != 0).then_some(c.flcn_ctx_root);
-    let mut flcn_mapped = false;
-    if let Some(root) = flcn_root {
-        let mut unmapped = c.flcn_ctx_unmapped;
-        let mut made_progress = false;
-        let unmap = unmap_ctx_range_until(
-            g,
-            root,
-            c.flcn_ctx_va,
-            c.flcn_ctx_size,
-            &mut unmapped,
-            &mut made_progress,
-            deadline_ns,
-            now_fn,
-        );
-        g.objs.chan[i].flcn_ctx_unmapped = unmapped;
-        if unmap == CtxUnmap::Paused {
-            return false;
-        }
-        flcn_mapped = unmap == CtxUnmap::Failed;
+    // First, also when UVM keeps the rest of the channel: the VA space the context is mapped in can be freed before
+    // UVM's last release.
+    let Some((falcon_root, falcon, ctx_retired)) = chan_take_falcon_until(g, i, deadline_ns, now_fn) else {
+        return false;
+    };
+    if g.objs.chan[i].uvm_retain_count > 0 {
+        // UVM still retains this channel and holds its instance address:
+        // defer freeing the instance block and ChID until the last
+        // retained channel is released (`unpin_retained_channel`).
+        g.objs.chan[i].free_deferred = true;
+        g.objs.chan[i].host_retired = true;
+        // No lookup finds the channel from here on: the queued RCs lose it now, as at a release that is not deferred
+        let c = g.objs.chan[i];
+        queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+        return release_ctx_pages(g, c.client, falcon_root, &[falcon], true, deadline_ns) && ctx_retired;
     }
-    // out of UVM's instance table before the instance block can be another channel's
-    crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
+    let c = g.objs.chan[i];
+    // Out of UVM's instance table before the instance block can be another channel's, by this slot's
+    // own registration identity: a deferred release can complete after a newer channel reused these
+    // handles, and token-only removal would delete the newer channel's entry instead.
+    let aperture = inst_aperture(g);
+    crate::uvm_r620::channel_gone_registration(
+        g,
+        (u64::from(c.client) << 32) | u64::from(c.handle),
+        aperture,
+        c.inst,
+    );
     g.xid_channel_freed(c.chid, c.process);
     // an RC still queued for this channel keeps what its handler needs of it and names no channel any more
     queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
@@ -2323,21 +2396,10 @@ fn chan_release_until<T: FnMut() -> u64>(
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
     }
-    let mut falcon = (0u64, 0u64);
-    let mut ctx_retired = true;
-    if let Some(root) = flcn_root {
-        if flcn_mapped {
-            record_unretired_ctx_state(g, c.client, root, c.flcn_ctx_pa, c.flcn_ctx_size, false, true);
-        } else if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
-            falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
-        } else {
-            record_unretired_ctx(g, c.client, root, c.flcn_ctx_pa, c.flcn_ctx_size);
-            ctx_retired = false;
-        }
-    } else if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
-    }
     let pages = [(c.inst, 0x1000), falcon];
+    // The client can be gone, and its handle another's, when a deferred release completes: what cannot be retired now
+    // has no owner then ([`UnretiredCtx::is_ownerless`]).
+    let owner = if c.free_deferred { 0 } else { c.client };
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
@@ -2351,12 +2413,6 @@ fn chan_release_until<T: FnMut() -> u64>(
     c.vas = 0;
     c.own_mthd = 0;
     c.own_mthd_size = 0;
-    c.flcn_ctx_pa = 0;
-    c.flcn_ctx_root = 0;
-    c.flcn_ctx_va = 0;
-    c.flcn_ctx_size = 0;
-    c.flcn_ctx_unmapped = 0;
-    c.flcn_ctx_promoted = false;
     c.err = 0;
     c.err_off = 0;
     c.err_vram = false;
@@ -2367,6 +2423,8 @@ fn chan_release_until<T: FnMut() -> u64>(
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
+    c.uvm_retain_count = 0;
+    c.free_deferred = false;
     c.alloc_pending = false;
     c.userd_mem = 0;
     c.err_mem = 0;
@@ -2379,7 +2437,7 @@ fn chan_release_until<T: FnMut() -> u64>(
     g.objs.chan_mem_remove(old_client, old_userd_mem);
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
-    let released = release_ctx_pages(g, old_client, flcn_root.unwrap_or(0), &pages, true, deadline_ns);
+    let released = release_ctx_pages(g, owner, falcon_root, &pages, true, deadline_ns);
     ctx_retired && released
 }
 
@@ -2973,6 +3031,8 @@ pub(crate) fn channel_alloc(
         c.alloc_pending = pending;
         c.in_subctx = subctx.is_some();
         c.subctx = subctx.unwrap_or(0);
+        c.uvm_retain_count = 0;
+        c.free_deferred = false;
         c.runqueue = rq;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
@@ -4097,7 +4157,8 @@ pub(crate) fn rc_reaches_tsg(objs: &Objects, rc: &crate::ga10x_gsp::RcNotify, cl
 const RC_NOTIFIER_SCOPE_TSG: u32 = 1;
 
 /// Whether any channel slot of `client` (including `host_retired` entries retained after an
-/// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle.
+/// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle. A
+/// free-deferred slot does not count: GSP-RM confirmed its free, and UVM retains only its instance.
 pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
     has_channel_with_memory(g, client, |memory| memory != 0)
 }
@@ -4107,7 +4168,9 @@ pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
 pub(crate) fn has_channel_with_memory(g: &Ga10xGpu, client: u32, goes: impl Fn(u32) -> bool) -> bool {
     g.objs.active_channels()
         .iter()
-        .any(|c| c.handle != 0 && c.client == client && (goes(c.userd_mem) || goes(c.err_mem)))
+        .any(|c| {
+            c.handle != 0 && !c.free_deferred && c.client == client && (goes(c.userd_mem) || goes(c.err_mem))
+        })
 }
 
 /// Channels with an error notifier each: in the client allocation `token`, or in video memory for 0.
@@ -4422,6 +4485,106 @@ pub(crate) fn set_error_notifier(
     )
 }
 
+/// The channel's work-submit token and runlist, encoded exactly as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl computes them (engine topology projection
+/// plus `DoorbellPolicy` for this boot).
+fn chan_submit_token(g: &mut Ga10xGpu, c: usize) -> Option<(u32, u32)> {
+    let ch = g.objs.chan[c];
+    let engine_nv2080 = chan_engine_nv2080(g, c)?;
+    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    let token = g
+        .engine_topology()
+        .work_submit_token(policy, engine_nv2080, ch.chid)?;
+    let runlist = g.engine_topology().observed_runlist(engine_nv2080)?;
+    Some((token, u32::from(runlist)))
+}
+
+/// `(retained handle, gpu id, chan slot)` per live UVM retain of a
+/// GSP-hosted channel, keyed by the registry's retained handle so the
+/// deferred unpin path (which carries only the handle) can find the
+/// channel again. Accessed only under the RM API node's lock.
+static mut GSP_PINS: [(u64, u32, u32); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS] =
+    [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS];
+
+/// Pins a retained GSP-hosted channel and returns its work-submit token,
+/// its identity as UVM's instance table keys it ([`uvm_instance`], with the
+/// runlist the token names) and whether it runs on GR. A channel without a
+/// group has group 0 and no subcontext. The token is the value the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl returns for the channel; unlike the ctrl
+/// path this does not write the error-notifier record. Pinning defers the
+/// instance/ChID recycling in `chan_release` until the matching
+/// `unpin_gsp_retained`, so the published instance stays valid (and
+/// uniquely matchable by fault lookups) while retained.
+pub(crate) fn pin_retained_channel(
+    g: &mut Ga10xGpu,
+    retained: u64,
+    gpu_id: u32,
+    client: u32,
+    object: u32,
+) -> Option<(u32, nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
+    let c = g.objs.live_chan(client, object)?;
+    let (token, runlist) = chan_submit_token(g, c)?;
+    if retained == 0 {
+        return None;
+    }
+    let ch = g.objs.chan[c];
+    let (mut entry, gr) = uvm_instance(g, client, object).unwrap_or((
+        nv_rs_core::uvm::r620_faults::InstanceEntry {
+            aperture: inst_aperture(g),
+            inst_ptr: ch.inst,
+            chid: ch.chid,
+            ..Default::default()
+        },
+        false,
+    ));
+    entry.runlist = runlist;
+    // SAFETY: the caller holds the RM API node's lock, which serializes every access to the pins.
+    unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
+        if pins.iter().any(|e| e.0 == retained) {
+            return Some((token, entry, gr));
+        }
+        let slot = pins.iter_mut().find(|e| e.0 == 0)?;
+        *slot = (retained, gpu_id, c as u32);
+    }
+    g.objs.chan[c].uvm_retain_count = g.objs.chan[c].uvm_retain_count.saturating_add(1);
+    Some((token, entry, gr))
+}
+
+/// Drops one retain pin on chan slot `i`; when the last pin goes and a
+/// free was deferred, the release deferred in `chan_release` completes.
+fn unpin_retained_channel(g: &mut Ga10xGpu, i: usize) {
+    let (count, deferred) = {
+        let ch = &mut g.objs.chan[i];
+        ch.uvm_retain_count = ch.uvm_retain_count.saturating_sub(1);
+        (ch.uvm_retain_count, ch.free_deferred)
+    };
+    if count == 0 && deferred {
+        chan_release(g, i);
+    }
+}
+
+/// Drops the GSP pin recorded for `retained`, if any, completing a
+/// deferred channel release when it was the last retain.
+pub(crate) fn unpin_gsp_retained(retained: u64) {
+    // SAFETY: the caller holds the RM API node's lock, which serializes every access to the pins.
+    let found = unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
+        pins.iter_mut()
+            .find(|e| e.0 == retained && retained != 0)
+            .map(|e| {
+                let v = (e.1, e.2);
+                *e = (0, 0, 0);
+                v
+            })
+    };
+    if let Some((gpu_id, idx)) = found {
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            unpin_retained_channel(g, idx as usize);
+        }
+    }
+}
+
 /// What the CPU-RM half of an `RC_TRIGGERED` leaves to the caller ([`rc_triggered`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RcOutcome {
@@ -4661,15 +4824,7 @@ pub(crate) fn work_submit_token(
         };
     };
     let ch = g.objs.chan[c];
-    let Some(engine_nv2080) = chan_engine_nv2080(g, c) else {
-        return Ok(None);
-    };
-    let policy =
-        nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
-    let Some(token) = g
-        .engine_topology()
-        .work_submit_token(policy, engine_nv2080, ch.chid)
-    else {
+    let Some((token, _runlist)) = chan_submit_token(g, c) else {
         return Ok(None);
     };
     let slot = u64::from(ch.notif_index.max(1));
@@ -4852,15 +5007,8 @@ pub(crate) fn uvm_instance(
     let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let ch = g.objs.chan[c];
     let in_subctx = gr && ch.in_subctx;
-    // the instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet
-    // names it with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both)
-    let aperture = if g.mem.zero_fb {
-        nv_rs_core::uvm::r620_faults::Aperture::Sys
-    } else {
-        nv_rs_core::uvm::r620_faults::Aperture::Vid
-    };
     let entry = nv_rs_core::uvm::r620_faults::InstanceEntry {
-        aperture,
+        aperture: inst_aperture(g),
         inst_ptr: ch.inst,
         runlist,
         tsg_id: t as u32,
@@ -5065,7 +5213,9 @@ where
     let op_deadline = (!budget.per_op_wait).then_some(call_deadline);
     let done = 'retire: {
         for i in 0..g.objs.chan_end {
-            if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
+            // a free-deferred slot is done but for its instance block, which goes with UVM's last release
+            let ch = &g.objs.chan[i];
+            if ch.handle != 0 && !ch.free_deferred && ch.client == client {
                 if !budget.can_start_work(call_deadline, &mut now_fn) {
                     break 'retire false;
                 }
@@ -5184,7 +5334,17 @@ pub(crate) fn client_free_bounded(
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
+    // UVM's retains end with the session: a later unpin must not find a channel of the GPU's next session, and
+    // nothing completes a release that is deferred here.
+    let gpu_id = g.gpu_id;
+    // SAFETY: the RM API node's lock serializes every access to the pins.
+    for pin in unsafe { (*core::ptr::addr_of_mut!(GSP_PINS)).iter_mut() } {
+        if pin.0 != 0 && pin.1 == gpu_id {
+            *pin = (0, 0, 0);
+        }
+    }
     for i in 0..g.objs.chan_end {
+        g.objs.chan[i].uvm_retain_count = 0;
         if g.objs.chan[i].handle != 0 {
             chan_release(g, i);
         }
@@ -5311,6 +5471,18 @@ pub(crate) fn seed_test_channel(
     g.objs.chan[0].err_size = 64;
     g.objs.chan[0].alloc_seq = 1;
     g.objs.note_chan_used(0);
+}
+
+/// [`seed_test_channel`] in a GR channel group (TSG slot 3) with its instance block at `inst`.
+#[cfg(test)]
+pub(crate) fn seed_test_group_channel(g: &mut Ga10xGpu, client: u32, handle: u32, inst: u64) {
+    seed_test_channel(g, client, handle, 0, 0);
+    g.objs.chan[0].tsg = 9;
+    g.objs.chan[0].inst = inst;
+    g.objs.tsg[3].client = client;
+    g.objs.tsg[3].handle = 9;
+    g.objs.tsg[3].engine = 1;
+    g.objs.note_tsg_used(3);
 }
 
 #[cfg(test)]
@@ -9564,6 +9736,167 @@ pub(crate) mod tests {
                 assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
+    }
+
+    /// UVM gets a retained channel's own group, subcontext and instance aperture: stock keys channel resources by
+    /// runlist and TSG id (`find_va_range`, uvm_user_channel.c:243-263), subcontexts by the same pair (uvm_gpu.c:3547)
+    /// and faults by instance address and aperture.
+    #[test]
+    fn a_retained_channel_carries_its_group_and_instance_aperture() {
+        use nv_rs_core::uvm::r620_faults::Aperture;
+        const RETAINED: u64 = 0x7711_0002;
+        with_ram_backed_test_gpu(0x0007_0092, 0x890_0000, 64, false, |g| {
+            let gpu_id = g.gpu_id;
+            g.test_report_engine(1);
+            g.gr_max_subctx = 64;
+            seed_test_group_channel(g, 1, 2, 0x12_3000);
+            g.objs.chan[0].chid = 7;
+            g.objs.chan[0].in_subctx = true;
+            g.objs.chan[0].subctx = 5;
+            for (zero_fb, aperture) in [(false, Aperture::Vid), (true, Aperture::Sys)] {
+                g.mem.zero_fb = zero_fb;
+                let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+                assert!(gr);
+                assert_eq!((e.aperture, e.inst_ptr, e.chid), (aperture, 0x12_3000, 7));
+                assert_eq!((e.tsg_id, e.in_subctx, e.subctx_id, e.tsg_max_subctx), (3, true, 5, 64));
+                unpin_gsp_retained(RETAINED);
+            }
+            // a channel without a group keeps its instance
+            g.objs.chan[0].tsg = 0;
+            g.objs.chan[0].engine = 1;
+            let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+            assert_eq!((e.aperture, e.inst_ptr, e.tsg_id, e.in_subctx, gr), (Aperture::Sys, 0x12_3000, 0, false, false));
+            unpin_gsp_retained(RETAINED);
+            g.mem.zero_fb = false;
+        });
+    }
+
+    /// A channel freed while UVM retains it keeps its instance block and ChID. The Falcon context goes while the VA
+    /// space it is mapped in still exists, and the channel no longer holds its closed client's memory.
+    #[test]
+    fn a_retained_channel_keeps_only_its_instance_after_the_free() {
+        const RETAINED: u64 = 0x7711_0003;
+        with_ram_backed_test_gpu(0x0007_0093, 0x8a0_0000, 128, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let gpu_id = g.gpu_id;
+            let (client, vas_h) = (0xc1d0_7003u32, 0x7003_0001u32);
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("root");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let inst = g.mem.alloc(0x1000, 0x1000).expect("instance");
+            let falcon = g.mem.alloc(0x1000, 0x1000).expect("falcon");
+            let va = KERNEL_CTX_TSG_VA_BASE;
+            g.mem.map4k_flags(root, va, falcon, false, 0, true, false).expect("map falcon");
+            seed_test_channel(g, client, 2, 5, 0);
+            let ch = &mut g.objs.chan[0];
+            (ch.vas, ch.inst, ch.chid, ch.userd_mem) = (vas_h, inst, CHID_MIN as u32, 4);
+            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size, ch.flcn_ctx_root) = (falcon, va, 0x1000, root);
+            ch.uvm_retain_count = 1;
+            g.objs.chan_mem_add(client, 4);
+            g.objs.chan_mem_add(client, 5);
+            g.objs.chid_set(CHID_MIN, true);
+            // SAFETY: test-only pin under a gpu id no other test uses.
+            *unsafe { &mut *core::ptr::addr_of_mut!(GSP_PINS) }.iter_mut().find(|p| p.0 == 0).unwrap() =
+                (RETAINED, gpu_id, 0);
+            assert!(has_retained_channel_memory(g, client));
+
+            client_free(g, client);
+            assert!(!has_retained_channel_memory(g, client));
+            assert_eq!(g.objs.vas_end, 0);
+            assert_eq!((g.objs.chan[0].inst, g.mem.int_used), (inst, 0x1000), "only the instance block is left");
+            assert_ne!(g.objs.free_chid(CHID_MIN), Some(CHID_MIN));
+
+            unpin_gsp_retained(RETAINED);
+            assert_eq!((g.objs.chan_end, g.objs.chan_mem_count, g.mem.int_used), (0, 0, 0));
+            assert_eq!(g.objs.free_chid(CHID_MIN), Some(CHID_MIN));
+        });
+    }
+
+    /// The bounded free of a client whose channel UVM retains. The release is deferred only once the Falcon context is
+    /// unmapped, here in two passes. Then the client is done, and its handles can name another channel. An instance block
+    /// that cannot be retired at UVM's last release has no owner: the next teardown of any client frees it.
+    #[test]
+    fn a_retained_channel_does_not_hold_up_its_closed_client() {
+        const RETAINED: u64 = 0x7711_0004;
+        with_ram_backed_test_gpu(0x0007_0094, 0x8b0_0000, 128, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let gpu_id = g.gpu_id;
+            let (client, other, vas_h) = (0xc1d0_7004u32, 0xc1d0_7005u32, 0x7004_0001u32);
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("root");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let inst = g.mem.alloc(0x1000, 0x1000).expect("instance");
+            let falcon = g.mem.alloc(0x2000, 0x1000).expect("falcon");
+            // one page on each side of a 2 MiB boundary: two steps
+            let va = KERNEL_CTX_TSG_VA_BASE + (2 << 20) - 0x1000;
+            for page in [0, 0x1000] {
+                g.mem.map4k_flags(root, va + page, falcon + page, false, 0, true, false).expect("map falcon");
+            }
+            seed_test_channel(g, client, 2, 0, 0);
+            let ch = &mut g.objs.chan[0];
+            (ch.vas, ch.inst, ch.chid) = (vas_h, inst, CHID_MIN as u32);
+            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size, ch.flcn_ctx_root) = (falcon, va, 0x2000, root);
+            ch.uvm_retain_count = 1;
+            g.objs.chid_set(CHID_MIN, true);
+            // SAFETY: test-only pin under a gpu id no other test uses.
+            *unsafe { &mut *core::ptr::addr_of_mut!(GSP_PINS) }.iter_mut().find(|p| p.0 == 0).unwrap() =
+                (RETAINED, gpu_id, 0);
+
+            assert!(!chan_release_until(g, 0, Some(0), &mut || 1), "the pass ends after the first step");
+            assert_eq!((g.objs.chan[0].free_deferred, g.objs.chan[0].flcn_ctx_unmapped), (false, 0x1000));
+            assert_eq!(g.objs.channel_slot(client, 2), Some(0), "still the client's");
+            client_free(g, client);
+            assert!(g.objs.chan[0].free_deferred && g.objs.chan[0].host_retired);
+            assert_eq!((g.objs.vas_end, g.mem.int_used), (0, 0x1000), "only the instance block is left");
+            // The slot is no work of the client any more, also when no time is left.
+            let mut budget = ClientRetireBudget::new(0);
+            budget.started_any = true;
+            assert!(client_free_with_budget_using(g, client, &mut budget, || 1));
+            assert_eq!(g.objs.channel_slot(client, 2), None);
+            g.objs.test_seed_chan(1, client, 0, 2, CHID_MIN as u32 + 1);
+
+            g.mem.zero_fb = true;
+            crate::ga10x_mem::test_set_zero_fb_evict_ok(Some(false));
+            unpin_gsp_retained(RETAINED);
+            assert_eq!((g.objs.chan[0].handle, g.objs.channel_slot(client, 2)), (0, Some(1)));
+            assert!(g.objs.unretired_ctx.iter().any(|u| u.pa == inst && u.is_ownerless()));
+            crate::ga10x_mem::test_set_zero_fb_evict_ok(Some(true));
+            assert!(client_free_bounded(g, other, 1_000));
+            assert_eq!(g.mem.int_used, 0);
+            crate::ga10x_mem::test_set_zero_fb_evict_ok(None);
+            g.mem.zero_fb = false;
+        });
+    }
+
+    /// The GPU's session ends while UVM still retains a freed channel: the slot and the pin go with it, and UVM's
+    /// late release leaves a retained channel of the next session alone.
+    #[test]
+    fn session_end_drops_the_uvm_pins_of_its_channels() {
+        const RETAINED: u64 = 0x7711_0001;
+        with_ram_backed_test_gpu(0x0007_0091, 0x880_0000, 64, false, |g| {
+            let gpu_id = g.gpu_id;
+            // SAFETY: test-only pins under a gpu id no other test uses.
+            let pins = || unsafe { &mut *core::ptr::addr_of_mut!(GSP_PINS) };
+            seed_test_channel(g, 1, 2, 0, 0);
+            g.objs.chan[0].uvm_retain_count = 1;
+            *pins().iter_mut().find(|p| p.0 == 0).unwrap() = (RETAINED, gpu_id, 0);
+            chan_release(g, 0);
+            assert!(g.objs.chan[0].free_deferred && g.objs.chan[0].handle != 0);
+
+            release_all(g);
+            assert_eq!((g.objs.chan[0].handle, g.objs.chan[0].uvm_retain_count), (0, 0));
+            assert!(!g.objs.chan[0].free_deferred);
+            assert!(pins().iter().all(|p| p.0 != RETAINED));
+
+            seed_test_channel(g, 1, 3, 0, 0);
+            g.objs.chan[0].uvm_retain_count = 1;
+            unpin_gsp_retained(RETAINED);
+            assert_eq!(g.objs.chan[0].uvm_retain_count, 1);
+        });
     }
 
     /// A VA space goes before a channel group whose GR buffers are mapped in it (GSP-RM confirmed the free, at once

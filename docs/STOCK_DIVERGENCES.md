@@ -80,6 +80,7 @@ a new entry starts at SD-26.
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
 - **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
+  - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
 - **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
 - **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
 - **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
@@ -1470,7 +1471,8 @@ a new entry starts at SD-26.
   `EEN` object and a VBIOS bit (`_nv057868rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
   all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found. `0x20800133` is NOT_SUPPORTED
   without `EEN`. On a virtual GPU (`_nv057869rm`) it is NOT_SUPPORTED, or the ECC state set for the guest and 1.
-- **nvdriver:** only `0x2080012f` uses `0x409660`: all six units on if all six bits are set and those checks pass, or
+- **nvdriver:** only `0x2080012f` and, for units 8 and 9, `0x2080b402` use `0x409660`:
+  all six units on if all six bits are set and those checks pass, or
   all off if none is set, the gate is open and `EEN` is valid. `EEN` is put together from its blocks like `IMG` and
   `OBD` (SD-104), so with overlapping blocks the answer can be OK with ECC off where stock says NOT_SUPPORTED, or the
   reverse. In every other state, after a failed read, with all ones or `0xbadxxxxx` in the word that holds the gate, and
@@ -1478,9 +1480,11 @@ a new entry starts at SD-26.
   `0x9a050c` decides for all six together: on, or NOT_SUPPORTED. Stock then shows, with some bits set, a state for each
   unit; with all set but bit 4 clear, units 3 to 6 on and 0 and 1 zero; with a unit on but the gate closed,
   NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages and the ECC counters
-  always use bit 0. UVM is always told that ECC is on, except with `disable_ecc=1`. The parameter also clears the stored
-  bit 0 at the first open, after activation. A later activation (system resume, runtime resume with `rtd3_enable`, open
-  after a PCIe error) stores it as read; then only UVM is told off.
+  always use bit 0, except `0x2080b402` on a physical GV100: it refuses L2 and DRAM (units 8 and 9) while `0x2080012f`
+  shows no unit on, where stock refuses each of the two by its own unit there (`_nv044862rm`). Stock tests ECC in
+  neither `0x2080b400` nor `0xc3e10101`. UVM is always told that ECC is on, except with `disable_ecc=1`. The
+  parameter also clears the stored bit 0 at the first open, after activation. A later activation (system resume, runtime
+  resume with `rtd3_enable`, open after a PCIe error) stores it as read; then only UVM is told off.
   `0x20800133` answers as stock on GV100 and on a Pascal board with a mounted InfoROM (Pascal: static reading only).
   Overlapping `EEN` blocks can change this answer too. A failed read, all ones or `0xbadxxxxx` in the word of either
   VBIOS byte, and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. A successful GSP-RM reply goes
@@ -1494,10 +1498,11 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** not known.
 - **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100 or Pascal board, or N/A for the current
   and the pending mode (NVML fails the whole call when `0x20800133` fails), or ECC counters while the mode is Disabled,
-  or UVM checks for ECC errors on a GV100 with ECC off.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`),
-  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`), `src/nvidia/kernel/rmapi_node.rs`
-  (`finish_runtime_activation`, `refresh_ecc_modes`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
+  or N/A for the L2 or DRAM counts while that unit is on, or UVM checks for ECC errors on a GV100 with ECC off.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`,
+  `CMD_ECC_GET_DETAILED_ERROR_COUNTS`), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`finish_runtime_activation`, `refresh_ecc_modes`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
 - **Status:** open.
 
 ### SD-126: the video decoder capabilities have no VBIOS part, and an unreadable register is an error
@@ -1512,6 +1517,19 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: its next start of the decoder builds the table from good reads.
 - **Suspect it when:** `cuvidGetDecoderCaps` fails, or names another set of codecs than stock on the same board.
 - **Code:** `src/nvidia/src/rmapi/providers/nvdec_caps.rs` (comment `stock divergence SD-126`).
+- **Status:** open.
+
+### SD-150: the ECC mode cannot be changed on a chip without GSP-RM
+- **Stock:** `0x20800134` (`nvidia-smi -e`) takes 0 or 1 and puts a changed mode into the `EEN` object (`_nv057900rm`,
+  `_nv037402rm`), which goes to the InfoROM flash (`_nv013827rm`). Other values give INVALID_ARGUMENT, and no `EEN`
+  gives NOT_SUPPORTED.
+- **nvdriver:** answers NOT_SUPPORTED, or INVALID_ARGUMENT for `0xffffffff`, and writes nothing. A chip with GSP-RM
+  sends the request to GSP-RM instead.
+- **Why:** nvdriver does not write the flash of the InfoROM.
+- **Stock's likely reason:** not applicable: it has the feature.
+- **Suspect it when:** `nvidia-smi -e 0` or `-e 1` fails with Not Supported. Stock can change the mode; nvdriver then
+  follows it.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext5.rs` (`gpu_0134`).
 - **Status:** open.
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
@@ -1924,6 +1942,23 @@ a new entry starts at SD-26.
 - **Suspect it when:** `nvidia-smi -q` shows Auto Boost or Applications Clocks on a board where stock shows N/A.
 - **Code:** `read_prom_boost_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`, `read_vbios_facts` in
   `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
+### SD-151: the PMU table walk checks only the rows of the application it looks for
+
+- **Stock:** 580.178.04 `_nv037435rm` checks the descriptor header of every row of an application it knows, whatever the
+  target (`0x262178`, `0x2621c8`): the first word must be readable; a header with bit 0 clear needs a descriptor size of
+  0x30 in the table header; one with bit 0 set needs a version from 1 to 6 and a size that fits it. For target 1 it then
+  reads the descriptor, of devinit only in version 1 (`0x26394d`, `0x263ae1`). Any failure ends the walk with an error.
+  It does not check the sizes in the descriptor.
+- **nvdriver:** reads the image behind every row of the application it looks for with target 1 and returns the first
+  error. It does not read other rows or the table's descriptor size. It refuses three things stock lets pass: a stored
+  size of 0, an odd first word (stock's versioned header), and code or data that ends past the ROM.
+- **Why:** each lookup needs one application, and a bad size would read past the ROM. The eight GV100 ROMs we have list
+  each application once, and both images parse in all of them.
+- **Stock's likely reason:** guess: it fills one record for all applications while it walks.
+- **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
+- **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
 - **Status:** open.
 
 ## System memory release
