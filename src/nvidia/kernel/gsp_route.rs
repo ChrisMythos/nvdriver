@@ -33142,6 +33142,7 @@ mod tests {
     /// but never the answer to a request for another route.
     #[test]
     fn gr_info_of_two_clients_is_not_shared_while_the_mig_state_is_unknown() {
+        let _guard = lock_mirror();
         let gpu = 0x580c_a002u32;
         let clients = [(0xc1e5_8011u32, 0x580c_0011u64), (0xc1e5_8012, 0x580c_0012)];
         let (dev, subdev) = (0x0080_8001u32, 0x2080_8001u32);
@@ -33229,6 +33230,7 @@ mod tests {
     /// for the indices GSP-RM was not asked for.
     #[test]
     fn resized_gpu_info_reports_the_mig_mode_to_the_cache() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::r620_translate as r620;
         const GPU_INFO: u32 = r620::CMD_GPU_GET_INFO_V2;
         const GR_INFO: u32 = 0x2080_1228;
@@ -35979,6 +35981,7 @@ mod tests {
     /// Turing/Ampere/Ada GSP-RM GPUs.
     #[test]
     fn v1_get_caps_translation_rejects_noncanonical_caps_table_sizes() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
 
         let gpu = 0x0007_0010u32;
@@ -36479,6 +36482,7 @@ mod tests {
 
     #[test]
     fn r580_caches_gr_get_info_classlist_v2_and_ecc_not_supported() {
+        let _guard = lock_mirror();
         let gpu = 0x580c_a001u32;
         let owner = 0x580c_0001u64;
         let client = 0xc1e5_8001u32;
@@ -36743,6 +36747,7 @@ mod tests {
     /// answers this OS_UNIX control on the host and must leave the reply byte as sent.
     #[test]
     fn os_unix_3d08_keeps_caller_byte() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
 
         let gpu = 0x0007_0013u32;
@@ -37514,6 +37519,7 @@ mod tests {
     /// the same 0 status instead of leaving the caller's byte untouched.
     #[test]
     fn os_unix_vidmem_persistence_status_zeroes_reply_byte() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
 
         let gpu = 0x0007_0011u32;
@@ -37569,6 +37575,7 @@ mod tests {
     /// `0x2080_3d03` is an OK-only host-side control (no output): its caller byte stays as sent.
     #[test]
     fn os_unix_3d03_keeps_caller_byte() {
+        let _guard = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
 
         let gpu = 0x0007_0012u32;
@@ -37622,6 +37629,7 @@ mod tests {
 
     #[test]
     fn clock_offset_controls_pre_keep_gsp_rm_status() {
+        let _guard = lock_mirror();
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
@@ -37773,6 +37781,7 @@ mod tests {
 
     #[test]
     fn clock_lock_e0af_pre_keeps_gsp_rm_ok_copyback_and_invalidates_cache() {
+        let _guard = lock_mirror();
         use nv_rs_core::gpu::gsp_rpc::{func::CONTINUATION_RECORD, GspAbiVersion, RM_CONTROL_HEADER_BYTES as H};
         use nv_rs_core::rmapi::channel::NoEngine;
 
@@ -37878,6 +37887,7 @@ mod tests {
 
     #[test]
     fn clock_lock_e0af_pre_keeps_gsp_rm_not_supported_and_preserves_cache() {
+        let _guard = lock_mirror();
         use nv_rs_core::gpu::gsp_rpc::{func::CONTINUATION_RECORD, GspAbiVersion, RM_CONTROL_HEADER_BYTES as H};
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
@@ -37993,6 +38003,7 @@ mod tests {
 
     #[test]
     fn clock_lock_206f_pre_edge_statuses_and_cache() {
+        let _guard = lock_mirror();
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::status::{INVALID_ARGUMENT as GSP_INVALID_ARGUMENT, NOT_SUPPORTED as GSP_NOT_SUPPORTED};
