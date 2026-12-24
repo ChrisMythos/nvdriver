@@ -7169,6 +7169,27 @@ pub(crate) mod tests {
         fn fixture_gsp_regs(on: bool);
     }
 
+    pub(crate) const FB_FLUSH: u32 = 0x7_0000;
+    /// `kmemsysCacheOp_GM200` with `FB_CACHE_EVICT`: sysmembar, L2 dirty flush, L2 system-memory invalidate.
+    pub(crate) const L2_EVICT: [u32; 3] = [FB_FLUSH, 0x7_0010, 0xb8_0f00];
+    pub(crate) const PAGES_FREED: u32 = 1;
+
+    /// The operations above since the last call, in order, while a [`TestGspRegsGuard`] lives. Restarts the fixture,
+    /// whose log is short.
+    pub(crate) fn take_cache_ops() -> Vec<u32> {
+        let ops = crate::ga10x_mem::fixture_log::accesses()
+            .into_iter()
+            .filter_map(|(kind, offset, _)| match (kind, offset as u32) {
+                (b'w', reg) if L2_EVICT.contains(&reg) => Some(reg),
+                (b'f', _) => Some(PAGES_FREED),
+                _ => None,
+            })
+            .collect();
+        // SAFETY: a fixture switch without other arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        ops
+    }
+
     pub(crate) struct TestGspRegsGuard;
 
     impl TestGspRegsGuard {

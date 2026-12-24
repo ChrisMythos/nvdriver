@@ -2804,12 +2804,27 @@ impl Ga10xGpu {
         if flush.is_err() || stuck.is_some() {
             ga10x_gsp::error(
                 self.pci,
-                b"sysmem free: GPU cache evict failed (sysmembar rc, stuck register)\0",
+                b"sysmem: GPU cache evict failed (sysmembar rc, stuck register)\0",
                 flush.err().unwrap_or(0) as u64,
                 u64::from(stuck.unwrap_or(0)),
                 0,
                 0,
             );
+        }
+    }
+
+    /// Stock's `bNeedL2InvalidateAtUnmap`: system memory that was mapped through the L2 has been unmapped, and its TLB
+    /// invalidate completed. The CPU's later writes to it do not reach the L2, so the next mapping of the pages would
+    /// read old lines. `kmemsysNeedInvalidateGpuCacheOnUnmap_T194` asks for it from Ampere on (580.178.04
+    /// `g_kern_mem_sys_nvoc.c:687-692`), and `kmemsysCacheOp_GM200` turns the invalidate into an evict. Other
+    /// families: stock divergence SD-25.
+    pub fn invalidate_l2_after_unmap(&mut self) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Ampere | ArchFamily::Ada)
+        ) {
+            self.evict_sysmem_from_l2();
         }
     }
 
