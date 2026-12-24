@@ -1173,12 +1173,18 @@ fn flush_deadline_reached(deadline_ns: Option<u64>, now_ns: &mut impl FnMut() ->
     deadline_ns.is_some_and(|deadline| now_ns() >= deadline)
 }
 
+/// When the timed poll of a flush wait ends: [`FB_FLUSH_TIMEOUT_US`] from now, or at the caller's earlier deadline.
+fn flush_poll_end(deadline_ns: Option<u64>, now_ns: &mut impl FnMut() -> u64) -> u64 {
+    let stock = now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000);
+    deadline_ns.map_or(stock, |deadline| deadline.min(stock))
+}
+
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`].
 ///
 /// When `deadline_ns` is `None`, performs [`FB_FLUSH_FAST_READS`] reads without reading the clock,
-/// then polls for up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. When `deadline_ns` is
-/// `Some(deadline)`, bounds both the fast-read loop and the timed poll by `now_ns() >= deadline`
-/// (with a final register check on timeout) so bounded callers never overrun their pass budget.
+/// then polls for up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. `Some(deadline)` also ends the
+/// fast-read loop at `deadline`, and the timed poll at the earlier of the two (with a final register check on
+/// timeout): a bounded caller neither overruns its pass budget nor waits longer than an unbounded one.
 ///
 /// Returns `false` if the flush is still busy, or at once when the register reads all ones: the GPU is off the bus,
 /// where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`, 620.85.02).
@@ -1202,10 +1208,7 @@ pub fn fb_flush_wait_until(
             return settled() == Some(true);
         }
     }
-    let end = match deadline_ns {
-        Some(deadline) => deadline,
-        None => now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000),
-    };
+    let end = flush_poll_end(deadline_ns, &mut now_ns);
     loop {
         if let Some(done) = settled() {
             return done;
@@ -1326,12 +1329,7 @@ pub fn xal_fb_flush_wait_until(
             return xal_uflush_completed(start_token, read_completed());
         }
     }
-    let mut end = now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000);
-    if let Some(deadline) = deadline_ns
-        && deadline < end
-    {
-        end = deadline;
-    }
+    let end = flush_poll_end(deadline_ns, &mut now_ns);
     loop {
         let raw = read_completed();
         if raw == u32::MAX {
@@ -4815,6 +4813,30 @@ mod tests {
         assert_eq!(run_xal_flush_wait(u64::MAX, Some(5)), (false, 6, 5));
         // A deadline far away still completes within the fast reads.
         assert_eq!(run_xal_flush_wait(3, Some(u64::MAX)), (true, 4, 3));
+    }
+
+    /// A stuck flush ends at the stock timeout or at the caller's deadline, whichever is first, on both flush paths.
+    #[test]
+    fn bounded_flush_waits_never_outlast_the_stock_timeout() {
+        use core::cell::Cell;
+        let stock = FB_FLUSH_TIMEOUT_US * 1000;
+        let elapsed = |xal: bool, deadline: u64| {
+            let now = Cell::new(0u64);
+            let (clock, pause) = (|| now.get(), || now.set(now.get() + 1000));
+            let done = if xal {
+                let busy = || XAL_UFLUSH_STATUS_BUSY | 495;
+                xal_fb_flush_wait_until(500, busy, clock, pause, Some(deadline))
+            } else {
+                fb_flush_wait_until(|| 0b01, clock, pause, Some(deadline))
+            };
+            assert!(!done);
+            now.get()
+        };
+        for xal in [false, true] {
+            assert_eq!(elapsed(xal, 2 * stock), stock, "xal={xal}");
+            assert_eq!(elapsed(xal, u64::MAX), stock, "xal={xal}");
+            assert_eq!(elapsed(xal, stock / 4), stock / 4, "xal={xal}");
+        }
     }
 
     #[test]

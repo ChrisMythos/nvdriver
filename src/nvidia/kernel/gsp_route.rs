@@ -21465,6 +21465,7 @@ mod tests {
 
     #[test]
     fn gsp_posts_wake_only_events_on_the_posting_gpu() {
+        let _mirror = lock_mirror();
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
         let gpu = 0x0007_000au32;
@@ -37204,6 +37205,7 @@ mod tests {
     /// the server before the handler, and a control on the device object wakes nobody.
     #[test]
     fn event_set_trigger_fifo_wakes_listeners_through_the_ioctl_path() {
+        let _mirror = lock_mirror();
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::escape;
         use nv_rs_core::rmapi::event::{Event, CLASS_OS_EVENT, FLAG_NONSTALL_INTR};

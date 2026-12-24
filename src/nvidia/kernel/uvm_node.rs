@@ -19618,6 +19618,7 @@ pub(crate) mod tests {
     /// whichever comes first. What the other one owes neither refuses the bind nor is made up by it.
     #[test]
     fn a_channel_bind_concerns_only_the_va_space_it_is_registered_in() {
+        let _mirror = crate::gsp_route::lock_mirror_test();
         const GPU: u32 = 37;
         const CLIENT: u64 = 0xc1d0_3701 << 32;
         const SPACES: [u64; 2] = [CLIENT | 0x3701, CLIENT | 0x3702];

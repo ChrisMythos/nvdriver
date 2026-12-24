@@ -2451,6 +2451,11 @@ impl Ga10xGpu {
     /// [`Self::ce_classes`], an unknown copy class is `None`: the scrubber's methods are
     /// known only for these.
     pub fn scrub_ce_classes(&self) -> Option<(u32, u32)> {
+        // The scrubber's pushes write `LOCAL_FB`; a GPU without FB has its buffers in system memory. Stock's CPU-RM
+        // creates no `CeUtils` there either and zeroes with the CPU (`memmgrInitInternalChannels_IMPL`).
+        if self.is_zero_fb() {
+            return None;
+        }
         let profile = self.boot_id().profile()?;
         let copy = u32::from(profile.copy_engine_class);
         if matches!(copy, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5) {
@@ -2911,14 +2916,8 @@ impl Ga10xGpu {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
         let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
-        if res != 0 {
-            return Ok(res);
-        }
-        if n < FREE_PAYLOAD_BYTES {
-            return Err(EIO);
-        }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(rm_free_reply_status(res, &b[..n.min(b.len())]))
+        rm_free_reply_status(res, &b[..n.min(b.len())])
     }
 
     pub fn start_async_rm_free(
@@ -7866,33 +7865,35 @@ mod tests {
 
 }
 
-pub(crate) fn rm_free_reply_status(res: u32, reply: &[u8]) -> u32 {
+/// The RM status of a `FREE` reply: the RPC result if it is not zero, else the status word of the payload.
+/// `EIO`: the payload ends before that word, so the reply confirms nothing (a transport error, for the
+/// synchronous and the asynchronous free alike).
+pub(crate) fn rm_free_reply_status(res: u32, reply: &[u8]) -> Result<u32, i32> {
     if res != 0 {
-        res
-    } else {
-        fw::rd32(reply, 12).unwrap_or(0x40)
+        return Ok(res);
     }
+    fw::rd32(reply, 12).map_err(|_| EIO)
 }
 
 /// `FREE` (`rpc_free_v03_00`) reply validation tests.
 #[cfg(test)]
 mod free_reply_tests {
-    use super::rm_free_reply_status;
+    use super::{rm_free_reply_status, EIO};
 
     #[test]
     fn short_zero_rpc_reply_is_unconfirmed_while_complete_reply_reads_status() {
         let zeroed_scratch = [0u8; 16];
         // Header-only or truncated reply (< 16 bytes) must not treat request zero as OK.
-        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..0]), 0x40);
-        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..12]), 0x40);
-        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..15]), 0x40);
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..0]), Err(EIO));
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..12]), Err(EIO));
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..15]), Err(EIO));
         // Complete 16-byte zero-status reply is confirmed OK.
-        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..16]), 0);
+        assert_eq!(rm_free_reply_status(0, &zeroed_scratch[..16]), Ok(0));
         // Complete 16-byte error reply returns the firmware RM status.
         let mut err_reply = [0u8; 16];
         err_reply[12..16].copy_from_slice(&0x22u32.to_le_bytes());
-        assert_eq!(rm_free_reply_status(0, &err_reply), 0x22);
+        assert_eq!(rm_free_reply_status(0, &err_reply), Ok(0x22));
         // Non-zero RPC envelope result takes precedence.
-        assert_eq!(rm_free_reply_status(0x65, &zeroed_scratch[..16]), 0x65);
+        assert_eq!(rm_free_reply_status(0x65, &zeroed_scratch[..16]), Ok(0x65));
     }
 }

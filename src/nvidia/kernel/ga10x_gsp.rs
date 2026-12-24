@@ -4510,10 +4510,8 @@ impl Ga10xGsp {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let n = m.payload_len().min(16);
         let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
-        self.async_free_active = false;
-        self.async_free_done_valid = true;
-        self.async_free_done_err = 0;
-        self.async_free_done_status = crate::ga10x::rm_free_reply_status(m.result, reply);
+        let done = crate::ga10x::rm_free_reply_status(m.result, reply);
+        self.finish_async_free(done);
         true
     }
 
@@ -4526,22 +4524,27 @@ impl Ga10xGsp {
             (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let payload = status_payload(elem);
-        self.async_free_active = false;
-        self.async_free_done_valid = true;
-        match fw::RpcReply::parse(payload) {
+        let done = match fw::RpcReply::parse(payload) {
             Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => {
                 let n = m.payload_len().min(16);
                 let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
                 let reply = &elem[from..from + n];
-                self.async_free_done_err = 0;
-                self.async_free_done_status = crate::ga10x::rm_free_reply_status(m.result, reply);
+                crate::ga10x::rm_free_reply_status(m.result, reply)
             }
-            _ => {
-                self.async_free_done_err = EIO;
-                self.async_free_done_status = 0;
-            }
-        }
+            _ => Err(EIO),
+        };
+        self.finish_async_free(done);
         true
+    }
+
+    /// Keeps the result of the pending asynchronous free for its next poll.
+    fn finish_async_free(&mut self, done: Result<u32, i32>) {
+        self.async_free_active = false;
+        self.async_free_done_valid = true;
+        (self.async_free_done_status, self.async_free_done_err) = match done {
+            Ok(status) => (status, 0),
+            Err(e) => (0, e),
+        };
     }
 
     /// Submits a 16-byte `FREE(client, parent, object)` RPC without waiting for the reply (and
@@ -4715,9 +4718,7 @@ impl Ga10xGsp {
                     let n = m.payload_len().min(16);
                     let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
                     let reply = &elem[from..from + n];
-                    return AsyncFreePoll::Ready(Ok(crate::ga10x::rm_free_reply_status(
-                        m.result, reply,
-                    )));
+                    return AsyncFreePoll::Ready(crate::ga10x::rm_free_reply_status(m.result, reply));
                 }
                 Ok(false) if out.empty || out.incomplete => return AsyncFreePoll::Pending,
                 Ok(false) => return AsyncFreePoll::Deferred,
@@ -4743,9 +4744,7 @@ impl Ga10xGsp {
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                 let n = m.payload_len().min(16);
                 let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
-                return AsyncFreePoll::Ready(Ok(crate::ga10x::rm_free_reply_status(
-                    m.result, reply,
-                )));
+                return AsyncFreePoll::Ready(crate::ga10x::rm_free_reply_status(m.result, reply));
             }
             if self.try_capture_async_free_580(&m) || self.take_stale(m.function, m.sequence) {
                 continue;
@@ -8701,6 +8700,44 @@ fn async_free_poll_reports_a_reply_behind_a_deferred_record() {
         gsp.async_free_seq = 1;
         assert_eq!(gsp.poll_async_rm_free(1), AsyncFreePoll::Pending);
     });
+}
+
+/// A FREE reply that ends before its status word is a transport error, as for the synchronous free, whether the poll
+/// reads the reply itself or another reader of the queue captured it. A nonzero RPC result still comes first.
+#[cfg(test)]
+#[test]
+fn async_free_reply_without_a_status_is_a_transport_error() {
+    use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+    let poll = |gsp: &mut Ga10xGsp, seq: u32, captured: bool| {
+        (gsp.async_free_active, gsp.async_free_seq) = (true, seq);
+        if captured {
+            gsp.drain_events();
+            assert!(!gsp.async_free_active && gsp.async_free_done_valid);
+        }
+        gsp.poll_async_rm_free(seq)
+    };
+    let short = [0u8; 12];
+    // (RPC result, payload, what the poll reports)
+    let cases: [(u32, &[u8], Result<u32, i32>); 4] =
+        [(0, &short, Err(EIO)), (0, &[], Err(EIO)), (0x65, &short, Ok(0x65)), (0, &[0; 16], Ok(0))];
+    for (result, payload, want) in cases {
+        for captured in [false, true] {
+            let mut record = std::vec::Vec::from(test_gmc_rpc_header(function::FREE, 1));
+            record.extend_from_slice(payload);
+            let len = record.len() as u32;
+            fw::wr32(&mut record, 8, len).unwrap();
+            fw::wr32(&mut record, 16, result).unwrap();
+            with_test_gmc_status(&[(RM_RPC, &record)], |gsp| {
+                gsp.posted_count = 0; // the fixture's ring is full, which would stop the poll
+                assert_eq!(poll(gsp, 1, captured), AsyncFreePoll::Ready(want), "gmc {result:#x} {captured}");
+            });
+            if result == 0 {
+                with_test_rm_replies(&[(function::FREE, payload)], |gsp| {
+                    assert_eq!(poll(gsp, 0, captured), AsyncFreePoll::Ready(want), "580 {captured}");
+                });
+            }
+        }
+    }
 }
 
 /// A full command queue is told apart from an RPC that timed out, and nothing is sent.
