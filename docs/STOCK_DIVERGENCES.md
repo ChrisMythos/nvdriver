@@ -1305,10 +1305,11 @@ a new entry starts at SD-26.
   video memory (`ZERO_FB`) the free also needs an L2 eviction, which can fail or run out of time. A buffer that was
   already unmapped then keeps its client and its root, and the root and its tables stay with it until a retry evicts
   it. For a buffer the tables still map, the tables go all the same, and it stays recorded without a root or a client.
-  No client waits for it: a later client teardown tries it again only when its own cleanup is done and it has time left
-  (`retire_ownerless_ctx`). Buffers of a root that never retires go in `release_all`, when the GSP-RM session ends. If
-  a failed `gr_object_alloc` cannot take its mappings back, the live group keeps the buffers, and the next GR object in
-  it gets `EBUSY`.
+  It holds up no client's teardown: a later one tries it again only when its own cleanup is done and it has time left
+  (`retire_ownerless_ctx`). An explicit free of a client has no time budget, so it does wait here: up to 100 ms for each
+  of the three steps of an eviction, buffer after buffer, until one fails. Buffers of a root that never retires go in
+  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
+  group keeps the buffers, and the next GR object in it gets `EBUSY`.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
