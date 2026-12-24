@@ -758,7 +758,20 @@ void nv_rs_uvm_procfs_remove_gpu(u32)
 void nv_rs_uvm_fault_poll_r620_abandon(void) { }
 void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
 void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
-bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end) { (void)gpu_id; (void)va_space; (void)start; (void)end; return true; }
+static _Thread_local bool fail_uvm_hmm_range_taken;
+static _Thread_local u32 uvm_hmm_ranges_taken;
+/* While set, no retirement of the pageable pages under a new range is confirmed. */
+void nv_rs_test_fail_uvm_hmm_range_taken(bool fail) { fail_uvm_hmm_range_taken = fail; }
+u32 nv_rs_test_uvm_hmm_ranges_taken(void) { return uvm_hmm_ranges_taken; }
+bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end)
+{
+    (void)gpu_id;
+    (void)va_space;
+    (void)start;
+    (void)end;
+    uvm_hmm_ranges_taken++;
+    return !fail_uvm_hmm_range_taken;
+}
 void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_uvm_gpu_unpublished(u32 gpu_id) { (void)gpu_id; }
