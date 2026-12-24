@@ -699,9 +699,8 @@ a new entry starts at SD-26.
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything. If GSP-RM refuses the free of the
     memory after a confirmed flush, both objects stay without their bindings, and the client accepts only its teardown
-    too. The free of an object above a context DMA, such as its device, can take one that is bound to a channel of the
-    client's other device. That binding goes after the free, which answers OK also when the flush is not confirmed,
-    because the object is gone; the client then accepts only its teardown.
+    too. The same goes for the free of a device that takes a context DMA, or its memory, that is bound to a channel of
+    the client's other device.
     A flush gets 100 ms (`FB_FLUSH_TIMEOUT_US`). The restriction covers the client on all its GPUs, and a later flush
     that works does not lift it: the memory such a context DMA named can still be there, and its own free would find no
     binding and not flush. Stock clears the entry without checking a flush (`_instmemClearHashEntry`, 580.178.04
@@ -1405,9 +1404,9 @@ a new entry starts at SD-26.
   already unmapped then keeps its client and its root, and the root and its tables stay with it until a retry evicts
   it. For a buffer the tables still map, the tables go all the same, and it stays recorded without a root or a client.
   It holds up no client's teardown: a later one tries it again only when its own cleanup is done and it has time left
-  (`retire_ownerless_ctx`). An explicit free of a client has no time budget, so it does wait here: up to 100 ms for each
-  of the three steps of an eviction, buffer after buffer, until one fails. Buffers of a root that never retires go in
-  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
+  (`retire_ownerless_ctx`). An explicit free of a client has no time budget of its own, so it spends at most 300 ms here,
+  the longest one eviction may take, and leaves the rest to the next teardown. Buffers of a root that never retires go
+  in `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.

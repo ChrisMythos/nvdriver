@@ -338,8 +338,8 @@ impl UnretiredCtx {
         mapped: false,
     };
 
-    /// Nothing but its own L2 eviction is open and its client and root are gone: every client teardown tries to free it
-    /// ([`retire_ownerless_ctx`]), and nobody waits for it.
+    /// Nothing but its own L2 eviction is open and its client and root are gone: client teardowns try to free it for a
+    /// limited time ([`retire_ownerless_ctx`]), and none depends on it.
     fn is_ownerless(&self) -> bool {
         self.pa != 0 && !self.mapped && self.tlb_invalidated && self.client == 0 && self.root == 0
     }
@@ -2091,16 +2091,23 @@ fn retire_mapped_ctx_of_root(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u6
     }
 }
 
+/// The longest one L2 eviction may take: three steps with a flush timeout each (`evict_sysmem_l2_until`).
+const L2_EVICTION_NS: u64 = 3 * fw::FB_FLUSH_TIMEOUT_US * 1_000;
+
 /// Frees the context backings without an owner ([`UnretiredCtx::is_ownerless`]), up to the first whose L2 eviction fails
-/// or finds no time (`deadline_ns`).
+/// or finds no time. The caller is done with its own work and holds the RM API lock, so the pass ends at `deadline_ns`,
+/// or without one when a single eviction may have taken that long ([`L2_EVICTION_NS`]). The next teardown goes on.
 #[inline(never)]
-fn retire_ownerless_ctx(g: &mut Ga10xGpu, deadline_ns: Option<u64>) {
+fn retire_ownerless_ctx<T: FnMut() -> u64>(g: &mut Ga10xGpu, deadline_ns: Option<u64>, now_fn: &mut T) {
+    let deadline = deadline_ns.unwrap_or_else(|| now_fn().saturating_add(L2_EVICTION_NS));
     for i in 0..g.objs.unretired_ctx.len() {
         let u = g.objs.unretired_ctx.as_slice()[i];
         if !u.is_ownerless() {
             continue;
         }
-        if !g.mem.retire_channel_pages_until(&[(u.pa, u.size)], deadline_ns) {
+        if now_fn() >= deadline
+            || !g.mem.retire_channel_pages_until(&[(u.pa, u.size)], Some(deadline))
+        {
             return;
         }
         g.objs.unretired_ctx.as_mut_slice()[i] = UnretiredCtx::EMPTY;
@@ -5088,7 +5095,7 @@ where
         && g.objs.unretired_ctx.iter().any(UnretiredCtx::is_ownerless)
         && budget.can_start_work(call_deadline, &mut now_fn)
     {
-        retire_ownerless_ctx(g, op_deadline);
+        retire_ownerless_ctx(g, op_deadline, &mut now_fn);
     }
     if !budget.per_op_wait {
         let elapsed = now_fn().saturating_sub(call_start);
@@ -8077,6 +8084,22 @@ pub(crate) mod tests {
                 crate::ga10x_mem::test_set_zero_fb_evict_ok(Some(true));
                 assert!(client_free_bounded(g, client_b, 1_000));
                 assert_eq!(bitmap[0], 0);
+                // An explicit free, which has no deadline, spends the time of one eviction on such backings. The next
+                // free goes on.
+                bitmap[0] = (1 << 12) | (1 << 13);
+                g.mem.int_used = 2 * 0x1000;
+                for pa in [root_gone, ctx_gone] {
+                    record_unretired_ctx_state(g, 0, 0, pa, 0x1000, true, false);
+                }
+                for left in [1, 0] {
+                    let mut now = 0u64;
+                    let mut budget = ClientRetireBudget::new_synchronous();
+                    assert!(client_free_with_budget_using(g, client_b, &mut budget, || {
+                        now += L2_EVICTION_NS * 2 / 3;
+                        now
+                    }));
+                    assert_eq!(bitmap[0].count_ones(), left);
+                }
                 crate::ga10x_mem::test_set_zero_fb_evict_ok(None);
                 g.mem.zero_fb = false;
 

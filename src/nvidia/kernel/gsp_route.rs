@@ -3783,6 +3783,12 @@ fn escape_targets_unconfirmed_gpu(node: &Node, client: u32, escape: u32, top: &[
             }
             false
         }
+        // The mapping is in the address space `hDma` names, which can be another GPU's than `hDevice`.
+        // (`NV_ESC_RM_MAP_MEMORY_DMA`, `NV_ESC_RM_UNMAP_MEMORY_DMA`)
+        0x57 | 0x58 if top.len() >= 12 => [rd(top, 4), rd(top, 8)]
+            .into_iter()
+            .filter_map(|h| handle_gpu(client, h))
+            .any(|gid| is_client_unconfirmed_on_gpu(gid, client)),
         _ if top.len() >= 8 => {
             let h1 = rd(top, 4);
             if let Some(gid) = handle_gpu(client, h1) {
@@ -4025,8 +4031,9 @@ fn pre_free_in_gsp(
         return Some(ST_INVALID_STATE);
     }
     let m = find(client, object)?;
-    // The context DMAs that name mirrored memory go with it in the native free, as those of native memory do
-    // (`pre_free`): their display bindings go before GSP-RM frees the memory, and it stays without a confirmed flush.
+    // The context DMAs that name mirrored memory, or are below a device, go with it in the native free, as those of
+    // native memory do (`pre_free`): their display bindings go before GSP-RM frees it, and it stays without a confirmed
+    // flush.
     let unbound = match unbind_ctxdmas_before_free(node, client, object) {
         Ok(unbound) => unbound,
         Err(st) => return Some(st),
@@ -6717,10 +6724,10 @@ pub(crate) fn post(
                     wr(top, 12, ST_INVALID_STATE);
                 }
                 // The native free also took the context DMAs below `object`: their display bindings go
-                // with them. Those of context DMAs that name it as their memory went before the free already
-                // (`pre_free`, `pre_free_in_gsp`). `object` is gone, so the free has worked whatever becomes of the
-                // FB flush here: without one the client keeps what it still has until its own free gets one, and
-                // accepts only its teardown (stock divergence SD-73).
+                // with them. Those that `unbind_ctxdmas_going_with` finds went before the free already (`pre_free`,
+                // `pre_free_in_gsp`); this is for one whose context DMA the resource server did not know. `object`
+                // is gone, so the free has worked whatever becomes of the FB flush here: without one the client keeps
+                // what it still has until its own free gets one, and accepts only its teardown (stock divergence SD-73).
                 if disp_bind_may_have_client(root) {
                     let mut flush_owed = false;
                     ga10x::each_active(|g| {
@@ -7520,7 +7527,7 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     // destroy the handle cleanly.
     pre_unbind_native_disp_object_with(node, owner, client, object, |node, client, object| {
         let own_pending = unbind_non_mirrored_disp_object(client, object);
-        unbind_ctxdmas_of_memory(node, client, object) == DispUnbindOutcome::FlushPending || own_pending
+        unbind_ctxdmas_going_with(node, client, object) == DispUnbindOutcome::FlushPending || own_pending
     })
 }
 
@@ -9445,18 +9452,28 @@ fn unbind_non_mirrored_disp_object(client: u32, object: u32) -> bool {
     flush_pending
 }
 
-/// Unbinds the display bindings of the context DMAs that name `client`'s memory `memory`, before the native free takes
-/// them with it (`ctxdmaConstruct`'s `refAddDependant`; stock's `_ctxdmaDestruct` starts with the same unbind). A GPU
-/// without a confirmed FB flush makes the outcome `FlushPending`, latched as in [`unbind_non_mirrored_disp_object`].
-fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> DispUnbindOutcome {
+/// Unbinds the display bindings of the context DMAs that the native free of `client`'s `object` takes with it, before
+/// that free (stock's `_ctxdmaDestruct` starts with the same unbind): those that name the memory `object`
+/// (`ctxdmaConstruct`'s `refAddDependant`), and those that are below `object`, or whose memory is, but are bound to a
+/// display channel of another device. The bindings to channels of the freed device itself go with GSP-RM's free of it. A
+/// GPU without a confirmed FB flush makes the outcome `FlushPending`, latched as in [`unbind_non_mirrored_disp_object`].
+fn unbind_ctxdmas_going_with(node: &Node, client: u32, object: u32) -> DispUnbindOutcome {
     let mut all = DispUnbindOutcome::NoFlush;
     if disp_bind_may_have_client(client) {
         ga10x::each_active(|g| {
             let gpu = g.gpu_id;
             // a context DMA of the class table, or one that only kernel modeset's records have
-            let outcome = disp_instmem_unbind_ctxdmas(g, client, |h_ctxdma| {
-                node.classes.context_dma_memory(client, h_ctxdma) == Some(memory)
-                    || modeset_ctx(gpu, client, h_ctxdma).is_some_and(|c| c.h_mem == memory)
+            let outcome = disp_instmem_unbind_ctxdmas(g, client, |b| {
+                let memory = [
+                    node.classes.context_dma_memory(client, b.ctxdma),
+                    modeset_ctx(gpu, client, b.ctxdma).map(|c| c.h_mem),
+                ];
+                memory.contains(&Some(object))
+                    || (b.device != object
+                        && [Some(b.ctxdma), memory[0], memory[1]]
+                            .into_iter()
+                            .flatten()
+                            .any(|h| node.server.is_at_or_below(client, h, object)))
             });
             if outcome == DispUnbindOutcome::FlushPending {
                 record_client_disp_fb_flush_pending(g.gpu_id, client);
@@ -9469,11 +9486,11 @@ fn unbind_ctxdmas_of_memory(node: &Node, client: u32, memory: u32) -> DispUnbind
     all
 }
 
-/// [`unbind_ctxdmas_of_memory`] before GSP-RM is asked to free `memory`. `Err(status)` ends the free, with the client
+/// [`unbind_ctxdmas_going_with`] before GSP-RM is asked to free `object`. `Err(status)` ends the free, with the client
 /// teardown-only: a flush is not confirmed. `Ok(true)`: bindings went, so the client also becomes teardown-only if
 /// GSP-RM refuses the free (stock divergence SD-73).
-fn unbind_ctxdmas_before_free(node: &mut Node, client: u32, memory: u32) -> Result<bool, u32> {
-    match unbind_ctxdmas_of_memory(node, client, memory) {
+fn unbind_ctxdmas_before_free(node: &mut Node, client: u32, object: u32) -> Result<bool, u32> {
+    match unbind_ctxdmas_going_with(node, client, object) {
         DispUnbindOutcome::FlushPending => {
             let _ = node.server.mark_client_teardown_only(client);
             Err(ST_INVALID_STATE)
@@ -11725,17 +11742,17 @@ fn disp_instmem_unbind_object(
 #[inline(never)]
 fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) -> DispUnbindOutcome {
     let gpu = g.gpu_id;
-    disp_instmem_unbind_ctxdmas(g, client, |h_ctxdma| {
-        node.classes.find(client, h_ctxdma).is_none()
-            && lookup_modeset_ctxdma(gpu, client, h_ctxdma).is_none()
+    disp_instmem_unbind_ctxdmas(g, client, |b| {
+        node.classes.find(client, b.ctxdma).is_none()
+            && lookup_modeset_ctxdma(gpu, client, b.ctxdma).is_none()
     })
 }
 
-/// Unbinds the display bindings of `client`'s context DMAs that `goes` selects by handle, with one FB flush.
+/// Unbinds the display bindings of `client` that `goes` selects, with one FB flush.
 fn disp_instmem_unbind_ctxdmas(
     g: &mut Ga10xGpu,
     client: u32,
-    goes: impl Fn(u32) -> bool,
+    goes: impl Fn(&crate::ga10x::DispInstBind) -> bool,
 ) -> DispUnbindOutcome {
     if g.disp_instmem_pa == 0 || g.disp_binds_hi == 0 {
         return DispUnbindOutcome::NoFlush;
@@ -11743,7 +11760,7 @@ fn disp_instmem_unbind_ctxdmas(
     let mut cleared = false;
     for i in 0..usize::from(g.disp_binds_hi) {
         let b = g.disp_binds[i];
-        if b.used && b.client == client && goes(b.ctxdma) {
+        if b.used && b.client == client && goes(&b) {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -12499,6 +12516,7 @@ where
     let mut nev_cleared = 0usize;
     let mut first_err: Option<u32> = None;
     for (gpu, quarantined, was_confirmed) in roots.into_iter().flatten() {
+        let backoff_gen = gpu_retry_backoff_gen(gpu);
         let res = if quarantined {
             Err(ST_INVALID_STATE)
         } else {
@@ -12507,7 +12525,7 @@ where
         match res {
             Ok(outcome) => {
                 if outcome == RootFreeOk::FirmwareConfirmed && !was_confirmed {
-                    clear_gpu_retry_backoff(gpu);
+                    clear_gpu_retry_backoff_if_unchanged(gpu, backoff_gen);
                 }
                 purge_deferred_kcbs_gpu_client(gpu, client, 0);
                 crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, 0, Some(&[gpu]));
@@ -12519,7 +12537,7 @@ where
             Err(st) => {
                 let confirmed_now = is_client_free_confirmed(gpu, client);
                 if !was_confirmed && confirmed_now {
-                    clear_gpu_retry_backoff(gpu);
+                    clear_gpu_retry_backoff_if_unchanged(gpu, backoff_gen);
                 }
                 if first_err.is_none() {
                     first_err = Some(st);
@@ -12919,10 +12937,11 @@ where
                 any_failed = true;
             } else {
                 let was_confirmed = m.free_confirmed;
+                let backoff_gen = gpu_retry_backoff_gen(gpu);
                 match rm_free_root(gpu, client, defer_local_retire) {
                     Ok(0) => {
                         if !was_confirmed {
-                            clear_gpu_retry_backoff(gpu);
+                            clear_gpu_retry_backoff_if_unchanged(gpu, backoff_gen);
                             if !defer_local_retire {
                                 record_gpu_unique(&mut confirmed_gpus, &mut confirmed_len, gpu);
                             }
@@ -12941,9 +12960,10 @@ where
                         // on `gpu` already exhausted local retirement). Park this root on
                         // `retained_owner` without arming GPU-wide cooldown so sibling unconfirmed
                         // roots on this responsive GPU still submit their firmware FREE, while
-                        // deferring further local retirement on `gpu` to the async worker.
+                        // deferring further local retirement on `gpu` to the async worker. A cooldown that
+                        // an unanswered FB flush armed after the FREE's reply stays.
                         if !was_confirmed {
-                            clear_gpu_retry_backoff(gpu);
+                            clear_gpu_retry_backoff_if_unchanged(gpu, backoff_gen);
                         }
                         record_gpu_unique(&mut ev_cleared, &mut nev_cleared, gpu);
                         remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
@@ -13500,13 +13520,14 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
             advance_gpu_cursor(gpu, GpuCursorKind::Probe, i, hi);
             let client = e.client;
             let defer_local_retire = vas_retried_gpus[..vas_retried_len].contains(&gpu);
+            let backoff_gen = gpu_retry_backoff_gen(gpu);
             match rm_free_root(gpu, client, defer_local_retire, retire_budget) {
                 Ok(0) => {
                     if !finish_retained_root_drop(
                         target,
                         gpu,
                         client,
-                        BackoffClear::ClearAll,
+                        BackoffClear::ClearIfUnchanged(backoff_gen),
                         retire_budget,
                     ) {
                         record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
@@ -13515,7 +13536,7 @@ fn retry_retained_clients_for_gpu_target_with<D, T, F>(
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
                 {
-                    clear_gpu_retry_backoff(gpu);
+                    clear_gpu_retry_backoff_if_unchanged(gpu, backoff_gen);
                     target.release_gpu_client_events(client, gpu);
                     record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                 }
@@ -13632,9 +13653,7 @@ fn retry_retained_clients_with<T, F>(
 enum BackoffClear {
     /// Preserve any active GPU transport cooldown (local-only retirement).
     Keep,
-    /// Clear the GPU transport cooldown unconditionally (fresh synchronous firmware confirmation).
-    ClearAll,
-    /// Clear the GPU transport cooldown only if its generation has not changed since probe start.
+    /// Clear the GPU transport cooldown only if its generation has not changed since the FREE or probe started.
     ClearIfUnchanged(u64),
 }
 
@@ -13647,7 +13666,6 @@ fn finish_retained_root_drop<D: RetainedDropTarget>(
 ) -> bool {
     match backoff_clear {
         BackoffClear::Keep => {}
-        BackoffClear::ClearAll => clear_gpu_retry_backoff(gpu),
         BackoffClear::ClearIfUnchanged(armed_gen) => {
             clear_gpu_retry_backoff_if_unchanged(gpu, armed_gen);
         }
@@ -24806,6 +24824,155 @@ mod tests {
         clear_all_mirrors_for_test();
     }
 
+    /// A free of a device unbinds the context DMAs below it, or of memory below it, from the channels of the client's other
+    /// device before the free. Without a confirmed FB flush the free stops there. A binding of the other device's own
+    /// context DMA stays.
+    #[test]
+    fn free_of_a_device_unbinds_its_context_dmas_from_the_other_device_first() {
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            memory::{Backing, Object},
+            server::{Alloc, Caller, NoObjects},
+            status,
+        };
+        let _guard = lock_mirror();
+        let (gpu, owner, client) = (0xd0au32, 0x9996u64, 0xc1d0_0082u32);
+        let (dev, other_dev) = (0x5c00_0f01u32, 0x5c00_0f02u32);
+        let (mem, other_mem) = (0x5c00_0f03u32, 0x5c00_0f04u32);
+        // below the device; below the other one, with memory of the device; all of the other one
+        let ctxdmas = [(dev, mem, 0x5c00_0f11u32), (other_dev, mem, 0x5c00_0f12), (other_dev, other_mem, 0x5c00_0f13)];
+        for flushed in [true, false] {
+            clear_all_mirrors_for_test();
+            let mut node = Node::new();
+            let caller = Caller { owner, pid: 0, admin: false, gpu_access: 1, pinned: false };
+            let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
+            assert!(add(teardown_root(gpu, owner, client)));
+            assert!(add(Mirror { parent: client, object: dev, class: 0x80, ..teardown_root(gpu, owner, client) }));
+            let devices = [(client, dev, 0x80), (client, other_dev, 0x80)];
+            let memories = [(dev, mem, 0x40), (other_dev, other_mem, 0x40)];
+            for (parent, mut new, class) in
+                devices.into_iter().chain(memories).chain(ctxdmas.map(|(parent, _, handle)| (parent, handle, 0x0002)))
+            {
+                assert!(node.server.alloc_internal_resource(client, parent, &mut new, class).is_ok());
+            }
+            for (_, handle, _) in memories {
+                node.classes
+                    .memory
+                    .insert(Object {
+                        client,
+                        handle,
+                        gpu,
+                        size: 0x1000,
+                        backing: Backing::Video { offset: 0, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+            }
+            for (_, memory, handle) in ctxdmas {
+                insert_test_ctxdma_of(&mut node.classes, client, gpu, handle, memory);
+            }
+            let mut top = [0u8; 0x10];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, client);
+            wr(&mut top, 8, dev);
+            let mut flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+            wr(&mut flush, 12, if flushed { 0 } else { ST_TIMEOUT });
+            let replies = [(fw::function::GSP_RM_CONTROL, &flush[..]), (fw::function::FREE, &[0u8; 16][..])];
+            let (answered, bound) =
+                crate::ga10x_gsp::with_test_rm_replies(&replies[..if flushed { 2 } else { 1 }], |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        let g = ga10x::get(gpu).unwrap();
+                        g.mem.zero_fb = true;
+                        g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                        g.disp_instmem_pa = 0x10_0000;
+                        for (i, (_, _, ctxdma)) in ctxdmas.into_iter().enumerate() {
+                            g.disp_binds[i] = crate::ga10x::DispInstBind {
+                                used: true,
+                                client,
+                                device: other_dev,
+                                ctxdma,
+                                chn_num: 1,
+                                hash_slot: i as u16,
+                                inst_32b_idx: i as u16,
+                            };
+                        }
+                        g.disp_binds_hi = 3;
+                        disp_bind_track_mark(gpu, client);
+                        let answered =
+                            pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut []);
+                        disp_bind_track_remove_gpu(gpu);
+                        (answered, [0, 1, 2].map(|i: usize| g.disp_binds[i].used))
+                    })
+                });
+            assert_eq!(bound, [false, false, true], "flushed {flushed}");
+            assert_eq!(answered, (!flushed).then_some(0));
+            assert_eq!(rd(&top, 12), if flushed { 0 } else { ST_INVALID_STATE });
+            assert_eq!(is_client_teardown_only(&node, client), !flushed);
+            assert!(node.server.object(client, dev).is_some(), "the native free comes after this");
+        }
+        clear_all_mirrors_for_test();
+    }
+
+    /// An FB flush that got no answer after the FREE was confirmed arms the GPU's cooldown. The confirmed FREE does not
+    /// clear it, so the next client on that GPU gets no FREE. A cooldown from before the FREE goes.
+    #[test]
+    fn confirmed_free_keeps_a_cooldown_its_own_flush_armed() {
+        let _guard = lock_mirror();
+        let (gpu, owner, retained) = (0xd0bu32, 0x9995u64, crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER);
+        let clients = [0xc1d0_0083u32, 0xc1d0_0084];
+        let now = 1_000_000_000u64;
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        for retry in [false, true] {
+            for (armed, sent) in [(true, 1), (false, 2)] {
+                clear_all_mirrors_for_test();
+                for client in clients {
+                    assert!(add(teardown_root(gpu, if retry { retained } else { owner }, client)));
+                    if retry {
+                        assert!(mark_client_unconfirmed_on_gpu(gpu, client));
+                    }
+                }
+                let mut freed = 0;
+                let mut free = |gpu: u32, client: u32, _defer: bool| {
+                    freed += 1;
+                    mark_client_free_confirmed(gpu, client);
+                    if armed {
+                        note_gpu_retry_backoff(gpu, now, RETRY_COOLDOWN_NS);
+                    }
+                    Err(crate::ga10x_gsp::EBUSY)
+                };
+                if retry {
+                    retry_retained_clients_for_gpu_raw_with(
+                        &mut gpu_nice, retained, Some(gpu), RETRY_COOLDOWN_NS, || now, free,
+                    );
+                } else {
+                    let _ = close_raw_with(
+                        &mut gpu_nice, owner, retained, RETRY_COOLDOWN_NS, || now, &mut free, |_| {},
+                    );
+                }
+                assert_eq!(freed, sent, "retry {retry} armed {armed}");
+                assert_eq!(gpu_in_retry_backoff(gpu, now), armed);
+            }
+        }
+        // An explicit free of a client, which goes ahead during a cooldown.
+        for armed in [true, false] {
+            clear_all_mirrors_for_test();
+            assert!(add(teardown_root(gpu, owner, clients[0])));
+            note_gpu_retry_backoff(gpu, now, RETRY_COOLDOWN_NS);
+            let freed = free_client_inner_with(&mut gpu_nice, clients[0], false, |gpu, _| {
+                if armed {
+                    note_gpu_retry_backoff(gpu, now, RETRY_COOLDOWN_NS);
+                }
+                Ok(())
+            });
+            assert_eq!(freed, Ok(()));
+            assert_eq!(gpu_in_retry_backoff(gpu, now), armed);
+        }
+        clear_all_mirrors_for_test();
+    }
+
     /// A free of memory unbinds the context DMAs that name it from the display before the native walk takes both. If the
     /// FB flush for that fails, the free stops there: memory and context DMA stay, and the client accepts only its
     /// teardown. A context DMA of other memory keeps its binding.
@@ -34251,6 +34418,20 @@ mod tests {
             Some((0x1c, ST_INVALID_STATE)),
             "bystander must remain fenced on the unsettled gpu0"
         );
+        // A DMA map or unmap is fenced when either the device or the address space (`hDma`) is on gpu0.
+        for (escape, len, st_off) in [(0x57, 0x40, 0x38), (0x58, 0x30, 0x28)] {
+            for (dev, dma, fenced) in [(dev_b1, dev_b1, false), (dev_b1, dev_b0, true), (dev_b0, dev_b1, true)] {
+                let mut top = [0u8; 0x40];
+                for (at, value) in [(0, cl_b), (4, dev), (8, dma)] {
+                    wr(&mut top, at, value);
+                }
+                assert_eq!(
+                    teardown_only_client_status(&node, owner_b, 7902, true, escape, &top[..len]),
+                    fenced.then_some((st_off, ST_INVALID_STATE)),
+                    "{escape:#x} device {dev:#x} dma {dma:#x}"
+                );
+            }
+        }
         // UVM PTE writers (including gpu==0 sysmem map_external) on unsettled gpu0 are fenced,
         // while healthy sibling gpu1 UVM trees remain ready.
         assert_eq!(

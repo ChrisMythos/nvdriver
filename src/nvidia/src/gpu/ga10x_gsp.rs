@@ -1174,7 +1174,7 @@ const FB_FLUSH_BUSY: u32 = 0b11;
 const FB_FLUSH_FAST_READS: u32 = 1000;
 /// Stock polls the `NV_UFLUSH_*` busy bits until `GPU_TIMEOUT_DEFAULT` (seconds), not for a read count
 /// (`kmemsysDoCacheOp_GM107`).
-const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
+pub const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
 #[inline]
 const fn is_legacy_flush_pri_error(word: u32) -> bool {

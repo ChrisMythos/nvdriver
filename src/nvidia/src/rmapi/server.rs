@@ -2557,6 +2557,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    /// Whether `client`'s object `handle` is its object `ancestor` or below it in the parent tree.
+    pub fn is_at_or_below(&self, client: u32, handle: u32, ancestor: u32) -> bool {
+        self.resource_slot(client, handle)
+            .zip(self.resource_slot(client, ancestor))
+            .is_some_and(|(slot, ancestor)| self.is_in_subtree(slot, ancestor))
+    }
+
     /// Whether `slot` is `ancestor` or a descendant of `ancestor` in the parent tree.
     fn is_in_subtree(&self, slot: usize, ancestor: usize) -> bool {
         if slot == ancestor {
