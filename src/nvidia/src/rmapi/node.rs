@@ -562,13 +562,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
             0x34 => {
-                top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
+                top.len() >= 20 && {
+                    let (dst, parent) = (word(top, 0), word(top, 4));
+                    let (src, object) = (word(top, 12), word(top, 16));
+                    let same_device = self.dup_same_device(dst, parent, src, object);
+                    self.server
+                        .may_dup_from_device(caller, dst, src, object, same_device)
+                }
             }
             _ => true,
         }
+    }
+
+    /// The RS_SHARE_TYPE_GPU test of a dup (`gpuresShareCallback_IMPL`, gpu_resource.c:285-321): the destination
+    /// parent is a device or under one, the source is under a device (the source itself is not its own ancestor,
+    /// `refFindAncestorOfType`), and both are the same device instance, which is one GPU here.
+    fn dup_same_device(
+        &self,
+        dst_client: u32,
+        dst_parent: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
+        let Some(parent_device) = self.classes.ancestor_device(dst_client, dst_parent) else {
+            return false;
+        };
+        let Some(src) = self.classes.find(src_client, src_handle) else {
+            return false;
+        };
+        self.classes
+            .ancestor_device(src_client, src.parent)
+            .is_some_and(|device| device.gpu_id != 0 && device.gpu_id == parent_device.gpu_id)
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
@@ -1200,7 +1224,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 256 && list_ptr != 0).then(|| Nested {
+            // The whole list, as stock: a list with a part that is not mapped is refused.
+            let refused = crate::rmapi::abi::embedded_words_refused(count, list_ptr);
+            return (count != 0 && !refused).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 4 * count as usize,
@@ -1208,9 +1234,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         if cmd == 0x2080_0124 && params.len() == 16 {
             // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST: { u32 engineType; u32 numClasses; NvP64 classList; }
+            // The whole list, as stock: a list with a part that is not mapped is refused.
             let count = word(params, 4);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 200 && list_ptr != 0).then(|| Nested {
+            let refused = crate::rmapi::abi::embedded_words_refused(count, list_ptr);
+            return (count != 0 && !refused).then(|| Nested {
                 input: list_ptr,
                 output: list_ptr,
                 len: 4 * count as usize,
@@ -1467,11 +1495,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // failures preserve stock `serverCopyResource` status ordering even when tables
         // are full (`rs_server.c:1701-1729`).
         let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
+        let same_device = self.dup_same_device(dst_client, dst_parent, src_client, src_handle);
         let validated = match self.server.validate_dup(
             caller,
             dst_client,
             dst_parent,
             dst_parent_in_classes,
+            same_device,
             src_client,
             src_handle,
         ) {
@@ -1738,6 +1768,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(flags) => flags,
                     Err(status) => return status,
                 };
+                // MEM_SPACE_USER asks for the BAR1 physical address, which spilled pages do not have.
+                if is_kernel && spilled && sent & 0x4000 != 0 {
+                    return status::NOT_SUPPORTED;
+                }
                 if is_kernel {
                     let address = match os.kernel_map_va(object.gpu, pages, offset, length) {
                         Ok(address) => address,
@@ -3695,6 +3729,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         caller: &Caller,
         top: &mut [u8],
+        os_desc: Option<&mut OsDescPin>,
     ) -> NvStatus {
         if top.len() < 0xb8 {
             return status::INVALID_PARAM_STRUCT;
@@ -3973,6 +4008,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             // NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR (27): translates to NV01_MEMORY_SYSTEM_OS_DESCRIPTOR (0x71).
             27 => {
+                let Some(range) = memory::os_desc_prepin(escape::RM_VID_HEAP_CONTROL, top) else {
+                    return status::NOT_SUPPORTED;
+                };
+                let Some(pin) = os_desc else {
+                    return status::NOT_SUPPORTED;
+                };
+                let token = match pin.take(range.address, range.pages, range.writable) {
+                    Ok(token) => token,
+                    Err(st) => return st,
+                };
+                let pinned = Caller {
+                    pinned: true,
+                    ..*caller
+                };
                 let flags = word(top, 0x30);
                 let h_mem = if (flags & FLAG_HANDLE_PROVIDED) != 0 {
                     word(top, 0x28)
@@ -3984,9 +4033,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_word(&mut block, 4, flags);
                 set_word(&mut block, 8, word(top, 0x34)); // attr
                 set_word(&mut block, 12, word(top, 0x38)); // attr2
-                set_quad(&mut block, 16, quad(top, 0x40)); // descriptor
+                set_quad(&mut block, 16, token); // pinned pages, never the user VA
                 set_quad(&mut block, 24, quad(top, 0x48)); // limit
-                set_word(&mut block, 32, word(top, 0x50)); // descriptorType
+                set_word(&mut block, 32, 1); // OS_PAGE_ARRAY
                 let mut req = Alloc {
                     root: h_root,
                     parent: h_parent,
@@ -4003,7 +4052,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let st = self
                     .server
-                    .alloc(caller, &mut req, true, &mut block, &mut bound);
+                    .alloc(&pinned, &mut req, true, &mut block, &mut bound);
+                if st != status::OK {
+                    os.unlock_user_pages(token, range.pages, range.writable);
+                } else {
+                    pin.created_id = self.classes.memory.object_id(h_root, req.new).unwrap_or(0);
+                }
                 set_word(top, 0x28, req.new);
                 st
             }
@@ -5065,7 +5119,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             // 0x4a NV_ESC_RM_VID_HEAP_CONTROL (`RmDeprecatedVidHeapControl`): NVOS32_PARAMETERS (0xb8 B, status at +0x14).
             escape::RM_VID_HEAP_CONTROL => {
-                let st = self.vid_heap_control(os, engine, caller, top);
+                let st = self.vid_heap_control(os, engine, caller, top, os_desc);
                 if st == status::OK {
                     let h_root = word(top, 0);
                     let h_parent = word(top, 4);
@@ -5884,6 +5938,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 status::OK
             }
             _ => status::OK,
+        }
+    }
+
+    /// Copyout happens outside the node lock. A concurrent free and reuse
+    /// of the same handle must not let rollback remove a replacement.
+    pub fn rollback_os_desc(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+        created_id: u64,
+    ) {
+        if created_id != 0 && self.classes.memory.object_id(client, handle) == Some(created_id) {
+            self.free_native_subtree(os, engine, client, handle);
         }
     }
 
@@ -8597,6 +8666,7 @@ mod version_negotiation_tests {
             status: 0,
             token: DESCRIPTOR_TOKEN,
             taken: false,
+            created_id: 0,
         }
     }
 
@@ -8783,6 +8853,73 @@ mod version_negotiation_tests {
     }
 
     #[test]
+    fn nvos32_import_host_va() {
+        for fail in [false, true] {
+            let mut node = ControlNode::<0, 0>::new();
+            let (mut call, orig) = descriptor_allocation(&mut node, 0x1001);
+            call.escape = escape::RM_VID_HEAP_CONTROL;
+            call.control_node = true;
+            let mut top = [0u8; 0xb8];
+            top[..8].copy_from_slice(&orig[..8]);
+            set_word(&mut top, 8, 27);
+            set_word(&mut top, 0x28, word(&orig, 8));
+            set_word(&mut top, 0x30, 0x400d);
+            set_word(&mut top, 0x34, 0xaa80_0000);
+            set_word(&mut top, 0x38, 4);
+            set_quad(&mut top, 0x40, DESCRIPTOR_ADDRESS);
+            set_quad(&mut top, 0x48, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
+            let mut slot = pre_pin();
+            let mut os = TrackOs::default();
+            let mut bad = top;
+            set_word(&mut bad, 0x50, 1);
+            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+            set_quad(&mut bad, 0x48, u64::MAX);
+            set_word(&mut bad, 0x50, 0);
+            assert!(memory::os_desc_prepin(call.escape, &bad).is_none());
+            assert!(memory::os_desc_prepin(call.escape, &top[..0x50]).is_none());
+            assert!(memory::os_desc_prepin(call.escape, &top[..0xb7]).is_none());
+            let mut oversized = [0u8; 0xb9];
+            oversized[..top.len()].copy_from_slice(&top);
+            assert!(memory::os_desc_prepin(call.escape, &oversized).is_none());
+            assert!(memory::os_desc_prepin(call.escape, &top).is_some());
+            if fail {
+                set_word(&mut top, 4, 0xdead);
+            }
+            assert_eq!(
+                node.execute_full_with_file_owner(
+                    &mut os,
+                    &mut NoEngine,
+                    &call,
+                    call.caller.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut UserWrites::default(),
+                    Some(&mut slot),
+                ),
+                0
+            );
+            assert!(slot.taken);
+            assert_eq!(word(&top, 0x14) != 0, fail);
+            assert_eq!(os.unlocked_len, usize::from(fail));
+            assert_eq!(slot.created_id == 0, fail);
+            if !fail {
+                let client = word(&top, 0);
+                let handle = word(&top, 0x28);
+                node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id + 1);
+                assert!(node.classes.memory.find(client, handle).is_some());
+                assert_eq!(os.unlocked_len, 0);
+                for _ in 0..2 {
+                    node.rollback_os_desc(&mut os, &mut NoEngine, client, handle, slot.created_id);
+                }
+                assert!(node.classes.memory.find(client, handle).is_none());
+                assert!(node.server.resource_meta(client, handle).is_none());
+                assert_eq!(os.unlocked_len, 1);
+            }
+        }
+    }
+
+    #[test]
     fn pre_pin_request_requires_valid_os_descriptor_allocation() {
         let mut top = descriptor_top();
         for packet in [&top[..], &top[..40]] {
@@ -8810,13 +8947,14 @@ mod version_negotiation_tests {
     #[test]
     fn pre_pin_layout_matches_ioctl_slot() {
         use core::mem::{offset_of, size_of};
-        assert_eq!(size_of::<OsDescPin>(), 32);
+        assert_eq!(size_of::<OsDescPin>(), 40);
         assert_eq!(offset_of!(OsDescPin, address), 0);
         assert_eq!(offset_of!(OsDescPin, pages), 8);
         assert_eq!(offset_of!(OsDescPin, token), 16);
         assert_eq!(offset_of!(OsDescPin, status), 24);
         assert_eq!(offset_of!(OsDescPin, writable), 28);
         assert_eq!(offset_of!(OsDescPin, taken), 29);
+        assert_eq!(offset_of!(OsDescPin, created_id), 32);
     }
 
     #[test]
