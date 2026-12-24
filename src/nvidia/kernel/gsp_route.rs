@@ -22754,7 +22754,7 @@ mod tests {
             parent: 0x80002,
             device: 0x80001,
             semsurf_id: 77,
-            gpu: 0x100,
+            gpu: 0x207,
             sem_pages: 0x1001,
             sem_size: 256,
             max_pages: 0,
@@ -22814,7 +22814,7 @@ mod tests {
 
         os.wr64(0x1001, 0, 10);
         assert!(pump_fast_semsurf_waiters_inner(
-            Some(0x100),
+            Some(0x207),
             None,
             true,
             true,
@@ -22958,7 +22958,7 @@ mod tests {
             parent: 0x80002,
             device: 0x80001,
             semsurf_id: 78,
-            gpu: 0x100,
+            gpu: 0x207,
             sem_pages: 0x1001,
             sem_size: 256,
             max_pages: 0x1002,
