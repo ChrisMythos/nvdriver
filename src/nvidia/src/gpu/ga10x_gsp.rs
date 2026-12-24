@@ -1064,7 +1064,7 @@ impl VfTlbInvalidate {
     /// downgrade (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`), so engine
     /// writes already translated through a dropped entry land before the pages are freed. 620.73.04 does it on
     /// every GPU driven here (`g_kern_gmmu_nvoc.c:513-521`), 580.178.04 on Turing only (`:577-585`).
-    /// We set them on every client invalidate, upgrades too: stock divergence SD-24.
+    /// We set them after most upgrades too: stock divergence SD-24.
     pub const MEMBAR_WAR: u32 = (1 << 6) | (1 << 7);
 
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets

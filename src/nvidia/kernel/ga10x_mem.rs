@@ -22,6 +22,7 @@ use core::ffi::c_void;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -1823,16 +1824,23 @@ impl Ga10xMem {
         result
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB) that also waits for the accesses in flight, as after an unmap (stock
-    /// divergence SD-24).
-    #[inline(never)]
+    /// TLB invalidate of `pdb` (0 = every PDB) that also waits for the accesses in flight: right after any change
+    /// (stock divergence SD-24).
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_with(pdb, InvalidateMembar::Sys)
+    }
+
+    /// [`Self::tlb_invalidate`] with the membar chosen by the caller: `None` only when no translation was removed or
+    /// narrowed since the last invalidate that completed.
+    #[inline(never)]
+    pub fn tlb_invalidate_with(&self, pdb: u64, membar: InvalidateMembar) -> Result<(), i32> {
+        let war = membar == InvalidateMembar::Sys;
         let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs(true)
+            VfTlbInvalidate::AllPdbs(war)
         } else if self.zero_fb {
-            VfTlbInvalidate::SysmemPdb(pdb, true)
+            VfTlbInvalidate::SysmemPdb(pdb, war)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb, true)
+            VfTlbInvalidate::VideoPdb(pdb, war)
         };
         self.invalidate_locked(|| {
             command.issue(
@@ -4200,6 +4208,9 @@ mod tests {
             mem.tlb_invalidate(pdb).unwrap();
             // the fixture completes the invalidate: the trigger bit is clear again
             assert_eq!(mem.regs.rd(fw::VF_MMU_INVALIDATE), command);
+            // after a pure map: neither SYS_MEMBAR nor ACK_GLOBALLY
+            mem.tlb_invalidate_with(pdb, InvalidateMembar::None).unwrap();
+            assert_eq!(mem.regs.rd(fw::VF_MMU_INVALIDATE), command & 0x3f);
         }
         // SAFETY: as above.
         unsafe { fixture_gsp_regs(false) };
