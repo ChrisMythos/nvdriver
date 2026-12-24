@@ -3146,8 +3146,9 @@ impl SysmemPageTree {
             }
         };
         #[cfg(not(test))]
-        // SAFETY: the caller holds the RM API node lock, under which the live engines are used. A path without it
-        // (`.mmap`, `vm_ops->close`) flushes through `managed_tlb_flushed`, which only tries the lock.
+        // SAFETY: the caller holds the RM API node lock, under which the live engines are used. `.mmap` gets here only
+        // after it could take that lock (`eager_trees_ready_trylock`); its own flushes and those of `vm_ops->close` go
+        // through `managed_tlb_flushed`, which only tries the lock.
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
         if res.is_ok() {
             self.note_tlb_invalidated();
@@ -8235,9 +8236,16 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
     }
 }
 
+/// What a command of a file gets while [`owner_has_pending_deferred_flush`] holds (stock divergence SD-92): the status
+/// an invalidate that timed out has everywhere else. Not `BUSY_RETRY`: libcuda (580.178.04 and 620.85.02) repeats
+/// `UVM_REGISTER_GPU_VASPACE` and `UVM_MM_INITIALIZE` at once and without a limit as long as it gets that.
+const OWED_FLUSH_REFUSAL: NvStatus = nv_rs_core::rmapi::status::TIMEOUT;
+
 /// Returns `true` when `owner` (or `other_owner`, if non-zero) still has an unconfirmed
-/// deferred TLB flush on one of its active page trees or a `pending_free` managed range.
-/// A range that waits only for a held or lost tree does not count: the RM lock cannot end that wait.
+/// deferred TLB flush on one of its active page trees, or a `pending_free` managed range still mapped in one.
+/// A held or lost tree does not count: the RM lock cannot end that wait. Neither does the tree of a GPU VA space that
+/// the program has unregistered and whose removal is retried: its channels have stopped, so nothing uses its stale
+/// translations, and the program can do no more about it.
 ///
 /// Unrelated files whose own trees and managed ranges have no pending flushes return `false`
 /// so a persistent flush failure on file A never forces file B's RM-free fast paths (such as
@@ -8256,15 +8264,19 @@ fn owner_has_pending_deferred_flush(owner: usize, other_owner: usize) -> bool {
         let trees = &*ptr::addr_of!(PAGE_TREES);
         if trees
             .iter()
-            .any(|t| t.owes_tlb_flush() && matches_owner(t.owner, t.closed_owner))
+            .any(|t| t.owes_tlb_flush() && !t.removal_pending() && matches_owner(t.owner, t.closed_owner))
         {
             return true;
         }
         let ranges = &*ptr::addr_of!(MANAGED_RANGES);
         ranges.iter().any(|s| {
             s.pending_free
+                && s.unmap_pending
                 && matches_owner(s.owner, s.closed_owner)
                 && (s.unheld_unmap_pending || !managed_slot_held(s, trees.as_slice()))
+                && trees.iter().enumerate().any(|(index, t)| {
+                    s.left_in_tree(index, t) && !t.removal_pending() && !managed_teardown_blocked(t)
+                })
         })
     }
 }
@@ -8342,7 +8354,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             && !ioctl::is_teardown(command)
             && owner_has_pending_deferred_flush(file as usize, other_owner)
         {
-            env.global_status = status::BUSY_RETRY;
+            env.global_status = OWED_FLUSH_REFUSAL;
         }
         let target_environment = other.as_deref().map(environment);
         let rc = if !rm_lock_held
@@ -9100,8 +9112,8 @@ unsafe fn cleanup() {
                 tree.hold = TreeHold::Normal;
             }
         }
-        let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
-        for slot in ranges.iter_mut() {
+        // No reference to the table is held across the drain, which changes it.
+        for slot in (&mut *ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut() {
             free_managed_range_slot(slot, true);
         }
         drain_deferred_tlb_and_frees(true);
@@ -9111,7 +9123,7 @@ unsafe fn cleanup() {
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);
         // A range whose unmap or flush still failed in that drain, or that a lost tree still named,
         // stays pending; with every tree destroyed nothing maps its pages any more, so they are freed before the records go.
-        let _ = free_ranges_left_at_unload(ranges);
+        let _ = free_ranges_left_at_unload(&mut *ptr::addr_of_mut!(MANAGED_RANGES));
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
         }
@@ -11623,10 +11635,10 @@ mod tests {
             assert_eq!(drains_scheduled(), scheduled + 1);
             assert!(managed_range(slot).pending_free && !flush_flag());
 
-            // The flush of the lifted tree goes the usual way: free, or keep the page, send the owner
-            // to the RM node lock and wake the worker.
+            // The flush of the lifted tree goes the usual way: free, or keep the page and wake the worker. The owner
+            // has unregistered the GPU VA space, so it does not take the RM node lock for it.
             TLB_FLUSH_OK.with(|ok| ok.set(flush_ok));
-            assert_eq!(drain_deferred_tlb_needs_escalation(OWNER, 0, false), !flush_ok);
+            assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, false));
             assert_eq!(taken_flushes(), [3]);
             assert_eq!(managed_range(slot).pending_free, !flush_ok);
             assert_eq!(flush_flag(), !flush_ok);
@@ -11827,7 +11839,7 @@ mod tests {
             assert_eq!(trees()[held[0]].hold, TreeHold::PendingUnset);
             for flush_ok in [false, true] {
                 TLB_FLUSH_OK.with(|ok| ok.set(flush_ok));
-                assert_eq!(drain_deferred_tlb_needs_escalation(OWNER, 0, false), !flush_ok);
+                assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, false), "3 is unregistered, 4 is held");
                 assert_eq!((mapped(), taken_flushes()), ([false, true], std::vec![3]));
                 assert!(managed_range(slot).pending_free && flush_flag() != flush_ok);
             }
@@ -12089,7 +12101,7 @@ mod tests {
             };
             for _ in 0..2 {
                 assert_eq!(bind(false), ((1, UNSET), false));
-                assert_eq!(bind(true), ((0, status::BUSY_RETRY.0), false));
+                assert_eq!(bind(true), ((0, OWED_FLUSH_REFUSAL.0), false));
             }
             TLB_FLUSH_OK.with(|ok| ok.set(true));
             assert_eq!(bind(true), ((0, status::OK.0), true));
@@ -12109,7 +12121,7 @@ mod tests {
         }
     }
 
-    /// SD-92: while a file's flush fails in both passes, the second one refuses every command with `BUSY_RETRY`
+    /// SD-92: while a file's flush fails in both passes, the second one refuses every command with `TIMEOUT`
     /// except teardown, which reaches its handler. Another file gets its answers meanwhile.
     #[test]
     fn an_unconfirmed_flush_lets_only_teardown_through() {
@@ -12139,14 +12151,14 @@ mod tests {
             assert_eq!(rc, 0, "{}", route.name);
             assert_ne!(answer, UNSET, "{}", route.name);
             assert_eq!(
-                answer != status::BUSY_RETRY.0,
+                answer != OWED_FLUSH_REFUSAL.0,
                 TEARDOWN.contains(&route.command),
                 "{}: {answer:#x}",
                 route.name
             );
             let (rc, answer) = call(&other, route, true);
             assert_eq!(rc, 0, "{}", route.name);
-            assert_ne!(answer, status::BUSY_RETRY.0, "{}", route.name);
+            assert_ne!(answer, OWED_FLUSH_REFUSAL.0, "{}", route.name);
         }
         assert!(managed_range(slot).pending_free);
     }
@@ -12174,7 +12186,7 @@ mod tests {
         let owner = file.0 as usize;
         let ioctl = |command| range_ioctl(&file, command);
         let ok = |second_pass| ((0, status::OK.0), second_pass);
-        let refused = ((0, status::BUSY_RETRY.0), true);
+        let refused = ((0, OWED_FLUSH_REFUSAL.0), true);
         assert_eq!(
             file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
             (0, 0)
@@ -12202,6 +12214,66 @@ mod tests {
         let held = push_unmapped_page(owner, 0x2_0000_0000);
         assert_eq!(ioctl(ioctl::UVM_VALIDATE_VA_RANGE), ok(false));
         assert!(managed_range(held).pending_free, "waits for the hold");
+    }
+
+    /// SD-92 with two GPUs, one of which never confirms a flush. While its GPU VA space is registered, the file cannot
+    /// register the one of the healthy GPU, and the answer is not the `BUSY_RETRY` that makes libcuda repeat the call
+    /// for ever. Once the program has unregistered the failing GPU VA space the call reaches its handler, also while
+    /// the removal and the pages still wait for that GPU.
+    #[test]
+    fn a_gpu_the_program_has_given_up_refuses_nothing() {
+        let _guard = RealFlushGuard;
+        let file = alloc_uvm_file();
+        let owner = file.0 as usize;
+        assert_eq!(
+            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), true),
+            (0, 0)
+        );
+        // Made here, so that the calls below need no RM node lock for its table.
+        assert_eq!(range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE).0, (0, status::OK.0));
+        let failing = push_tree(owner, 3, TreeHold::Normal);
+        push_tree(owner, 4, TreeHold::Normal);
+        TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(3)));
+        for removal_fails in [false, true] {
+            // SAFETY: single-threaded test; the reference ends with each use.
+            let tree = || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[failing] };
+            tree().hold = TreeHold::Normal;
+            if removal_fails {
+                assert_eq!(tree().write_pte_2m(0x2_0000_0000, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
+            }
+            let split = TlbInvalidateGuard::fails();
+            let slot = push_unmapped_page(owner, 0x2_0000_0000);
+            // `UVM_REGISTER_GPU_VASPACE` with a blank UUID, as both passes answer it.
+            let register = || {
+                let route = ioctl::route_of(ioctl::UVM_REGISTER_GPU_VASPACE).unwrap();
+                let pass = |rm_lock_held| {
+                    let block = std::vec![0u8; route.size];
+                    file_ioctl(&file, route.command, block, route.status, ptr::null_mut(), rm_lock_held)
+                };
+                [pass(false), pass(true)]
+            };
+            for _ in 0..2 {
+                assert_eq!(register(), [(1, 0), (0, OWED_FLUSH_REFUSAL.0)]);
+            }
+            assert_ne!(OWED_FLUSH_REFUSAL, status::BUSY_RETRY);
+
+            // No RM client owns the token, so UNSET fails and the tree goes on as `PendingUnset`.
+            KernelUvmBackend::default().destroy_gpu_va_space(3).unwrap();
+            assert!(tree().removal_pending());
+            for _ in 0..2 {
+                assert_eq!(register()[1], (0, status::INVALID_DEVICE.0));
+                assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ((0, status::OK.0), false));
+                assert!(managed_range(slot).pending_free && flush_flag(), "the pages wait for the flush");
+                assert_eq!(managed_range(slot).unmap_pending, removal_fails);
+            }
+
+            drop(split);
+            let _split = TlbInvalidateGuard::completes();
+            TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(None));
+            drain_deferred_tlb_and_frees(true);
+            assert!(!managed_range(slot).pending_free && !flush_flag());
+            TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(3)));
+        }
     }
 
     /// A page HMM mapped where an external range goes gives its PTE up first. While that is not confirmed the range is

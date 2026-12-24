@@ -628,13 +628,14 @@ a new entry starts at SD-26.
 - **nvdriver**: an invalidate that fails after an munmap or an eager managed mapping stays owed by the file, and so
   does the removal of an unmapped managed range's PTEs when it fails (no memory for a split, a table write). The file's
   next UVM command tries both again, with the RM node lock if needed. If something is still owed then, `rmStatus` is
-  `NV_ERR_BUSY_RETRY` (0x3) and the handler does not run. The system call returns 0.
+  `NV_ERR_TIMEOUT` (0x65) and the handler does not run. The system call returns 0.
   - Only the file that owes something is refused, and `UVM_MM_INITIALIZE` when its target file does.
   - Teardown (`ioctl::is_teardown`) runs: `UVM_FREE`, `UVM_UNMAP_EXTERNAL`, `UVM_UNREGISTER_CHANNEL`,
     `UVM_UNREGISTER_GPU_VASPACE`, `UVM_UNREGISTER_GPU`, `UVM_DISABLE_PEER_ACCESS`, `UVM_DESTROY_RANGE_GROUP`,
     `UVM_CLEAN_UP_ZOMBIE_RESOURCES`.
-  - The refusal ends when every removal and invalidate the file owes is done, on all its GPUs, or the GPU VA spaces
-    that owe them are gone.
+  - The refusal ends when every removal and invalidate the file owes is done, on all its GPUs, or the program has
+    unregistered the GPU VA spaces that owe them. The removal of such a space may still be retried then, and the pages
+    wait for it, but its channels have stopped, so nothing uses its stale translations.
   - A range that waits only for a held page tree (a channel or the page directory's removal was not confirmed), or for
     one whose tables went with the GPU's video memory (after a system sleep, SD-48), refuses nothing: no retry can help.
     If another tree of the file still owes the range a PTE removal or an invalidate, that refuses as above.
@@ -647,12 +648,14 @@ a new entry starts at SD-26.
     memory.
   - mmap is not refused: it runs under `mmap_lock`, where a busy RM node lock is normal and leaves an invalidate owed.
 - **Why**: a failed invalidate here is a timeout of one GPU and is retried, so it need not end UVM for every program. As
-  it is not final, the program must be able to clean up. `BUSY_RETRY` says that the same call can succeed later; a
-  mapping that overlaps a range still to be unmapped already gets it.
+  it is not final, the program must be able to clean up. The status is the one of an invalidate that timed out and not
+  `BUSY_RETRY`, although the same call can succeed later: libcuda repeats `UVM_REGISTER_GPU_VASPACE` and
+  `UVM_MM_INITIALIZE` at once and without a limit while it gets `BUSY_RETRY` (580.178.04 `0x44a2f9`, `0x449ead`;
+  620.85.02 `0x4e76b9`, `0x4e726d`), so `cuCtxCreate` on a healthy GPU would never return.
 - **Stock's likely reason**: "the driver should refuse to do anything other than try and clean up as much as possible"
   (comment at `uvm_global_set_fatal_error`).
-- **Suspect it when**: UVM commands of one program keep returning `BUSY_RETRY` while others work, or a program runs on
-  after a UVM error that would have stopped every program with stock.
+- **Suspect it when**: UVM commands of one program keep returning `NV_ERR_TIMEOUT` while others work, or a program runs
+  on after a UVM error that would have stopped every program with stock.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_ioctl`), `src/nvidia/src/uvm/ioctl.rs` (`is_teardown`).
 - **Status**: open.
 
