@@ -2845,6 +2845,7 @@ fn work_submit_token_writes_the_notifier() {
                 kernel_mapped: true,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
         },
     };
@@ -6636,6 +6637,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
         },
     };
