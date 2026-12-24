@@ -1477,6 +1477,43 @@ pub fn video_sorted_for_geom(
     result
 }
 
+/// Retry an exhausted local allocation without a VRAM extent source. Keep the
+/// framebuffer reply ABI, but use the system-backed compression policy.
+pub fn gtt_request(
+    block: &mut [u8],
+    region: &VideoRegion,
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Video, NvStatus> {
+    let mut params = Params::read(block);
+    if params.flags
+        & (FLAG_FIXED
+            | FLAG_USE_BEGIN_END
+            | FLAG_PROTECTED
+            | FLAG_WPR1
+            | FLAG_WPR2
+            | FLAG_VIRTUAL
+            | FLAG_EXTERNALLY_MANAGED
+            | FLAG_KERNEL_PRIVILEGED)
+        != 0
+        || params.physicality() == 2
+        // Only ordinary images, textures, fonts and shader programs.
+        || !matches!(params.kind, 0 | 2 | 4 | 11)
+        // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
+        || (!turing_plus && params.attr & 0x2_0000 != 0)
+        || params.attr2 & 0x5_0000 != 0 // ISO or NISO_DISPLAY
+        || (params.attr >> 12) & 3 == 1
+    {
+        return Err(status::NO_MEMORY);
+    }
+    let grant =
+        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom)?;
+    // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
+    params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
+    params.write(block);
+    Ok(grant)
+}
+
 fn video_request<A: RmAlloc>(
     params: &mut Params,
     region: &VideoRegion,
@@ -1601,7 +1638,13 @@ fn video_request<A: RmAlloc>(
         None
     };
 
-    let (offset, scatter_id, granted_physicality) = if let Some(offset) = placed {
+    let spill = sorted_used.is_none() && used.is_none();
+    let (offset, scatter_id, granted_physicality) = if spill {
+        if align > frame_page {
+            return Err(status::NO_MEMORY);
+        }
+        (0, 0, 1)
+    } else if let Some(offset) = placed {
         (offset, 0u32, 2u32)
     } else {
         // Contiguous failed or caller explicitly requested NONCONTIGUOUS(1).
@@ -1733,7 +1776,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, geom, false)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, geom, spill)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -2275,6 +2318,11 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Reserve the shared spill budget and DMA-map all pages before publication.
+    fn alloc_gtt_pages(&mut self, _gpu: u32, _count: u64) -> Result<OsToken, NvStatus> {
+        Err(status::NO_MEMORY)
+    }
+
     /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
     fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
         None
@@ -2787,6 +2835,9 @@ pub enum Backing {
         /// PTE kind the allocation chose (`memdescSetPteKind`); 0 or `0xfe` without a depth or
         /// stencil kind.
         pte_kind: u8,
+        /// A class 0x40 allocation that spilled to host memory (`gtt`): the client still sees
+        /// video memory, so it registers like video memory (0x503c0104).
+        spilled: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
@@ -8024,6 +8075,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             }
         ));
     }
@@ -10098,6 +10150,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10398,6 +10451,7 @@ mod tests {
         };
         let sys_a = Backing::System {
             pages: 0xdead_beef,
+            spilled: false,
             contiguous: false,
             cache: 0,
             gpu_cacheable: false,
