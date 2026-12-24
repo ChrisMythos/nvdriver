@@ -60,6 +60,7 @@ struct mutex {int placeholder;};
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
+static int mutex_trylock(struct mutex*m){(void)m;return 1;}
 typedef struct { bool held; } raw_spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
 #define raw_spin_lock_irqsave(lock, flags) do { \
