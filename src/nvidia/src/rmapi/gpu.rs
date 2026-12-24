@@ -2774,6 +2774,8 @@ pub struct GpuFacts {
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
     /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
+    /// The same on Maxwell. `None`: not read, or no engine; `0x20808546` then has no answer.
+    pub maxwell_thermal_limits: Option<super::maxwell_therm::MaxwellThermalLimits>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
@@ -3173,6 +3175,7 @@ impl GpuFacts {
             vbios_clocks: None,
             vbios_tesla_clocks: None,
             thermal_event_regs: None,
+            maxwell_thermal_limits: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
@@ -6318,6 +6321,14 @@ impl DmaMapRecord {
     }
 }
 
+/// The DMA-map records a new map is checked against ([`GpuClasses::dma_maps_meeting`]).
+#[derive(Clone, Copy)]
+enum DmaMapCandidates {
+    All,
+    /// Those of the map's own `(client, dma)`.
+    OfHandle,
+}
+
 /// Returns `true` if `rec` belongs to the same hardware address space as `(gpu, space_pdb, space_id)`.
 /// On GV100's shared default root (`space_pdb == 0`), all clients on the same GPU share one
 /// physical page directory; for explicit/SplitVAS roots (`space_pdb != 0`), distinct nonzero
@@ -6344,17 +6355,11 @@ fn lowest_indexed_slot_where<const N: usize, A: RmAlloc>(
     handle: u32,
     mut pred: impl FnMut(&Entry) -> bool,
 ) -> Option<usize> {
-    let mut lowest: Option<usize> = None;
-    index.find(client, handle, |slot| {
-        if entries
+    index.lowest(client, handle, |slot| {
+        entries
             .get(slot)
             .is_some_and(|e| e.client == client && e.handle == handle && pred(&e))
-        {
-            lowest = Some(lowest.map_or(slot, |l| l.min(slot)));
-        }
-        false
-    });
-    lowest
+    })
 }
 
 fn lowest_indexed_slot<const N: usize, A: RmAlloc>(
@@ -7712,6 +7717,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             target_explicit_new,
             target_space_pdb,
             target_space_id,
+            Some(include_dma_maps),
             |push| {
                 if !include_dma_maps {
                     return true;
@@ -8494,6 +8500,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn cache_instance(&self, client: u32, handle: u32) -> Option<u8> {
         self.find(client, handle)?.cache_instance
     }
+    /// The space 0x801806 on `device` describes and the GPU id of that space: the device's own for `handle` 0, else
+    /// the VA space `handle` names (`vaspaceGetByHandleOrDeviceDefault`).
+    pub fn va_caps_space(
+        &self,
+        gpus: &GpuTable,
+        device: &Entry,
+        handle: u32,
+    ) -> Result<(VaSpace, u32), NvStatus> {
+        if handle == 0 {
+            if device.va_mode == 2 {
+                return Err(status::INVALID_STATE);
+            }
+            if !device.default_va_geometry {
+                return Err(status::NOT_SUPPORTED);
+            }
+            return Ok((device_default_space(gpus, device), device.gpu_id));
+        }
+        match self.find(device.client, handle) {
+            None => Err(status::OBJECT_NOT_FOUND),
+            Some(entry) if entry.kind != Kind::VaSpace => Err(status::INVALID_OBJECT_HANDLE),
+            Some(entry) => self
+                .space(device.client, handle)
+                .map(|space| (space, entry.gpu_id))
+                .ok_or(status::INVALID_STATE),
+        }
+    }
     /// The address space behind a 0x90f1 object.
     pub fn space(&self, client: u32, handle: u32) -> Option<VaSpace> {
         self.find_space_entry(client, handle)
@@ -8818,6 +8850,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     fn dma_map_account_add(&mut self, idx: usize, rec: &DmaMapRecord) {
+        self.dma_map_space_unions(rec, true);
         self.dma_maps_live += 1;
         if rec.space_id != 0 {
             let (k0, k1) = memory::space_sid_key(rec.gpu, rec.space_id);
@@ -8864,7 +8897,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// Tells the address spaces whose occupied extents [`memory::Table`] keeps that `rec` joins (`add`) or leaves
+    /// them: what `push_matching_dma_maps_in` pushes for a space, a sized record of it.
+    fn dma_map_space_unions(&mut self, rec: &DmaMapRecord, add: bool) {
+        if rec.size == 0 {
+            return;
+        }
+        let ext = memory::Extent {
+            base: rec.va,
+            last: rec.va.saturating_add(rec.size - 1),
+        };
+        self.memory
+            .space_unions_on_dma_map(ext, add, |gpu, space_pdb, space_id| {
+                dma_record_matches_space(rec, gpu, space_pdb, space_id)
+            });
+    }
+
     fn dma_map_account_remove(&mut self, idx: usize, rec: &DmaMapRecord) {
+        self.dma_map_space_unions(rec, false);
         self.dma_maps_live = self.dma_maps_live.saturating_sub(1);
         if rec.space_id != 0 {
             let (k0, k1) = memory::space_sid_key(rec.gpu, rec.space_id);
@@ -9080,6 +9130,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 && e.default_space_id != 0
         })
     }
+    /// The live (non-pending) `DmaMapRecord`s owned by `client`.
+    fn live_dma_maps_of(&self, client: u32) -> impl Iterator<Item = &DmaMapRecord> {
+        self.dma_maps
+            .iter()
+            .flatten()
+            .filter(move |rec| !rec.pending_cleanup && rec.client == client)
+    }
+    /// Visits every live (non-pending) `DmaMapRecord` owned by `client` referencing `handle`
+    /// as the virtual DMA object, memory handle, or resolved backing memory handle.
+    pub fn for_each_dma_map_for_handle(
+        &self,
+        client: u32,
+        handle: u32,
+        mut f: impl FnMut(&DmaMapRecord),
+    ) {
+        // the indexes answer whether a record names the handle, so a free with none left (the usual case: the maps
+        // went first) does not scan every record; client 0 is not indexed
+        if client != 0 && !self.dma_maps_active_may_ref(client, handle) {
+            return;
+        }
+        for rec in self.live_dma_maps_of(client) {
+            if rec.handles().contains(&handle) {
+                f(rec);
+            }
+        }
+    }
     /// Whether a live (non-pending) `DmaMapRecord` owned by `client`, on a GPU that `on_gpu` selects, references a
     /// handle that `goes` selects: as the virtual DMA object, memory handle, or resolved backing memory handle.
     pub fn any_dma_map_of(
@@ -9088,12 +9164,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         on_gpu: impl Fn(u32) -> bool,
         goes: impl Fn(u32) -> bool,
     ) -> bool {
-        self.dma_maps.iter().flatten().any(|rec| {
-            !rec.pending_cleanup
-                && rec.client == client
-                && on_gpu(rec.gpu)
-                && rec.handles().into_iter().any(&goes)
-        })
+        self.live_dma_maps_of(client)
+            .any(|rec| on_gpu(rec.gpu) && rec.handles().into_iter().any(&goes))
     }
     /// Returns the Device (`0x80`) default VA space page directory, if recorded.
     pub fn device_default_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
@@ -9262,6 +9334,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         end: u64,
     ) -> bool {
         va < end
+            && self.memory.has_quarantined()
             && self.memory.objects.iter().flatten().any(|obj| {
                 matches!(
                     obj.backing,
@@ -9360,7 +9433,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return Err(status::INVALID_ARGUMENT);
         }
         let mut exact_match = false;
-        for slot in self.dma_maps.iter().flatten() {
+        let mut check = |slot: &DmaMapRecord| -> Result<(), NvStatus> {
             if slot.size == 0 {
                 if !slot.pending_cleanup
                     && slot.client == client
@@ -9373,12 +9446,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 {
                     exact_match = true;
                 }
-                continue;
+                return Ok(());
             }
             let same_space = dma_record_matches_space(slot, gpu, space_pdb, space_id)
                 || (slot.client != 0 && slot.client == client && slot.dma == dma);
             if !same_space {
-                continue;
+                return Ok(());
             }
             let s_end = slot.va.saturating_add(slot.size);
             if slot.va < end && s_end > va {
@@ -9397,7 +9470,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     return Err(status::INVALID_ARGUMENT);
                 }
             }
-        }
+            Ok(())
+        };
+        let candidates = self.dma_maps_meeting(gpu, space_pdb, space_id, va, end);
+        self.each_dma_map_of(candidates, client, dma, &mut check)?;
         if exact_match {
             return Ok(());
         }
@@ -9433,18 +9509,115 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !self.dma_maps_active_may_ref(client, dma) {
             return;
         }
-        for idx in 0..self.dma_maps.len() {
-            if self.dma_maps[idx].is_some_and(|r| {
-                !r.pending_cleanup
-                    && r.client == client
-                    && r.dma == dma
-                    && r.va == va
-                    && r.size == 0
-            }) {
-                let _ = self.dma_map_clear(idx);
-                return;
+        if let Some(idx) = self.dma_map_lowest(client, dma, |r| {
+            !r.pending_cleanup && r.va == va && r.size == 0
+        }) {
+            let _ = self.dma_map_clear(idx);
+        }
+    }
+
+    /// The lowest `dma_maps` slot of `(client, dma)` whose record `pred` accepts: the one a scan in slot order finds
+    /// first, through `dma_maps_by_dma` (every record is in it) while that is active.
+    fn dma_map_lowest(
+        &self,
+        client: u32,
+        dma: u32,
+        pred: impl Fn(&DmaMapRecord) -> bool,
+    ) -> Option<usize> {
+        let hit = |rec: &DmaMapRecord| rec.client == client && rec.dma == dma && pred(rec);
+        if self.dma_maps_by_dma.is_active() {
+            return self.dma_maps_by_dma.lowest(client, dma, |idx| {
+                self.dma_maps[idx].is_some_and(|r| hit(&r))
+            });
+        }
+        self.dma_maps
+            .iter()
+            .position(|slot| slot.is_some_and(|r| hit(&r)))
+    }
+
+    /// Which DMA-map records a map at `[va, end)` in the address space `(gpu, space_pdb, space_id)` must be checked
+    /// against: [`DmaMapCandidates::OfHandle`], the records of `(client, dma)`, when no map
+    /// of the space meets the range (only a record of the handle can then meet it or be the same mapping), else
+    /// [`DmaMapCandidates::All`].
+    fn dma_maps_meeting(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+    ) -> DmaMapCandidates {
+        if !self.dma_maps_by_dma.is_active() {
+            return DmaMapCandidates::All;
+        }
+        let Self {
+            memory,
+            dma_maps,
+            dma_maps_live,
+            dma_maps_by_sid,
+            dma_maps_sid_live,
+            dma_maps_by_pdb,
+            dma_maps_pdb_live,
+            dma_maps_by_dma,
+            dma_maps_dma_live,
+            dma_maps_nosid_pdb_live,
+            ..
+        } = self;
+        let meets = memory.dma_maps_may_meet(gpu, space_pdb, space_id, va, end, |push| {
+            push_matching_dma_maps_in(
+                dma_maps,
+                *dma_maps_live,
+                dma_maps_by_sid,
+                *dma_maps_sid_live,
+                dma_maps_by_pdb,
+                *dma_maps_pdb_live,
+                dma_maps_by_dma,
+                *dma_maps_dma_live,
+                *dma_maps_nosid_pdb_live,
+                true,
+                gpu,
+                space_pdb,
+                space_id,
+                None,
+                push,
+            )
+        });
+        if meets {
+            DmaMapCandidates::All
+        } else {
+            DmaMapCandidates::OfHandle
+        }
+    }
+
+    /// Runs `check` on each live DMA-map record `candidates` names (every one, or those of `(client, dma)`), until it
+    /// fails.
+    fn each_dma_map_of(
+        &self,
+        candidates: DmaMapCandidates,
+        client: u32,
+        dma: u32,
+        mut check: impl FnMut(&DmaMapRecord) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        match candidates {
+            DmaMapCandidates::All => {
+                for rec in self.dma_maps.iter().flatten() {
+                    check(rec)?;
+                }
+            }
+            DmaMapCandidates::OfHandle => {
+                let mut res = Ok(());
+                self.dma_maps_by_dma.find(client, dma, |idx| {
+                    if let Some(rec) = self.dma_maps[idx] {
+                        if rec.client == client && rec.dma == dma {
+                            res = check(&rec);
+                        }
+                    }
+                    res.is_err()
+                });
+                res?;
             }
         }
+        Ok(())
     }
     #[inline(never)]
     pub fn record_dma_map(&mut self, rec: DmaMapRecord) -> Result<Option<DmaMapRecord>, NvStatus> {
@@ -9459,9 +9632,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .checked_add(rec.size)
                 .ok_or(status::INVALID_ARGUMENT)?;
             if self.dma_maps_live > 0 {
-                for existing in self.dma_maps.iter().flatten() {
+                let check = |existing: &DmaMapRecord| -> Result<(), NvStatus> {
                     if existing.size == 0 {
-                        continue;
+                        return Ok(());
                     }
                     let same_space =
                         dma_record_matches_space(existing, rec.gpu, rec.space_pdb, rec.space_id)
@@ -9469,7 +9642,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                                 && existing.client == rec.client
                                 && existing.dma == rec.dma);
                     if !same_space {
-                        continue;
+                        return Ok(());
                     }
                     let e_end = existing.va.saturating_add(existing.size);
                     if existing.va < end && e_end > rec.va {
@@ -9486,22 +9659,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                             return Err(status::INVALID_ARGUMENT);
                         }
                     }
-                }
-                for idx in 0..self.dma_maps.len() {
-                    if let Some(existing) = self.dma_maps[idx] {
-                        if !existing.pending_cleanup
-                            && existing.client == rec.client
-                            && existing.dma == rec.dma
-                            && existing.memory == rec.memory
-                            && existing.va == rec.va
-                            && existing.gpu == rec.gpu
-                            && existing.space_pdb == rec.space_pdb
-                            && existing.space_id == rec.space_id
-                        {
-                            self.dma_map_set(idx, rec);
-                            return Ok(Some(existing));
-                        }
-                    }
+                    Ok(())
+                };
+                let candidates =
+                    self.dma_maps_meeting(rec.gpu, rec.space_pdb, rec.space_id, rec.va, end);
+                self.each_dma_map_of(candidates, rec.client, rec.dma, check)?;
+                let same = self.dma_map_lowest(rec.client, rec.dma, |e| {
+                    !e.pending_cleanup
+                        && e.memory == rec.memory
+                        && e.va == rec.va
+                        && e.gpu == rec.gpu
+                        && e.space_pdb == rec.space_pdb
+                        && e.space_id == rec.space_id
+                });
+                if let Some((idx, existing)) = same.and_then(|i| Some((i, self.dma_maps[i]?))) {
+                    self.dma_map_set(idx, rec);
+                    return Ok(Some(existing));
                 }
             }
         } else if rec.size != 0 {
@@ -9780,14 +9953,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !self.dma_maps_active_may_ref(client, dma) {
             return None;
         }
-        self.dma_maps.iter().flatten().copied().find(|rec| {
+        let idx = self.dma_map_lowest(client, dma, |rec| {
             !rec.pending_cleanup
-                && rec.client == client
-                && rec.dma == dma
                 && rec.va == va
                 && rec.size != 0
                 && (memory == 0 || rec.memory == memory)
-        })
+        })?;
+        self.dma_maps[idx]
     }
     pub fn consume_dma_map(
         &mut self,
@@ -9800,35 +9972,27 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !self.dma_maps_active_may_ref(client, dma) {
             return None;
         }
-        let mut found = None;
-        for idx in 0..self.dma_maps.len() {
-            if let Some(rec) = self.dma_maps[idx] {
-                if !rec.pending_cleanup
-                    && rec.client == client
-                    && rec.dma == dma
-                    && rec.va == va
-                    && rec.size != 0
-                    && (memory == 0 || rec.memory == memory)
-                {
-                    let removed_full = size == 0 || size >= rec.size;
-                    if removed_full {
-                        let _ = self.dma_map_clear(idx);
-                    } else {
-                        self.dma_map_set(
-                            idx,
-                            DmaMapRecord {
-                                va: rec.va.saturating_add(size),
-                                size: rec.size.saturating_sub(size),
-                                ..rec
-                            },
-                        );
-                    }
-                    found = Some((rec, removed_full));
-                    break;
-                }
-            }
+        let idx = self.dma_map_lowest(client, dma, |rec| {
+            !rec.pending_cleanup
+                && rec.va == va
+                && rec.size != 0
+                && (memory == 0 || rec.memory == memory)
+        })?;
+        let rec = self.dma_maps[idx]?;
+        let removed_full = size == 0 || size >= rec.size;
+        if removed_full {
+            let _ = self.dma_map_clear(idx);
+        } else {
+            self.dma_map_set(
+                idx,
+                DmaMapRecord {
+                    va: rec.va.saturating_add(size),
+                    size: rec.size.saturating_sub(size),
+                    ..rec
+                },
+            );
         }
-        found
+        Some((rec, removed_full))
     }
     pub fn take_dma_map(
         &mut self,
@@ -10545,26 +10709,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     /// The format is that of the space's own GPU, as `gvaspaceGetVasInfo` takes it from the
     /// primary GPU of the space's `gpuMask`, not from the device the control names.
     fn va_caps(&self, device: &Entry, params: &mut [u8]) -> NvStatus {
-        let handle = get(params, 164);
-        let (space, gpu_id) = if handle == 0 {
-            if device.va_mode == 2 {
-                return status::INVALID_STATE;
-            }
-            if !device.default_va_geometry {
-                return status::NOT_SUPPORTED;
-            }
-            (self.default_space(device), device.gpu_id)
-        } else {
-            match self.classes.find(device.client, handle) {
-                None => return status::OBJECT_NOT_FOUND,
-                Some(entry) if entry.kind != Kind::VaSpace => return status::INVALID_OBJECT_HANDLE,
-                Some(entry) => match self.classes.space(device.client, handle) {
-                    Some(space) => (space, entry.gpu_id),
-                    None => return status::INVALID_STATE,
-                },
-            }
-        };
-        vaspace::va_caps(&space, self.mmu_format(gpu_id), params)
+        match self
+            .classes
+            .va_caps_space(self.gpus, device, get(params, 164))
+        {
+            Ok((space, gpu_id)) => vaspace::va_caps(&space, self.mmu_format(gpu_id), params),
+            Err(status) => status,
+        }
     }
 
     /// GMMU format of the chip with this GPU id.
@@ -16836,6 +16987,130 @@ mod lowest_indexed_slot_tests {
             lowest_indexed_slot(&entries, &index, first.client, 0x1002),
             None
         );
+    }
+
+    /// A new map is checked against every map of its own DMA handle, in any space, also when no map of its space
+    /// meets it (the kept extents of the space then rule the others out); a reservation or record lookup by handle
+    /// takes the lowest slot, as a scan in slot order does.
+    #[test]
+    fn a_map_is_checked_against_its_handle_maps_in_every_space() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let rec = DmaMapRecord {
+            client: 1,
+            dma: 0x10,
+            memory: 0x20,
+            resolved_mem: 0x30,
+            gpu: 1,
+            space_pdb: 0x1000,
+            space_id: 1,
+            va: 0x20_0000,
+            size: 0x2_0000,
+            phys_gpu: 1,
+            phys_size: 0x2_0000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+            cleanup_owner: 0,
+        };
+        assert_eq!(classes.record_dma_map(rec), Ok(None));
+        // another space, which holds no map: only the handle's own map in the first space meets the range
+        for _ in 0..2 {
+            assert_eq!(
+                classes.reserve_dma_map(1, 0x10, 0x21, 1, 0x2000, 2, 0x21_0000, 0x1_0000),
+                Err(status::INVALID_ARGUMENT)
+            );
+            let other_space = DmaMapRecord {
+                memory: 0x21,
+                space_pdb: 0x2000,
+                space_id: 2,
+                va: 0x21_0000,
+                size: 0x1_0000,
+                ..rec
+            };
+            assert_eq!(
+                classes.record_dma_map(other_space),
+                Err(status::INVALID_ARGUMENT)
+            );
+        }
+        // another handle in that space does not meet anything
+        assert_eq!(
+            classes.reserve_dma_map(1, 0x11, 0x21, 1, 0x2000, 2, 0x21_0000, 0x1_0000),
+            Ok(())
+        );
+        classes.cancel_dma_map(1, 0x11, 0x21_0000);
+        assert_eq!(classes.dma_maps_live, 1);
+        // the same reservation again is the one already made
+        for _ in 0..2 {
+            assert_eq!(
+                classes.reserve_dma_map(1, 0x10, 0x22, 1, 0x3000, 3, 0x80_0000, 0x1_0000),
+                Ok(())
+            );
+            assert_eq!(classes.dma_maps_live, 2);
+        }
+        // a reservation of the same handle and address in a fourth space: the cancel takes the older, lower one
+        assert_eq!(
+            classes.reserve_dma_map(1, 0x10, 0x22, 1, 0x4000, 4, 0x80_0000, 0x1_0000),
+            Ok(())
+        );
+        let slot_of = |classes: &GpuClasses<0>, pdb: u64| {
+            classes
+                .dma_maps
+                .iter()
+                .position(|r| r.is_some_and(|r| r.size == 0 && r.space_pdb == pdb))
+        };
+        let (older, newer) = (slot_of(&classes, 0x3000), slot_of(&classes, 0x4000));
+        assert!(older < newer, "{older:?} {newer:?}");
+        classes.cancel_dma_map(1, 0x10, 0x80_0000);
+        assert_eq!(slot_of(&classes, 0x3000), None);
+        assert_eq!(slot_of(&classes, 0x4000), newer);
+    }
+
+    /// The records of a handle are the live ones that name it as DMA object, memory or resolved memory.
+    #[test]
+    fn the_dma_maps_of_a_handle_name_it() {
+        let mut classes: GpuClasses<0> = GpuClasses::new();
+        let rec = DmaMapRecord {
+            client: 1,
+            dma: 0x10,
+            memory: 0x20,
+            resolved_mem: 0x30,
+            gpu: 1,
+            space_pdb: 0x1000,
+            space_id: 1,
+            va: 0x20_0000,
+            size: 0x1_0000,
+            phys_gpu: 1,
+            phys_size: 0x1_0000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+            cleanup_owner: 0,
+        };
+        let vas_of = |classes: &GpuClasses<0>, client: u32, handle: u32| {
+            let mut vas = std::vec::Vec::new();
+            classes.for_each_dma_map_for_handle(client, handle, |r| vas.push(r.va));
+            vas
+        };
+        assert_eq!(classes.record_dma_map(rec), Ok(None));
+        let second = DmaMapRecord {
+            dma: 0x11,
+            va: 0x40_0000,
+            ..rec
+        };
+        assert_eq!(classes.record_dma_map(second), Ok(None));
+        assert_eq!(vas_of(&classes, 1, 0x10), [0x20_0000]);
+        assert_eq!(vas_of(&classes, 1, 0x20), [0x20_0000, 0x40_0000]);
+        assert_eq!(vas_of(&classes, 1, 0x30), [0x20_0000, 0x40_0000]);
+        assert!(vas_of(&classes, 1, 0x40).is_empty());
+        assert!(vas_of(&classes, 2, 0x10).is_empty());
+        let found = classes.find_dma_map(1, 0x10, 0x20, 0x20_0000).unwrap();
+        assert!(classes.demote_dma_map_pending(&found, found.size, true));
+        assert!(vas_of(&classes, 1, 0x10).is_empty());
+        assert_eq!(vas_of(&classes, 1, 0x20), [0x40_0000]);
     }
 
     #[test]
