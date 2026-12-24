@@ -10034,16 +10034,24 @@ fn two_phase_try_ioctl_without_rm_fast_paths_and_escalations() {
     assert_eq!(ioctl::get32(&free_blk, 0x10), status::OK.0);
     assert!(mock.taken().is_empty());
 
-    // 3. R615/R620 UVM_FREE (16-byte free_615 layout): empty External range fast-paths too.
-    kfile.set_r615_uvm_free(true);
-    create_external_range_ok(&mut kfile, &mut mock, ext_a, ext_len);
-    let mut free615 = [0u8; 0x10];
-    put64(&mut free615, 0, ext_a);
-    assert_eq!(
-        kfile.try_ioctl_without_rm(&ENV, ioctl::UVM_FREE, &mut free615),
-        Some(Ok(Some(0)))
-    );
-    assert_eq!(ioctl::get32(&free615, 0x8), status::OK.0);
+    // 3. R615/R620 UVM_FREE (16-byte free_615 layout): empty External range fast-paths too, whether the file's
+    //    negotiated major or an active GMC driver profile selects the layout.
+    use crate::rmapi::abi::{self, Abi};
+    for gmc_profile in [false, true] {
+        create_external_range_ok(&mut kfile, &mut mock, ext_a, ext_len);
+        kfile.set_r615_uvm_free(!gmc_profile);
+        abi::set_thread_override(gmc_profile.then_some(Abi::Gmc));
+        let mut free615 = [0u8; 0x10];
+        put64(&mut free615, 0, ext_a);
+        let returned = kfile.try_ioctl_without_rm(&ENV, ioctl::UVM_FREE, &mut free615);
+        abi::set_thread_override(None);
+        assert_eq!(returned, Some(Ok(Some(0))), "GMC profile: {gmc_profile}");
+        assert_eq!(
+            ioctl::get32(&free615, 0x8),
+            status::OK.0,
+            "GMC profile: {gmc_profile}"
+        );
+    }
     kfile.set_r615_uvm_free(false);
 
     // 4. UVM_SET_RANGE_GROUP: migratable group fast-paths; non-migratable group escalates.

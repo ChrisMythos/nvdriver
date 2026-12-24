@@ -3660,11 +3660,12 @@ static bool nv_rs_file_map_take(struct nv_rs_rmapi_alloc **out) {{
 }}
 
 /* Mirrors production `AllocLedger::retain_ptr`: scans live slots by pointer (allowed even after
- * `freed = true` while `users > 0`, fails once `put_ptr` clears the slot). */
-static bool nv_rs_alloc_reg_retain_ptr(struct nv_rs_rmapi_alloc *a) {{
-    if (!a || !g_slot_used || g_slot.ptr != a) return false;
+ * `freed = true` while `users > 0`, fails once `put_ptr` clears the slot). The caller's record may
+ * be gone, so it names it by address: a pointer to freed storage has no value to compare. */
+static struct nv_rs_rmapi_alloc *nv_rs_alloc_reg_retain_addr(uintptr_t addr) {{
+    if (!g_slot_used || (uintptr_t)g_slot.ptr != addr) return NULL;
     g_slot.users++;
-    return true;
+    return g_slot.ptr;
 }}
 
 /* Mirrors production `AllocLedger::put_ptr`: removes the slot under `alloc_lock` iff `users <= 1`. */
@@ -3700,28 +3701,28 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
 {{{put_body}}}
 
 struct race_ctx {{
-    struct nv_rs_rmapi_alloc *alloc;
+    uintptr_t alloc_addr;
     pthread_barrier_t *window_bar;
     bool mark_freed_first;
-    bool peer_retained;
 }};
 
 static void *peer_thread(void *arg) {{
     struct race_ctx *ctx = arg;
+    struct nv_rs_rmapi_alloc *held;
     /* Wait until releaser has dropped nv_rs_rmapi_lock before nv_rs_rmapi_alloc_put. */
     pthread_barrier_wait(ctx->window_bar);
     mutex_lock(&nv_rs_rmapi_lock);
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    if (ctx->mark_freed_first && g_slot_used && g_slot.ptr == ctx->alloc)
+    if (ctx->mark_freed_first && g_slot_used && (uintptr_t)g_slot.ptr == ctx->alloc_addr)
         g_slot.freed = true;
-    ctx->peer_retained = nv_rs_alloc_reg_retain_ptr(ctx->alloc);
+    held = nv_rs_alloc_reg_retain_addr(ctx->alloc_addr);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (ctx->peer_retained) {{
+    if (held) {{
         /* Heap storage must remain allocated and live until peer drops its own hold. */
-        assert(ctx->alloc->magic == ALLOC_MAGIC_LIVE);
-        assert(atomic_load(ctx->alloc->destroy_count) == 0);
-        nv_rs_rmapi_alloc_put(ctx->alloc);
+        assert(held->magic == ALLOC_MAGIC_LIVE);
+        assert(atomic_load(held->destroy_count) == 0);
+        nv_rs_rmapi_alloc_put(held);
     }}
     return NULL;
 }}
@@ -3748,7 +3749,7 @@ static void run_race(bool mark_freed_first, bool start_with_rm_ref) {{
 
     pthread_barrier_t bar;
     assert(pthread_barrier_init(&bar, NULL, 2) == 0);
-    struct race_ctx ctx = {{ a, &bar, mark_freed_first, false }};
+    struct race_ctx ctx = {{ (uintptr_t)a, &bar, mark_freed_first }};
     pthread_t th;
     assert(pthread_create(&th, NULL, peer_thread, &ctx) == 0);
 

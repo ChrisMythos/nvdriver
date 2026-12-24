@@ -5177,6 +5177,28 @@ impl ManagedRange {
             self.owner == 0 || tree.owner == self.owner
         }
     }
+
+    /// Removes the range's PTEs from each of its trees that no hold blocks ([`managed_teardown_blocked`]), and notes
+    /// the skipped removal on the blocked ones ([`SysmemPageTree::managed_unmap_skipped`]). False: a removal failed.
+    ///
+    /// It flushes nothing. Each tree it tried owes an invalidate from here on, also after a failed removal, which can
+    /// have cleared part of the range. The caller decides when to do it, before the backing goes.
+    fn unmap_from_unheld_trees(&self, trees: &mut [SysmemPageTree], tlb: SplitTlb) -> bool {
+        let length = u64::from(self.pages).saturating_mul(PAGE_4K);
+        let mut removed = true;
+        for tree in trees.iter_mut() {
+            if !tree.active || !self.matches_tree(tree) {
+                continue;
+            }
+            if managed_teardown_blocked(tree) {
+                tree.managed_unmap_skipped = true;
+                continue;
+            }
+            removed &= tree.unmap_range_for_free(self.base, length, tlb);
+            tree.tlb_flush_needed = true;
+        }
+        removed
+    }
 }
 
 static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
@@ -5365,20 +5387,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             if held && !slot.unheld_unmap_pending {
                 continue;
             }
-            let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
-            let mut unheld_failed = false;
-            for tree in trees.iter_mut() {
-                if !tree.active || !slot.matches_tree(tree) {
-                    continue;
-                }
-                if managed_teardown_blocked(tree) {
-                    tree.managed_unmap_skipped = true;
-                    continue;
-                }
-                // A removal that fails can have cleared part of the range, so the tree is flushed below either way.
-                unheld_failed |= !tree.unmap_range_for_free(slot.base, total_len, split_tlb);
-                tree.tlb_flush_needed = true;
-            }
+            // The trees are flushed below, once for all ranges.
+            let unheld_failed = !slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb);
             // Kept also without a hold: one that appears before the next pass must not postpone the retry.
             slot.unheld_unmap_pending = unheld_failed;
             unheld_left |= unheld_failed;
@@ -5389,8 +5399,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         }
     }
     // Flush only the trees that owe an invalidate, at most once per pass. Whoever removes PTEs of a range records it on
-    // the tree (above, and `free_managed_range_slot`), so a range that waits for one GPU does not flush the others of
-    // its file again.
+    // the tree (`ManagedRange::unmap_from_unheld_trees`), so a range that waits for one GPU does not flush the others
+    // of its file again.
     let mut all_flushed = true;
     for tree in trees.iter_mut() {
         tree.drain_flush_failed = false;
@@ -5455,35 +5465,21 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     }
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
-    let base = slot.base;
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    let total_len = (pages as u64).saturating_mul(PAGE_4K);
     // 1. Unmap 4 KiB, 64 KiB, and 2 MiB PDE0 entries before flushing TLB.
     let split_tlb = if rmapi_lock_held {
         SplitTlb::Locked
     } else {
         SplitTlb::TryLock
     };
-    let mut all_unmapped = true;
-    let mut unheld_failed = false;
-    for tree in trees.iter_mut() {
-        if !tree.active || !slot.matches_tree(tree) {
-            continue;
-        }
-        if managed_teardown_blocked(tree) {
-            all_unmapped = false;
-            tree.managed_unmap_skipped = true;
-        } else if !tree.unmap_range_for_free(base, total_len, split_tlb) {
-            all_unmapped = false;
-            unheld_failed = true;
-        }
-    }
+    let held = managed_slot_held(slot, trees.as_slice());
+    let unheld_failed = !slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb);
+    let all_unmapped = !held && !unheld_failed;
     // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
     //    keeps its pages until the hold is gone, but every tree whose PTEs were removed above is
     //    still invalidated now: a cached translation on a healthy GPU must not outlive its PTEs
     //    because another GPU's tree is held. A tree whose invalidate cannot be confirmed keeps
     //    owing it (`tlb_flush_needed`), whatever holds the range later.
-    let held = managed_slot_held(slot, trees.as_slice());
     let mut all_flushed = !held;
     let mut flush_failed = false;
     for tree in trees.iter_mut() {
