@@ -65,7 +65,7 @@ module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 static int s2idle_keep_gpu;
 module_param(s2idle_keep_gpu, int, 0644);
-MODULE_PARM_DESC(s2idle_keep_gpu, "Leave the GPU powered during suspend-to-idle, so the programs on it survive: 1 = on AC power if a CUDA program uses it, 2 = whatever uses it, and refuse S3 and hibernation (default: 0)");
+MODULE_PARM_DESC(s2idle_keep_gpu, "Leave the GPU powered during suspend-to-idle, so the programs on it survive: 1 = on AC power if a CUDA program uses it, 2 = whatever uses it, and refuse S3 (default: 0)");
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
@@ -827,12 +827,20 @@ static bool nv_rs_pm_running(struct nv_rs_gpu_owner *owner)
            nv_rs_gpu_owner_runtime_active(owner);
 }
 
-static bool nv_rs_pm_to_idle(void)
+/* The GPU answers, and the GSP-RM that holds the programs' state is still the one that was booted. */
+static bool nv_rs_pm_session_alive(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    return nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) == 0 &&
+           nv_rs_ga10x_gsp_alive(nv_rs_pdev_gpu_id(pdev));
+}
+
+/* The state a suspend in progress leads to; PM_SUSPEND_ON in a hibernation. */
+static suspend_state_t nv_rs_pm_target(void)
 {
 #ifdef CONFIG_SUSPEND
-    return pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+    return pm_suspend_target_state;
 #else
-    return false;
+    return PM_SUSPEND_ON;
 #endif
 }
 
@@ -846,7 +854,8 @@ static int nv_rs_pmops_prepare(struct device *dev)
     if (!owner)
         return 1;
     /* No device is suspended yet: the sleep ends here and nothing is lost. */
-    if (READ_ONCE(s2idle_keep_gpu) == 2 && !nv_rs_pm_to_idle() && nv_rs_pm_running(owner)) {
+    if (READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_target() > PM_SUSPEND_TO_IDLE && nv_rs_pm_running(owner) &&
+        nv_rs_pm_session_alive(pdev, owner)) {
         dev_warn(dev, "s2idle_keep_gpu=2: only suspend-to-idle keeps the programs on this GPU; sleep refused\n");
         return -EBUSY;
     }
@@ -863,13 +872,6 @@ static int nv_rs_pmops_prepare(struct device *dev)
 }
 #endif
 
-/* The GPU answers, and the GSP-RM that holds the programs' state is still the one that was booted. */
-static bool nv_rs_pm_session_alive(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
-{
-    return nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) == 0 &&
-           nv_rs_ga10x_gsp_alive(nv_rs_pdev_gpu_id(pdev));
-}
-
 /* Whether this suspend leaves the GPU running (s2idle_keep_gpu): suspend-to-idle does not cut its power, and a
  * teardown would end the programs that use it. power_supply_is_system_supplied() is also 1 on a desktop, which has
  * neither a battery nor an AC adapter. */
@@ -877,7 +879,7 @@ static bool nv_rs_pm_stays_on(struct pci_dev *pdev, struct nv_rs_gpu_owner *owne
 {
     int keep = READ_ONCE(s2idle_keep_gpu);
 
-    return keep && nv_rs_pm_to_idle() && nv_rs_pm_running(owner) &&
+    return keep && nv_rs_pm_target() == PM_SUSPEND_TO_IDLE && nv_rs_pm_running(owner) &&
            (keep == 2 || (power_supply_is_system_supplied() > 0 &&
                           nv_rs_uvm_gpu_in_use(nv_rs_pdev_gpu_id(pdev)))) &&
            nv_rs_pm_session_alive(pdev, owner);
@@ -902,8 +904,14 @@ static int nv_rs_pmops_suspend_noirq(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    int error;
 
-    return owner && nv_rs_pm_running(owner) ? pci_save_state(pdev) : 0;
+    if (!owner || !nv_rs_pm_running(owner))
+        return 0;
+    error = pci_save_state(pdev);
+    if (error)
+        pdev->state_saved = false; /* set before the part that failed */
+    return error;
 }
 
 static int nv_rs_pmops_resume_noirq(struct device *dev)

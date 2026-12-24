@@ -18,6 +18,7 @@ PRELUDE = r"""
 #include <stdint.h>
 #include <stdio.h>
 typedef uint32_t u32;
+typedef int suspend_state_t;
 #define EIO 5
 #define EBUSY 16
 #define CONFIG_SUSPEND 1
@@ -47,7 +48,8 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100); return in_use; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return lost ? -EIO : 0; }
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
-static int pci_save_state(struct pci_dev *p) { ++saves; p->state_saved = !save_error; return save_error; }
+/* as the PCI core: the flag is set before the part that can fail */
+static int pci_save_state(struct pci_dev *p) { ++saves; p->state_saved = true; return save_error; }
 static int teardown_error;
 static int nv_rs_pm_do_suspend(struct device *d, u32 action) {
     (void)d; assert(action == NV_RS_PM_ACTION_STANDBY); ++teardowns; suspended = !teardown_error; return teardown_error;
@@ -67,28 +69,31 @@ static void reset(void) {
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && pdev.state_saved); \
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && !pdev.state_saved); \
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && resumes == 0); } while (0)
-#define REFUSED(change) do { reset(); s2idle_keep_gpu = 2; change; \
-    assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && teardowns == 0); } while (0)
+#define NOT_REFUSED(change) do { reset(); s2idle_keep_gpu = 2; pm_suspend_target_state = PM_SUSPEND_MEM; change; \
+    assert(nv_rs_pmops_prepare(&pdev.dev) == 1); } while (0)
 int main(void) {
     struct pci_dev pdev = { 0 };
     STAYS_ON((void)0);
     STAYS_ON(s2idle_keep_gpu = 2; in_use = false; ac = false);
-    REFUSED(pm_suspend_target_state = PM_SUSPEND_MEM);
-    REFUSED(pm_suspend_target_state = PM_SUSPEND_ON); /* hibernation */
-    /* nothing to lose: the GPU is not initialised, or the option only asks for the first kind */
-    reset(); s2idle_keep_gpu = 2; active = false; pm_suspend_target_state = PM_SUSPEND_MEM;
-    assert(nv_rs_pmops_prepare(&pdev.dev) == 1);
-    reset(); pm_suspend_target_state = PM_SUSPEND_MEM;
-    assert(nv_rs_pmops_prepare(&pdev.dev) == 1);
+    /* S3 would end the session */
+    reset(); s2idle_keep_gpu = 2; pm_suspend_target_state = PM_SUSPEND_MEM;
+    assert(nv_rs_pmops_prepare(&pdev.dev) == -EBUSY && teardowns == 0);
+    /* nothing to lose, not asked for, or a hibernation (or the boot that restores one) */
+    NOT_REFUSED(active = false);
+    NOT_REFUSED(stopped = true);
+    NOT_REFUSED(s2idle_keep_gpu = 1);
+    NOT_REFUSED(pm_suspend_target_state = PM_SUSPEND_ON);
     /* a GPU that was powered down keeps the state its own suspend saved */
     reset(); s2idle_keep_gpu = 0;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 1);
     pdev.state_saved = true;
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && saves == 0);
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && pdev.state_saved);
-    /* no saved state, and the PCI core would power the GPU down: give the sleep up */
+    pdev.state_saved = false;
+    /* without a saved state the PCI core would power the GPU down: give the sleep up, with nothing to write back */
     reset(); save_error = -EIO;
-    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO);
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
+    assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO && !pdev.state_saved);
     TORN_DOWN(s2idle_keep_gpu = 0);
     TORN_DOWN(s2idle_keep_gpu = 2; lost = true);
     TORN_DOWN(pm_suspend_target_state = PM_SUSPEND_MEM);
@@ -122,11 +127,15 @@ class S2idleKeepGpu(unittest.TestCase):
     def test_decision_and_resume(self) -> None:
         source = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
         functions = [
-            re.search(rf"^static \w+ {name}\(.*?^}}\n", source, re.S | re.M).group(0)
-            for name in ("nv_rs_pm_running", "nv_rs_pm_to_idle", "nv_rs_pmops_prepare", "nv_rs_pm_session_alive",
-                         "nv_rs_pm_stays_on", "nv_rs_pmops_suspend", "nv_rs_pmops_suspend_noirq",
-                         "nv_rs_pmops_resume_noirq", "nv_rs_pmops_resume")
+            re.search(rf"^static \w+ {name}\([^;{{]*\n{{.*?^}}\n", source, re.S | re.M).group(0)
+            for name in (
+                "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_target", "nv_rs_pmops_prepare",
+                "nv_rs_pm_stays_on", "nv_rs_pmops_suspend",
+                "nv_rs_pmops_suspend_noirq", "nv_rs_pmops_resume_noirq", "nv_rs_pmops_resume")
         ]
+        table = re.search(r"dev_pm_ops nv_rs_pm_ops = \{.*?^\};", source, re.S | re.M).group(0)
+        for phase in ("prepare", "suspend", "suspend_noirq", "resume_noirq", "resume"):
+            self.assertRegex(table, rf"\.{phase}\s*= nv_rs_pmops_{phase},")
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")
             Path(directory, "test.c").write_text(PRELUDE + "\n".join(functions) + MAIN)
