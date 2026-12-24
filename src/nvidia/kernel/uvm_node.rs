@@ -6582,6 +6582,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             }
             // The trees are flushed below, once for all ranges.
             let unheld_failed = !slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb);
+            // The first failed removal of this range, whether or not a tree has noted that it was skipped.
+            new_work |= unheld_failed && !slot.unheld_unmap_pending;
             // Kept also without a hold: one that appears before the next pass must not postpone the retry.
             slot.unheld_unmap_pending = unheld_failed;
             unheld_left |= unheld_failed;
@@ -11093,6 +11095,7 @@ mod tests {
     #[test]
     fn unload_frees_ranges_still_pending_after_the_last_drain() {
         let _guard = RealFlushGuard;
+        // SAFETY: the tests run on one thread, and this is the only reference to `MANAGED_RANGES`.
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
         {
@@ -11297,17 +11300,23 @@ mod tests {
         }
     }
 
-    /// The worker has used up its tries on GPU 3, which never confirms its flush. A hold on GPU 4 then ends, and the flush
-    /// or the PTE removal there fails once: the worker is woken with new tries, and frees that range. It does not come
-    /// back for ever for GPU 3 alone.
+    /// The worker has used up its tries on GPU 3, which never confirms its flush. A hold on GPU 4 then ends, and there the
+    /// flush fails once, for a range already removed or just removed, or only the PTE removal does (a 2 MiB PTE that
+    /// cannot be split): the worker is woken with new tries, and frees that range. It does not come back for ever for
+    /// GPU 3 alone.
     #[test]
     fn a_lifted_hold_wakes_the_worker_that_gave_up_on_another_gpu() {
         const A: usize = 1;
         const B: usize = 2;
         let _guard = RealFlushGuard;
-        for removed in [true, false] {
+        for (removed, removal_fails) in [(true, false), (false, false), (false, true)] {
             push_tree(A, 3, TreeHold::Normal);
             let held = push_tree(B, 4, TreeHold::Unstopped);
+            // SAFETY: single-threaded test; the reference ends with each use.
+            let held_tree = || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[held] };
+            if removal_fails {
+                assert_eq!(held_tree().write_pte_2m(0x3_0000_0000, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
+            }
             TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(3)));
             let stuck = push_unmapped_page(A, 0x2_0000_0000);
             let waiting = if removed {
@@ -11328,16 +11337,20 @@ mod tests {
             assert_eq!(give_up(), MANAGED_FLUSH_WORKER_TRIES);
             assert!(managed_range(stuck).pending_free && managed_range(waiting).pending_free && flush_flag());
 
-            // SAFETY: single-threaded test; the reference ends with this statement.
-            unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.as_mut_slice()[held].hold = TreeHold::Normal;
-            TLB_FLUSH_OK.with(|ok| ok.set(false));
+            held_tree().hold = TreeHold::Normal;
             let scheduled = drains_scheduled();
-            drain_deferred_tlb_and_frees(true);
+            {
+                let _split = TlbInvalidateGuard::fails();
+                TLB_FLUSH_OK.with(|ok| ok.set(removal_fails));
+                drain_deferred_tlb_and_frees(true);
+            }
             assert!(managed_range(waiting).pending_free);
-            assert_eq!(drains_scheduled(), scheduled + 1, "removed {removed}");
-            assert!(managed_flush_worker_retry(), "removed {removed}");
+            assert_eq!(managed_range(waiting).unmap_pending, removal_fails);
+            assert_eq!(drains_scheduled(), scheduled + 1, "removed {removed}, removal fails {removal_fails}");
+            assert!(managed_flush_worker_retry());
 
             TLB_FLUSH_OK.with(|ok| ok.set(true));
+            let _split = TlbInvalidateGuard::completes();
             drain_deferred_tlb_and_frees(true);
             assert!(!managed_range(waiting).pending_free && managed_range(stuck).pending_free);
             assert!(give_up() < MANAGED_FLUSH_WORKER_TRIES);
