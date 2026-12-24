@@ -1195,7 +1195,14 @@ impl Ga10xMem {
     /// `size` bytes at an address aligned to `align` (a power of two), zeroed; `None` when the area is full.
     #[inline(never)]
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, false)
+        self.alloc_inner(size, align, false, true)
+    }
+
+    /// Like [`Self::alloc`], but not zeroed: for a caller that zeroes it faster itself (GR and falcon context
+    /// buffers, through the CE scrubber in `ga10x_objects::alloc_ctx_zeroed`).
+    #[inline(never)]
+    pub fn alloc_unzeroed(&mut self, size: u64, align: u64) -> Option<u64> {
+        self.alloc_inner(size, align, false, false)
     }
 
     /// Like [`Self::alloc`], but places the allocation as high as possible in `[int_floor, int_top)`
@@ -1204,7 +1211,7 @@ impl Ga10xMem {
     /// boundary.
     #[inline(never)]
     fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
-        self.alloc_inner(size, align, true)
+        self.alloc_inner(size, align, true, true)
     }
 
     /// A zeroed 4 KiB page table inside [`Self::pt_window`], the highest free page; `None` when it is full.
@@ -1238,7 +1245,7 @@ impl Ga10xMem {
     }
 
     #[inline(never)]
-    fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool) -> Option<u64> {
+    fn alloc_inner(&mut self, size: u64, align: u64, top_down: bool, zero: bool) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -1302,7 +1309,7 @@ impl Ga10xMem {
             self.int_used += (n as u64) << 12;
             self.int_peak = self.int_peak.max(self.int_used);
             let pa = self.int_floor + ((i as u64) << 12);
-            if self.fill(pa, 0, (n as u64) << 12).is_err() {
+            if zero && self.fill(pa, 0, (n as u64) << 12).is_err() {
                 self.free(pa, size);
                 return None;
             }
@@ -1641,7 +1648,7 @@ impl Ga10xMem {
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
         if dyn_plan.is_some() {
-            // Bound and revoke any pre-activation raw BAR1 dma-bufs extending beyond `static_end`
+            // Bound and revoke any pre-activation dma-bufs extending beyond `static_end`
             // BEFORE switching BAR1 page tables to sparse/dynamic slots (`nv_rs_rmapi_node_lock`
             // is not held here, and dynamic BAR1 admission remains closed until `publish_facts`).
             // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
