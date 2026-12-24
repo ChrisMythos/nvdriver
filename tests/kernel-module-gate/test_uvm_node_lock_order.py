@@ -1744,6 +1744,9 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define EAGAIN 11
 #define ENOMEM 12
 #define EBADFD 77
+#define ESRCH 3
+#define EFAULT 14
+#define EBUSY 16
 #define ERESTARTSYS 512
 #define VM_READ       0x0001UL
 #define VM_WRITE      0x0002UL
@@ -1766,9 +1769,12 @@ struct address_space {
     int inited;
 };
 struct inode { struct address_space *i_mapping; };
+struct file_operations { int dummy; };
+static const struct file_operations nv_rs_uvm_fops;
 struct file {
     struct address_space *f_mapping;
     void *private_data;
+    const struct file_operations *f_op;
     int f_count; /* counted only where a test sets it */
 };
 typedef struct { int v; } atomic_t;
@@ -2189,6 +2195,130 @@ static int nv_rs_uvm_file_vma_remap_cpu(void *file, void *vma, u64 start, u64 en
     return g_remap_rc;
 }
 
+/* H3 primitives used by the part of uvm_node.c this harness includes; the tests here
+ * exercise the VMA/mm lifecycle, not the HMM retire or fault-worker paths. */
+struct nv_rs_hmm_pte_slot;
+struct nv_rs_hmm_notifier;
+#ifndef IS_ENABLED
+#define IS_ENABLED(x) 0
+#endif
+typedef struct { int locked; } spinlock_t;
+typedef struct { int dummy; } wait_queue_head_t;
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#define list_entry(ptr, type, member) ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
+static void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+static void list_add(struct list_head *n, struct list_head *head) {
+    n->next = head->next; n->prev = head; head->next->prev = n; head->next = n;
+}
+static void list_add_tail(struct list_head *n, struct list_head *head) {
+    n->prev = head->prev; n->next = head; head->prev->next = n; head->prev = n;
+}
+static void list_del(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev; e->next = e->prev = NULL;
+}
+static void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    struct list_head *first, *last, *at;
+    if (list->next == list)
+        return;
+    first = list->next; last = list->prev; at = head->prev;
+    first->prev = at; at->next = first; last->next = head; head->prev = last;
+    INIT_LIST_HEAD(list);
+}
+#define list_for_each_entry(pos, head, member) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), member); &pos->member != (head); \
+         pos = list_entry(pos->member.next, __typeof__(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), member), \
+         n = list_entry(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); pos = n, n = list_entry(n->member.next, __typeof__(*n), member))
+#define DECLARE_BITMAP(name, bits) unsigned long name[((bits) + 63) / 64]
+static void bitmap_zero(unsigned long *dst, unsigned int nbits) {
+    memset(dst, 0, ((nbits + 63) / 64) * sizeof(unsigned long));
+}
+static bool bitmap_empty(const unsigned long *src, unsigned int nbits) {
+    unsigned int i;
+    for (i = 0; i < (nbits + 63) / 64; i++)
+        if (src[i])
+            return false;
+    return true;
+}
+static void set_bit(unsigned long nr, unsigned long *addr) { addr[nr / 64] |= 1UL << (nr % 64); }
+static void clear_bit(unsigned long nr, unsigned long *addr) { addr[nr / 64] &= ~(1UL << (nr % 64)); }
+static bool test_bit(unsigned long nr, const unsigned long *addr) {
+    return (addr[nr / 64] & (1UL << (nr % 64))) != 0;
+}
+static int test_and_set_bit(unsigned long nr, unsigned long *addr) {
+    int old = test_bit(nr, addr);
+    set_bit(nr, addr);
+    return old;
+}
+static int test_and_clear_bit(unsigned long nr, unsigned long *addr) {
+    int old = test_bit(nr, addr);
+    clear_bit(nr, addr);
+    return old;
+}
+static void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+static void spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; }
+static void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
+static void init_waitqueue_head(wait_queue_head_t *q) { (void)q; }
+#define wait_event(wq, cond) do { (void)(wq); assert(cond); } while (0)
+static void wake_up(wait_queue_head_t *q) { (void)q; }
+#define WARN_ON(c) ((c) ? (fprintf(stderr, "WARN_ON\n"), 1) : 0)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define pr_err_ratelimited(...) do { } while (0)
+static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
+static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
+static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }
+static void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
+static void cond_resched(void) { }
+static void msleep(unsigned int ms) { (void)ms; }
+static void nv_rs_hmm_lock(void) { }
+static void nv_rs_hmm_unlock(void) { }
+static u64 nv_rs_hmm_dma_map(u32 gpu, u64 pfn, void **dev) { (void)gpu; (void)pfn; (void)dev; return 0; }
+static void nv_rs_hmm_dma_unmap(void *dev, u64 dma) { (void)dev; (void)dma; }
+static void nv_rs_hmm_pfn_get(u64 pfn) { (void)pfn; }
+static void nv_rs_hmm_pfn_put(u64 pfn) { (void)pfn; }
+static bool nv_rs_hmm_pfn_writable(u64 pfn) { (void)pfn; return false; }
+static int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 size, u64 cookie,
+                                     struct nv_rs_hmm_notifier **out) {
+    (void)mm; (void)start; (void)size; (void)cookie; (void)out; return 0;
+}
+static int nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *n) { (void)n; return 0; }
+static bool nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; return false; }
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) { (void)mm; return -16; }
+static int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *n, u64 addr, u32 npages, bool write,
+                                 u64 *pfn, unsigned long *seq) {
+    (void)n; (void)addr; (void)npages; (void)write; (void)pfn; (void)seq; return -EFAULT;
+}
+static bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *n, unsigned long seq) {
+    (void)n; (void)seq; return true;
+}
+static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *end, bool *writable,
+                               bool *io_pfnmap) {
+    (void)mm; (void)addr; (void)start; (void)end; (void)writable; (void)io_pfnmap; return -EFAULT;
+}
+static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
+bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot) { (void)slot; return false; }
+bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
+void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
+    (void)gpu_id; (void)va_space; (void)address;
+}
+void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
+bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; return false;
+}
+u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma,
+                           bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
+    (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma;
+    (void)writable; (void)requeue; (void)slot; return 0;
+}
+void nv_rs_uvm_hmm_requeue_resolving(void) { }
+bool nv_rs_uvm_hmm_pending(void) { return false; }
 static int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct page *page);
 #ifdef NV_RS_HAVE_VM_INSERT_PAGES
 static int vm_insert_pages(struct vm_area_struct *vma, unsigned long addr, struct page **pages,
@@ -2919,7 +3049,7 @@ int main(void) {
             ):
                 exe = Path(tmp) / f"vma_ops_{label}"
                 comp = subprocess.run(
-                    [cc, "-Wall", "-Wextra", "-Werror", f"-DLINUX_VERSION_CODE={ver_hex}", *probes, str(src),
+                    [cc, "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter", f"-DLINUX_VERSION_CODE={ver_hex}", *probes, str(src),
                      "-o", str(exe)],
                     capture_output=True,
                     text=True,
@@ -2965,6 +3095,7 @@ int main(void) {
         lock_helper_body = c_body(raw_uvm_c, "nv_rs_uvm_lock_ioctl_interruptible")
         ioctl_body = c_body(raw_uvm_c, "nv_rs_uvm_ioctl")
         release_body = c_body(raw_uvm_c, "nv_rs_uvm_release")
+        unretained_body = c_body(raw_uvm_c, "nv_rs_uvm_mm_unretained")
         handle_struct = re.search(r"^struct nv_rs_uvm_handle \{.*?^\};", raw_uvm_c, flags=re.M | re.S).group(0)
         fn_cls = c_body(uvm_c, "nv_rs_uvm_cmd_needs_rm_lock")
         macro_defs = "\n".join(
@@ -2995,10 +3126,15 @@ typedef uint64_t u64;
 #define EFAULT 14
 #define ERESTARTSYS 512
 #define pr_info_ratelimited(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
+#define WRITE_ONCE(x, value) ((x) = (value))
 {macro_defs}
 
 struct mutex {{ int held; }};
 static struct mutex nv_rs_uvm_lock = {{ 0 }};
+typedef struct {{ int held; }} spinlock_t;
+typedef struct {{ int unused; }} wait_queue_head_t;
+struct list_head {{ struct list_head *next, *prev; }};
 struct file_operations {{ int tag; }};
 static const struct file_operations nv_rs_uvm_fops = {{ 1 }};
 struct inode;
@@ -3042,6 +3178,10 @@ static int file_ioctl_calls = 0;
 static int escalate_once = 0;
 static int ioctl_state_mutations = 0;
 static int mm_gets = 0;
+static bool pageable_access = false; /* nv_rs_uvm_file_pageable_access: the VA space takes pageable faults */
+static int hmm_register_result = 0;
+static int hmm_registers = 0;
+static int hmm_refusals = 0;
 static struct mock_state mock_state, mock_other_state;
 static struct file mock_target_file;
 static struct nv_rs_uvm_handle mock_other_handle;
@@ -3068,6 +3208,10 @@ static void reset_state(void) {{
     escalate_once = 0;
     ioctl_state_mutations = 0;
     mm_gets = 0;
+    pageable_access = false;
+    hmm_register_result = 0;
+    hmm_registers = 0;
+    hmm_refusals = 0;
     in_window = NULL;
     mock_mm = (struct mm_struct){{ .users = 1, .grabs = 1 }};
     mock_state = (struct mock_state){{ 0 }};
@@ -3209,6 +3353,42 @@ static void nv_rs_uvm_file_release(void *st) {{
     assert(rm_held == 1 && nv_rs_uvm_lock.held == 1);
 }}
 static void kfree(const void *p) {{ free((void *)p); }}
+static void spin_lock(spinlock_t *lock) {{
+    assert(lock->held == 0);
+    lock->held = 1;
+}}
+static void spin_unlock(spinlock_t *lock) {{
+    assert(lock->held == 1);
+    lock->held = 0;
+}}
+static void list_del(struct list_head *entry) {{
+    (void)entry;
+    assert(nv_rs_uvm_lock.held == 1);
+}}
+#define wait_event(queue, condition) do {{ (void)(queue); no_lock_held(); assert(condition); }} while (0)
+static bool nv_rs_uvm_mm_unretained(struct nv_rs_uvm_handle *va)
+{{{unretained_body}}}
+static void nv_rs_uvm_hmm_blocks_free(struct nv_rs_uvm_handle *va) {{
+    no_lock_held();
+    assert(!va->mm_alive); /* no new retainer, before the mm goes */
+    assert(mock_mm.users > 0 && mock_mm.grabs > 0);
+}}
+static bool nv_rs_uvm_file_pageable_access(void *st) {{
+    (void)st;
+    assert(nv_rs_uvm_lock.held == 1);
+    return pageable_access;
+}}
+static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
+    no_lock_held(); /* __mmu_notifier_register takes the mmap_lock */
+    assert(mm == &mock_mm);
+    hmm_registers++;
+    return hmm_register_result;
+}}
+static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *va) {{
+    no_lock_held(); /* takes nv_rs_uvm_lock itself */
+    assert(!va->mm_notifier);
+    hmm_refusals++;
+}}
 static int nv_rs_uvm_file_ioctl(void *st, u32 cmd, u8 *buf, size_t sz,
                                 bool mm_same, void *mm_other, bool mm_live,
                                 struct nv_rs_external_map_diagnostic *diag,
@@ -3261,9 +3441,8 @@ static void open_file(struct file *f) {{
     handle->state = calloc(1, sizeof(struct mock_state));
     *f = (struct file){{ handle, &nv_rs_uvm_fops, 1, NULL }};
 }}
-static struct mock_state *state_of(struct file *f) {{
-    return ((struct nv_rs_uvm_handle *)f->private_data)->state;
-}}
+static struct nv_rs_uvm_handle *handle_of(struct file *f) {{ return f->private_data; }}
+static struct mock_state *state_of(struct file *f) {{ return handle_of(f)->state; }}
 static void uvm_ioctl(struct file *f, unsigned int cmd) {{
     assert(nv_rs_uvm_ioctl(f, cmd, (unsigned long)mm_buf) == 0);
     no_lock_held();
@@ -3300,13 +3479,15 @@ static void mm_references(void) {{
         check_references(1, 2, 1);
         initialize_va_space(); /* a repeated one registers nothing */
         check_references(1, 2, 1);
+        assert(!handle_of(&mock_target_file)->mm_alive);
         bind_mm_file();
+        assert(handle_of(&mock_target_file)->mm_alive); /* retainers may come from here on */
         assert(rm_lock_calls == 3 * escalate && mm_gets == 1);
         check_references(2, 2, 2);
         bind_second(); /* refused: already bound */
         check_references(2, 2, 2);
         close_file(&mm_file);
-        assert(state_of(&mock_target_file)->shutdowns == 1);
+        assert(state_of(&mock_target_file)->shutdowns == 1 && !handle_of(&mock_target_file)->mm_alive);
         check_references(1, 1, 1);
         bind_second(); /* refused: released */
         check_references(1, 1, 1);
@@ -3326,6 +3507,24 @@ static void mm_references(void) {{
     close_file(&second_mm_file);
     close_file(&mock_target_file);
     check_references(0, 1, 1);
+
+    /* 7a. Pageable access: the UVM_INITIALIZE that creates the VA space, and only that one, registers the mm's
+     *     notifier, once and with no lock held, on either pass; a failed registration refuses pageable access. */
+    for (int escalate = 0; escalate < 2; escalate++) {{
+        for (int failed = 0; failed < 2; failed++) {{
+            open_files(escalate);
+            pageable_access = true;
+            hmm_register_result = failed ? -12 : 0;
+            initialize_va_space();
+            initialize_va_space();
+            assert(hmm_registers == 1 && hmm_refusals == failed);
+            assert(handle_of(&mock_target_file)->mm_notifier == !failed);
+            close_file(&mm_file);
+            close_file(&second_mm_file);
+            close_file(&mock_target_file);
+            check_references(1, 1, 1);
+        }}
+    }}
 
     /* 8. Another thread between the two passes of an escalated ioctl: */
     /* the same file is bound */
@@ -3513,7 +3712,7 @@ int main(void) {{
     const unsigned int rm_ops[] = {{
         0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
         0x21, 0x25, 0x26, 0x2e, 0x35, 0x41,
-        0x44, 0x4e, 0x52, 0x53, 0x54, 0x55, 0xdead
+        0x44, 0x46, 0x4e, 0x52, 0x53, 0x54, 0x55, 0xdead
     }};
     for (size_t i = 0; i < sizeof(rm_ops) / sizeof(rm_ops[0]); i++) {{
         assert(nv_rs_uvm_cmd_needs_rm_lock(rm_ops[i], buf, sizeof(buf)));
