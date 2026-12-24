@@ -634,13 +634,15 @@ impl RmCtrlCache {
     }
 }
 
+/// The `flags` values of an ECC query that the cache knows, `0..ECC_FLAGS`: a bit each in
+/// `ecc_status_unsupported_mask`. The SDK defines bit 0 only (`NV2080_CTRL_GPU_QUERY_ECC_STATUS_FLAGS_TYPE`).
+const ECC_FLAGS: u32 = u8::BITS;
+
 /// The bit of `ecc_status_unsupported_mask` for an ECC query with key `key` (its `flags`); 0 when it has none.
 #[inline]
 fn ecc_flags_bit(key: Option<u64>) -> u8 {
-    match key {
-        Some(flags) if flags < 8 => 1u8 << flags,
-        _ => 0,
-    }
+    key.and_then(|flags| 1u8.checked_shl(flags as u32))
+        .unwrap_or(0)
 }
 
 /// Whether the 16-byte `grRouteInfo` at the end of a parameter block of at least `min_len` bytes names the default
@@ -678,10 +680,14 @@ fn ecc_units_len(len: usize) -> Option<usize> {
 }
 
 /// The key (`flags`) that the parameter block of an ECC query names, a reply as well as a request: `None` unless its
-/// `grRouteInfo` is the default one. Both fields are inputs, and stock's handler (580.178.04 `_nv057872rm` /
-/// `_nv031075rm`) reads them at +0x5a4 and +0x5a8 but writes neither, so a reply names the key of its request.
+/// `grRouteInfo` is the default one and `flags` is below [`ECC_FLAGS`]. Both fields are inputs, and stock's handler
+/// (580.178.04 `_nv057872rm` / `_nv031075rm`) reads them at +0x5a4 and +0x5a8 but writes neither, so a reply names the
+/// key of its request.
 fn ecc_block_key(params: &[u8]) -> Option<u64> {
-    tail_route_is_default(params, 20).then(|| u64::from(rd32(params, params.len() - 20)))
+    tail_route_is_default(params, 20)
+        .then(|| rd32(params, params.len() - 20))
+        .filter(|&flags| flags < ECC_FLAGS)
+        .map(u64::from)
 }
 
 /// Whole-reply controls with input fields (`capsTblSize`, `grRouteInfo`, `bCapsPopulated`): [`whole_cacheable_req`] has
@@ -2093,12 +2099,11 @@ mod tests {
             cache.lookup(0x2080, 0x2080_012f, &mut dirty),
             Lookup::Miss(None)
         );
-        // Neither a request without a key nor flags outside the mask is remembered.
+        // The refusal of a request without a key, as one with flags past the mask, is not remembered.
         cache.note_answer(0x2080, 0x2080_012f, None, NOT_SUPPORTED.0, None);
-        cache.note_answer(0x2080, 0x2080_012f, Some(8), NOT_SUPPORTED.0, None);
         assert_eq!(
             cache.lookup(0x2080, 0x2080_012f, &mut ecc(1464, 8)),
-            Lookup::Miss(Some(8))
+            Lookup::Miss(None)
         );
 
         // A length no release sends has no key, also one of whole units (24 + 40 * n): neither its refusal nor its
@@ -2341,6 +2346,29 @@ mod tests {
                     want,
                     "sequence {n}, query {len} B flags {flags}"
                 );
+            }
+        }
+
+        // A request with `flags` past the known ones has no key: its answers are never kept, but still drop what they
+        // contradict.
+        for len in [1464, 1664, 1824] {
+            for (flags, key) in [(7, Some(7)), (8, None), (u32::MAX, None)] {
+                let mut cache = Box::new(RmCtrlCache::default());
+                let ask = |cache: &RmCtrlCache, flags| {
+                    cache.lookup(0x2080, 0x2080_012f, &mut request(len, flags))
+                };
+                assert_eq!(ask(&cache, flags), Lookup::Miss(key));
+                cache.note_answer(0x2080, 0x2080_012f, Some(0), NOT_SUPPORTED.0, None);
+                cache.note_answer(0x2080, 0x2080_012f, key, 0, Some(&mut request(len, flags)));
+                assert_eq!(ask(&cache, 0), Lookup::Miss(Some(0)));
+                let kept = key.map_or(Lookup::Miss(None), |_| Lookup::Answer(0));
+                assert_eq!(ask(&cache, flags), kept, "{len} B flags {flags:#x}");
+                cache.note_answer(0x2080, 0x2080_012f, Some(0), 0, Some(&mut request(len, 0)));
+                assert_eq!(ask(&cache, 0), Lookup::Answer(0));
+                cache.note_answer(0x2080, 0x2080_012f, key, NOT_SUPPORTED.0, None);
+                assert_eq!(ask(&cache, 0), Lookup::Miss(Some(0)));
+                let kept = key.map_or(Lookup::Miss(None), |_| Lookup::Answer(NOT_SUPPORTED.0));
+                assert_eq!(ask(&cache, flags), kept, "{len} B flags {flags:#x}");
             }
         }
 

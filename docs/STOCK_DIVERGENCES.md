@@ -460,14 +460,14 @@ a new entry starts at SD-26.
     client's `GPU_SMC_MODE` query (`0x2080_0102` index `0x2a`, in the 580, 610 or 620 size) is answered unsupported or
     disabled;
   - the class list, shared by `0x0080_0201` and `0x0080_0292`; not dropped when MIG becomes active;
-  - ECC status per `flags` and buffer size (1,464, 1,664 and 1,824 B, so also the resized 595 and 620 requests), only
+  - ECC status per `flags` (< 8) and buffer size (1,464, 1,664 and 1,824 B, so also the resized 595 and 620 requests), only
     when every unit reports ECC disabled with zero counters. With ECC enabled each request is asked. A refusal, or a
     reply that reports ECC enabled or a count, or a success without a readable reply, drops every ECC reply kept so
     far, whatever its size and `flags`. So does a reply whose `flags` or `grRouteInfo` are not those of a request that
-    could be kept (default route, output bytes zero): stock's handler (`_nv057872rm` / `_nv031075rm`) writes neither,
-    so it answers something else. It goes to the caller and is not kept. For any other request of one of these sizes the
-    two fields are not compared: its reply is never kept, and an all-disabled one leaves the older all-disabled replies
-    in place. A successful reply of any other size drops them.
+    could be kept (`flags` < 8, default route, output bytes zero): stock's handler (`_nv057872rm` / `_nv031075rm`)
+    writes neither, so it answers something else. It goes to the caller and is not kept. For any other request of one
+    of these sizes the two fields are not compared: its reply is never kept, and an all-disabled one leaves the older
+    all-disabled replies in place. A successful reply of any other size drops them.
 - **Why:** Vulkan, CUDA and NVML start-up repeat these queries, and each one costs a GSP round trip. The replies
   describe the chip, or a state (ECC) that changes only with a GPU reset.
 - **Stock's likely reason:** guess: its own handlers for GR info and the class list are cheap, and ECC counters are live.
