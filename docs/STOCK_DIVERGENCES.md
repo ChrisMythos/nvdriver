@@ -232,35 +232,42 @@ a new entry starts at SD-26.
 
 ### SD-52: some UVM page table entries do not have stock's PTE kind
 - **Stock**: From Turing on UVM writes GENERIC_MEMORY (6) in every entry of its own, for system, video and peer memory
-  (`make_pte_turing`, 580.178.04 `uvm_turing_mmu.c:32-106`; `make_pte_hopper`, `uvm_hopper_mmu.c:174-200`). An external
-  mapping gets the kind of its memory object, also through a peer aperture (`nvGpuOpsBuildExternalAllocPtes`,
+  (`make_pte_turing`, 580.178.04 `uvm_turing_mmu.c:32-106`; `make_pte_hopper`, `uvm_hopper_mmu.c:174-200`). An
+  external mapping gets the kind of its memory object, also through a peer aperture (`nvGpuOpsBuildExternalAllocPtes`,
   `nv_gpu_ops.c:3934-3956`), and only the default kind is translated for the mapping GPU
-  (`memmgrGetHwPteKindFromSwPteKind_TU102`, `mem_mgr_tu102.c:524-536`). Pinned user memory records the kind of its layout
-  (`os_desc_mem.c:257-270`). An MMU version 3 entry (Hopper and later) has four bits for the kind. For a larger one
-  stock writes a valid entry with the low four bits: `nvFieldSet32` does not mask the value (`field_desc.h:275`), and
-  the address written later (`nv_gpu_ops.c:4012`, then `:4227`) replaces the bits above the field. This is read from the
-  source, not observed.
+  (`memmgrGetHwPteKindFromSwPteKind_TU102`, `mem_mgr_tu102.c:524-536`). Pinned user memory records the kind of its
+  layout (`os_desc_mem.c:257-270`). Channel resources (graphics context buffers) get the kind of their memory
+  descriptor, only the default kind translated (`nvGpuOpsGetChannelResourcePtes`, `nv_gpu_ops.c:10818`). Nothing found
+  in the source sets one for these buffers, so stock probably writes 0 there (read, not observed). An MMU version 3
+  entry (Hopper and later) has four bits for the kind. For a larger one stock writes a valid entry with the low four
+  bits: `nvFieldSet32` does not mask the value (`field_desc.h:275`), and the address written later
+  (`nv_gpu_ops.c:4012`, then `:4227`) replaces the bits above the field. This is read from the source, not observed.
 - **nvdriver**:
-  - UVM's own system memory entries (managed memory, semaphore pools) have kind 0 (pitch), also from Turing on.
-  - External mappings of a peer GPU's video memory have kind 0 on every GPU, whatever the object recorded.
+  - External mappings of a peer GPU's video memory ignore the kind of the object. Integrated UVM writes the default of
+    the mapping GPU (0 before Turing, 6 from Turing on); the bridge for the stock `nvidia-uvm.ko` writes 0 on every
+    GPU.
+  - Integrated UVM writes 6 for channel resources from Turing on. The bridge writes 0 on every GPU, as stock probably
+    does.
   - Pinned user memory records no kind: a block linear (before Turing) or depth/stencil layout gets the default kind.
-  - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU maps
-    it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
+  - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU
+    maps it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
   - Integrated UVM writes an empty entry for a kind above 0xf (most depth/stencil kinds from before Turing, such as
     0x11) when a GPU with MMU version 3 maps the object. The map call still returns OK, and access faults as unmapped.
-- **Why**: the first three are older than the change that made external mappings use the object's kind, which left them
-  alone. The other two come from the leaf writers, which translate Volta's kinds for all entries; `from_v2_pte` drops an
-  entry whose kind does not fit, so that access faults instead of using another kind (0x11 would become 1, Z16).
+- **No longer different**: integrated UVM's own entries (managed memory, semaphore pools) had kind 0 also from Turing
+  on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3.
+- **Why**: peer mappings and pinned user memory are older than the change that made external mappings use the object's
+  kind, which left them alone. The others come from the leaf writers, which translate kind 0 and Volta's kinds for all
+  entries; `from_v2_pte` drops an entry whose kind does not fit, so that access faults instead of using another kind
+  (0x11 would become 1, Z16).
 - **Stock's likely reason**: "NV_MMU_PTE_KIND_PITCH no longer exists" from Turing on (comment in `uvm_turing_mmu.c`).
-- **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or depth
-  access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
-  Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
-  map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
-  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
-  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
-  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
-  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or
+  depth access to peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a Turing
+  or later GPU maps, for peer memory or for channel resources; or a Hopper or later GPU faults on depth/stencil memory
+  of a GPU before Turing although the map call succeeded.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external`, `map_peer_bar1`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`,
+  `nv_rs_uvm_iface_get_channel_resource_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
+  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
 ### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
