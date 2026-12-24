@@ -8224,6 +8224,21 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
     lose_vid_area(trees(&mut g).as_mut_slice(), gpu_id);
 }
 
+/// Whether a program with an open UVM file has a working GPU VA space on `gpu_id`.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_gpu_has_va_space(gpu_id: u32) -> bool {
+    unsafe { gpu_has_va_space((*ptr::addr_of!(PAGE_TREES)).as_slice(), gpu_id) }
+}
+
+fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
+    trees
+        .iter()
+        .any(|tree| tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && takes_owner_mappings(tree, tree.owner))
+}
+
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
         tree.vid = None;
@@ -13835,6 +13850,28 @@ mod tests {
         assert_eq!(l2.taken(), [GPU]);
         backend.invalidate_l2_sysmem(TOKEN + 1);
         assert!(l2.taken().is_empty());
+    }
+
+    #[test]
+    fn a_gpu_is_in_use_while_an_open_file_has_a_live_tree_on_it() {
+        let mut tree = SysmemPageTree::new();
+        tree.gpu_id = 0x100;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100));
+        tree.active = true;
+        tree.owner = 1;
+        assert!(gpu_has_va_space(slice::from_ref(&tree), 0x100));
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x200));
+        tree.owner = KEPT_OWNER;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its program is gone");
+        tree.owner = 1;
+        for hold in [TreeHold::Kept, TreeHold::PendingRootRetirement, TreeHold::PendingInvalidation] {
+            tree.hold = hold;
+            assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its VA space was unregistered");
+        }
+        tree.hold = TreeHold::default();
+        tree.vid_lost = true;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "an earlier sleep ended its program");
+        tree.vid_lost = false;
     }
 
     #[test]

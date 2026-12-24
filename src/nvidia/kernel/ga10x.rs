@@ -3076,6 +3076,16 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     (!p.is_null()).then(|| unsafe { &mut *p })
 }
 
+/// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile
+/// answers on BAR0 again, but its GSP core is stopped until the driver boots it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
+    get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
 /// Whether `gpu_id` is actively running a GSP-RM 620 (`g.gmc()`) session.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_gpu(gpu_id: u32) -> bool {

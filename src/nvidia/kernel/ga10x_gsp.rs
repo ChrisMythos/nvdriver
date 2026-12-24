@@ -3944,14 +3944,22 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
-    /// on GA10x.
+    /// GSP-RM was booted and its core is active. A register that cannot be read counts as stopped.
+    pub(crate) fn still_runs(&self) -> bool {
+        let (reg, active) = self.riscv_active_stat();
+        self.running && self.regs.try_rd(GSP + RV + reg).is_ok_and(|v| v != u32::MAX && v & active != 0)
+    }
+
+    /// `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7 on GA10x: the register
+    /// and its bit.
+    fn riscv_active_stat(&self) -> (u32, u32) {
+        if self.tu_falcons() { (0x240, 1) } else { (0x388, 0x80) }
+    }
+
+    /// `kflcnIsRiscvActive_HAL`.
     fn riscv_active(&self) -> bool {
-        if self.tu_falcons() {
-            self.frd(GSP, RV + 0x240) & 1 != 0
-        } else {
-            self.frd(GSP, RV + 0x388) & 0x80 != 0
-        }
+        let (reg, active) = self.riscv_active_stat();
+        self.frd(GSP, RV + reg) & active != 0
     }
 
     // ---- boot ----
