@@ -2808,6 +2808,13 @@ impl SysmemPageTree {
         }
     }
 
+    /// [`Self::clear_channel_range`] with a TLB invalidate of its own, for memory that is freed next. An invalidate
+    /// that does not complete stays owed ([`Self::flush_rollback_tlb`]).
+    fn clear_channel_range_and_invalidate(&mut self, va: u64, length: u64) {
+        self.clear_channel_range(va, length);
+        self.flush_rollback_tlb();
+    }
+
     /// PTEs that no caller clears again may still be valid (stock divergence SD-82).
     fn note_refused_clear(&mut self) {
         self.clear_refused = true;
@@ -5864,8 +5871,7 @@ impl Backend for KernelUvmBackend {
             mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video)
         }) {
             if mapped > 0 {
-                tree.clear_channel_range(va, mapped * PAGE_4K);
-                tree.flush_rollback_tlb();
+                tree.clear_channel_range_and_invalidate(va, mapped * PAGE_4K);
             }
             return Ok(status::NO_MEMORY);
         }
@@ -5896,7 +5902,9 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.clear_channel_range(va, (size / PAGE_4K) * PAGE_4K);
+            // Stock clears these PTEs with an invalidate of their own, before RM frees the buffer
+            // (`uvm_va_range_destroy_channel`, 580.178.04 `uvm_va_range.c:537-541`).
+            tree.clear_channel_range_and_invalidate(va, (size / PAGE_4K) * PAGE_4K);
         }
         Ok(())
     }
@@ -6114,15 +6122,13 @@ impl Backend for KernelUvmBackend {
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
                 if i > 0 {
-                    tree.clear_channel_range(base, i * PAGE_4K);
-                    tree.flush_rollback_tlb();
+                    tree.clear_channel_range_and_invalidate(base, i * PAGE_4K);
                 }
                 return Ok(status::NO_MEMORY);
             }
         }
         if let Err(st) = tree.flush_tlb_checked() {
-            tree.clear_channel_range(base, length);
-            tree.flush_rollback_tlb();
+            tree.clear_channel_range_and_invalidate(base, length);
             return Ok(st);
         }
         Ok(status::OK)
@@ -6135,8 +6141,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.clear_channel_range(base, (length / PAGE_4K) * PAGE_4K);
-            tree.flush_rollback_tlb();
+            tree.clear_channel_range_and_invalidate(base, (length / PAGE_4K) * PAGE_4K);
         }
         Ok(())
     }
@@ -23626,6 +23631,15 @@ mod tests {
         assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
         assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
         assert_eq!(flushes.get(), 2);
+
+        // Each buffer goes with an invalidate of its own; one that does not complete stays owed.
+        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0000_0000, resources[0].size), Ok(()));
+        assert_eq!(flushes.get(), 3);
+        assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        let _tlb_fail = TlbInvalidateGuard::fails();
+        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0010_0000, resources[1].size), Ok(()));
+        assert_eq!(flushes.get(), 4);
+        assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
     }
 
     #[test]
