@@ -8622,9 +8622,10 @@ fn post_alloc_virtual_sparse(
         // Only allow the caller to drop the VA reservation when every partial sparse
         // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
         // range reserved so it cannot be reused while stale sparse PTEs remain live.
-        let safe_to_drop = g.mem.unsparsify_range(root, range.base, len).is_ok()
-            && g.fb_flush().is_ok()
-            && g.mem.tlb_invalidate(root).is_ok();
+        let unsparsified = g.mem.unsparsify_range(root, range.base, len).is_ok();
+        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        g.mem.retire_detached_tables(root, invalidated);
+        let safe_to_drop = unsparsified && invalidated;
         return Some((st, safe_to_drop));
     }
     trace(
@@ -8714,6 +8715,8 @@ fn pre_free_virtual_sparse(
     let res = g.mem.unsparsify_range(root, range.base, len);
     let flush_ok = g.fb_flush().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+    // tables the free detached are reused only once the GPU's TLB has dropped them
+    g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
     if res.is_err() || !flush_ok || !tlb_ok {
         // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
@@ -17065,6 +17068,8 @@ fn flush_and_invalidate_unmap_root(
         }
         None => g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok(),
     };
+    // tables an unsparsify detached are reused only once the GPU's TLB has dropped them
+    g.mem.retire_detached_tables(root, ok);
     if !ok && deadline_ns.is_some() {
         SCOPED_UNMAP_DEADLINE.store(
             UNMAP_DEADLINE_EXHAUSTED,

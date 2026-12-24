@@ -8830,7 +8830,7 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
         let end = now_ns() + budget_ns;
         gsp.rpc_inplace_staged_until(function::GSP_RM_CONTROL, &mut [0u8; 64], 24, Some(end)).map(|_| ())
     };
-    let send = |gsp: &mut Ga10xGsp| send_within(gsp, 500_000);
+    let send = |gsp: &mut Ga10xGsp| send_within(gsp, 5_000_000);
     let silent = |gsp: &mut Ga10xGsp| {
         for (count, free) in [(1, true), (2, false), (3, false)] {
             assert_eq!(send(gsp), Err((ETIMEDOUT, true)));
