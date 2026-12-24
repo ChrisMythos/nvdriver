@@ -22022,6 +22022,7 @@ mod tests {
     /// table's memory back.
     #[test]
     fn subdevice_actions_beyond_the_old_fixed_table_are_kept() {
+        let _guard = lock_mirror();
         // a GPU id no other test uses: the action table is shared by the tests
         let (gpu, client) = (0x00de_ad39u32, 0xc1d0_0039u32);
         let rc = NV2080_NOTIFIERS_RC_ERROR;
@@ -22075,6 +22076,7 @@ mod tests {
 
     #[test]
     fn display_api_actions_need_a_bound_event() {
+        let _guard = lock_mirror();
         let (gpu, client, disp) = (0x00de_ad38u32, 0xc1d0_0038u32, 0xc370_0038u32);
         let rg = NVC370_NOTIFIERS_RG_SEM;
         // hEvent not on the display API's list: `bindEventNotificationToSubdevice` fails
@@ -22090,6 +22092,7 @@ mod tests {
 
     #[test]
     fn a_refused_display_semaphore_post_is_neither_repeated_nor_requeued() {
+        let _guard = lock_mirror();
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
         let (gpu, client) = (0x0007_00d1u32, 0xc1e0_00d1u32);

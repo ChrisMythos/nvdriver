@@ -529,6 +529,11 @@ a new entry starts at SD-26.
     too. The free of an object above a context DMA, such as its device, can take one that is bound to a channel of the
     client's other device. That binding goes after the free, which answers OK also when the flush is not confirmed,
     because the object is gone; the client then accepts only its teardown.
+    A flush gets 100 ms (`FB_FLUSH_TIMEOUT_US`). The restriction covers the client on all its GPUs, and a later flush
+    that works does not lift it: the memory such a context DMA named can still be there, and its own free would find no
+    binding and not flush. Stock clears the entry without checking a flush (`_instmemClearHashEntry`, 580.178.04
+    `src/nvidia/src/kernel/gpu/disp/inst_mem/disp_inst_mem.c:540`), so its client stays usable. The unbind control
+    (`0x0002_0103`) does as stock and ignores a failed flush.
   - *Scanout memory:* if the free of a framebuffer's memory object or context DMA is not confirmed, the display module
     does not free its video memory but parks it in `nvidia_rs`. It is freed when the free of the display's client is
     confirmed, or GSP-RM was confirmed stopped. The next open of the GPU by the display module looks for the stop and
