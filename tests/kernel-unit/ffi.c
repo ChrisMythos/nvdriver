@@ -767,6 +767,16 @@ UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
+/* A BAR1 window whose word at window offset `o` reads `0x5 << 60 | o / 8`: a test of the block read sees the offset,
+ * the count and the order of the words it gets. */
+int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
+{
+    (void)pci;
+    for (u32 i = 0; i < count; i++)
+        vals[i] = 0x5000000000000000ULL | (rel_off / 8 + i);
+    return 0;
+}
+
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_words, void *, u64, const u32 *, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_put_tgid, void *)

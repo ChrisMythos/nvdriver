@@ -3173,6 +3173,7 @@ struct nv0073_specific_get_connector_data_params {{
 struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
     u8 display_type, connected, internal;
+    u32 physical_location, or_type, or_protocol, or_location;
 }};
 struct nv_rs_kms_device {{
     u32 h_client;
@@ -3224,6 +3225,10 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
+}}
+static void kms_query_connector_or_info(struct nv_rs_kms_device *dev,
+                                        struct nv_rs_kms_connector_info *c) {{
+    (void)dev; c->or_type = 0U; c->or_protocol = 0xffffffffU; c->or_location = 0U;
 }}
 
 {bump_fn}

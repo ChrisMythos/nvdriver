@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_wc_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_wc_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_wc_read64(pci: *mut c_void, rel_off: u64, value: *mut u64) -> i32;
+    fn nv_rs_pci_bar1_wc_read_block(pci: *mut c_void, rel_off: u64, vals: *mut u64, count: u32) -> i32;
     fn nv_rs_pci_bar1_wc_write64(pci: *mut c_void, rel_off: u64, value: u64) -> i32;
     fn nv_rs_pci_bar1_wc_write64_batch(
         pci: *mut c_void,
@@ -977,6 +978,29 @@ impl Ga10xMem {
             floor: self.pt_wc_floor,
             top: self.int_top,
         })
+    }
+
+    /// `out.len()` consecutive words from `fb`. When the BAR1 window holds them and they fill at least one 64-byte
+    /// line they come in one copy, which costs about one uncached read per line instead of one per word (#2506);
+    /// otherwise each is a [`Self::rd64`].
+    /// Every word of `out` is written when it returns.
+    fn rd64_block(&self, fb: u64, out: &mut [core::mem::MaybeUninit<u64>]) {
+        let count = u32::try_from(out.len()).unwrap_or(0);
+        if !self.zero_fb
+            && count >= 8
+            && (fb & 7) == 0
+            && let Some(rel) = self.pt_wc_off(fb, u64::from(count) * 8)
+            // SAFETY: `regs.0` is the live PCI adapter handle whose BAR1 WC window is mapped while `pt_wc` holds
+            // (`pt_wc_off` checked it and that `[rel, rel + count * 8)` lies in the window); `out` is a valid,
+            // uniquely borrowed buffer of `count` words (`MaybeUninit<u64>` has `u64`'s layout), which the call
+            // writes in full when it returns 0.
+            && unsafe { nv_rs_pci_bar1_wc_read_block(self.regs.0, rel, out.as_mut_ptr().cast(), count) } == 0
+        {
+            return;
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            o.write(self.rd64(fb + (i as u64) * 8));
+        }
     }
 
     pub fn wr64(&self, fb: u64, v: u64) {
@@ -3027,7 +3051,14 @@ impl Ga10xMem {
             let mut v3t = V3RootTables { mem: self, root };
             return fw::v3_sparsify(&mut v3t, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
+        let mut slots = Pd0Slots::new();
+        let mut last_slot = u64::MAX;
         while rem > 0 {
+            // A slot visited again was written by the visit before.
+            if cur_va >> 21 == last_slot {
+                slots.forget();
+            }
+            last_slot = cur_va >> 21;
             // Fast path 1: 512 MiB aligned PD1 sparse entry.
             if (cur_va & 0x1fff_ffff) == 0 && rem >= 0x2000_0000 {
                 let pd1 = self.ensure_pd1(root, cur_va)?;
@@ -3047,9 +3078,10 @@ impl Ga10xMem {
 
             // Fast path 2: 2 MiB aligned PD0 sparse DUAL_PDE entry.
             let pd0 = self.ensure_pd0(root, cur_va)?;
-            let slot_off = ((cur_va >> 21) & 0xff) * 16;
-            let low = self.rd64(pd0 + slot_off);
-            let high = self.rd64(pd0 + slot_off + 8);
+            let slot = (cur_va >> 21) & 0xff;
+            let slot_off = slot * 16;
+            let ahead = ((cur_va & 0x1f_ffff) + rem).div_ceil(0x20_0000);
+            let (low, high) = slots.get(self, pd0, slot, ahead);
             if (cur_va & 0x1f_ffff) == 0 && rem >= 0x20_0000 {
                 if low == 0 && high == 0 {
                     self.wr64(pd0 + slot_off, SPARSE_PDE);
@@ -3127,8 +3159,11 @@ impl Ga10xMem {
             return fw::v3_unsparsify(&mut v3t, root, cur_va, rem >> 12).map_err(|_| ENOMEM);
         }
         // The 512 MiB entry is read once for all the 2 MiB slots under it: nothing below changes it (stock reads none
-        // of these, #2506).
+        // of these, #2506). The slots of a region are read ahead in blocks: each is visited once and the visit writes
+        // only that slot.
+        let mut slots = Pd0Slots::new();
         while rem > 0 {
+            slots.forget();
             let region = rem.min(0x2000_0000 - (cur_va & 0x1fff_ffff));
             let Some(pd1) = self.find_pd1(root, cur_va) else {
                 cur_va += region;
@@ -3157,7 +3192,13 @@ impl Ga10xMem {
             let region_end = cur_va + region;
             while cur_va < region_end {
                 let step = (region_end - cur_va).min(0x20_0000 - (cur_va & 0x1f_ffff));
-                self.unsparsify_slot(root, pd0, cur_va, step)?;
+                let slot = pd0.map(|pd0| {
+                    let idx = (cur_va >> 21) & 0xff;
+                    let ahead = ((cur_va & 0x1f_ffff) + (region_end - cur_va)).div_ceil(0x20_0000);
+                    let (low, high) = slots.get(self, pd0, idx, ahead);
+                    (pd0 + idx * 16, low, high)
+                });
+                self.unsparsify_slot(root, slot, cur_va, step)?;
                 cur_va += step;
                 rem -= step;
             }
@@ -3165,17 +3206,14 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot, whose PD0 table is `pd0` (`None`: the
-    /// 512 MiB entry is not a directory).
+    /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot: `slot` is its PD0 entry's address and its
+    /// low and high words (`None`: the 512 MiB entry is not a directory).
     #[inline(never)]
-    fn unsparsify_slot(&mut self, root: u64, pd0: Option<u64>, va: u64, len: u64) -> Result<(), i32> {
-        if let Some(pd0) = pd0 {
-            let slot_off = ((va >> 21) & 0xff) * 16;
-            let low = self.rd64(pd0 + slot_off);
-            let high = self.rd64(pd0 + slot_off + 8);
+    fn unsparsify_slot(&mut self, root: u64, slot: Option<(u64, u64, u64)>, va: u64, len: u64) -> Result<(), i32> {
+        if let Some((entry, low, high)) = slot {
             if low == SPARSE_PDE && high == 0 {
                 if (va & 0x1f_ffff) == 0 && len == 0x20_0000 {
-                    self.wr64(pd0 + slot_off, 0);
+                    self.wr64(entry, 0);
                 } else {
                     let pt_idx = (va >> 12) & 0x1ff;
                     let small_pt = self.prepare_small_pt(root, va, pt_idx, len >> 12)?;
@@ -3372,6 +3410,50 @@ impl Ga10xMem {
             ExposurePolicy::LegacySplit
         };
         ExposedEngines::from_report(&self.info.engine_caps, policy)
+    }
+}
+
+/// PD0 slots read ahead: the low and high words of up to [`Pd0Slots::SLOTS`] consecutive 2 MiB slots of one PD0
+/// table, read in one [`Ga10xMem::rd64_block`] by a walk that visits them in order. The walk writes only the slot it
+/// is on, so the others stay valid; it calls [`Pd0Slots::forget`] before it visits a slot again.
+struct Pd0Slots {
+    pd0: u64,
+    first: u64,
+    n: u64,
+    /// `words[..2 * n]` are written.
+    words: [core::mem::MaybeUninit<u64>; 2 * Pd0Slots::SLOTS as usize],
+}
+
+impl Pd0Slots {
+    /// Eight slots are two 64-byte lines.
+    const SLOTS: u64 = 8;
+
+    fn new() -> Self {
+        Self {
+            pd0: 0,
+            first: 0,
+            n: 0,
+            words: [const { core::mem::MaybeUninit::uninit() }; 2 * Self::SLOTS as usize],
+        }
+    }
+
+    fn forget(&mut self) {
+        self.n = 0;
+    }
+
+    /// The low and high words of `slot` in the table `pd0`; on a miss it reads up to `ahead` slots from `slot`
+    /// (`ahead` counts `slot` itself; the walk will visit them).
+    fn get(&mut self, mem: &Ga10xMem, pd0: u64, slot: u64, ahead: u64) -> (u64, u64) {
+        if self.pd0 != pd0 || slot < self.first || slot >= self.first + self.n {
+            let n = ahead.clamp(1, Self::SLOTS).min(256 - slot);
+            mem.rd64_block(pd0 + slot * 16, &mut self.words[..(2 * n) as usize]);
+            self.pd0 = pd0;
+            self.first = slot;
+            self.n = n;
+        }
+        let i = (2 * (slot - self.first)) as usize;
+        // SAFETY: `slot` is in `[first, first + n)`, so `i + 1 < 2 * n`, and `rd64_block` wrote `words[..2 * n]`.
+        unsafe { (self.words[i].assume_init(), self.words[i + 1].assume_init()) }
     }
 }
 
@@ -3901,6 +3983,94 @@ mod tests {
             assert_eq!(mem.rd64(pd0 + i * 16), 0, "slot {i} after unsparsify");
         }
         assert_eq!(mem.probe4k(root, next).1, (0x2000_0000 >> 4) | 1);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn rd64_block_reads_the_window_in_one_copy() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+
+        // The window is the top 64 KiB of the area; the fixture's block read returns `0x5 << 60 | offset / 8` for the
+        // word at each window offset (`tests/kernel-unit/ffi.c`), and a word read one at a time would abort.
+        let floor = mem.int_top - 0x1_0000;
+        mem.pt_wc = true;
+        mem.pt_wc_floor = floor;
+        mem.zero_fb = false;
+        let mut out = [const { core::mem::MaybeUninit::<u64>::uninit() }; 16];
+        mem.rd64_block(floor + 0x2340, &mut out);
+        mem.zero_fb = true;
+        mem.pt_wc = false;
+        for (i, w) in out.iter().enumerate() {
+            // SAFETY: `rd64_block` writes every word of `out`.
+            assert_eq!(unsafe { w.assume_init() }, 0x5000_0000_0000_0000 | (0x2340 / 8 + i as u64), "word {i}");
+        }
+
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn sparsify_range_reads_slots_ahead_across_blocks_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // Ten slots, more than one block of slots read ahead: slot 3 holds a 4 KiB page (a Small-PT), slot 5 a
+        // 2 MiB page, the rest nothing.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + (3 << 21) + 0x5000, 0x2000_0000, false).unwrap();
+        mem.map4k_range_vram(root, base + (5 << 21), 0x4000_0000, 512, 0).unwrap();
+        let pd0 = mem.find_pd0(root, base).unwrap();
+        let leaf = mem.rd64(pd0 + 5 * 16);
+        assert_eq!(leaf & 1, 1, "slot 5 is a 2 MiB page");
+        mem.sparsify_range(root, base, 10 << 21).unwrap();
+        for i in 0..10u64 {
+            let (low, high) = (mem.rd64(pd0 + i * 16), mem.rd64(pd0 + i * 16 + 8));
+            match i {
+                3 => {
+                    assert_eq!(low, 0, "slot 3 has no Big-PT");
+                    assert_eq!(mem.probe4k(root, base + (3 << 21) + 0x9000).1, SPARSE_PTE);
+                }
+                5 => assert_eq!((low, high), (leaf, 0), "slot 5 keeps its 2 MiB page"),
+                _ => assert_eq!((low, high), (SPARSE_PDE, 0), "slot {i}"),
+            }
+        }
+        assert_eq!(mem.rd64(pd0 + 10 * 16), 0, "slot 10 is outside the range");
+        // Freeing the range again leaves no page and no sparse entry in any of the ten slots.
+        mem.unsparsify_range(root, base, 10 << 21).unwrap();
+        for i in 0..10u64 {
+            let low = mem.rd64(pd0 + i * 16);
+            assert!(low != SPARSE_PDE && low & 1 == 0, "slot {i} after unsparsify: {low:#x}");
+            for page in [0u64, 0x5000, 0x9000, 0x1f_f000] {
+                assert_eq!(mem.probe4k(root, base + (i << 21) + page).1, 0, "slot {i} page {page:#x}");
+            }
+        }
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
         assert!(sys_pool.close());
