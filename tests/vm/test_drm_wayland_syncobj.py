@@ -1013,6 +1013,12 @@ int main(void) {
     assert(foreign.refs == 0 && list_empty(&foreign.cb_list) && list_empty(&nv_rs_pending_waits));
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
+    /* Values that do not increase: success without waiting, as stock; no reference is taken. */
+    wp.pre_wait_value = 2;
+    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
+    assert(gem.base.refs == 1 && g_mod_refs == 0 && list_empty(&nv_rs_pending_waits));
+    wp.pre_wait_value = 1;
+
     /* 4. Error & already-signaled paths of SEMSURF_FENCE_WAIT all balance mod_refs == 0. */
     init_semsurf_ctx(&gem, &ss);
     init_foreign_fence(&foreign, true); /* -ENOENT inline path */
@@ -2244,6 +2250,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
+                extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_prepare_scanout("),
             ]
@@ -2312,6 +2319,8 @@ static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 
 struct ida { uint64_t bits[1024]; };
 static int live_ida_slots = 0;
@@ -2368,6 +2377,8 @@ struct nv_rs_kms_memory {
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
     struct page **pages; u32 cpu_cache; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
 };
+struct sg_table { int dummy; };
+struct device { int dummy; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
@@ -2375,9 +2386,10 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
     bool exported;
-    void *sysmem_dma_sgt;
-    void *sysmem_dma_dev;    bool disowned;
+    bool disowned;
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
@@ -2415,6 +2427,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         return 0;
     }
     return 1;
+}
+struct file { int dummy; };
+static int nv_rs_modeset_import_rm_file(u32 h_client, struct file *filp, u32 h_parent,
+                                        u32 *h_object) {
+    (void)h_client; (void)filp; (void)h_parent; (void)h_object;
+    if (fail_import_ctrl) return -22;
+    live_mem_handles++;
+    return 0;
 }
 static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out) {

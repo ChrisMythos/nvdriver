@@ -3553,7 +3553,9 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_device *dev;
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, vblank_irq_slot;
+    bool vblank_irq_armed;
     u32 vblank_seq;
+    u64 virt_vblank_seq, sem_hw_seq;
     spinlock_t vblank_work_lock;
     mutex_t vblank_deliver_lock;
     int vblank_work;
@@ -3582,6 +3584,7 @@ struct nv_rs_kms_device {{
     mutex_t scanout_bind_lock, commit_lock;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head vblank_sem_list;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3650,9 +3653,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
         d->win_ready[h] = true;
     }}
 }}
-static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{ (void)t;(void)g;(void)h;(void)z;(void)f;(void)a;
+static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a, bool *armed) {{ (void)t;(void)g;(void)z;(void)f;(void)a;
     if (probe_channels)
         ++irq_calls;
+    if (armed)
+        *armed = h == 1U;
     return -1;
 }}
 static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; }}
@@ -3825,6 +3830,8 @@ static void test_partial_window_open(void) {{
         detached_windows = freed_windows = core_frees = client_frees = 0;
         assert(kms_open_device(0x10U, &dev) == 0 && dev && dev->win_ready[missing]);
         assert(irq_calls == 1 + dev->num_heads);
+        /* A head whose vblank IRQ cannot be armed is recorded and does not fail the open. */
+        assert(!dev->heads[0].vblank_irq_armed && dev->heads[1].vblank_irq_armed);
         kms_close_device(dev);
         assert(gpu_closes == 2 && core_frees == 1 && client_frees == 1);
         assert(freed_windows == (1U << NV_RS_KMS_MAX_HEADS) - 1);
@@ -4435,6 +4442,7 @@ static bool ca_multi, ca_rgb8;
 {commit_fn}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{
@@ -5295,6 +5303,8 @@ int main(void) {{
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
+        broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
         alloc_abi = "\n".join(
             line for line in src.splitlines()
@@ -5328,12 +5338,21 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
 {alloc_abi}
+#define WRITE_ONCE(x, v) ((x) = (v))
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int fail_copy_to_user;
+static void (*during_copy_to_user)(void);
+static int copy_to_user(void *dst, const void *src, size_t n) {{
+    void (*hook)(void) = during_copy_to_user;
+    during_copy_to_user = NULL;
+    if (hook) hook();
+    if (fail_copy_to_user) return 1;
+    memcpy(dst, src, n); return 0;
+}}
 static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -5354,11 +5373,25 @@ struct nv_rs_kms_device_slot {{
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 }};
+#define NV_RS_KMS_EVENT_QUEUE_CAP 8U
+struct nv_rs_kms_event_item {{ u32 type, device_handle, disp_handle, head; u64 seq, reserved; }};
 struct nv_rs_modeset_file {{
     int lock;
     u32 next_handle;
+    bool abi_620;
+    bool abi_committed;
+    u32 abi_replies;
+    struct nv_rs_modeset_file *open_link;
+    int event_wq;
+    u32 event_interest_mask, ev_head, ev_tail;
+    struct nv_rs_kms_event_item events[NV_RS_KMS_EVENT_QUEUE_CAP];
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
+static struct nv_rs_modeset_file *nv_rs_modeset_open_files;
+#define READ_ONCE(x) (x)
+#define smp_store_release(p, v) (*(p) = (v))
+#define wake_up_interruptible(q) ((void)(q))
+#define list_for_each_entry(f, head, m) for (f = *(head); f; f = f->m)
 
 static bool virtual_display = true;
 static u32 mock_gpu_count = 1U;
@@ -5398,7 +5431,38 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
 }}
 
 {open_for_rm}
+{reply_failed}
 {alloc_dev}
+{broadcast}
+
+static struct nv_rs_modeset_file *race_file;
+static const char *race_version;
+static bool race_copy_fails;
+static long race_rc;
+/* While an ALLOC_DEVICE copies its reply: FREE_DEVICE of its device, then a second ALLOC_DEVICE. */
+static void race_free_and_alloc(void) {{
+    u8 buf[1024] = {{0}};
+    struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
+    struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
+    int outer = fail_copy_to_user;
+
+    race_file->devices[0].in_use = false;
+    race_file->devices[0].kms_dev = NULL;
+    memcpy(req->version_string, race_version, strlen(race_version));
+    fail_copy_to_user = race_copy_fails;
+    race_rc = nv_rs_modeset_alloc_device(race_file, &p);
+    fail_copy_to_user = outer;
+}}
+/* A failed 620 call, then a 580 one, while the first 620 reply is still being copied. */
+static void race_failed_620_then_580(void) {{
+    race_version = "620.73.04";
+    race_copy_fails = true;
+    race_free_and_alloc();
+    assert(race_rc == -EFAULT);
+    race_version = "580.178.04";
+    race_copy_fails = false;
+    race_free_and_alloc();
+}}
 
 int main(void) {{
     struct nv_rs_modeset_file f;
@@ -5445,6 +5509,91 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+
+    /* Failed first 620 allocation unlatches; a later 580 allocation may proceed. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    req->rm_device_id = 0U;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.devices[0].in_use);
+    assert(!f.abi_replies && !f.abi_620);
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && !f.abi_620);
+
+    /* A committed 620 latch survives last FREE_DEVICE and a later failed allocation. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    f.devices[0].in_use = false;
+    f.devices[0].kms_dev = NULL;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.devices[0].in_use);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+
+    /* A reply being copied holds its ABI, whatever happens to its device meanwhile: a failed
+     * allocation does not drop it and one of the other ABI is refused. */
+    race_file = &f;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    during_copy_to_user = race_failed_620_then_580;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(race_rc == -EINVAL);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+
+    /* The first call fails, the one inside it succeeded: the ABI stays. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_version = "620.73.04";
+    race_copy_fails = false;
+    during_copy_to_user = race_free_and_alloc;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT && race_rc == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+
+    /* Both fail: the last one out drops it. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_copy_fails = true;
+    during_copy_to_user = race_free_and_alloc;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT && race_rc == -EFAULT);
+    assert(!f.abi_replies && !f.abi_committed && !f.abi_620);
+    fail_copy_to_user = 0;
+
+    /* Event interest declared before the first ALLOC_DEVICE: a hotplug is queued for a 580
+     * client, and never for a 620 one, which could not drain it. Leftovers are dropped. */
+    nv_rs_modeset_open_files = &f;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    f.event_interest_mask = 1U;
+    memset(buf, 0, sizeof(buf));
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head != f.ev_tail);
+    f.devices[0].in_use = false;
+    f.abi_committed = false; /* as after a 580 allocation whose reply failed */
+    memcpy(req->version_string, "620.73.04", 9);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.ev_head == f.ev_tail);
+    f.devices[0].dynamic_dpy_interest_mask = 1U;
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head == f.ev_tail);
     return 0;
 }}
 """

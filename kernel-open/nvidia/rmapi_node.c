@@ -11223,6 +11223,21 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
     return nv_rs_rmapi_fd_owner(descriptor, true);
 }
 
+/* Owner token of a retained `/dev/nvidiactl` export file, or 0 when `filp` is not one.
+ * The caller already holds a reference, so this does not fget. */
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp)
+{
+    struct nv_rs_rmapi_file *context;
+
+    if (!filp)
+        return 0;
+    context = filp->private_data;
+    if (filp->f_op == &nv_rs_rmapi_operations && context && context->gpu < 0)
+        return context->owner;
+    return 0;
+}
+
 /* The init-namespace TGID `pid` as the calling task's PID namespace sees it
  * (stock os_find_ns_pid: pid_vnr), or 0 when that namespace cannot see it. */
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);

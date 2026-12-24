@@ -3144,8 +3144,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	bool closing_early;
 	int idx, ret = 0;
 
-	if (p->pre_wait_value >= p->post_wait_value)
-		return -EINVAL;
+	/* As stock (620.85.02 nvidia-drm-fence.c:1656-1662): logged, and success without waiting. */
+	if (p->pre_wait_value >= p->post_wait_value) {
+		pr_err_ratelimited("nvidia_rs_drm: non-monotonic wait values %llu, %llu\n",
+				   p->pre_wait_value, p->post_wait_value);
+		return 0;
+	}
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
