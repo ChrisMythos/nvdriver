@@ -3101,7 +3101,7 @@ int main(void) {
         macro_defs = "\n".join(
             m.group(0)
             for m in re.finditer(
-                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|MIGRATE|MAP_EXTERNAL_ALLOCATION|EXPORT_DMABUF)\b[^\n]*",
+                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION|EXPORT_DMABUF)\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3182,6 +3182,11 @@ static bool pageable_access = false; /* nv_rs_uvm_file_pageable_access: the VA s
 static int hmm_register_result = 0;
 static int hmm_registers = 0;
 static int hmm_refusals = 0;
+static unsigned int nv_rs_uvm_proc_live = 0;
+static unsigned int nv_rs_uvm_proc_gen = 0;
+static bool nv_rs_uvm_proc_exists = false;
+static int proc_lookups = 0;
+static int proc_gen_changes = 0; /* lookups during which the built-in tree is created or removed */
 static struct mock_state mock_state, mock_other_state;
 static struct file mock_target_file;
 static struct nv_rs_uvm_handle mock_other_handle;
@@ -3212,6 +3217,11 @@ static void reset_state(void) {{
     hmm_register_result = 0;
     hmm_registers = 0;
     hmm_refusals = 0;
+    nv_rs_uvm_proc_live = 0;
+    nv_rs_uvm_proc_gen = 0;
+    nv_rs_uvm_proc_exists = false;
+    proc_lookups = 0;
+    proc_gen_changes = 0;
     in_window = NULL;
     mock_mm = (struct mm_struct){{ .users = 1, .grabs = 1 }};
     mock_state = (struct mock_state){{ 0 }};
@@ -3383,6 +3393,16 @@ static int nv_rs_hmm_register_mm(struct mm_struct *mm) {{
     assert(mm == &mock_mm);
     hmm_registers++;
     return hmm_register_result;
+}}
+static bool nv_rs_uvm_proc_tree_exists(void) {{
+    no_lock_held(); /* the path lookup can block */
+    proc_lookups++;
+    if (proc_gen_changes) {{
+        proc_gen_changes--;
+        nv_rs_uvm_proc_gen++;
+        return false;
+    }}
+    return true;
 }}
 static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *va) {{
     no_lock_held(); /* takes nv_rs_uvm_lock itself */
@@ -3661,6 +3681,28 @@ int main(void) {{
     assert(mm_gets == 1 && mock_mm.users == 2 && mock_mm.grabs == 1);
     assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 1);
     assert(file_ioctl_calls == 2 && ioctl_state_mutations == 1);
+
+    /* 6a. UVM_REGISTER_GPU looks for a foreign procfs tree with no lock held, again when the built-in tree changed
+     *     meanwhile, and runs once, under both locks. Not needed while the built-in tree is live. */
+    for (int changes = 0; changes < 3; changes++) {{
+        reset_state();
+        proc_gen_changes = changes;
+        assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_REGISTER_GPU, (unsigned long)user_buf) == 0);
+        no_lock_held();
+        assert(proc_lookups == changes + 1 && nv_rs_uvm_proc_exists);
+        assert(file_ioctl_calls == 1 && rm_lock_calls == changes + 2);
+        assert(kvmalloc_calls == 1 && kvfree_calls == 1 && copy_to_user_calls == 1);
+    }}
+    reset_state();
+    nv_rs_uvm_proc_live = 1;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_REGISTER_GPU, (unsigned long)user_buf) == 0);
+    assert(proc_lookups == 0 && !nv_rs_uvm_proc_exists && file_ioctl_calls == 1 && rm_lock_calls == 1);
+    /* a signal while the locks are taken again after the lookup */
+    reset_state();
+    fail_rm_on_call = 2;
+    assert(nv_rs_uvm_ioctl(&f, NV_RS_UVM_REGISTER_GPU, (unsigned long)user_buf) == -ERESTARTSYS);
+    no_lock_held();
+    assert(proc_lookups == 1 && file_ioctl_calls == 0 && kvfree_calls == 1 && copy_to_user_calls == 0);
 
     mm_references();
     return 0;
