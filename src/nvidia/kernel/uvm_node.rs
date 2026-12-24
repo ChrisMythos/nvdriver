@@ -11898,20 +11898,13 @@ mod tests {
         }
         assert!(taken_flushes().is_empty() && !flush_flag());
 
-        // The program unregisters the lost GPU VA space. Its tree stays until the detached root is invalidated,
-        // which needs the GPU, so the test retires it as that does; the next drain frees the range.
+        // The program unregisters the lost GPU VA space. The GPU was confirmed stopped, so its tree goes at once, and the
+        // drain this schedules frees the range.
+        let scheduled = drains_scheduled();
         KernelUvmBackend::default().destroy_gpu_va_space(u64::from(LOST_GPU)).unwrap();
-        assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ok);
+        assert_eq!(drains_scheduled(), scheduled + 1);
         assert!(managed_range(before).pending_free && taken_flushes().is_empty());
-        // SAFETY: as above.
-        unsafe {
-            with_rmapi_lock(|| {
-                let trees = (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice();
-                let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
-                retire_page_trees(trees, pools, |tree| tree.gpu_id == LOST_GPU);
-            })
-        };
-        assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ok);
+        drain_deferred_tlb_and_frees(true);
         assert_eq!(taken_flushes(), [GPU]);
         assert!(!managed_range(before).pending_free);
     }
