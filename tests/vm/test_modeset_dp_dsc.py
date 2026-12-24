@@ -6233,6 +6233,7 @@ static bool drm_atomic_crtc_needs_modeset(struct drm_crtc_state *s) { return s->
 static int drm_modeset_lock(int *m, void *ctx) { (void)m; (void)ctx; locks++; return lock_error; }
 static bool completion_done(struct completion *c) { return c->done; }
 static long wait_for_completion_interruptible_timeout(struct completion *c, long t) { (void)c; (void)t; waits++; return wait_result; }
+#define NV_RS_WAIT_TIMEOUT(module, expired, budget_ms, ...) ({ (void)(budget_ms); (expired); })
 '''
         main = r'''
 int main(void) {
