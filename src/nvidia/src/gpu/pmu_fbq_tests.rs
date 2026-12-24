@@ -42,6 +42,8 @@ struct Model {
     fail_init_done: Option<NvStatus>,
     /// `(unit, func, byte16)` captured on each published `LPQ_HEAD` store.
     published_lpq: Vec<(u8, u8, u8)>,
+    /// Optional inspection of an LPQ element before a reply can overwrite it.
+    inspect_lpq_post: Option<fn(&[u8])>,
 }
 
 impl Model {
@@ -64,6 +66,7 @@ impl Model {
             fan_binding: None,
             fail_init_done: None,
             published_lpq: Vec::new(),
+            inspect_lpq_post: None,
         }
     }
 
@@ -149,6 +152,9 @@ impl Io for Model {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if offset == LPQ_HEAD {
             let elem = self.element(value.wrapping_add(ELEMENTS - 1) % ELEMENTS);
+            if let Some(inspect) = self.inspect_lpq_post {
+                inspect(elem);
+            }
             self.published_lpq
                 .push((elem[0x15], elem[0x16], elem[0x24]));
         }
@@ -3383,6 +3389,149 @@ fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     assert!(t.is_fixed_surface_held(td));
 }
 
+#[test]
+fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
+    use crate::gpu::pmu_clk_vf_status::{build_clk_vf_point_get_status_rpc, HEADER_BYTES};
+
+    for checksum_error in [0, 1] {
+        let (mut model, mut transport) = ready();
+        let lpq = LPQ_OFFSET as usize;
+        model.surface[lpq..lpq + COMMAND_ELEMENT as usize].fill(0xa5);
+        let heap_before = command_free(&transport);
+        model.inspect_lpq_post = Some(|element| {
+            // Slot 0, reservation 0x138 (request 0x14 + scratch 0x110 + FBQ
+            // overhead/alignment), heap offset 0x100, sequence 1.
+            assert_eq!(
+                hex(&element[..0x14]),
+                "00000000380100010d0c01010000000014010000"
+            );
+            // Transport presets status at +4. Class 0x05, selector 0x01.
+            assert_eq!(
+                hex(&element[0x14..0x28]),
+                "000d00001b000000000000000000000005010000"
+            );
+            assert!(element[0x28..].iter().all(|&byte| byte == 0));
+        });
+        model.replies = vec![(1, 1, 1, 0, 0, checksum_error, 4)];
+        let mut request = build_clk_vf_point_get_status_rpc();
+        let outcome = transport.execute_with_scratch_outcome(
+            &mut model,
+            Queue::Low,
+            &mut request,
+            HEADER_BYTES,
+            None,
+        );
+        assert_eq!(
+            outcome,
+            outcome_of(
+                Ok(NvStatus::OK),
+                true,
+                ReplyCopy::CallerFull,
+                checksum_error != 0
+            )
+        );
+        assert_eq!(outcome.has_clean_caller_reply(), checksum_error == 0);
+        assert_eq!(
+            request[0x10], 0x77,
+            "the model's reply byte reached the caller"
+        );
+        assert_eq!(model.published_lpq, [(0x0d, 0, 5)]);
+        assert_eq!(command_free(&transport), heap_before);
+    }
+}
+
+#[test]
+fn gv100_vf_output_copy_requires_clean_retirement() {
+    use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
+
+    let start = CLK_VF_POINT_STATUS_OFFSET;
+    let end = start + RM_WINDOW_BYTES;
+    let output_read = format!("l:{:x}+{RM_WINDOW_BYTES:x}", SURFACE + start as u64);
+    for (flags, status, checksum_error, fail_retire, expected) in [
+        (0, 0, 0, false, Ok(())),
+        (2, 0, 0, false, Err(INVALID_STATE)),
+        (0, 0x13, 0, false, Err(TIMEOUT)),
+        (0, 0, 1, false, Err(INVALID_STATE)),
+        (0, 0, 0, true, Err(NvStatus(0x999))),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.surface.resize(end, 0xa5);
+        model.surface[start] = 0x12;
+        model.surface[end - 1] = 0x34;
+        model.replies = vec![(1, 1, 1, flags, status, checksum_error, 4)];
+        model.fail_head_after_successful_copy = fail_retire;
+
+        let mut bytes = vec![0; RM_WINDOW_BYTES];
+        let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+        assert_eq!(transport.read_gv100_vf_status(&mut model, out), expected);
+        assert_eq!(
+            transport.is_fixed_surface_held(FixedSurface::ClkVfPointStatus),
+            fail_retire || checksum_error != 0
+        );
+        if expected.is_ok() {
+            assert_eq!(out, &model.surface[start..end]);
+            let retire = model
+                .trace
+                .iter()
+                .rposition(|entry| entry == "r:10a804:1")
+                .unwrap();
+            assert!(retire < model.trace.len() - 1);
+            assert_eq!(model.trace.last(), Some(&output_read));
+        } else {
+            assert!(out.iter().all(|&byte| byte == 0));
+            assert!(!model.trace.contains(&output_read));
+        }
+    }
+}
+
+#[test]
+fn gv100_vf_output_timeout_waits_for_clean_matching_late_retirement() {
+    use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
+
+    let (mut model, mut transport) = ready();
+    let surface = FixedSurface::ClkVfPointStatus;
+    let mut bytes = vec![0; RM_WINDOW_BYTES];
+    let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+    let heap_before = command_free(&transport);
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(1));
+    assert!(transport.cancelled_offset(1).is_some());
+
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    for (sequence, checksum_error, result) in [
+        (2, 0, Err(NOT_SUPPORTED)),
+        (1, 1, Err(INVALID_STATE)),
+        (1, 0, Ok(())),
+    ] {
+        enqueue_raw(
+            &mut model,
+            &reply_message(
+                sequence,
+                (0, 0, transport.next_number, 0, 0, checksum_error, 4),
+            ),
+        );
+        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(transport.is_fixed_surface_held(surface), result.is_err());
+    }
+    assert_eq!(command_free(&transport), heap_before);
+    assert!(out.iter().all(|&byte| byte == 0));
+
+    let output_read = format!(
+        "l:{:x}+{RM_WINDOW_BYTES:x}",
+        SURFACE + CLK_VF_POINT_STATUS_OFFSET as u64
+    );
+    assert!(!model.trace.contains(&output_read));
+}
+
 fn outcome_of(
     status: Result<NvStatus, NvStatus>,
     published: bool,
@@ -4499,6 +4648,43 @@ mod fan_session_tests {
         assert_eq!(gs.unload_pmu_fan(&mut t_gated, &mut gated), Ok(()));
         assert_eq!(gated.irqstat, 0);
         assert_eq!(session_tuple(&gs, &t_gated, &gated), FREE_UNCONFIRMED);
+    }
+
+    #[test]
+    fn orphaned_fan_load_timeout_retains_ownership_after_falcon_halt() {
+        let (mut model, mut transport) = {
+            let (mut model, mut transport, mut startup) =
+                new_configured_session(ACTIVE_SCI_SUMMARY);
+            model.checks = vec![TIMEOUT.0];
+            assert_eq!(
+                startup.load_pmu_fan(&mut transport, &mut model),
+                PmuFanLoadReply::Uncertain(0x8000_0000 | TIMEOUT.0)
+            );
+            assert_eq!(model.published_lpq, [(0x12, 1, 1)]);
+            (model, transport)
+        };
+        let cancelled = transport.cancelled_offset(1).expect("published fan load");
+        let free_before = command_free(&transport);
+
+        // The startup handle is gone. A halt is not a clean fan unload or reply retirement.
+        transport.mark_falcon_halted();
+        assert!(transport.is_falcon_halted());
+        let mut rollback = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+        model.trace.clear();
+        assert_eq!(
+            rollback.unload_pmu_fan(&mut transport, &mut model),
+            Err(INVALID_STATE.0)
+        );
+        assert!(model.trace.is_empty());
+        assert_eq!(transport.cancelled_offset(1), Some(cancelled));
+        assert_eq!(command_free(&transport), free_before);
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+
+        transport.shut_down();
+        let newer = bound_model(&transport, 1, 2);
+        assert!(Gv100CoolingSession::new(&mut transport, &newer).is_none());
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
     }
 
     /// Peers, transport identity (including pointer-ignoring providers and same-storage
