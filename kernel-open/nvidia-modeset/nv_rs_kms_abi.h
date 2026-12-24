@@ -345,7 +345,8 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      3U
+/* 4: nv_rs_kms_semsurf_cb_t passes the completion error. */
+#define NV_RS_KMS_ABI_VERSION      4U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

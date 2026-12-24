@@ -1563,7 +1563,11 @@ pub(crate) fn retry_unretired_vas_scoped(g: &mut Ga10xGpu, root: u64, space_id: 
     if !flush_and_invalidate_tlb_until(g, root, None) {
         return false;
     }
-    let _ = retire_unretired_ctx_for_root(g, root, None, &mut || 0);
+    if !retire_unretired_ctx_for_root(g, root, None, &mut || 0) {
+        // The space keeps its record until its context backings are gone, as in `retry_unretired_vas_until`: the next
+        // targeted retry finds them by it.
+        return false;
+    }
     let n = g.objs.unretired_vas.len();
     let mut remaining = false;
     let mut matched = false;
@@ -7884,6 +7888,16 @@ pub(crate) mod tests {
                     !is_vas_space_unretired(g, base + 0xf000, 999),
                     "tlb_invalidated root-0 ZERO_FB ctx must not block unrelated VA space retirement"
                 );
+
+                // The scrubber's targeted retry reports the failure too and keeps the VA root + ctx records.
+                assert!(
+                    !retry_unretired_vas_scoped(g, root_zfb, 502),
+                    "scoped retry must not report the VA space retired while eviction fails"
+                );
+                assert_ne!(bitmap[0] & (1 << 5), 0);
+                assert_ne!(bitmap[0] & (1 << 6), 0);
+                assert!(has_matching_unretired_vas(g, root_zfb, 502, client_a));
+                assert!(!has_retired_vas(g, root_zfb, 502));
 
                 // Pass 1 targeted + wildcard retries while eviction still fails -> both return
                 // Some(false) with 0 extra TLB invalidations and keep VA root + ctx records intact.
