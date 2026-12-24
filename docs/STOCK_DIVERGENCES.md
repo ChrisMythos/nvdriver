@@ -610,6 +610,7 @@ a new entry starts at SD-26.
     device or client above it either, so it waits for a missing reply only once per GPU. Only the display module's
     semaphore surface controls that run without the RM API lock
     (`fast_semsurf_control`) still work: they use the surface's own system memory, which stays, and not GSP-RM.
+    Waits it registered on such a surface before still complete too, until its file is closed.
     When the free of such a surface is refused, its waiters with a kernel callback go nevertheless, because the display
     module releases them whatever the status. UVM refuses new work in the client's GPU address space, but an `mmap` of
     managed memory still maps there: it does not hold the lock of the client table, and its pages are freed only after

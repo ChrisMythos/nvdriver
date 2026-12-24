@@ -14466,6 +14466,7 @@ where
 #[inline(never)]
 pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
     unpublish_fast_semsurf_gpu(gpu);
+    fail_rm_semsurf_callbacks(node, gpu);
     let Some(g) = ga10x::get(gpu) else {
         return true;
     };
@@ -15035,18 +15036,14 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
                 let s_idx = waiters[w_idx].surf_slot as usize;
                 if s_idx < MAX_FAST_SEMSURFS && (mask[s_idx >> 6] & (1u64 << (s_idx & 63))) != 0 {
                     if notify_gpu_teardown && waiters[w_idx].callback_fn != 0 {
-                        let cb = crate::ga10x_events::PendingKernelCb {
+                        let cb = semsurf_teardown_cb(nv_rs_core::rmapi::gpu::FiredSemWaiter {
                             gpu: waiters[w_idx].gpu,
                             client: waiters[w_idx].client,
-                            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: waiters[w_idx].handle,
-                            data: 0,
-                            status: 0x0000_0059, // NV_ERR_OPERATING_SYSTEM
+                            handle: waiters[w_idx].handle,
                             callback_fn: waiters[w_idx].callback_fn,
                             callback_arg: waiters[w_idx].callback_arg,
-                            ev_data: [0, 0],
-                            ev_data_words: 0,
-                        };
+                            os_file: 0,
+                        });
                         let queued = if waiters[w_idx].kcb_reserved {
                             waiters[w_idx].kcb_reserved = false;
                             crate::ga10x_events::SEMSURF_KCB.queue_reserved_teardown(cb)
@@ -15135,6 +15132,45 @@ pub(crate) fn unpublish_fast_semsurf_client(client: u32) {
     }
     unpublish_fast_semsurf_matching(|e| e.client == client, false);
     crate::ga10x_events::SEMSURF_KCB.cancel(client, 0);
+}
+
+/// The error completion of a kernel-callback waiter whose GPU goes away.
+fn semsurf_teardown_cb(w: nv_rs_core::rmapi::gpu::FiredSemWaiter) -> crate::ga10x_events::PendingKernelCb {
+    crate::ga10x_events::PendingKernelCb {
+        gpu: w.gpu,
+        client: w.client,
+        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+        h_event: w.handle,
+        data: 0,
+        status: 0x0000_0059, // NV_ERR_OPERATING_SYSTEM
+        callback_fn: w.callback_fn,
+        callback_arg: w.callback_arg,
+        ev_data: [0, 0],
+        ev_data_words: 0,
+    }
+}
+
+/// What [`unpublish_fast_semsurf_gpu`] does for the kernel-callback waiters of the fast table, for those RM holds (split
+/// 32-bit surfaces, and waiters the fast table had no room for): each is completed with an error, so that the display
+/// module releases it. A full ring leaves the rest in RM's table until their surface goes.
+#[inline(never)]
+pub(crate) fn fail_rm_semsurf_callbacks(node: &mut Node, gpu: u32) {
+    let kcb = &crate::ga10x_events::SEMSURF_KCB;
+    let mut queued = false;
+    loop {
+        let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
+        let cap = kcb.free_slots().min(batch.len());
+        let n = node.classes.take_gpu_semsurf_callback_waiters(gpu, &mut batch[..cap]);
+        for w in &batch[..n] {
+            queued |= kcb.queue_teardown(semsurf_teardown_cb(*w));
+        }
+        if n == 0 {
+            break;
+        }
+    }
+    if queued {
+        schedule_engine_events_now();
+    }
 }
 
 /// Unpublishes every fast `0x00da` surface on `gpu`, notifies armed kernel-callback waiters
@@ -16502,6 +16538,10 @@ fn fast_semsurf_control_with(
 /// Evaluates active `0x00da` semaphore surface waiters under `nv_rs_rmapi_lock`, queuing any
 /// satisfied kernel callbacks (`NVOS10_EVENT_KERNEL_CALLBACK_EX`) onto the GPU's deferred ring
 /// and posting any satisfied userspace OS-event FDs. Returns `(fired_any, still_waiting)`.
+///
+/// A client that accepts only its own free (stock divergence SD-73) still gets the waits it registered before, here as
+/// from the fast table: they use the surface's own memory, which stays. Not once its file is closed, when nobody waits
+/// any more; the fast table drops the surfaces of the client then.
 #[inline(never)]
 fn poll_semsurf_waiters_and_queue(
     node: &mut Node,
@@ -16539,7 +16579,7 @@ fn poll_semsurf_waiters_and_queue(
                     gpu_filter,
                     &mut crate::rmapi_node::memory_os::KernelOs,
                     &mut batch[..cap],
-                    |client| !is_teardown_only_with_server(server, client),
+                    |client| !crate::rmapi_node::is_closed_owner(server.client_owner(client)),
                 )
             };
             if n == 0 {
@@ -16580,7 +16620,7 @@ fn poll_semsurf_waiters_and_queue(
     let has_waiters = {
         let server = &node.server;
         node.classes
-            .has_semsurf_waiters_matching(|client| !is_teardown_only_with_server(server, client))
+            .has_semsurf_waiters_matching(|client| !crate::rmapi_node::is_closed_owner(server.client_owner(client)))
     };
     rearm_fast_semsurf_thresholds(gpu_filter, &mut AllocLockedSemMem);
     (
@@ -24469,6 +24509,48 @@ mod tests {
         });
         assert_eq!(op[5], ST_INVALID_STATE);
         assert_eq!(left(&node), [false, true, true]);
+
+        // G. The teardown-only client still gets a wait it registered before, as from the fast table, but not once its
+        //    file is closed.
+        extern "C" fn status_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            status: u32,
+        ) {
+            SEM_WAITER_CALLS.fetch_add(1 + (status << 8), Ordering::AcqRel);
+        }
+        let callback_fn = status_cb as *const () as usize as u64;
+        let calls = || SEM_WAITER_CALLS.swap(0, Ordering::AcqRel);
+        for (owner_now, fires) in [(crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER, false), (owner, true)] {
+            if !fires {
+                let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(60, 0) };
+                assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+            }
+            assert!(node.server.set_client_owner(client, owner_now));
+            later_pass(&mut node);
+            kcb.dispatch();
+            assert_eq!(calls(), u32::from(fires));
+        }
+
+        // H. When the GPU goes away, each waiter with a kernel callback on it is completed with an error, more of them
+        //    than one batch takes too. One without a callback stays, and so does one on another GPU.
+        const MORE: u32 = 11;
+        for i in 0..MORE {
+            let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(u64::MAX - 10 - u64::from(i), 0) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        }
+        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, WAITS[2], 0));
+        let elsewhere = SemSurfWaiter { gpu: rec.gpu + 1, callback_fn, ..mk_rm_waiter(WAITS[2], 0) };
+        assert_eq!(node.classes.register_semsurf_waiter(&rec, elsewhere, &mut rm_os), status::OK);
+        fail_rm_semsurf_callbacks(&mut node, rec.gpu);
+        kcb.dispatch();
+        assert_eq!(calls(), MORE * (1 + (0x59 << 8)));
+        assert_eq!(left(&node), [false, true, true]);
+        fail_rm_semsurf_callbacks(&mut node, rec.gpu);
+        kcb.dispatch();
+        assert_eq!(calls(), 0);
     }
 
     std::thread_local! {

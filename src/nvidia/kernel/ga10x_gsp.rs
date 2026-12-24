@@ -2916,6 +2916,14 @@ impl Ga10xGsp {
         }
     }
 
+    /// The wait for a request on a short budget is over. A wait that ends without the reply, whatever ends it, marks the
+    /// request stale: its reply may still come, so it stays on the way ([`Self::short_wait_settled`]).
+    fn forget_ended_short_wait(&mut self) {
+        if !self.stale.contains(&(self.short_wait.function, self.short_wait.seq)) {
+            self.short_wait = ShortWait::NONE;
+        }
+    }
+
     /// Whether the next request on a short budget may be sent. Not while an earlier one waits for its reply
     /// (`Err(false)`), so that a GSP-RM that is silent does not get another one with every pass of the retry worker.
     /// The reply only makes room for the next request: an FB flush does not cover what was written after it was sent.
@@ -4246,8 +4254,8 @@ impl Ga10xGsp {
                 }
             }
         };
-        if deadline_ns.is_some() && !matches!(r, Err((ETIMEDOUT, true))) {
-            self.short_wait = ShortWait::NONE;
+        if deadline_ns.is_some() {
+            self.forget_ended_short_wait();
         }
         // an `ECC_NOTIFIER_WRITE_ACK` a record read during the wait raised (`_issueRpcAsync` from the handler)
         self.flush_async_until(deadline_ns, false);
@@ -8884,6 +8892,20 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
             gsp.drain_events();
         });
     }
+
+    // a wait that ends early for another reason (a failed read of the queue) leaves the request on the way as well, one
+    // that ends with a reply it cannot use does not
+    with_test_rm_replies(&[], |gsp| {
+        for unanswered in [true, false] {
+            gsp.note_short_wait(function::GSP_RM_CONTROL, 7, Some(0));
+            if unanswered {
+                gsp.mark_stale(function::GSP_RM_CONTROL, 7);
+            }
+            gsp.forget_ended_short_wait();
+            assert_eq!(gsp.short_wait_settled(u64::MAX), if unanswered { Err(false) } else { Ok(()) });
+            gsp.take_stale(function::GSP_RM_CONTROL, 7);
+        }
+    });
 
     // replies that come after the wait: a free's stays for its poll, the request's own makes room for the next one.
     // After the deadline each pass takes one record.

@@ -3008,6 +3008,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
             let node = &mut *ptr;
+            crate::gsp_route::fail_rm_semsurf_callbacks(node, gpu_id);
             let server = &node.server;
             node.classes.remove_gpu_except(gpu_id, |client| {
                 client_device_pinned(gpu_id, client, server.client_owner(client))
@@ -8753,6 +8754,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                 ga10x_clear_video_hold(gpu_id);
             }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
+            crate::gsp_route::fail_rm_semsurf_callbacks(&mut *node, gpu_id);
             crate::ga10x::dma_quarantined(gpu_id)
                 || crate::gsp_bringup::native_dma_quarantined(gpu_id)
                 || crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu_id)
@@ -12103,14 +12105,17 @@ fn promote_quarantined_retained_clients(node: &mut Node) {
     promote_quarantined_clients_of_owner(node, RETAINED_UNCONFIRMED_OWNER);
 }
 
+/// The client outlived its file: it is retained until GSP-RM confirms its teardown, or for good (stock divergence SD-73).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn is_closed_owner(owner: Option<u64>) -> bool {
+    matches!(owner, Some(RETAINED_UNCONFIRMED_OWNER | QUARANTINED_UNCONFIRMED_OWNER))
+}
+
 // Device removal may have erased the routing mirrors. Consult the node's
 // persistent client dependencies before ordinary file cleanup.
 #[cfg(not(nv_rs_edu_guest))]
 fn client_device_pinned(gpu: u32, client: u32, owner: Option<u64>) -> bool {
-    matches!(
-        owner,
-        Some(RETAINED_UNCONFIRMED_OWNER | QUARANTINED_UNCONFIRMED_OWNER)
-    ) || crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
+    is_closed_owner(owner) || crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
         != crate::gsp_bringup::PM_QUARANTINE_NONE
         || crate::gsp_route::is_client_unconfirmed_on_gpu(gpu, client)
         || crate::ga10x::get(gpu)
@@ -13156,10 +13161,7 @@ where
     }
     let freed = node.gpu_release_full_except(os, engine, minor, |client, owner| {
         gsp_teardown_failed
-            || matches!(
-                owner,
-                Some(RETAINED_UNCONFIRMED_OWNER | QUARANTINED_UNCONFIRMED_OWNER)
-            )
+            || is_closed_owner(owner)
             || detaching_gpu.is_some_and(|gpu_id| client_device_pinned(gpu_id, client, owner))
     }) as i32;
     if let Some(gpu_id) = detaching_gpu {

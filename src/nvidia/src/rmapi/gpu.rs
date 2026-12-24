@@ -7026,6 +7026,37 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// Takes waiters with a kernel callback on `gpu` off the table, up to the length of `out`, for a completion with an
+    /// error: the GPU goes away and nothing raises their semaphores any more. Returns how many.
+    pub fn take_gpu_semsurf_callback_waiters(
+        &mut self,
+        gpu: u32,
+        out: &mut [FiredSemWaiter],
+    ) -> usize {
+        let mut taken = 0;
+        for slot in self.semsurf_waiters.iter_mut() {
+            if taken == out.len() {
+                break;
+            }
+            if let Some(w) = slot
+                && w.gpu == gpu
+                && w.callback_fn != 0
+            {
+                out[taken] = FiredSemWaiter {
+                    gpu,
+                    client: w.client,
+                    handle: w.handle,
+                    callback_fn: w.callback_fn,
+                    callback_arg: w.callback_arg,
+                    os_file: 0,
+                };
+                taken += 1;
+                *slot = None;
+            }
+        }
+        taken
+    }
+
     pub fn has_semsurf_waiters(&self) -> bool {
         self.has_semsurf_waiters_matching(|_| true)
     }
