@@ -3582,17 +3582,23 @@ impl GpuFacts {
     pub fn is_volta(&self) -> bool {
         self.is_gv100() || self.is_gv11b()
     }
-    /// P8/P0 cutoff on the live GPC clock (kHz). The 555 MHz value is the
-    /// 7.5 MHz NAFLL step at NDIV 74 (the GP100/GV100 P8 low-power ceiling).
-    /// Keep that NDIV-74 ceiling when the decoded step differs: GP10x uses
-    /// `405 MHz / 32` per NDIV, and an idle desktop GP107 in P8 can request
-    /// NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// P8/P0 cutoff on the live GPC clock (kHz); a clock below it is reported as P8.
+    ///
+    /// This is an approximation of this driver. Stock does not use a clock here: `_nv058389rm`
+    /// (0x20802068) returns the P-state of the performance level that is stored as current [D].
+    ///
+    /// - GP100: 0, so never P8. This is shown for the Tesla P100 only: one VBIOS image
+    ///   (86.00.41.00.06) has one performance level, P0 [D], and stock shows four boards with
+    ///   86.00.4D.00.01 in P0 at 405 MHz [O]. The levels of a Quadro GP100 are not known.
+    /// - GP10x: NDIV 74 at its step of `405 MHz / 32`. An idle desktop GP107 in P8 can request
+    ///   NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// - Others: `555_000`, GV100's NDIV 74 at 7.5 MHz.
     pub fn p8_ceiling_khz(boot0: u32) -> u32 {
         let boot_id = crate::gpu::chip_arch::BootId::decode(boot0, 0);
-        if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0 {
-            74 * 405_000 / 32
-        } else {
-            555_000
+        match (boot_id.boot0_arch, boot_id.boot0_impl) {
+            (0x130, 0) => 0,
+            (0x130, _) => 74 * 405_000 / 32,
+            _ => 555_000,
         }
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
