@@ -7372,8 +7372,10 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     diagnostic: *mut ExternalMapDiagnostic,
     rm_lock_held: bool,
 ) -> i32 {
-    // SAFETY: by `# Safety`, `file` and `mm_other` are initialized and distinct (checked again here) and `block`
-    // holds `length` bytes; the caller holds the UVM lock, which guards the UVM statics.
+    // SAFETY: the caller guarantees that `file` is initialized, that `mm_other` is null or another initialized file,
+    // that `block` holds `length` bytes and that `diagnostic` is writable (`# Safety`), and it holds the UVM lock, which
+    // guards the UVM statics. The checks here only refuse null and misaligned files and a null `block` with a length,
+    // and ignore an `mm_other` that is `file`.
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
