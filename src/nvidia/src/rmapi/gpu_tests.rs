@@ -2808,6 +2808,78 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
         status::NOT_SUPPORTED.0
     );
+
+    // A peer whose chip has no P2P mailbox is refused the same way; a GM200 has one.
+    node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
+    for (boot0, expected) in [
+        (0x1170_00a2, status::NOT_SUPPORTED.0), // GM107
+        (0x1200_00a1, 0),                       // GM200
+    ] {
+        node.gpus.facts_mut(gpu1_id).unwrap().boot0 = boot0;
+        assert_eq!(
+            alloc(&mut node, client, client, 0x5005, CLASS_P2P, &mut rev).0,
+            expected,
+            "boot0={boot0:#x}"
+        );
+    }
+}
+
+#[test]
+fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2, INVALID_ID};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    const GM107: u32 = 0x1170_00a2;
+    const GM108: u32 = 0x1180_00a2;
+    const GM200: u32 = 0x1200_00a1;
+    const GP104: u32 = 0x1340_00a1;
+    const GP107: u32 = 0x1370_00a1;
+    const GP108: u32 = 0x1380_00a1;
+    const GV100: u32 = 0x1400_00a1;
+    // (caps, first peer id) from 0x127, and the pair's caps from the matrix control.
+    let answers = |boots: [u32; 2], nvlink: bool| {
+        let mut node = Box::new(Node::new());
+        for (i, boot0) in boots.into_iter().enumerate() {
+            let mut gpu = v100(i as u32);
+            gpu.card.gpu_id = IDS[i];
+            let mut facts = GpuFacts::new(boot0, 0x13bd_10de, 0x10de, 0xa2);
+            facts.nvlink_links[0].active = nvlink;
+            facts.nvlink_links[0].remote_gpu_id = IDS[1 - i];
+            gpu.facts = Some(facts);
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(i as u32).unwrap();
+        }
+        let mut caps = [0u8; 8348];
+        caps[0..4].copy_from_slice(&IDS[0].to_le_bytes());
+        caps[4..8].copy_from_slice(&IDS[1].to_le_bytes());
+        caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(p2p_get_caps_v2(&node.gpus, &mut caps), status::OK);
+        let mut matrix = [0u8; 1352];
+        matrix[0..4].copy_from_slice(&2u32.to_le_bytes());
+        matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
+        matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        (
+            word(&caps, 0x84),
+            word(&caps, 0x9c + 4),
+            word(&matrix, 72 + 4),
+        )
+    };
+    // One chip without a mailbox is enough to refuse the pair, on either side.
+    for chip in [GM107, GM108, GP107, GP108] {
+        for boots in [[chip, chip], [chip, GV100], [GV100, chip], [chip, GM200]] {
+            assert_eq!(answers(boots, false), (0, INVALID_ID, 0), "{boots:x?}");
+        }
+    }
+    // Chips that have one are answered as before, and so is an NVLink pair.
+    for boots in [
+        [GM200, GM200],
+        [GP104, GP104],
+        [GV100, GV100],
+        [GM200, GP104],
+    ] {
+        assert_eq!(answers(boots, false), (0x47, 0, 0x47), "{boots:x?}");
+    }
+    assert_eq!(answers([GV100, GV100], true), (0x1b, 0, 0x1b));
 }
 
 #[test]
@@ -3527,6 +3599,62 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
         });
         assert_eq!(st, 0, "simulation[{idx}]");
         assert_eq!(word(&reply, 0), 0x0001_0101, "simulation[{idx}]");
+    }
+}
+
+/// GV100 with ECC off and an intact `EEN` object: stock `_nv031075rm` answers OK, no unit enabled and
+/// units 3 to 6 supported [D]. With ECC on for all units the reply is the recorded one. Bit 0 of
+/// `0x9a050c` (`ecc_enabled`) decides neither, only the rest.
+#[test]
+fn gv100_ecc_status_follows_the_unit_states() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    static EEN: Gp100InfoRom = Gp100InfoRom {
+        een_valid: true,
+        ..Gp100InfoRom::EMPTY
+    };
+    const GV100: (u32, u16) = (0x1400_00a1, 0x1db5);
+    const GP100: (u32, u16) = (0x1300_00a1, 0x1db5);
+    // `special`: 0 for a virtual GPU, 3 and 4 for a simulated one, 9 for none of them.
+    let ask = |special, (boot0, device), state, ir, ecc_enabled| {
+        let (st, reply) = ecc_status_reply(boot0, device, |f| {
+            f.props.is_virtual = special == 0;
+            f.props.simulation[3] = special == 3;
+            f.props.simulation[4] = special == 4;
+            f.gv100_ecc_units = state;
+            f.gp100_inforom = ir;
+            f.ecc_enabled = ecc_enabled;
+        });
+        let units = (0..reply.len())
+            .step_by(4)
+            .map(|off| (off, word(&reply, off)));
+        (st, units.filter(|unit| unit.1 != 0).collect::<Vec<_>>())
+    };
+    let on = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0].map(|off| (off, 0x0001_0101));
+    let off = [0x78, 0xa0, 0xc8, 0xf0].map(|off| (off, 0x0001_0000));
+    for bit0 in [false, true] {
+        let reply = ask(9, GV100, Some(false), Some(&EEN), bit0);
+        assert_eq!(reply, (0, off.to_vec()));
+        assert_eq!(ask(9, GV100, Some(true), None, bit0), (0, on.to_vec()));
+    }
+    for (chip, state, ir) in [
+        (GV100, Some(false), Some(&Gp100InfoRom::EMPTY)),
+        (GV100, Some(false), None),
+        (GV100, None, Some(&EEN)),
+        (GP100, Some(false), Some(&EEN)),
+        (GP100, Some(true), Some(&EEN)),
+    ] {
+        assert_eq!(ask(9, chip, state, ir, false), (0x56, Vec::new()));
+        assert_eq!(ask(9, chip, state, ir, true), (0, on.to_vec()));
+    }
+    // The one P100 with this InfoROM has no ECC-off reply yet.
+    let p100 = ask(9, (GP100.0, 0x15f8), Some(false), Some(&EEN), false);
+    assert_eq!(p100.0, 0x56);
+    // Virtual and simulated GPUs keep the answer of `ecc_enabled`, whatever the unit states.
+    for special in [0, 3, 4] {
+        for (state, bit0, want) in [(false, true, &on[..]), (true, false, &[])] {
+            let reply = ask(special, GV100, Some(state), Some(&EEN), bit0);
+            assert_eq!(reply, (0, want.to_vec()), "{special} {state}");
+        }
     }
 }
 
