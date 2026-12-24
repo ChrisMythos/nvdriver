@@ -9116,6 +9116,50 @@ pub(crate) mod tests {
         TEST_TLB_INVAL_OK.with(|c| c.set(None));
     }
 
+    /// The retry of a client whose context buffers were unmapped under several roots invalidates every VA space at once
+    /// (root 0): that frees the emptied tables of all of them, and a failed one frees none. One of a single VA space leaves
+    /// those of the others.
+    #[test]
+    fn an_invalidation_of_every_va_space_frees_the_emptied_tables_of_all() {
+        with_ram_backed_test_gpu(0x0007_0067, 0x600_0000, 64, false, |g| {
+            const VA: u64 = 0x1_0020_0000;
+            const LEN: u64 = 2 << 20;
+            let roots = [0, 1].map(|_| g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes"));
+            for root in roots {
+                for off in (0..LEN).step_by(0x1000) {
+                    g.mem.map4k_flags(root, VA + off, 0x5000_0000 + off, false, 0, false, false).expect("map 4 KiB page");
+                }
+            }
+            let used = g.mem.int_used;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            for root in roots {
+                assert!(!unmap_ctx_bufs(g, root, &[VA], &[LEN]));
+            }
+            let detached = |g: &Ga10xGpu| roots.map(|root| g.mem.test_detached_count(root));
+            assert!(!flush_and_invalidate_tlb_until(g, 0, None));
+            assert_eq!((detached(g), g.mem.int_used), ([Some(1); 2], used));
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert!(flush_and_invalidate_tlb_until(g, roots[1], None));
+            assert_eq!((detached(g), g.mem.int_used), ([Some(1), Some(0)], used - 0x1000));
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            for off in (0..LEN).step_by(0x1000) {
+                g.mem.map4k_flags(roots[1], VA + off, 0x5000_0000 + off, false, 0, false, false).expect("map 4 KiB page");
+            }
+            assert!(!unmap_ctx_bufs(g, roots[1], &[VA], &[LEN]));
+            assert_eq!((detached(g), g.mem.int_used), ([Some(1); 2], used));
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert!(flush_and_invalidate_tlb_until(g, 0, None));
+            assert_eq!((detached(g), g.mem.int_used), ([Some(0); 2], used - 2 * 0x1000));
+            for root in roots {
+                assert!(g.mem.free_tracked_vas_pages(root));
+            }
+            assert_eq!(g.mem.int_used, 0);
+        });
+        TEST_TLB_INVAL_OK.with(|c| c.set(None));
+    }
+
     /// Regression test for the unmap and invalidation in [`release_gr_backing`] and [`tsg_release_until`]:
     /// - Non-page-multiple lengths and unaligned VA starts unmap all covering 4 KiB pages.
     /// - Large-leaf (2 MiB) partial-unmap demotion failure (`ENOMEM`) propagates `false` instead
