@@ -1584,6 +1584,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.gpus[usize::from(gpu)].and_then(|gpu| gpu.va_space)
     }
 
+    /// Whether `command`, one that otherwise needs no RM API node lock, still has to allocate a table of this VA space
+    /// ([`Table`]). It does so under that lock: the allocation can enter direct reclaim, and with it the CPU
+    /// invalidation of a page mapped on a GPU that is ending, which waits for that end. The end takes the UVM lock,
+    /// which this thread holds, but not before it has the RM API node lock.
+    fn allocates_table(&self, command: u32) -> bool {
+        match command {
+            ioctl::UVM_CREATE_RANGE_GROUP => {
+                self.range_groups.is_empty() || self.range_group_prevent_migration.is_empty()
+            }
+            ioctl::UVM_CREATE_EXTERNAL_RANGE => self.ranges.is_empty(),
+            _ => false,
+        }
+    }
+
     /// `uvm_api_create_range_group`.
     fn create_range_group(&mut self, backend: &mut impl Backend, block: &mut [u8]) -> NvStatus {
         // The id is taken before the insertion can fail.
@@ -5016,10 +5030,11 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     }
 
     /// Two-phase fast path for UVM ioctls that only require `nv_rs_rmapi_node_lock`
-    /// conditionally (`UVM_FREE`, `UVM_UNMAP_EXTERNAL`, `UVM_SET_RANGE_GROUP`).
+    /// conditionally (`UVM_FREE`, `UVM_UNMAP_EXTERNAL`, `UVM_SET_RANGE_GROUP`, and the commands of
+    /// [`VaSpace::allocates_table`] until their tables exist).
     ///
     /// Returns:
-    /// - `None`: `command` is not a two-phase command.
+    /// - `None`: `command` is not a two-phase command, or is one that needs no table any more.
     /// - `Some(Ok(Some(rc)))`: completed without RM/GPU access (`rmStatus` written to `block`).
     /// - `Some(Ok(None))`: requires `nv_rs_rmapi_node_lock`; zero state was mutated.
     /// - `Some(Err(e))`: parameter block size mismatch.
@@ -5030,6 +5045,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         command: u32,
         block: &mut [u8],
     ) -> Option<Result<Option<i32>, Unavailable>> {
+        if self.va_space.allocates_table(command) {
+            return Some(Ok(None));
+        }
         if !matches!(
             command,
             ioctl::UVM_FREE | ioctl::UVM_UNMAP_EXTERNAL | ioctl::UVM_SET_RANGE_GROUP

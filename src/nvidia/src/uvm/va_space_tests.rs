@@ -10402,6 +10402,69 @@ fn both_dispatchers_admit_a_command_alike() {
     }
 }
 
+/// The first `UVM_CREATE_RANGE_GROUP` and `UVM_CREATE_EXTERNAL_RANGE` of a VA space allocate its tables, which they may
+/// do only under the RM node lock: without it they change nothing and ask for it. Later ones allocate nothing and are
+/// not two-phase commands any more. A failed allocation leaves the next call the first one again.
+#[test]
+fn the_first_range_and_range_group_allocate_their_tables_under_the_rm_lock() {
+    for (command, size) in [
+        (ioctl::UVM_CREATE_RANGE_GROUP, 0x10),
+        (ioctl::UVM_CREATE_EXTERNAL_RANGE, 0x18),
+    ] {
+        let mut file = KernelFile::<16, 4>::new();
+        let mut mock = Mock::default();
+        let call = |file: &mut KernelFile<16, 4>, mock: &mut Mock, command, block: &mut [u8]| {
+            file.ioctl(&ENV, mock, command, block, false, None, None, false)
+        };
+        let mut init = [0u8; 0x10];
+        assert_eq!(
+            call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init),
+            Ok(0)
+        );
+        let tables = mock.tables;
+        let block = |n: u64| {
+            let mut block = vec![0u8; size];
+            if command == ioctl::UVM_CREATE_EXTERNAL_RANGE {
+                put64(&mut block, 0, 0x2_0000_0000 + n * 0x1000);
+                put64(&mut block, 8, 0x1000);
+            }
+            block
+        };
+        let status = |block: &[u8]| ioctl::get32(block, size - 8);
+
+        for no_memory in [true, false] {
+            let mut first = block(0);
+            assert_eq!(
+                file.try_ioctl_without_rm(&ENV, command, &mut first),
+                Some(Ok(None))
+            );
+            assert_eq!(
+                (first.as_slice(), mock.tables),
+                (block(0).as_slice(), tables)
+            );
+            mock.no_table_memory = no_memory;
+            assert_eq!(call(&mut file, &mut mock, command, &mut first), Ok(0));
+            let expected = if no_memory {
+                status::NO_MEMORY
+            } else {
+                status::OK
+            };
+            assert_eq!(status(&first), expected.0, "{command:#x}");
+        }
+
+        let allocated = mock.tables;
+        assert!(allocated > tables);
+        let mut second = block(1);
+        assert_eq!(file.try_ioctl_without_rm(&ENV, command, &mut second), None);
+        assert_eq!(call(&mut file, &mut mock, command, &mut second), Ok(0));
+        assert_eq!(
+            (status(&second), mock.tables),
+            (status::OK.0, allocated),
+            "{command:#x}"
+        );
+    }
+}
+
 #[test]
 fn two_phase_try_ioctl_without_rm_fast_paths_and_escalations() {
     let (mut kfile, mut mock) = setup_initialized_gpu_a_vas_file();

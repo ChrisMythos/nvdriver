@@ -2236,7 +2236,10 @@ out:
  *     unconfirmed deferred TLB flush or pending_free range (one that waits
  *     only for a held page tree does not count: this lock cannot lift the
  *     hold) so unrelated files never wait on another owner's flush failure), or
- * (b) use the two-phase try_ioctl_without_rm() fast path (0x1f, 0x22, 0x42),
+ * (b) use the two-phase try_ioctl_without_rm() fast path (0x1f, 0x22, 0x42, and
+ *     0x17/0x49 until the VA space has the table they fill: that allocation can
+ *     enter direct reclaim and wait for a GPU that is ending, whose end holds
+ *     the RM lock and then takes nv_rs_uvm_lock),
  *     which completes RM-free cases (empty UVM_FREE after UVM_UNMAP_EXTERNAL,
  *     no-op/invalid UVM_UNMAP_EXTERNAL, migratable UVM_SET_RANGE_GROUP) under
  *     nv_rs_uvm_lock alone and returns 1 with zero state mutation when RM lock
@@ -2292,7 +2295,7 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
     case 0x12: /* UVM_REGISTER_MPS_SERVER */
     case 0x13: /* UVM_REGISTER_MPS_CLIENT */
     case 0x14: /* UVM_GET_GPU_UUID_TABLE */
-    case 0x17: /* UVM_CREATE_RANGE_GROUP */
+    case 0x17: /* UVM_CREATE_RANGE_GROUP (two-phase: escalates to allocate its tables) */
     case 0x18: /* UVM_DESTROY_RANGE_GROUP */
     case 0x1f: /* UVM_SET_RANGE_GROUP (two-phase: escalates if non-migratable) */
     case 0x22: /* UVM_FREE (two-phase: escalates if active maps/sempool/sked) */
@@ -2321,7 +2324,7 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
     case 0x45: /* UVM_CLEAN_UP_ZOMBIE_RESOURCES */
     case 0x47: /* UVM_POPULATE_PAGEABLE */
     case 0x48: /* UVM_VALIDATE_VA_RANGE */
-    case 0x49: /* UVM_CREATE_EXTERNAL_RANGE */
+    case 0x49: /* UVM_CREATE_EXTERNAL_RANGE (two-phase: escalates to allocate its table) */
     case 0x4a: /* UVM_MAP_EXTERNAL_SPARSE */
     case 0x4c: /* UVM_TOOLS_INIT_EVENT_TRACKER_V2 */
     case 0x4d: /* UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2 */

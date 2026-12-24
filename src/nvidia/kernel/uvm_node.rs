@@ -11674,7 +11674,8 @@ mod tests {
             file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
             (0, 0)
         );
-        assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), ok(false));
+        // the first one takes the RM node lock to allocate the table
+        assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), ok(true));
 
         push_tree(owner, 3, TreeHold::Normal);
         TLB_FLUSH_OK.with(|ok| ok.set(false));
@@ -11732,7 +11733,8 @@ mod tests {
             })
         };
         publish_and_schedule_deferred_tlb_drain();
-        assert_eq!(range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE), ok);
+        // answered by the second pass: the first range of the file allocates its table under the RM node lock
+        assert_eq!(range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE), ((0, status::OK.0), true));
         assert_eq!(taken_flushes(), [GPU]);
 
         {
@@ -12210,7 +12212,7 @@ mod tests {
                     ptr::null_mut(),
                     false,
                     &mut diag,
-                    false,
+                    true, // it allocates the range table
                 )
             };
             assert_eq!(rc_ext, 0);
