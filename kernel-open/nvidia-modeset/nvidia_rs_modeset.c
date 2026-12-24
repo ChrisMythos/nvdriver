@@ -479,6 +479,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
 #define NV0073_CMD_DFP_GET_INFO               0x00731140U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
+#define NV0073_CMD_SPECIFIC_SET_OD_PACKET     0x00730288U
+#define NVC370_CMD_GET_CHANNEL_INFO           0xc3700104U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM 0x00730275U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
@@ -5111,6 +5113,55 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
 }
 
+/* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
+ * new SOR route is not live and RM refuses packet and audio controls for it. */
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
+{
+	u32 tries;
+
+	for (tries = 0; tries < 250U; tries++) {
+		/* subDevice, channelClass, channelInstance, bIsChannelInDebugMode, channelState */
+		u32 params[5] = { 0, dev->caps.core_channel_class };
+
+		if (kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
+				   NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params)) != 0)
+			return false;
+		if (params[4] == 1U) /* STATE_IDLE */
+			return true;
+		usleep_range(1000, 2000);
+	}
+	return false;
+}
+
+/* SET_OD_PACKET (60 bytes): the packet starts at +0x15, after the bUsePsrHead byte. */
+static u32 kms_set_od_packet_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head,
+				 const u8 *pkt, u32 len)
+{
+	u8 params[60] = { 0 };
+	/* subDevice, displayId, transmitControl = ENABLE (every frame), packetSize, targetHead */
+	u32 hdr[5] = { 0, dpy_id, 1U, len, head };
+
+	memcpy(params, hdr, sizeof(hdr));
+	memcpy(params + 0x15, pkt, len);
+	return kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			      NV0073_CMD_SPECIFIC_SET_OD_PACKET, params, sizeof(params));
+}
+
+/* Without an AVI InfoFrame a sink may decode the link as DVI and show the guard band. */
+static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head)
+{
+	/* AVI v2, 13 bytes, checksum 0x6f: RGB, no VIC, default range. */
+	static const u8 avi[17] = { 0x82, 0x02, 0x0d, 0x6f };
+	/* General Control Packet: clear AVMUTE. */
+	static const u8 gcp[10] = { 0x03, 0x00, 0x00, 0x10 };
+	u32 st_avi = kms_set_od_packet_gsp(dev, dpy_id, head, avi, sizeof(avi));
+	u32 st_gcp = kms_set_od_packet_gsp(dev, dpy_id, head, gcp, sizeof(gcp));
+
+	if (st_avi || st_gcp)
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u HDMI packets failed (avi=0x%x gcp=0x%x)\n",
+				    head, st_avi, st_gcp);
+}
+
 /* Locate the GPU's sibling function-1 HDA audio PCI device (if present) so
  * runtime PM keeps it awake while RM writes the ELD buffer (matching stock
  * nvkms-hdmi.c:RmSetELDAudioCaps + NV2080_CTRL_CMD_OS_UNIX_AUDIO_DYNAMIC_POWER). */
@@ -8234,6 +8285,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI && dev->caps.is_gsp_rm) {
+			(void)kms_wait_core_idle_gsp(dev);
+			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		}
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {
 		if (cursor_changed) {

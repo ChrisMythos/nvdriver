@@ -10638,8 +10638,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
 
     // NVOS32_TYPE_IMAGE (kind=0) in VRAM with COMPR_ANY gets `0x08` (`GENERIC_MEMORY_COMPRESSIBLE`)
-    // on Turing+ (uncompressed `0x06` when COMPR_NONE), while system memory (`LOCATION_PCI`,
-    // attr bit 25) preserves `0x00` (PITCH).
+    // on Turing+ (uncompressed `0x06` when COMPR_NONE). System memory (`LOCATION_PCI`,
+    // attr bit 25) is never compressed and gets `0x06`.
     let mut color_vid = [0u8; 0xb8];
     color_vid[0..4].copy_from_slice(&uclient.to_le_bytes());
     color_vid[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -10687,7 +10687,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(sys_mem[20..24].try_into().unwrap()), 0);
     assert_eq!(
         u32::from_le_bytes(sys_mem[0x3c..0x40].try_into().unwrap()),
-        0x00
+        0x06
     );
 
     // Dynamic `0x57` MAP_MEMORY_DMA VA allocation must never collide on `handle & 0x3ff`
@@ -17715,9 +17715,11 @@ mod pr10_tests {
             ),
             0
         );
+        // Limit is the published video region `[0x1000_0000, 0x1_0fff_ffff]` size - 1, not
+        // `usable_vram_bytes` minus the fixed 0x4_4780 KiB deduction.
         assert_eq!(
             u64::from_le_bytes(local_top[32..40].try_into().unwrap()),
-            (0x3_0000_0000u64 - (0x4_4780u64 << 10)) - 1
+            0x1_0fff_ffffu64 - 0x1000_0000
         );
 
         // NV_ESC_RM_VID_HEAP_CONTROL FUNC_GET_MEM_ALIGNMENT (18) stays unsupported
@@ -18807,7 +18809,54 @@ mod pr10_tests {
         assert_eq!(u64::from_le_bytes(user_top[24..32].try_into().unwrap()), 0);
         assert_eq!(
             u64::from_le_bytes(user_top[32..40].try_into().unwrap()),
-            (0x3_0000_0000u64 - (0x4_4780u64 << 10)) - 1
+            0x1_0fff_ffffu64 - 0x1000_0000
+        );
+    }
+
+    #[test]
+    fn local_user_heap_limit_follows_published_6g_video_region() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1065u32;
+        let mut g = ga106(0, gpu_id);
+        let facts = g.facts.as_mut().unwrap();
+        facts.vram_total_bytes = 6u64 << 30;
+        // Published 6 GiB P106-090 video region: 6 GiB - 0x04bf_0000 bytes [O].
+        facts.video = Some(VideoRegion {
+            base: 0,
+            last: 6_362_824_703,
+        });
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(78, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut top = [0u8; 0x38];
+        top[0..4].copy_from_slice(&cl.to_le_bytes());
+        top[4..8].copy_from_slice(&dev.to_le_bytes());
+        top[8..12].copy_from_slice(&0x4071u32.to_le_bytes());
+        top[12..16].copy_from_slice(&memory::CLASS_VIDEO.to_le_bytes());
+        top[16..20].copy_from_slice(&(1u32 << 16).to_le_bytes()); // ALLOC_NONE
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_ALLOC_MEMORY,
+                &mut top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(node.server.object(cl, 0x4071).unwrap().class, 0x70);
+        // FB_GET_INFO_V2 HEAP_SIZE - 1 = 6,213,696 KiB - 1, matching the published region,
+        // not 6 GiB - 0x4_4780 KiB - 1 (6,155,272,191).
+        assert_eq!(
+            u64::from_le_bytes(top[32..40].try_into().unwrap()),
+            6_362_824_703
         );
     }
 
@@ -23975,8 +24024,17 @@ mod pr10_tests {
                 let mut chunks: DynVec<Bar1Chunk, DefaultAlloc> = DynVec::new();
                 let mut ops: DynVec<Bar1PteOp, DefaultAlloc> = DynVec::new();
                 let cookie =
-                    self.alloc
-                        .reserve(&[(offset, length)], ro, true, &mut chunks, &mut ops)?;
+                    match self
+                        .alloc
+                        .reserve(&[(offset, length)], ro, true, &mut chunks, &mut ops)
+                    {
+                        Ok(cookie) => cookie,
+                        // Production RM/CPU maps remap a full window to stock NV_ERR_NO_MEMORY.
+                        Err(st) if st == status::INSUFFICIENT_RESOURCES => {
+                            return Err(status::NO_MEMORY);
+                        }
+                        Err(st) => return Err(st),
+                    };
                 let bar1_off = chunks.as_slice()[0].bar1_offset;
                 self.active_cookies.push(cookie);
                 Ok((bar1_off, cookie))

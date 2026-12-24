@@ -18,6 +18,8 @@
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
 
+#[cfg(not(target_os = "none"))]
+use super::pmu_volt::Gv100ThermDeviceClass;
 use super::pmu_volt::{self, ThermChannelCalibration, THERM_CHANNEL_ENTRY_BYTES};
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
@@ -243,9 +245,24 @@ impl<'a> Vbios<'a> {
         if devices.at(0)?[0] != 1 {
             return None;
         }
-        Some(Gv100GpuThermalChannels {
-            channels: self.thermal_rows(token, 0x48, 9, 5)??,
-            adjustments: self.thermal_rows(token, 0x4c, 4, 5)?,
+        Some(Gv100GpuThermalChannels(self.thermal_channel_tables(token)?))
+    }
+
+    /// Opens the checked host view for channel references to the four supported
+    /// non-device-0 classes. All tables use the same authoritative BIT P token.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_thermal_channel_references(&self) -> Option<Gv100ThermalChannelReferences<'a>> {
+        let (token, devices) = self.thermal_device_table()?;
+        Some(Gv100ThermalChannelReferences {
+            devices: Gv100ThermalDeviceCandidates { devices },
+            tables: self.thermal_channel_tables(token)?,
+        })
+    }
+
+    fn thermal_channel_tables(&self, token: usize) -> Option<ThermChannelTables<'a>> {
+        Some(ThermChannelTables {
+            channels: self.p_v1_rows(token, 0x48, 9, 5)??,
+            adjustments: self.p_v1_rows(token, 0x4c, 4, 5)?,
         })
     }
 
@@ -258,21 +275,95 @@ impl<'a> Vbios<'a> {
         Some(Gv100ThermalDeviceCandidates { devices })
     }
 
-    fn thermal_device_table(&self) -> Option<(usize, RomRows<'a>)> {
-        let mut read = |at| self.rom.get(at).copied();
-        let directory = self.directory.validate(&mut read, self.rom.len())?;
-        // _nv037435rm only stores thermal pointers after a successful unpack.
-        // Refuse an inadmissible final entry here (SD-86/87). The 18-dword
-        // layout omits both channel and adjustment pointers.
-        let (token, size) =
-            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
-        if size < 0x50 {
-            return None;
-        }
-        Some((token, self.thermal_rows(token, 0x14, 4, 3)??))
+    /// Opens the v1 Fan Policy ROM table through the checked last BIT P v2
+    /// token. The returned view describes candidates for host inspection.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_fan_policy_candidates(&self) -> Option<Gv100FanPolicyCandidates<'a>> {
+        // _nv037435rm: the 24-dword layout first includes slot 0x5c.
+        // Stock divergence SD-94: require the full admitted token and table.
+        let token = self.checked_last_perf_token(0x60)?;
+        self.fan_policy_candidates(token)
     }
 
-    fn thermal_rows(
+    #[cfg(not(target_os = "none"))]
+    fn fan_policy_candidates(&self, token: usize) -> Option<Gv100FanPolicyCandidates<'a>> {
+        let rows = self.p_v1_rows(token, 0x5c, 4, 33)??;
+        Some(Gv100FanPolicyCandidates { rows })
+    }
+
+    /// Resolves the cooler and any explicit thermal channel at their original
+    /// ROM ordinals. A missing channel selector stays unspecified.
+    /// This checks ROM references and mode compatibility for host inspection.
+    /// Platform-dependent cooler setup and policy admission remain separate.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_fan_policy_reference_at(&self, slot: u8) -> Option<Gv100FanPolicyReference> {
+        let token = self.checked_last_perf_token(0x60)?;
+        let policy = self.fan_policy_candidates(token)?.candidate_at(slot)?;
+        // The PROM check in nvml_ctrl.rs walks dword reads and returns an
+        // aggregate. This slice needs a bounded row and its original ordinal.
+        let coolers = self.p_v1_rows(token, 0x58, 4, 22)??;
+        let cooler = coolers.at(usize::from(policy.cooler_slot))?;
+        let cooler_class = cooler[0];
+        // _nv013306rm asks the cooler for PWM (1) or RPM (2).
+        // _nv027020rm supports PWM on type 1. _nv013267rm adds RPM on type 2.
+        if !matches!(cooler_class, 1 | 2) || (!policy.use_pwm && cooler_class != 2) {
+            return None;
+        }
+        let rpm_bounds = (le::idx::u16(cooler, 14), le::idx::u16(cooler, 16));
+        if rpm_bounds.0 > rpm_bounds.1 || coolers.iter().len() > u32::BITS as usize {
+            return None;
+        }
+        if let Some(channel) = policy.thermal_channel_slot {
+            self.check_fan_policy_channel(token, channel)?;
+        }
+        Some(Gv100FanPolicyReference {
+            policy,
+            cooler_class,
+            rpm_bounds,
+        })
+    }
+
+    #[cfg(not(target_os = "none"))]
+    fn check_fan_policy_channel(&self, token: usize, slot: u8) -> Option<()> {
+        let devices = self.thermal_device_rows(token)?;
+        let tables = self.thermal_channel_tables(token)?;
+        if tables.channels.at(usize::from(slot))?[1] == 0 {
+            if devices.at(0)?[0] != 1 {
+                return None;
+            }
+            let (_, provider) = tables.gpu_channel_fields(slot)??;
+            Gv100ThermDeviceClass::Gpu.provider_bounds(provider)?;
+        } else {
+            Gv100ThermalChannelReferences {
+                devices: Gv100ThermalDeviceCandidates { devices },
+                tables,
+            }
+            .reference_at(slot)?;
+        }
+        Some(())
+    }
+
+    fn thermal_device_table(&self) -> Option<(usize, RomRows<'a>)> {
+        // The 18-dword layout omits both channel and adjustment pointers.
+        let token = self.checked_last_perf_token(0x50)?;
+        Some((token, self.thermal_device_rows(token)?))
+    }
+
+    fn thermal_device_rows(&self, token: usize) -> Option<RomRows<'a>> {
+        self.p_v1_rows(token, 0x14, 4, 3)?
+    }
+
+    fn checked_last_perf_token(&self, min_size: usize) -> Option<usize> {
+        let mut read = |at| self.rom.get(at).copied();
+        let directory = self.directory.validate(&mut read, self.rom.len())?;
+        // _nv037435rm stores table pointers only after a successful unpack.
+        // Refuse an inadmissible final entry (SD-86/87).
+        let (token, size) =
+            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
+        (size >= min_size).then_some(token)
+    }
+
+    fn p_v1_rows(
         &self,
         token: usize,
         slot: usize,
@@ -287,7 +378,7 @@ impl<'a> Vbios<'a> {
         if table[0] & 0xf0 != 0x10 {
             return None;
         }
-        // Stock divergence SD-91: require complete, non-overlapping declared rows.
+        // Stock divergences SD-91 and SD-94: require complete declared rows.
         RomRows::new(table, 3, 2, min_header, min_stride).map(Some)
     }
 
@@ -328,6 +419,61 @@ impl<'a> Vbios<'a> {
     }
 }
 
+/// Initial fields of a GV100 fan policy at its original ROM ordinal.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanPolicyCandidate {
+    pub cooler_slot: u8,
+    /// An explicit thermal channel. The short formats and 0xff leave it open.
+    pub thermal_channel_slot: Option<u8>,
+    pub sampling_period_ms: u16,
+    pub use_pwm: bool,
+}
+
+/// A host ROM policy together with its checked cooler class and RPM bounds.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanPolicyReference {
+    pub policy: Gv100FanPolicyCandidate,
+    pub cooler_class: u8,
+    pub rpm_bounds: (u16, u16),
+}
+
+#[cfg(not(target_os = "none"))]
+pub struct Gv100FanPolicyCandidates<'a> {
+    rows: RomRows<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Gv100FanPolicyCandidates<'_> {
+    /// Returns a type-1 policy candidate in the E32 window. The referenced
+    /// cooler and channel need independent resolution before use.
+    pub fn candidate_at(&self, slot: u8) -> Option<Gv100FanPolicyCandidate> {
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let row = self.rows.at(usize::from(slot))?;
+        let &[kind, flags, cooler_slot] = row.first_chunk()?;
+        // _nv013030rm keeps type 1 and reads the channel byte only beyond 53.
+        let sampling_period_ms = le::idx::u16(row, 3);
+        let thermal_channel_slot = match row.get(53).copied() {
+            None | Some(0xff) => None,
+            Some(channel) if u32::from(channel) < u32::BITS => Some(channel),
+            Some(_) => return None,
+        };
+        // _nv027115rm checks the cooler reference and nonzero sample period.
+        if kind != 1 || u32::from(cooler_slot) >= u32::BITS || sampling_period_ms == 0 {
+            return None;
+        }
+        Some(Gv100FanPolicyCandidate {
+            cooler_slot,
+            thermal_channel_slot,
+            sampling_period_ms,
+            use_pwm: flags & 1 == 0,
+        })
+    }
+}
+
 /// A ROM candidate's RM device class and optional selector.
 #[cfg(not(target_os = "none"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,20 +493,28 @@ impl Gv100ThermalDeviceCandidates<'_> {
     /// Reads an E32 slot. Holes, GPU rows and unsupported classes are absent.
     /// A candidate describes the ROM and conveys no physical availability.
     pub fn candidate_at(&self, slot: u8) -> Option<Gv100ThermalDeviceCandidate> {
+        self.resolve(slot).map(|(device, _)| device)
+    }
+
+    fn resolve(&self, slot: u8) -> Option<(Gv100ThermalDeviceCandidate, Gv100ThermDeviceClass)> {
+        use Gv100ThermDeviceClass::*;
         if u32::from(slot) >= u32::BITS {
             return None;
         }
         let &[kind, selector] = self.devices.at(usize::from(slot))?.first_chunk()?;
         // _nv013051rm maps the ROM class, preserves the ordinal and passes
         // byte 1 to selector-bearing constructors 0x02 and 0x10.
-        let (class, selector) = match kind {
-            0x02 => (0x02, Some(selector)),
-            0x03 => (0x03, None),
-            0x70 => (0x10, Some(selector)),
-            0x71 => (0x11, None),
+        let (class, selector, device_class) = match kind {
+            0x02 => (0x02, Some(selector), I2cMax6649),
+            0x03 => (0x03, None, GpuGpcCombined),
+            0x70 => (0x10, Some(selector), GpuGpcSci),
+            0x71 => (0x11, None, Hbm2Combined),
             _ => return None,
         };
-        Some(Gv100ThermalDeviceCandidate { class, selector })
+        Some((
+            Gv100ThermalDeviceCandidate { class, selector },
+            device_class,
+        ))
     }
 
     /// Encodes a single default descriptor after the caller admits its slot
@@ -380,11 +534,116 @@ impl Gv100ThermalDeviceCandidates<'_> {
     }
 }
 
-/// Checked THERM_CHANNEL slot view for channels backed by GV100 GPU device 0.
-pub struct Gv100GpuThermalChannels<'a> {
+/// A checked ROM channel reference with the original THERM_DEVICE slot.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100ThermalChannelReference {
+    pub device_slot: u8,
+    pub device: Gv100ThermalDeviceCandidate,
+    pub provider: u8,
+    pub channel_type: u8,
+    /// Unscaled signed bounds in units of 1/256 degrees Celsius.
+    pub provider_bounds: (i32, i32),
+}
+
+/// Host inspection of non-device-0 channels at their original ROM slots.
+#[cfg(not(target_os = "none"))]
+pub struct Gv100ThermalChannelReferences<'a> {
+    devices: Gv100ThermalDeviceCandidates<'a>,
+    tables: ThermChannelTables<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Gv100ThermalChannelReferences<'_> {
+    /// Resolves a ROM reference in the E32 window. A valid reference says
+    /// nothing about device admission, physical availability or usable readings.
+    pub fn reference_at(&self, slot: u8) -> Option<Gv100ThermalChannelReference> {
+        self.resolve(slot).map(|(reference, _)| reference)
+    }
+
+    fn resolve(&self, slot: u8) -> Option<(Gv100ThermalChannelReference, Gv100ThermDeviceClass)> {
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let &[class, device_slot, provider, flags] =
+            self.tables.channels.at(usize::from(slot))?.first_chunk()?;
+        if class != 1 || device_slot == 0 {
+            return None;
+        }
+        let channel_type = thermal_channel_type(flags)?;
+        let (device, device_class) = self.devices.resolve(device_slot)?;
+        let reference = Gv100ThermalChannelReference {
+            device_slot,
+            device,
+            provider,
+            channel_type,
+            provider_bounds: device_class.provider_bounds(provider)?,
+        };
+        Some((reference, device_class))
+    }
+
+    /// Encodes one row after independent caller admission of the resolved
+    /// reference. Returns `None` on refusal and leaves `out` untouched.
+    pub fn write_admitted_channel(
+        &self,
+        slot: u8,
+        admit: impl FnOnce(u8, Gv100ThermalChannelReference) -> bool,
+        out: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    ) -> Option<()> {
+        let (reference, device_class) = self.resolve(slot)?;
+        if !admit(slot, reference) {
+            return None;
+        }
+        pmu_volt::write_gv100_therm_channel_device_entry_calibrated(
+            out,
+            reference.channel_type,
+            reference.device_slot,
+            device_class,
+            reference.provider,
+            self.tables.adjustment_at(slot),
+        )
+    }
+}
+
+fn thermal_channel_type(flags: u8) -> Option<u8> {
+    let channel_type = flags & 0xf;
+    // _nv000263rm rejects type > 4 or target bit 7.
+    (channel_type <= 4 && flags & 0x80 == 0).then_some(channel_type)
+}
+
+struct ThermChannelTables<'a> {
     channels: RomRows<'a>,
     adjustments: Option<RomRows<'a>>,
 }
+
+impl ThermChannelTables<'_> {
+    fn gpu_channel_fields(&self, slot: u8) -> Option<Option<(u8, u8)>> {
+        let Some(row) = self.channels.at(usize::from(slot)) else {
+            return Some(None);
+        };
+        let &[class, device, provider, flags] = row.first_chunk()?;
+        if class != 1 || device != 0 {
+            return Some(None);
+        }
+        Some(Some((thermal_channel_type(flags)?, provider)))
+    }
+
+    fn adjustment_at(&self, slot: u8) -> Option<ThermChannelCalibration> {
+        // _nv000261rm applies matching adjustment rows in ROM order.
+        let row = self
+            .adjustments
+            .as_ref()?
+            .iter()
+            .rfind(|row| row[0] == slot)?;
+        Some(ThermChannelCalibration {
+            scaling: le::idx::u16(row, 1) as i16,
+            offset_sw: le::idx::u16(row, 3) as i16,
+        })
+    }
+}
+
+/// Checked THERM_CHANNEL slot view for channels backed by GV100 GPU device 0.
+pub struct Gv100GpuThermalChannels<'a>(ThermChannelTables<'a>);
 
 impl Gv100GpuThermalChannels<'_> {
     /// Writes one SET row for its original ROM ordinal, which is also the PMU
@@ -396,33 +655,14 @@ impl Gv100GpuThermalChannels<'_> {
         slot: u8,
         out: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
     ) -> Option<bool> {
-        let Some(row) = self.channels.at(usize::from(slot)) else {
+        let Some((channel_type, provider)) = self.0.gpu_channel_fields(slot)? else {
             return Some(false);
         };
-        let &[class, device, provider, flags] = row.first_chunk()?;
-        if class != 1 || device != 0 {
-            return Some(false);
-        }
-        let channel_type = flags & 0xf;
-        // _nv000263rm inserts at the ROM ordinal and rejects type > 4 or target bit 7.
-        if channel_type > 4 || flags & 0x80 != 0 {
-            return None;
-        }
-        // _nv000261rm walks the rows in ROM order, overwriting each matched object's
-        // adjustment. The last record for this slot supplies the final values.
-        let calibration = self
-            .adjustments
-            .as_ref()
-            .and_then(|rows| rows.iter().rfind(|row| row[0] == slot))
-            .map(|row| ThermChannelCalibration {
-                scaling: le::idx::u16(row, 1) as i16,
-                offset_sw: le::idx::u16(row, 3) as i16,
-            });
         pmu_volt::write_therm_channel_device_entry_calibrated(
             out,
             channel_type,
             provider,
-            calibration,
+            self.0.adjustment_at(slot),
         )?;
         Some(true)
     }
@@ -458,7 +698,7 @@ impl Gv100GpuThermalChannels<'_> {
         // The checked ROM count is a byte. Falcon 0x8e9d..0x8eb0 and
         // 0x17a42..0x17a62 establish the 32-slot window for this layout.
         let mut overflow_row = [0; THERM_CHANNEL_ENTRY_BYTES];
-        for slot in GV100_THERM_CHANNEL_PROJECTION_SLOTS..self.channels.iter().len() {
+        for slot in GV100_THERM_CHANNEL_PROJECTION_SLOTS..self.0.channels.iter().len() {
             if self.write_group_slot(slot as u8, &mut overflow_row)? {
                 return None;
             }

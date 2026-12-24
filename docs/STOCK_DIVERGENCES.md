@@ -119,6 +119,22 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
+### SD-95 — GV100 VF status copy requires clean command retirement
+
+- **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
+  and can still finish the matched command. `_nv020035rm` describes the
+  `0x50110`-byte VF status window, separate from `0x110` bytes of command scratch.
+- **Ours.** The scoped VF status read requires successful retirement and a
+  clean full caller reply before copying the window. An irregular matching
+  reply leaves the window reserved for a clean late retirement. A failed
+  retirement leaves it reserved until software teardown.
+- **Why and symptom.** The host declines the copy and can refuse another
+  request with `STATE_IN_USE` while firmware ownership is unresolved. Stock
+  preserves the transport's report-and-continue behavior on these frames.
+- **Status.** Offline transport primitive with no runtime caller. The caller
+  still needs VFE admission and a stable mapping with a fresh firmware queue.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs`.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
@@ -241,6 +257,21 @@ a new entry starts at SD-26.
   (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
+
+### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
+- **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
+  into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
+  whatever an importer's map left placed; with nothing placed it fails with `-EINVAL` ("Could not find first map
+  page"). A VMA does not keep the placement. A failed importer map reaches the importer as `-ENOMEM`.
+- **nvdriver:** the first importer map or the first CPU mmap places the export, each map and each VMA holds the
+  placement, and the last of them releases it. A failure says why: `-ENOSPC` for a full dynamic window, `-ENOMEM` for
+  host memory, `-ENODEV` once the runtime or GPU is gone.
+- **Why:** a CPU mapping has to work without an importer, and must not outlive the BAR1 range it points to.
+- **Stock's likely reason:** guess: mmap of such an export was added for the static BAR1 case.
+- **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
+  that fails on stock works here.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
+- **Status:** open.
 
 ## UVM
 
@@ -899,6 +930,15 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
 
+### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
+
+- **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
+- **nvdriver**: The host view requires an admissible final BIT P v2 entry and the full declared table extent before inspecting a policy. Candidates are limited to E32 slots and references. The normal stock construction and controller checks are outside this view.
+- **Why**: A malformed final token or truncated declaration cannot supply an authoritative policy candidate. Keeping raw references bounded lets callers check them independently.
+- **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
+- **Status**: Open.
+
 ## VBIOS thermal channel admission
 
 ### SD-91 — Thermal ROM selection requires disjoint, complete table rows
@@ -908,7 +948,7 @@ a new entry starts at SD-26.
 - **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
 - **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
 - **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::thermal_rows`).
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
 - **Status**: Open.
 
 ## PMGR power policy

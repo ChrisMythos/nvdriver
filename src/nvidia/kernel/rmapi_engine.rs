@@ -7166,6 +7166,25 @@ impl LiveEngine {
         restored
     }
 
+    /// Returns `true` when the graphics engine is stuck in a context switch of group `tsg`
+    /// ([`nv_rs_core::gpu::gv100_irq_service::gr_switch_is_stuck_on`]). A healthy switch ends the
+    /// check at the next tick. Call before the IRQ is quiesced: a switch can wait for a fault that
+    /// an interrupt reports.
+    pub(crate) fn gr_ctxsw_timeout_confirmed(&self, tsg: u32) -> bool {
+        // nvgpu's context-switch check period (`GRFIFO_TIMEOUT_CHECK_PERIOD_US`).
+        const CONFIRM_NS: u64 = 100_000_000;
+        let mut clock = crate::clock::LinuxClock;
+        nv_rs_core::gpu::gv100_irq_service::gr_switch_is_stuck_on(
+            tsg,
+            |reg| self.read_pri_register(reg),
+            || clock.monotonic_ns(),
+            CONFIRM_NS,
+            // SAFETY: it only delays the calling thread, which may sleep: the live engines are
+            // used under the RM node lock, a mutex, never in atomic context.
+            || unsafe { nv_rs_os_schedule_tick() },
+        )
+    }
+
     /// Positive hardware evidence that GR0 is physically stalled (`PGRAPH_STATUS != 0`,
     /// `TSG_PREEMPT` bit 20 asserted, or `ENG_STATUS` bit 31 asserted), ignoring PRI faults.
     fn is_hw_gr0_stuck(&self) -> bool {
@@ -26271,5 +26290,170 @@ mod tests {
         );
         mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
+    }
+
+    /// Every object the channel constructors of the context-switch timeout test ask for.
+    struct RcResolver;
+    impl nv_rs_core::rmapi::channel::Resolver for RcResolver {
+        fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
+            Ok(nv_rs_core::rmapi::channel::SpaceInfo {
+                handle,
+                space: nv_rs_core::rmapi::vaspace::VaSpace {
+                    externally_owned: true,
+                    ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT
+                },
+                directory: Some(nv_rs_core::rmapi::channel::PageDir {
+                    address: 0x1_0000_0000,
+                    entries: 4,
+                    sysmem: false,
+                }),
+            })
+        }
+        fn memory(&self, _: u32, handle: u32) -> Option<nv_rs_core::rmapi::channel::MemoryInfo> {
+            Some(nv_rs_core::rmapi::channel::MemoryInfo {
+                handle,
+                size: 0x1_0000,
+                backing: nv_rs_core::rmapi::memory::Backing::Video {
+                    offset: 0x1_1000_0000,
+                    bytes: 0x1_0000,
+                    page: 0x1000,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                gpu: 0x0b00,
+                window: (0, 0x1_0000),
+            })
+        }
+    }
+
+    /// The deferred recovery of an Xid 8 record, as the C ring's worker calls it. The interrupt
+    /// recorded the FECS context: channel 0x101 of group A, which is healthy unless the graphics
+    /// engine stays in a switch that waits for A.
+    #[test]
+    fn ctxsw_timeout_recovery_tears_down_only_a_group_that_graphics_is_stuck_on() {
+        use nv_rs_core::rmapi::channel as ch;
+        const GPU: u32 = 0x0b00;
+        const GR: u64 = 0x2640;
+        const CE: u64 = 0x2640 + 8 * 5;
+        const NEXT_B: u32 = 0x9001_0000;
+        // Group ids: A = 0, B = 1. Field values of the GV100 `dev_fifo.ref`.
+        const VALID_A: u32 = 0x3000;
+        const SAVE_A: u32 = NEXT_B | 0xd000;
+        const SWITCH_A: u32 = NEXT_B | 0xf000;
+        const LOAD_A: u32 = 0x9000_b001;
+        const LOAD_B: u32 = NEXT_B | 0xb000;
+        const SAVE_CE_GROUP: u32 = 0x9008_d007;
+        // (case, first words of the graphics engine, its later words, copy engine, A torn down)
+        let cases: [(&str, &[u32], u32, u32, bool); 9] = [
+            ("copy engine stuck, graphics running A", &[], VALID_A, SAVE_CE_GROUP, false),
+            ("graphics stuck loading B", &[], LOAD_B, 0, false),
+            ("normal switch, timed-out one is over", &[SAVE_A], LOAD_B, 0, false),
+            ("switch over before the worker ran", &[], VALID_A, 0, false),
+            ("copy engine and graphics stuck", &[], SAVE_A, SAVE_CE_GROUP, false),
+            ("graphics status unreadable", &[SAVE_A], 0xbadf_5040, 0, false),
+            ("graphics stuck saving A", &[], SAVE_A, 0, true),
+            ("graphics stuck before the save of A", &[], SWITCH_A, 0, true),
+            ("graphics stuck loading A", &[], LOAD_A, 0, true),
+        ];
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+        }
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (case, first, later, copy, torn_down) in cases {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, table),
+                Ok(())
+            );
+            let next = Cell::new(0xcaf0_0000);
+            let internal = |_: u32, _: u32| {
+                next.set(next.get() + 1);
+                Some(next.get())
+            };
+            for (id, group) in [(0, 0x100u32), (1, 0x200)] {
+                let mut params = [0u8; ch::GROUP_PARAMS];
+                params[12] = 1; // NV2080_ENGINE_TYPE_GR0
+                let request = ch::GroupRequest {
+                    client: 1,
+                    handle: group,
+                    gpu: GPU,
+                    va_mode: 0,
+                    params: &params,
+                    internal: &internal,
+                };
+                assert_eq!(table.group_alloc(pool, &RcResolver, &request), status::OK);
+                let mut params = [0u8; ch::CHANNEL_PARAMS];
+                params[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
+                params[0x20] = 9;
+                params[0x40..0x48].copy_from_slice(&u64::from(group * 8).to_le_bytes());
+                let mut request = ch::ChannelRequest {
+                    class: ch::CLASS_CHANNEL,
+                    client: 1,
+                    handle: group + 1,
+                    parent: group,
+                    parent_is_group: true,
+                    va_mode: 0,
+                    gpu: GPU,
+                    admin: false,
+                    allow_sysmem_userd: false,
+                    owner: ch::IsolationId(1),
+                    userd_owner: ch::UserdFileOwner(1),
+                    params: &mut params,
+                    internal: &internal,
+                };
+                let mut os = nv_rs_core::rmapi::memory::NoOs;
+                assert_eq!(
+                    table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut request),
+                    status::OK
+                );
+                assert!(table.set_context_bound(1, group + 1, true));
+                assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
+                assert_eq!(table.group(1, group).unwrap().id, id);
+            }
+            let inst = table.channel(1, 0x101).unwrap().instance.address;
+            let runtime_gen = pool.by_gpu(GPU).unwrap().runtime_gen;
+            mock.with(|m| {
+                m.read_seq.insert(GR, first.iter().copied().collect());
+                m.plain_regs.insert(GR, later);
+                m.plain_regs.insert(CE, copy);
+            });
+
+            let (mut chid, mut tsg, mut diag) = (u32::MAX, u32::MAX, [0u32; 3]);
+            let (mut stale, mut retry) = (true, true);
+            // SAFETY: host test fixture, then the worker's entry with writable out pointers; the
+            // borrows of the node and the pool above are not used until it returns.
+            unsafe {
+                nv_rs_test_gr_reset_arm(true, 0);
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU,
+                    runtime_gen,
+                    inst,
+                    XID_FIFO_CTXSW_TIMEOUT,
+                    &mut chid,
+                    &mut tsg,
+                    diag.as_mut_ptr(),
+                    &mut stale,
+                    &mut retry,
+                );
+                nv_rs_test_gr_reset_arm(false, 0);
+            }
+            assert!(!stale && !retry, "{case}");
+            // SAFETY: as above.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &(*node.node).classes.channels)
+            };
+            assert_eq!(table.channel(1, 0x101).unwrap().enabled, !torn_down, "{case}");
+            assert!(table.channel(1, 0x201).unwrap().enabled, "{case}");
+            assert_eq!(tsg, if torn_down { 0 } else { u32::MAX }, "{case}");
+            pool.clear_test_engine();
+        }
     }
 }

@@ -487,6 +487,8 @@ struct nv_rs_gem_object {
 	struct nv_rs_kms_bar1_revoker bar1_revoker;
 	bool bar1_revoker_attached;
 	void __iomem *prime_bar1_io;
+	/* Never read or written: registers the BAR1 range as write-combined (nv_rs_gem_mmap). */
+	void __iomem *bar1_wc;
 	/* Userptr backing */
 	struct page **user_pages;
 	unsigned long user_pages_count;
@@ -674,12 +676,29 @@ static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj)
 			    obj->size, 1);
 }
 
+/* Ends the write-combined registration of the object's BAR1 range (nv_rs_gem_mmap). */
+static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
+{
+	struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+	void __iomem *io;
+
+	if (!mem)
+		return;
+	mutex_lock(&mem->bar1_lock);
+	io = nv_gem->bar1_wc;
+	nv_gem->bar1_wc = NULL;
+	mutex_unlock(&mem->bar1_lock);
+	if (io)
+		iounmap(io);
+}
+
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
 	struct nv_rs_gem_object *nv_gem =
 		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
 
 	nv_rs_gem_zap_mappings(&nv_gem->base);
+	nv_rs_gem_unmap_bar1_wc(nv_gem);
 }
 
 static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem)
@@ -744,6 +763,7 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 	nv_rs_gem_detach_bar1_revoker(nv_gem);
 	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
 		nv_rs_prime_fence_unmap_bar1(nv_gem);
+	nv_rs_gem_unmap_bar1_wc(nv_gem);
 	nv_kms.free_memory(kms, nv_gem->kms_mem);
 	nv_gem->kms_mem = NULL;
 }
@@ -1062,6 +1082,17 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 #endif
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+			/* On x86 vmf_insert_pfn() takes the memory type registered for the range, not
+			 * vm_page_prot, and an unregistered range is mapped uncached. As stock 580
+			 * (nvidia-drm-gem-nvkms-memory.c, pWriteCombinedIORemapAddress), keep a
+			 * write-combined ioremap until the memory is released; without it writes are only slow. */
+			mutex_lock(&mem->bar1_lock);
+			if (!nv_gem->bar1_wc && !mem->bar1_revoked && mem->bar1_phys) {
+				nv_gem->bar1_wc = ioremap_wc(mem->bar1_phys, mem->size);
+				if (!nv_gem->bar1_wc)
+					pr_warn_ratelimited("nvidia_rs_drm: no write-combined BAR1 mapping, framebuffer writes will be slow\n");
+			}
+			mutex_unlock(&mem->bar1_lock);
 			/* Keep `vma->vm_pgoff` rooted at `obj->vma_node` for both static and
 			 * dynamic BAR1 so `unmap_mapping_range` zaps every VMA on GPU removal,
 			 * matching stock 580 `__nv_drm_gem_nvkms_handle_vma_fault` (#1525). */
