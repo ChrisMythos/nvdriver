@@ -3562,11 +3562,15 @@ fn gpu_can_service_eager_replayable_faults(gpu_id: u32) -> bool {
 /// A tree the `.mmap` of a managed range goes into. Not one on a GPU whose GSP-RM is not confirmed stopped (stock
 /// divergence SD-73): the GPU may still walk it. It is left out, so that the mapping still works for the other GPUs.
 fn takes_eager_managed_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
+    if !takes_owner_mappings(tree, owner) || gpu_can_service_eager_replayable_faults(tree.gpu_id) {
+        return false;
+    }
+    // last: it walks the slots of all GPUs
     #[cfg(not(nv_rs_edu_guest))]
     if rmapi_node::is_gpu_dma_quarantined(tree.gpu_id) {
         return false;
     }
-    takes_owner_mappings(tree, owner) && !gpu_can_service_eager_replayable_faults(tree.gpu_id)
+    true
 }
 
 /// Whether every tree that takes an eager managed mapping of `owner` accepts one. A quarantined tree gets the retry that
@@ -6148,30 +6152,27 @@ impl Backend for KernelUvmBackend {
                 // a failed chunk may have filled some entries; the rollback skips the null ones
                 allocated = first + n;
                 failed = rc != 0;
-                for i in first..allocated {
-                    // SAFETY: `i < allocated <= pages`, the length of the array, which was zeroed before it was filled.
-                    let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                    let va = base + (i as u64) * PAGE_4K;
-                    for tree in trees.iter_mut() {
-                        if !failed && takes_eager_managed_mappings(tree, owner) {
-                            // SAFETY: `!failed`, so the chunk was allocated whole and `cpu` is a page of it.
-                            let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                            if dma == 0 {
-                                failed = true;
-                                break;
-                            }
-                            mapped_any_gpu = true;
-                            failed = !tree.map_page_4k_in(
-                                va,
+                // whether a tree takes the mapping is asked once per chunk, not for every page
+                for tree in trees.iter_mut() {
+                    if failed || !takes_eager_managed_mappings(tree, owner) {
+                        continue;
+                    }
+                    for i in first..allocated {
+                        // SAFETY: `i < allocated <= pages`, the length of the array, and `!failed` before this tree, so
+                        // the chunk was allocated whole and the entry is a page of it.
+                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, ptr::read(ptr_array.add(i))) };
+                        mapped_any_gpu |= dma != 0;
+                        failed = dma == 0
+                            || !tree.map_page_4k_in(
+                                base + (i as u64) * PAGE_4K,
                                 dma,
                                 Protection::ReadWriteAtomic,
                                 false,
                                 SplitTlb::TryLock,
                             );
+                        if failed {
+                            break;
                         }
-                    }
-                    if failed {
-                        break;
                     }
                 }
             }
