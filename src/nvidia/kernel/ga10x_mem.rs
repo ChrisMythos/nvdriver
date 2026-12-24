@@ -293,9 +293,6 @@ pub(crate) struct Ga10xMem {
     pramin_used: core::cell::Cell<bool>,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// Turing: client TLB invalidates carry `SYS_MEMBAR` and `ACK_GLOBALLY` (stock divergence SD-24). Set with the
-    /// BAR1 window in [`Self::bar1_identity`]; false (zeroed state) until then.
-    membar_war: bool,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
@@ -1826,16 +1823,16 @@ impl Ga10xMem {
         result
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
+    /// TLB invalidate of `pdb` (0 = every PDB) that also waits for the accesses in flight, as after an unmap (stock
+    /// divergence SD-24).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let war = self.membar_war;
         let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs(war)
+            VfTlbInvalidate::AllPdbs(true)
         } else if self.zero_fb {
-            VfTlbInvalidate::SysmemPdb(pdb)
+            VfTlbInvalidate::SysmemPdb(pdb, true)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb, war)
+            VfTlbInvalidate::VideoPdb(pdb, true)
         };
         self.invalidate_locked(|| {
             command.issue(
@@ -1909,7 +1906,6 @@ impl Ga10xMem {
 pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
     let kind = fw::Bar1Invalidate::from_boot(g.boot_id());
     g.mem.bar1_invalidate = kind;
-    g.mem.membar_war = kind.membar_war();
     // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
     let doorbell_bytes = if g.mem.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
     let Some((len, n_pd0, vram)) =
@@ -4191,6 +4187,24 @@ mod tests {
         mem
     }
 
+    /// The memory behind a removed translation is freed after the invalidate, so it waits for the accesses in flight on
+    /// every GPU, not on Turing alone (SD-24).
+    #[test]
+    fn tlb_invalidate_waits_for_accesses_in_flight_on_every_gpu() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        for (zero_fb, pdb, command) in [(false, 0, 0xc3), (false, 0x1000, 0xc1), (true, 0x1000, 0xc1)] {
+            mem.zero_fb = zero_fb;
+            mem.tlb_invalidate(pdb).unwrap();
+            // the fixture completes the invalidate: the trigger bit is clear again
+            assert_eq!(mem.regs.rd(fw::VF_MMU_INVALIDATE), command);
+        }
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
     #[test]
     fn a_sleep_walks_the_pages_in_use() {
         // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
@@ -5476,12 +5490,12 @@ mod tests {
                     (f, small + block * 16 * 8 - floor, 32),
                     // stock `kbusFlushSingle_GV100`: one read through the window the writes went through
                     (r, 0, first),
-                    // stock `kgmmuInvalidateTlb_GM107`: wait for none pending, PDB, upper PDB, trigger, wait
+                    // stock `kgmmuInvalidateTlb_GM107`: wait for none pending, PDB, upper PDB, trigger with the membar, wait
                     (b'r', invalidate, 0),
                     (b'w', invalidate - 0x10, ((root >> 12) as u32) << 4),
                     (b'w', invalidate - 0xc, 0),
-                    (b'w', invalidate, 0x8000_0001),
-                    (b'r', invalidate, 1),
+                    (b'w', invalidate, 0x8000_00c1),
+                    (b'r', invalidate, 0xc1),
                 ]
             );
             for va in [a, a + 0x1000, a + 0x2000, a + 0xf000] {
