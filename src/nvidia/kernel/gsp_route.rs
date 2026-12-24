@@ -15155,25 +15155,35 @@ fn semsurf_teardown_cb(w: nv_rs_core::rmapi::gpu::FiredSemWaiter) -> crate::ga10
 
 /// What [`unpublish_fast_semsurf_gpu`] does for the kernel-callback waiters of the fast table, for those RM holds (split
 /// 32-bit surfaces, and waiters the fast table had no room for): each is completed with an error, so that the display
-/// module releases it. A full ring leaves the rest in RM's table until their surface goes.
+/// module releases it. Only that module registers such waiters, and it has no file whose close could end them. Those a
+/// full ring has no slot for follow in the deferred pass, also when their surface is gone by then.
 #[inline(never)]
 pub(crate) fn fail_rm_semsurf_callbacks(node: &mut Node, gpu: u32) {
+    node.classes.lose_gpu_semsurf_callback_waiters(gpu);
+    let (queued, waiting) = queue_lost_semsurf_callbacks(node);
+    if queued || waiting {
+        schedule_engine_events_now();
+    }
+}
+
+/// Queues the error completions of the waiters [`fail_rm_semsurf_callbacks`] marked lost while the ring has room.
+/// Returns whether it queued one, and whether one still waits for a slot. The dispatch after the pass frees slots.
+#[inline(never)]
+fn queue_lost_semsurf_callbacks(node: &mut Node) -> (bool, bool) {
     let kcb = &crate::ga10x_events::SEMSURF_KCB;
     let mut queued = false;
     loop {
         let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
         let cap = kcb.free_slots().min(batch.len());
-        let n = node.classes.take_gpu_semsurf_callback_waiters(gpu, &mut batch[..cap]);
-        for w in &batch[..n] {
-            queued |= kcb.queue_teardown(semsurf_teardown_cb(*w));
-        }
+        let n = node.classes.take_lost_semsurf_waiters(&mut batch[..cap]);
         if n == 0 {
             break;
         }
+        for w in &batch[..n] {
+            queued |= kcb.queue_teardown(semsurf_teardown_cb(*w));
+        }
     }
-    if queued {
-        schedule_engine_events_now();
-    }
+    (queued, !kcb.is_stopped() && node.classes.has_lost_semsurf_waiters())
 }
 
 /// Unpublishes every fast `0x00da` surface on `gpu`, notifies armed kernel-callback waiters
@@ -16704,6 +16714,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             .retry_xid_notifications(&mut crate::rmapi_node::memory_os::KernelOs);
         // Before the semaphore waiters: they may take every free slot of the shared queue in each pass.
         kcb_waiting = retry_host_engine_notifications(&mut node.classes.events);
+        kcb_waiting |= queue_lost_semsurf_callbacks(node).1;
         let (_, waiting) = unsafe {
             crate::rmapi_node::with_live_engines_locked(|engine| {
                 poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining)
@@ -24556,6 +24567,49 @@ mod tests {
         fail_rm_semsurf_callbacks(&mut node, rec.gpu);
         kcb.dispatch();
         assert_eq!(calls(), 0);
+
+        // I. Those a full ring has no slot for follow once it is drained, although their surface is gone by then.
+        const FREE: u32 = 3;
+        let register = |node: &mut Node, rm_os: &mut dyn nv_rs_core::rmapi::memory::OsMemory| {
+            for i in 0..MORE {
+                let wait_val = u64::MAX - 10 - u64::from(i);
+                let waiter = SemSurfWaiter { handle: 0x104, callback_fn, ..mk_rm_waiter(wait_val, 0) };
+                assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, rm_os), status::OK);
+            }
+        };
+        for free in [FREE, 0] {
+            register(&mut node, &mut rm_os);
+            fill_semsurf_kcb(free as usize);
+            let _ = take_events_later_calls();
+            fail_rm_semsurf_callbacks(&mut node, rec.gpu);
+            node.classes.remove_client_semsurf_waiters(client, rec.id, &mut rm_os);
+            // a pass while the ring is still full keeps them and asks for another one
+            later_pass(&mut node);
+            assert!(take_events_later_calls() >= 1);
+            kcb.dispatch();
+            assert_eq!(calls(), free * (1 + (0x59 << 8)));
+            later_pass(&mut node);
+            kcb.dispatch();
+            assert_eq!(calls(), (MORE - free) * (1 + (0x59 << 8)));
+            assert!(!node.classes.has_lost_semsurf_waiters());
+        }
+
+        // J. A free by kernel modeset, of the surface or of the client, drops the lost waiters it names: their records are
+        //    released after it.
+        for (freed, dropped) in [(0x105, false), (0x104, true), (client, true)] {
+            register(&mut node, &mut rm_os);
+            fill_semsurf_kcb(0);
+            fail_rm_semsurf_callbacks(&mut node, rec.gpu);
+            let mut op = [0u32, 0, client, 0x102, freed, 0];
+            crate::rmapi_node::with_rmapi_node_ptr_for_test(&mut node, || {
+                // SAFETY: as in F.
+                unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op.as_mut_ptr().cast()) }
+            });
+            assert_eq!(node.classes.has_lost_semsurf_waiters(), !dropped, "{freed:#x}");
+            node.classes.remove_lost_semsurf_waiters(client, client);
+            kcb.dispatch();
+            assert_eq!(calls(), 0);
+        }
     }
 
     std::thread_local! {

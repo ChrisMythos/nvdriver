@@ -6579,6 +6579,15 @@ pub struct SemSurfWaiter {
     pub threshold_pending: bool,
 }
 
+/// [`SemSurfWaiter::semsurf_id`] of a waiter whose GPU went away. No surface has this id.
+const LOST_SEMSURF_ID: u32 = 0;
+
+impl SemSurfWaiter {
+    fn is_lost(&self) -> bool {
+        self.semsurf_id == LOST_SEMSURF_ID
+    }
+}
+
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FiredSemWaiter {
@@ -7026,24 +7035,29 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Takes waiters with a kernel callback on `gpu` off the table, up to the length of `out`, for a completion with an
-    /// error: the GPU goes away and nothing raises their semaphores any more. Returns how many.
-    pub fn take_gpu_semsurf_callback_waiters(
-        &mut self,
-        gpu: u32,
-        out: &mut [FiredSemWaiter],
-    ) -> usize {
+    /// Marks the waiters with a kernel callback on `gpu` lost: the GPU goes away and nothing raises their semaphores any
+    /// more. They outlive their surface until [`Self::take_lost_semsurf_waiters`] hands them out for a completion with an
+    /// error, or [`Self::remove_lost_semsurf_waiters`] drops them.
+    pub fn lose_gpu_semsurf_callback_waiters(&mut self, gpu: u32) {
+        for w in self.semsurf_waiters.iter_mut().flatten() {
+            if w.gpu == gpu && w.callback_fn != 0 {
+                w.semsurf_id = LOST_SEMSURF_ID;
+            }
+        }
+    }
+
+    /// Takes lost waiters off the table, up to the length of `out`. Returns how many.
+    pub fn take_lost_semsurf_waiters(&mut self, out: &mut [FiredSemWaiter]) -> usize {
         let mut taken = 0;
         for slot in self.semsurf_waiters.iter_mut() {
             if taken == out.len() {
                 break;
             }
             if let Some(w) = slot
-                && w.gpu == gpu
-                && w.callback_fn != 0
+                && w.is_lost()
             {
                 out[taken] = FiredSemWaiter {
-                    gpu,
+                    gpu: w.gpu,
                     client: w.client,
                     handle: w.handle,
                     callback_fn: w.callback_fn,
@@ -7057,10 +7071,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         taken
     }
 
+    pub fn has_lost_semsurf_waiters(&self) -> bool {
+        self.semsurf_waiters.iter().flatten().any(|w| w.is_lost())
+    }
+
+    /// Removes the lost waiters that `client` registered through its surface `handle` (`handle == client`: through any).
+    pub fn remove_lost_semsurf_waiters(&mut self, client: u32, handle: u32) {
+        for slot in self.semsurf_waiters.iter_mut() {
+            if slot.is_some_and(|w| {
+                w.is_lost() && w.client == client && (handle == client || w.handle == handle)
+            }) {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn has_semsurf_waiters(&self) -> bool {
         self.has_semsurf_waiters_matching(|_| true)
     }
 
+    /// Whether a waiter of a surface is left whose client `include_client` accepts. Lost waiters wait for no surface.
     pub fn has_semsurf_waiters_matching(
         &self,
         mut include_client: impl FnMut(u32) -> bool,
@@ -7068,7 +7098,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.semsurf_waiters
             .iter()
             .flatten()
-            .any(|w| include_client(w.client))
+            .any(|w| !w.is_lost() && include_client(w.client))
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -7974,7 +8004,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Some(w) = *slot else {
                     continue;
                 };
-                if gpu_filter.is_some_and(|g| g != w.gpu) || !include_client(w.client) {
+                if w.is_lost()
+                    || gpu_filter.is_some_and(|g| g != w.gpu)
+                    || !include_client(w.client)
+                {
                     continue;
                 }
                 let Some(rec) = self

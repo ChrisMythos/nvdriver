@@ -11056,6 +11056,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             return;
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
+        if escape == 0x29 && top.len() >= 12 {
+            // Kernel modeset releases the records of these waiters after the free, whatever its status.
+            let (client, handle) = (nv_rs_core::le::idx::u32(top, 0), nv_rs_core::le::idx::u32(top, 8));
+            (&mut *node).classes.remove_lost_semsurf_waiters(client, handle);
+        }
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
         // When modeset duplicates an object on behalf of a userspace ioctl requester
         // (e.g. DRM SEMSURF_FENCE_CTX_CREATE), enforce the requesting process's RM
