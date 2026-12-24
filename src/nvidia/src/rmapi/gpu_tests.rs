@@ -1957,10 +1957,24 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     );
     assert_eq!(word(&cmode, 0), 1);
 
-    // 8. CMD_RC_GET_WATCHDOG_TIMEOUT (0x20802205, _nv058613rm): RC recovery enabled (1).
-    let mut rc_to = std::vec![0u8; 4];
-    assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_TIMEOUT, &mut rc_to), 0);
-    assert_eq!(word(&rc_to, 0), 1);
+    // 8. The RC error list (0x20802205 count, 0x20802213 one record). 580.178.04 run offline on GM107, GP102 and
+    //    GV100: OK and 0; OK with outputRecordSize 0 for buffer 0 and for buffer 1. Its reader (_nv042157rm) does
+    //    not look at the index when the list is empty, so the last index gets the same.
+    let mut count = std::vec![0xaau8; 4];
+    assert_eq!(ctrl(&mut node, 0x2080_2205, &mut count), 0);
+    assert_eq!(count, [0; 4]);
+    for buffer in [0u32, 1, u32::MAX] {
+        let mut record = std::vec![0xaau8; 0x2008];
+        record[..4].copy_from_slice(&buffer.to_le_bytes());
+        assert_eq!(ctrl(&mut node, 0x2080_2213, &mut record), 0);
+        assert_eq!((word(&record, 0), word(&record, 4)), (buffer, 0));
+        assert!(record[8..].iter().all(|b| *b == 0xaa));
+    }
+    for cmd in [0x2080_2205, 0x2080_2213] {
+        let mut short = std::vec![0xaau8; 3];
+        assert_eq!(ctrl(&mut node, cmd, &mut short), status::INVALID_ARGUMENT.0);
+        assert_eq!(short, [0xaa; 3]);
+    }
 
     // 9. CMD_RC_DISABLE_WATCHDOG (0x2080220a) / CMD_RC_ENABLE_WATCHDOG (0x2080220b) /
     //    CMD_RC_RESET_COUNTER (0x20802207).
@@ -4379,6 +4393,213 @@ fn nvml_client_escapes_and_rm_controls() {
         ctrl(&mut node, CMD_FB_INFO_V2, &mut fb_swizzle),
         status::NOT_SUPPORTED.0
     );
+}
+
+/// Samples, order of the clock reads and statuses of stock 580.178.04 `_nv058659rm`, executed
+/// offline for GM107 with the same clock values.
+#[test]
+fn time_correlation_pairs_the_cpu_and_gpu_time_like_stock() {
+    use super::channel_tests::RecordingEngine;
+    use crate::gpu::stage::GPU_IS_LOST;
+
+    const KEPT: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    let ask = |sub: &mut Gp100Subdevice, engine: &mut RecordingEngine, clock: u8, count: u8| {
+        let mut params = [0xa5u8; 264];
+        (params[0], params[1]) = (clock, count);
+        let call = Call {
+            caller: sub.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let handles = [sub.client, sub.subdevice];
+        let cmd = CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO;
+        let result = capability_control(
+            &mut sub.node,
+            engine,
+            &call,
+            handles,
+            cmd,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(
+            params[..8],
+            [clock, count, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]
+        );
+        let mut pairs: Vec<_> = params[8..]
+            .chunks(16)
+            .map(|pair| (crate::le::idx::u64(pair, 0), crate::le::idx::u64(pair, 8)))
+            .collect();
+        while pairs.last() == Some(&(KEPT, KEPT)) {
+            pairs.pop();
+        }
+        (result, pairs)
+    };
+    // CPU time, then three times the GPU time and the CPU time after this gap.
+    let reads = |clock: u8, start: u64, gaps: [u64; 3]| {
+        let mut cpu = start;
+        let mut reads = std::vec![(clock, cpu)];
+        for (gap, gpu) in gaps.into_iter().zip([G1, G2, G3]) {
+            cpu += gap;
+            reads.extend([(0, gpu), (clock, cpu)]);
+        }
+        reads
+    };
+    const G1: u64 = 0x1234_5678_0000_1000;
+    const G2: u64 = 0x1234_5678_0000_2000;
+    const G3: u64 = 0x1234_5678_0000_3000;
+    const NS: u64 = 5_000_000_001;
+    const TSC: u64 = 0x0123_4567_89ab;
+    let wall = [
+        (1, 1_766_580_000_123_456),
+        (0, G1),
+        (1, 1_766_580_000_123_999),
+        (0, G2),
+    ];
+    let two = [reads(2, 100, [9, 4, 7]), reads(2, 1000, [3, 4, 7])].concat();
+    let cases = [
+        (
+            1,
+            2,
+            wall.to_vec(),
+            std::vec![(0x6_46b1_f55f_ea40, G1), (0x6_46b1_f55f_ec5f, G2)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 401, 700]),
+            std::vec![(0x1_2a05_f64d, G2)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [300, 401, 700]),
+            std::vec![(0x1_2a05_f297, G1)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 700, 401]),
+            std::vec![(0x1_2a05_f909, G3)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [500, 500, 500]),
+            std::vec![(0x1_2a05_f2fb, G1)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 500, 500]),
+            std::vec![(0x1_2a05_f67f, G2)],
+        ),
+        (
+            2,
+            1,
+            reads(2, TSC, [900, 401, 700]),
+            std::vec![(0x123_4567_8df7, G2)],
+        ),
+        // Clock 3 fills one sample, whatever the number is.
+        (3, 0, reads(3, 100, [9, 4, 7]), std::vec![(0x6f, G2)]),
+        (3, 5, reads(3, 100, [9, 4, 7]), std::vec![(0x6f, G2)]),
+        (2, 2, two, std::vec![(0x6f, G2), (0x3e9, G1)]),
+        (1, 0, std::vec![], std::vec![]),
+        (2, 0, std::vec![], std::vec![]),
+    ];
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db4_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let mut engine = RecordingEngine::default();
+        for (clock, count, clocks, pairs) in &cases {
+            engine.clocks = clocks.iter().copied().collect();
+            let got = ask(&mut sub, &mut engine, *clock, *count);
+            assert_eq!(got, (0, pairs.clone()), "{boot0:#x} {clock} {count}");
+            assert!(engine.clocks.is_empty());
+        }
+        for (clock, count, result) in [
+            (1, 17, 0x1f),
+            (3, 255, 0x1f),
+            (0x20, 1, 0x1f),
+            (0xf3, 1, 0x1f),
+            (0x13, 17, 0x1f),
+            (0, 1, 0x56),
+            (4, 1, 0x56),
+            (15, 1, 0x56),
+            (0x10, 1, 0x56),
+            (0x13, 1, 0x56),
+        ] {
+            let got = ask(&mut sub, &mut engine, clock, count);
+            assert_eq!(got, (result, std::vec![]), "{clock:#x} {count}");
+        }
+        // No such CPU clock. Then no engine, no clean GPU time and a lost GPU (SD-71).
+        let zero = (0, std::vec![(0, 0)]);
+        assert_eq!(ask(&mut sub, &mut engine, 2, 1), zero);
+        for failure in [status::NOT_SUPPORTED, status::INVALID_STATE, GPU_IS_LOST] {
+            engine.ptimer_error = Some(failure);
+            for clock in 1..=3 {
+                engine.clocks = [(clock, 1)].into();
+                assert_eq!(ask(&mut sub, &mut engine, clock, 1), zero);
+            }
+        }
+    }
+}
+
+/// NVML asks each GPU in turn for five samples of clock 1. `nvmlInit` and `nvmlDeviceGetCount` of
+/// 580.178.04 stop at the first GPU that gives an error, so a lost GPU answers OK with 0 (SD-71).
+#[test]
+fn a_lost_gpu_does_not_stop_the_time_correlation_of_the_next_gpu() {
+    use super::channel_tests::RecordingEngine;
+
+    for lost in 0..2 {
+        let mut node = shared_dir_node(2, false);
+        let who = caller(21, true, 3);
+        let client = root(&mut node, &who);
+        let mut engine = RecordingEngine::default();
+        engine.lost_gpu = Some(0xb300 + 0x100 * lost);
+        for gpu in 0..2 {
+            let mut block = device_block(client);
+            block[0] = gpu as u8;
+            let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+            assert_eq!(st, 0);
+            let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(st, 0);
+            let read = |i: u64| (1_766_580_000_000_000 + i, 0x1234_0000 + 0x20 * i);
+            engine.clocks = (0..5)
+                .flat_map(|i| [(1, read(i).0), (0, read(i).1)])
+                .filter(|&(clock, _)| gpu != lost || clock == 1)
+                .collect();
+            let mut params = [0; 264];
+            (params[0], params[1]) = (1, 5);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let result = capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [client, subdevice],
+                CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO,
+                &mut params,
+                &mut [],
+            );
+            assert_eq!(result, 0, "GPU {gpu}, lost {lost}");
+            assert!(engine.clocks.is_empty());
+            for i in 0..5 {
+                let at = 8 + 16 * i as usize;
+                let pair = (
+                    crate::le::idx::u64(&params, at),
+                    crate::le::idx::u64(&params, at + 8),
+                );
+                assert_eq!(pair, if gpu == lost { (0, 0) } else { read(i) });
+            }
+        }
+    }
 }
 
 /// `0x20800403` (`_nv058661rm`, NV2080_CTRL_CMD_TIMER_GET_TIME) answers the live PTIMER time
@@ -13046,11 +13267,14 @@ fn deprecated_v1_nvdec_get_caps_and_perf_get_level_info_match_580_178_04() {
     ctrl_top[24..28].copy_from_slice(&24u32.to_le_bytes());
     let nested = Node::nested_plan(&ctrl_top, &nvdec_p);
     assert_eq!(nested.map(|n| n.len), Some(8));
+    // the reads of a Tesla V100
+    let mut nvdec = super::channel_tests::RecordingEngine::default();
+    nvdec.bar0 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)].into();
     let mut caps_buf = [0xffu8; 8];
     let mut writes = UserWrites::new();
     let rc = node.execute_full(
         &mut NoOs,
-        &mut NoEngine,
+        &mut nvdec,
         &Call {
             caller: c1,
             escape: escape::RM_CONTROL,
@@ -27376,6 +27600,15 @@ mod pr10_tests {
             0
         );
         assert!(node.classes.client_has_smc_monitor(cl_user));
+        // with MIG on, the monitor capability lets a user read the RC error list
+        assert!(!node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || true));
+        assert!(node.refuses_rc_error_info(false, cl_user, 0x2080_2205, || false));
+        assert!(node.refuses_rc_error_info(false, cl_user ^ 1, 0x2080_2205, || true));
+        // the legacy GSP-RM route does not know the MIG state
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        top[8..12].copy_from_slice(&0x2080_2205u32.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&user, 0x2a, &top));
         assert!(!node.classes.client_has_smc_config(cl_user));
         assert_eq!(os.acquired_caps.len(), 1);
         assert_eq!(os.acquired_caps[0].0, memory::CAP_MINOR_MIG_MONITOR);
@@ -29679,6 +29912,119 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
         control_node: true,
     };
     (node, call, owner, device, subdevice)
+}
+
+/// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
+/// come from 580.178.04 run offline through the control entry with these register values; the GP104 and GP106 ones
+/// from the disassembly of `_nv018405rm`.
+#[test]
+fn nvdec_caps_come_from_the_decoder_of_the_gpu() {
+    use super::channel::NoEngine;
+    use super::channel_tests::RecordingEngine;
+
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b38_10de); // Tesla P40
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de); // Tesla P4
+    const GP106: (u32, u32) = (0x1360_00a1, 0x1c03_10de); // GTX 1060 6GB
+    const GP106_LAPTOP: (u32, u32) = (0x1360_00a1, 0x1c61_10de);
+    const GM108: (u32, u32) = (0x1180_00a2, 0x1340_10de);
+    let ask = |(boot0, pci): (u32, u32), bar0: &[(u32, u32)], instance: u32| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci);
+        let mut engine = RecordingEngine::default();
+        engine.bar0 = bar0.iter().copied().collect();
+        let mut v2 = [0xaau8; 12];
+        v2[8..12].copy_from_slice(&instance.to_le_bytes());
+        let sent = v2;
+        let handles = [owner, device];
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_1c02,
+            &mut v2,
+            &mut [],
+        );
+        // the old control gives the same table through its pointer
+        let mut v1 = [0u8; 24];
+        v1[0..4].copy_from_slice(&8u32.to_le_bytes());
+        v1[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        v1[16..20].copy_from_slice(&instance.to_le_bytes());
+        let mut nested = [0xaau8; 8];
+        let old = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_1c01,
+            &mut v1,
+            &mut nested,
+        );
+        assert_eq!(old, st);
+        if st != 0 {
+            assert_eq!((v2, nested), (sent, [0xaa; 8]), "a refusal writes nothing");
+            return Err(st);
+        }
+        assert_eq!(v2[..8], nested);
+        assert_eq!(v2[8..], [0; 4], "the answer names decoder 0");
+        Ok((v2[0], word(&v2, 4)))
+    };
+    let pascal = |caps: u32| [(0x2_1500, 0), (0x2_1644, 0), (0x8_5304, caps)];
+    assert_eq!(ask(GP102, &pascal(0x2), 0), Ok((0x41, 0x12)));
+    assert_eq!(ask(GP102, &pascal(0x0), 0), Ok((0x41, 0x10)));
+    assert_eq!(ask(GP102, &pascal(0x16), 0), Ok((0x41, 0x16)));
+    let fuses = |a: u32, b: u32| [(0x2_1500, a), (0x2_1644, b), (0x8_5304, 2)];
+    assert_eq!(ask(GP102, &fuses(0, 1), 0), Ok((0x01, 0x12)));
+    assert_eq!(ask(GP102, &fuses(1, 0), 0), Ok((0x40, 0x12)));
+    let gm107 = |a: u32, b: u32| [(0x2_1500, a), (0x2_1218, b), (0x8_4644, 2)];
+    assert_eq!(ask(GM107, &gm107(0, 0), 0), Ok((0x00, 0x2)));
+    assert_eq!(ask(GM107, &gm107(1, 0), 0), Ok((0x01, 0x2)));
+    assert_eq!(ask(GM107, &gm107(0, 1), 0), Ok((0x40, 0x2)));
+    let gv100 = [(0x2_1500, 0), (0x2_1644, 1), (0x8_5304, 0x16)];
+    assert_eq!(ask((0x1400_00a1, 0x1db5_10de), &gv100, 0), Ok((0x01, 0x16)));
+
+    let fused = |a: u32, b: u32| {
+        [
+            (0x2_1500, 0),
+            (0x2_1644, 0),
+            (0x8_5304, 0x16),
+            (0x2_1ea8, a),
+            (0x2_1eac, b),
+        ]
+    };
+    for chip in [GP104, GP106] {
+        assert_eq!(ask(chip, &fused(0, 0), 0), Ok((0x41, 0x16)));
+        assert_eq!(ask(chip, &fused(1, 0), 0), Ok((0x41, 0x02)));
+        assert_eq!(ask(chip, &fused(0, 1), 0), Ok((0x41, 0x02)));
+    }
+    assert_eq!(ask(GP106_LAPTOP, &fused(1, 1), 0), Ok((0x41, 0x16)));
+
+    let refused = Err(status::NOT_SUPPORTED.0);
+    // one decoder; stock takes an index above 7 as 0
+    assert_eq!(ask(GP102, &pascal(2), 1), refused);
+    assert_eq!(ask(GP102, &pascal(2), 7), refused);
+    assert_eq!(ask(GP102, &pascal(2), 8), Ok((0x41, 0x12)));
+    assert_eq!(ask(GM108, &gm107(0, 0), 0), refused);
+    // a decoder held in reset, a dead GPU and a fuse that does not answer are no capabilities
+    assert_eq!(ask(GP102, &pascal(0xbadf_1201), 0), refused);
+    assert_eq!(ask(GP102, &pascal(u32::MAX), 0), refused);
+    assert_eq!(ask(GP102, &fuses(0xbadf_1100, 0), 0), refused);
+    // no running engine
+    let (mut node, call, owner, device, _) = pre_gsp_caps_node(GP102.0, GP102.1);
+    let mut v2 = [0u8; 12];
+    let handles = [owner, device];
+    let st = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        handles,
+        0x80_1c02,
+        &mut v2,
+        &mut [],
+    );
+    assert_eq!((Err(st), v2), (refused, [0; 12]));
+    // a GPU of GSP-RM keeps its answer, and nothing is read for it
+    assert_eq!(ask((0x1720_00a1, 0x2204_10de), &[], 0), Ok((0x01, 0x16)));
 }
 
 #[test]

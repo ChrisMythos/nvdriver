@@ -1178,7 +1178,9 @@ std::thread_local! {
         const { core::cell::RefCell::new(std::vec::Vec::new()) };
 }
 
-fn flush_and_invalidate_tlb_until(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u64>) -> bool {
+/// Flushes FB and invalidates `root`'s TLB, by `deadline_ns` if there is one, and settles the tables an unmap under
+/// `root` detached (`Ga10xMem::retire_detached_tables`): freed when both succeeded.
+pub(crate) fn flush_and_invalidate_tlb_until(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u64>) -> bool {
     #[cfg(test)]
     {
         let answer = TEST_TLB_INVAL_OK.with(|c| c.get());
@@ -1188,16 +1190,19 @@ fn flush_and_invalidate_tlb_until(g: &mut Ga10xGpu, root: u64, deadline_ns: Opti
             TEST_LAST_TLB_ROOT.with(|c| c.set(root));
         }
         if let Some(ok) = answer {
+            g.mem.retire_detached_tables(root, ok);
             return ok;
         }
     }
-    match deadline_ns {
+    let ok = match deadline_ns {
         Some(deadline) => {
             g.fb_flush_until(Some(deadline)).is_ok()
                 && g.mem.tlb_invalidate_until(root, deadline).is_ok()
         }
         None => g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok(),
-    }
+    };
+    g.mem.retire_detached_tables(root, ok);
+    ok
 }
 
 fn flush_and_invalidate_tlb_bounded(g: &mut Ga10xGpu, root: u64, tlb_timeout_us: u64) -> bool {
@@ -9072,6 +9077,35 @@ pub(crate) mod tests {
     fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64], lens: &[u64]) -> bool {
         let pad = |v: &[u64]| [0, 1, 2].map(|k| v.get(k).copied().unwrap_or(0));
         release_gr_backing(g, 0, &[0; 3], &[0; 3], root, &pad(vas), &pad(lens), false)
+    }
+
+    /// A context buffer that filled a 2 MiB slot leaves its page table empty: the table is freed with the unmap once the
+    /// TLB has dropped it, and stays allocated after a failed invalidation until the next one that succeeds.
+    #[test]
+    fn a_context_buffer_unmap_frees_the_tables_it_empties_once_invalidated() {
+        with_ram_backed_test_gpu(0x0007_0067, 0x600_0000, 64, false, |g| {
+            const VA: u64 = 0x1_0020_0000;
+            const LEN: u64 = 2 << 20;
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+            for off in (0..2 * LEN).step_by(0x1000) {
+                g.mem.map4k_flags(root, VA + off, 0x5000_0000 + off, false, 0, false, false).expect("map 4 KiB page");
+            }
+            let used = g.mem.int_used;
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            assert!(!unmap_ctx_bufs(g, root, &[VA], &[LEN]));
+            assert_eq!(g.mem.test_detached_count(root), Some(1));
+            assert_eq!(g.mem.int_used, used, "the TLB may still hold the table");
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert!(unmap_ctx_bufs(g, root, &[VA + LEN], &[LEN]));
+            assert_eq!(g.mem.test_detached_count(root), Some(0));
+            assert_eq!(g.mem.int_used, used - 2 * 0x1000);
+            assert!(g.mem.free_tracked_vas_pages(root));
+            assert_eq!(g.mem.int_used, 0);
+        });
+        TEST_TLB_INVAL_OK.with(|c| c.set(None));
     }
 
     /// Regression test for the unmap and invalidation in [`release_gr_backing`] and [`tsg_release_until`]:
