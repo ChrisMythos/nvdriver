@@ -1266,9 +1266,10 @@ a new entry starts at SD-26.
   table that a split needs) the tables still map them, so they wait for the root itself: `retire_vas` frees them after
   a confirmed invalidation of the root and before the root's tables. Their client does not wait for that. Without
   video memory (`ZERO_FB`) the free also needs an L2 eviction: if that fails or runs out of time, the tables go all
-  the same, and the buffer stays recorded without a root for a later retry. Buffers of a root that never retires go in
-  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
-  group keeps the buffers, and the next GR object in it gets `EBUSY`.
+  the same, and the buffer stays recorded without a root or a client: each later client teardown tries it again, and
+  none waits for it. Buffers of a root that never retires go in `release_all`, when the GSP-RM session ends. If a failed
+  `gr_object_alloc` cannot take its mappings back, the live group keeps the buffers, and the next GR object in it gets
+  `EBUSY`.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a

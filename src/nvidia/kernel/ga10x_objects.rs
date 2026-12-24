@@ -337,6 +337,12 @@ impl UnretiredCtx {
         tlb_invalidated: false,
         mapped: false,
     };
+
+    /// Nothing but its own L2 eviction is open and its client and root are gone: every client teardown tries to free it
+    /// ([`retire_ownerless_ctx`]), and nobody waits for it.
+    fn is_ownerless(&self) -> bool {
+        self.pa != 0 && !self.mapped && self.tlb_invalidated && self.client == 0 && self.root == 0
+    }
 }
 
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
@@ -1141,6 +1147,7 @@ pub(crate) fn has_retired_vas(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
 fn unretired_ctx_matches(u: UnretiredCtx, root: u64, client: u32) -> bool {
     u.pa != 0
         && !u.mapped
+        && !u.is_ownerless()
         && (client == 0 || u.client == 0 || u.client == client)
         && (root == 0 || (u.root == 0 && !u.tlb_invalidated) || u.root == root)
 }
@@ -1148,7 +1155,7 @@ fn unretired_ctx_matches(u: UnretiredCtx, root: u64, client: u32) -> bool {
 /// Returns `true` if any quarantined context backing is awaiting TLB invalidation or retirement for
 /// `(root, client)` (`root == 0` matches any root; `client == 0` matches any client; unowned
 /// entries with `entry.client == 0` and OOM fallbacks match every client). A backing that is still mapped waits for
-/// something else and does not count.
+/// something else and does not count, nor does one without an owner ([`UnretiredCtx::is_ownerless`]).
 fn has_unretired_ctx_for(g: &Ga10xGpu, root: u64, client: u32) -> bool {
     if g.objs.unretired_ctx_oom {
         return true;
@@ -2066,7 +2073,7 @@ fn retire_mapped_ctx_of_root(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u6
         g.objs.unretired_ctx.as_mut_slice()[i] = if done {
             UnretiredCtx::EMPTY
         } else {
-            // its own client is done with it: whichever is retried next frees it
+            // its own client is done with it: the next client teardown that can evict it frees it
             UnretiredCtx { client: 0, root: 0, tlb_invalidated: true, mapped: false, ..u }
         };
     }
@@ -2081,6 +2088,22 @@ fn retire_mapped_ctx_of_root(g: &mut Ga10xGpu, root: u64, deadline_ns: Option<u6
             c.flcn_ctx_va = 0;
             c.flcn_ctx_unmapped = 0;
         }
+    }
+}
+
+/// Frees the context backings without an owner ([`UnretiredCtx::is_ownerless`]), up to the first whose L2 eviction fails
+/// or finds no time (`deadline_ns`).
+#[inline(never)]
+fn retire_ownerless_ctx(g: &mut Ga10xGpu, deadline_ns: Option<u64>) {
+    for i in 0..g.objs.unretired_ctx.len() {
+        let u = g.objs.unretired_ctx.as_slice()[i];
+        if !u.is_ownerless() {
+            continue;
+        }
+        if !g.mem.retire_channel_pages_until(&[(u.pa, u.size)], deadline_ns) {
+            return;
+        }
+        g.objs.unretired_ctx.as_mut_slice()[i] = UnretiredCtx::EMPTY;
     }
 }
 
@@ -3888,8 +3911,10 @@ pub(crate) fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
 /// [`rm_free_confirmed`] for the FREE of a client root (`object == client`). A root that GSP-RM no longer has (an
 /// earlier FREE ran after its reply was given up on) fails in the client lookup, before any object is looked at:
 /// `serverFreeResourceTree` -> `_serverLockClientWithLockInfo` answers `NV_ERR_INVALID_OBJECT_HANDLE` for a client
-/// that is gone or being freed (580.178.04 rs_server.c). `NV_ERR_INVALID_CLIENT` is no confirmation:
-/// `rmclientValidate` answers it for a live client. The FREE of a child object keeps the narrower rule.
+/// whose entry is gone or has `bPendingFree` set (580.178.04 rs_server.c). An earlier FREE that still runs does not get
+/// that answer: it holds the client lock for writing until every resource of the client is destroyed, the second FREE
+/// waits for that lock, and only then does `_serverFreeClient` set `bPendingFree`. `NV_ERR_INVALID_CLIENT` is no
+/// confirmation: `rmclientValidate` answers it for a live client. The FREE of a child object keeps the narrower rule.
 #[inline]
 pub(crate) fn rm_root_free_confirmed(r: Result<u32, i32>) -> bool {
     rm_free_confirmed(r) || r == Ok(nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0)
@@ -5058,6 +5083,13 @@ where
         }
         !is_vas_space_unretired_for(g, 0, 0, client)
     };
+    // last, so that `client` does not wait for what is not its own
+    if done
+        && g.objs.unretired_ctx.iter().any(UnretiredCtx::is_ownerless)
+        && budget.can_start_work(call_deadline, &mut now_fn)
+    {
+        retire_ownerless_ctx(g, op_deadline);
+    }
     if !budget.per_op_wait {
         let elapsed = now_fn().saturating_sub(call_start);
         budget.remaining_ns = budget.remaining_ns.saturating_sub(elapsed);
@@ -8013,6 +8045,38 @@ pub(crate) mod tests {
                 assert_eq!(bitmap[0] & ((1 << 12) | (1 << 13)), 0);
                 assert!(has_retired_vas(g, root_shared, 504));
                 assert!(!has_unretired_ctx_for(g, root_shared, 0));
+                crate::ga10x_mem::test_set_zero_fb_evict_ok(None);
+                g.mem.zero_fb = false;
+
+                // A backing that `root_gone` still maps loses its owner when the root goes and its eviction fails. Other
+                // clients finish without it, and the next teardown after the eviction recovers frees it.
+                let root_gone = base + 0xc000;
+                let ctx_gone = base + 0xd000;
+                g.mem.test_register_vas_pages(root_gone, &[root_gone]).unwrap();
+                bitmap[0] = (1 << 12) | (1 << 13);
+                g.mem.int_used = 2 * 0x1000;
+                g.mem.zero_fb = true;
+                crate::ga10x_mem::test_set_zero_fb_evict_ok(Some(false));
+                record_unretired_ctx_state(g, client_a, root_gone, ctx_gone, 0x1000, false, true);
+                g.objs.vas[0] = Vas {
+                    client: client_a,
+                    parent: client_a,
+                    handle: 0x0009_0004,
+                    gsp_handle: 0x0009_0004,
+                    retained: false,
+                    root: root_gone,
+                    space_id: 505,
+                };
+                g.objs.note_vas_used(0);
+                assert!(client_free_bounded(g, client_a, 1_000));
+                assert_eq!(bitmap[0], 1 << 13, "only the backing stays");
+                assert!(g.objs.unretired_ctx.iter().any(|u| u.pa == ctx_gone && u.is_ownerless()));
+                assert!(client_free_bounded(g, client_b, 1_000), "client_b does not wait for client_a's backing");
+                assert!(!has_any_device_default_vas(g));
+                assert_eq!(bitmap[0], 1 << 13);
+                crate::ga10x_mem::test_set_zero_fb_evict_ok(Some(true));
+                assert!(client_free_bounded(g, client_b, 1_000));
+                assert_eq!(bitmap[0], 0);
                 crate::ga10x_mem::test_set_zero_fb_evict_ok(None);
                 g.mem.zero_fb = false;
 
