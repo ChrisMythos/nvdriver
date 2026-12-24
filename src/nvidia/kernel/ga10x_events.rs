@@ -1020,6 +1020,8 @@ impl<const N: usize> KcbQueue<N> {
         if tail.wrapping_sub(head) as usize >= N {
             return false;
         }
+        // SAFETY: `_guard` holds `lock_kcb`, and every access to a slot of the ring holds it. The ring has room, so
+        // no reader looks at the slot before `tail` moves.
         unsafe {
             *self.ring[(tail as usize) % N].get() = KcbSlot {
                 cb,
@@ -1077,6 +1079,8 @@ impl<const N: usize> KcbQueue<N> {
         if used.saturating_add(reserved) >= N {
             return false;
         }
+        // SAFETY: `_guard` holds `lock_kcb`, and every access to a slot of the ring holds it. The ring has room, so
+        // no reader looks at the slot before `tail` moves.
         unsafe {
             *self.ring[(tail as usize) % N].get() = KcbSlot {
                 cb,
@@ -1143,6 +1147,8 @@ impl<const N: usize> KcbQueue<N> {
         let tail = self.tail.load(Ordering::Relaxed);
         let mut idx = head;
         while idx != tail {
+            // SAFETY: `guard` holds `lock_kcb`, and every access to a slot of the ring holds it. The borrow ends with
+            // this iteration.
             let slot = unsafe { &mut *self.ring[(idx as usize) % N].get() };
             if (!preserve_teardown || !slot.teardown_completion)
                 && slot.cb.client == client
@@ -1201,6 +1207,8 @@ impl<const N: usize> KcbQueue<N> {
                     drop(guard);
                     break;
                 }
+                // SAFETY: `guard` holds `lock_kcb`, and every access to a slot of the ring holds it. The slot lies
+                // between `head` and `tail`, so it was written; the copy ends the access.
                 let slot = unsafe { *self.ring[(head as usize) % N].get() };
                 let cb = slot.cb;
                 self.head.store(head.wrapping_add(1), Ordering::Release);

@@ -70,6 +70,8 @@ static VERSION_CONFIG_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 unsafe extern "C" {
     fn nv_rs_version_lock();
     fn nv_rs_version_unlock();
+    #[cfg(not(any(nv_rs_edu_guest, feature = "host")))]
+    fn nv_rs_retained_retry_schedule(ms: u32);
 }
 
 pub(crate) struct VersionLockGuard {
@@ -1961,6 +1963,8 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
         fn nv_rs_os_tgid() -> u32;
         fn nv_rs_os_capable_admin() -> bool;
     }
+    // SAFETY: the caller holds the RM API node lock, which guards `RMAPI_NODE_PTR`; the C helpers only read the
+    // calling task.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -2843,6 +2847,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     if client == 0 || object == 0 || object == client {
         return Err(status::INVALID_OBJECT_HANDLE);
     }
+    // SAFETY: the caller holds the RM API node lock, which guards `RMAPI_NODE_PTR`, and has no borrow of the node.
     unsafe {
         let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
         let classes = &mut node.classes;
@@ -3014,6 +3019,8 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
 /// for unrelated file activity or issuing new RPCs).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_post_forget(gpu_id: u32, dma_quarantined: bool) {
+    // SAFETY: the caller holds the RM API node lock, which guards `RMAPI_NODE_PTR` and `LIVE_ENGINES`, and has no
+    // borrow of the node.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
@@ -3043,6 +3050,7 @@ pub(crate) unsafe fn on_gsp_gpu_post_forget(gpu_id: u32, dma_quarantined: bool) 
 /// when stop was unconfirmed, or clears stale `gpu_id` dependencies on confirmed stop.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_native_gsp_gpu_stopped(gpu_id: u32, dma_quarantined: bool) {
+    // SAFETY: the caller holds the RM API node lock, which guards `RMAPI_NODE_PTR`, and has no borrow of the node.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -3062,9 +3070,11 @@ pub(crate) fn with_rmapi_node_ptr_for_test<R>(node: &mut Node, f: impl FnOnce() 
     struct Reset(*mut Node);
     impl Drop for Reset {
         fn drop(&mut self) {
+            // SAFETY: the kernel unit tests run on one thread.
             unsafe { RMAPI_NODE_PTR = self.0 };
         }
     }
+    // SAFETY: the kernel unit tests run on one thread; `node` outlives `_reset`, which puts the old pointer back.
     let prev = unsafe {
         let p = RMAPI_NODE_PTR;
         RMAPI_NODE_PTR = node as *mut Node;
@@ -10265,6 +10275,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         let _ = ops_cmd;
     }
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the caller passes null or a live kernel RM API command and holds the RM API node lock, which guards the
+    // node.
     unsafe {
         if ops_cmd.is_null() {
             return;
@@ -11491,9 +11503,6 @@ fn schedule_retained_retry_if_needed() {
     {
         let ms = crate::gsp_route::next_retained_retry_delay_ms(RETAINED_UNCONFIRMED_OWNER);
         if ms != 0 {
-            unsafe extern "C" {
-                fn nv_rs_retained_retry_schedule(ms: u32);
-            }
             // SAFETY: kernel-side helper schedules the global retained-root retry delayed_work.
             unsafe { nv_rs_retained_retry_schedule(ms) };
         }
@@ -11531,6 +11540,8 @@ fn reclaim_retained_unconfirmed_clients_for_gpu(
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
+    // SAFETY: `node` was initialized and the caller holds `nv_rs_rmapi_lock` (see `# Safety`), which guards the node
+    // and `LIVE_ENGINES`.
     unsafe {
         if !valid(node) {
             return 0;
@@ -11568,6 +11579,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
 /// node exit has exclusive access to the initialized node and holds neither lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
+    // SAFETY: `node` was initialized, and the caller holds the node mutex or has the node to itself at exit (see `#
+    // Safety`).
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -12453,6 +12466,8 @@ where
 /// As for `nv_rs_rmapi_gpu_open`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+    // SAFETY: `node` was initialized and the caller holds the node mutex (see `# Safety`), which guards the node and
+    // `LIVE_ENGINES`.
     unsafe {
         if !valid(node) {
             return EINVAL;

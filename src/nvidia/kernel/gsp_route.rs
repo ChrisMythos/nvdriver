@@ -1418,10 +1418,13 @@ static mut RETRY_BACKOFF: [RetryBackoff; MAX_RETRY_BACKOFF_GPUS] =
 static mut RETRY_BACKOFF_GEN: u64 = 0;
 
 fn retry_backoff() -> &'static mut [RetryBackoff; MAX_RETRY_BACKOFF_GPUS] {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a caller uses the borrow up
+    // before it asks for the next one.
     unsafe { &mut *core::ptr::addr_of_mut!(RETRY_BACKOFF) }
 }
 
 fn next_retry_backoff_gen() -> u64 {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; no reference to it is formed.
     unsafe {
         RETRY_BACKOFF_GEN = RETRY_BACKOFF_GEN.wrapping_add(1);
         if RETRY_BACKOFF_GEN == 0 {
@@ -1470,6 +1473,8 @@ static mut PENDING_RETAINED_PROBES: [PendingRetainedProbe; MAX_RETRY_BACKOFF_GPU
     [EMPTY_RETAINED_PROBE; MAX_RETRY_BACKOFF_GPUS];
 
 fn pending_retained_probes() -> &'static mut [PendingRetainedProbe; MAX_RETRY_BACKOFF_GPUS] {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a caller uses the borrow up
+    // before it asks for the next one.
     unsafe { &mut *core::ptr::addr_of_mut!(PENDING_RETAINED_PROBES) }
 }
 
@@ -1517,14 +1522,18 @@ static mut GPU_RETIRE_CURSORS: [GpuRetireCursor; MAX_RETRY_BACKOFF_GPUS] =
 static mut NEXT_RETIRE_GPU_INDEX: usize = 0;
 
 fn gpu_retire_cursors() -> &'static mut [GpuRetireCursor; MAX_RETRY_BACKOFF_GPUS] {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a caller uses the borrow up
+    // before it asks for the next one.
     unsafe { &mut *core::ptr::addr_of_mut!(GPU_RETIRE_CURSORS) }
 }
 
 fn next_retire_gpu_index() -> usize {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a plain read.
     unsafe { *core::ptr::addr_of!(NEXT_RETIRE_GPU_INDEX) }
 }
 
 fn set_next_retire_gpu_index(idx: usize) {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a plain write.
     unsafe {
         *core::ptr::addr_of_mut!(NEXT_RETIRE_GPU_INDEX) = idx;
     }
@@ -1839,10 +1848,12 @@ fn mirror_bucket_idx(client: u32, object: u32) -> usize {
 }
 
 fn unconfirmed_roots() -> u32 {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a plain read.
     unsafe { core::ptr::read(core::ptr::addr_of!(UNCONFIRMED_ROOTS)) }
 }
 
 fn set_unconfirmed_roots(cnt: u32) {
+    // SAFETY: the RM API node lock, which every caller holds, serializes this static; a plain write.
     unsafe { core::ptr::write(core::ptr::addr_of_mut!(UNCONFIRMED_ROOTS), cnt) };
 }
 
@@ -2670,6 +2681,8 @@ fn forget_gpu_with(
     clear_nonstall_actions(|a| a.gpu == gpu);
     match gpu_nice {
         Some(tbl) => tbl.clear_gpu_scheduling(gpu),
+        // SAFETY: `None` says that the caller has no borrow of the node (see [`forget_gpu`]); it holds the RM API
+        // node lock.
         None => unsafe { crate::rmapi_node::on_gsp_gpu_post_forget(gpu, dma_quarantined) },
     }
 }
@@ -3863,6 +3876,7 @@ fn teardown_only_client_status(
                 && nv_rs_core::rmapi::node::vid_heap_free_handle(top) == Some(client)));
     let same_pid_os_event =
         is_os_event && caller_pid != 0 && node.server.client_pid(client) == Some(caller_pid);
+    // SAFETY: it reads the capabilities of the calling task and has no other precondition.
     let is_admin = owner == KERNEL_MODESET_OWNER || unsafe { nv_rs_os_capable_admin() };
     let client_blocked = !is_owner_root_free
         && (is_client_teardown_only(node, client)
@@ -15868,6 +15882,8 @@ fn pump_fast_semsurf_waiters_inner(
                         && lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os) == 0
                     {
                         let _guard = FastSemSurfLockGuard::acquire();
+                        // SAFETY: `_guard` holds the fast semaphore surface lock, which every access to the waiters
+                        // holds; `w` ends before the guard.
                         let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
                         if w.active && w.order == order {
                             w.threshold_pending = false;
@@ -15921,6 +15937,8 @@ fn pump_fast_semsurf_waiters_inner(
                         if need_queued_kcb {
                             let _guard = FastSemSurfLockGuard::acquire();
                             let w =
+                                // SAFETY: `_guard` holds the fast semaphore surface lock, which every access to the
+                                // waiters holds; `w` ends before the guard.
                                 unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
                             if w.active && w.order == order {
                                 w.new_val = 0;
@@ -17555,6 +17573,8 @@ fn has_mirror_capacity() -> bool {
 }
 
 fn has_modeset_mem_capacity(gpu: u32, client: u32, h_mem: u32) -> bool {
+    // SAFETY: the RM API node lock serializes every access to the modeset tables; the borrow ends before this
+    // returns.
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_MEMS);
         tbl.iter()
@@ -17563,6 +17583,8 @@ fn has_modeset_mem_capacity(gpu: u32, client: u32, h_mem: u32) -> bool {
 }
 
 fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
+    // SAFETY: the RM API node lock serializes every access to the modeset tables; the borrow ends before this
+    // returns.
     unsafe {
         let tbl = &*core::ptr::addr_of!(MODESET_CTXS);
         tbl.iter()
@@ -17677,6 +17699,7 @@ fn lookup_modeset_ctxdma(
     client: u32,
     h_ctxdma: u32,
 ) -> Option<Result<(bool, u64, u64, u32, u32, u32), u32>> {
+    // SAFETY: the RM API node lock serializes every access to the modeset tables; only shared borrows are taken here.
     unsafe {
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
         let c = modeset_ctx(gpu, client, h_ctxdma)?;
@@ -17743,6 +17766,7 @@ fn purge_and_unbind_modeset(
     let mut g = g;
     let gpu = g.as_deref().map(|gpu| gpu.gpu_id);
     let mut cleared_disp = false;
+    // SAFETY: the RM API node lock serializes every access to the modeset tables; each static is borrowed once here.
     unsafe {
         let mems = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);

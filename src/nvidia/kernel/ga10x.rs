@@ -2929,6 +2929,8 @@ impl Ga10xGpu {
         if self.gsp.is_null() {
             return Err(ENODEV);
         }
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+        // null; `&mut self` keeps every other borrow out.
         unsafe { &mut *self.gsp }.start_async_rm_free(client, parent, object)
     }
 
@@ -2936,6 +2938,8 @@ impl Ga10xGpu {
         if self.gsp.is_null() {
             return crate::ga10x_gsp::AsyncFreePoll::Ready(Err(ENODEV));
         }
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+        // null; `&mut self` keeps every other borrow out.
         unsafe { &mut *self.gsp }.poll_async_rm_free(seq)
     }
 
@@ -2950,6 +2954,8 @@ impl Ga10xGpu {
 
     pub fn cancel_async_rm_free(&mut self, seq: u32) {
         if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
+            // to null; `&mut self` keeps every other borrow out.
             unsafe { &mut *self.gsp }.cancel_async_rm_free(seq);
         }
     }

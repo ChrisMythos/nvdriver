@@ -3159,6 +3159,7 @@ pub fn any_active_session() -> bool {
 
 #[inline(never)]
 fn teardown_gsp_rm_inner(gpu_id: u32, notify_node: bool) -> bool {
+    // SAFETY: the caller holds the RM API node lock, which serializes every use of `GSP_SESSIONS`.
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let mut tore_down = false;
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
@@ -3167,6 +3168,8 @@ fn teardown_gsp_rm_inner(gpu_id: u32, notify_node: bool) -> bool {
             NATIVE_DMA_QUARANTINE.record(gpu_id);
             #[cfg(not(nv_rs_edu_guest))]
             if notify_node {
+                // SAFETY: the caller holds the RM API node lock; with `notify_node` it has no borrow of the node.
+                // `session` is not used again.
                 unsafe { crate::rmapi_node::on_native_gsp_gpu_stopped(gpu_id, true) };
             }
             return false;
@@ -3175,6 +3178,7 @@ fn teardown_gsp_rm_inner(gpu_id: u32, notify_node: bool) -> bool {
     let quarantined = NATIVE_DMA_QUARANTINE.is_quarantined(gpu_id);
     #[cfg(not(nv_rs_edu_guest))]
     if notify_node && tore_down && !quarantined {
+        // SAFETY: the caller holds the RM API node lock; with `notify_node` it has no borrow of the node.
         unsafe { crate::rmapi_node::on_native_gsp_gpu_stopped(gpu_id, false) };
     }
     !quarantined
@@ -3242,6 +3246,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
         session.quarantine_skipped();
         NATIVE_DMA_QUARANTINE.record(gpu_id);
         #[cfg(not(nv_rs_edu_guest))]
+        // SAFETY: `_node_guard` holds `nv_rs_rmapi_node_lock` for this call; `session` is not used after this.
         unsafe {
             crate::rmapi_node::on_native_gsp_gpu_stopped(gpu_id, true);
         }

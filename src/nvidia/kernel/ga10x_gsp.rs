@@ -4507,6 +4507,8 @@ impl Ga10xGsp {
         if !self.async_free_active || m.function != function::FREE || m.sequence != self.async_free_seq {
             return false;
         }
+        // SAFETY: a running transport's `elem` is its own `MAX_ELEMENT_BYTES` buffer, freed only in teardown. `&mut
+        // self` keeps other borrows out, and nothing writes to it while the slice is used.
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let n = m.payload_len().min(16);
         let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
@@ -4522,6 +4524,8 @@ impl Ga10xGsp {
         }
         let max =
             (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
+        // SAFETY: a running transport's `elem` is its own `MAX_ELEMENT_BYTES` buffer, freed only in teardown. `&mut
+        // self` keeps other borrows out, and nothing writes to it while the slice is used.
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let payload = status_payload(elem);
         let done = match fw::RpcReply::parse(payload) {
@@ -4709,6 +4713,9 @@ impl Ga10xGsp {
             match res {
                 Ok(true) => {
                     let elem =
+                        // SAFETY: a running transport's `elem` is its own `MAX_ELEMENT_BYTES` buffer, freed only in
+                        // teardown. `&mut self` keeps other borrows out, and nothing writes to it while the slice is
+                        // used.
                         unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                     let payload = status_payload(elem);
                     let m = match fw::RpcReply::parse(payload) {
@@ -4741,6 +4748,8 @@ impl Ga10xGsp {
                 }
             };
             if m.function == function && m.sequence == seq {
+                // SAFETY: a running transport's `elem` is its own `MAX_ELEMENT_BYTES` buffer, freed only in teardown.
+                // `&mut self` keeps other borrows out, and nothing writes to it while the slice is used.
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                 let n = m.payload_len().min(16);
                 let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
@@ -6866,6 +6875,7 @@ impl Ga10xGsp {
             }
             if non_blocking && (self.posted_count as usize) >= POSTED_EVENT_RING {
                 out.posted_full = true;
+                // SAFETY: it only schedules the event worker's work item and has no precondition.
                 unsafe { nv_rs_rmapi_engine_events_later() };
                 return Ok(false);
             }
@@ -6892,6 +6902,7 @@ impl Ga10xGsp {
                     // GMCAPI requests on the stall interrupt) so it is processed even when no
                     // posted event or stall interrupt would otherwise reschedule that worker.
                     out.deferred = true;
+                    // SAFETY: it only schedules the event worker's work item and has no precondition.
                     unsafe { nv_rs_rmapi_engine_events_later() };
                     return Ok(false);
                 }
