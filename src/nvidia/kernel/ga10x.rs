@@ -1004,6 +1004,9 @@ pub(crate) struct Ga10xGpu {
     pub uvm_r620: crate::uvm_r620::UvmR620,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
+    /// `ga10x_gsp::now_ns()` when the boot made this GPU: the counterpart of stock's `gpuInitUptimeValueUs`, set in
+    /// `gpuStatePreInit` (620.85.02 `gpu.c` 2190), from which CPU-RM's `GPU_UPTIME` counts.
+    init_ns: u64,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
     pub gr_size: [u32; GR_ENGINE_IDS],
@@ -1246,6 +1249,12 @@ fn rm_staged_write_ambiguous(res: Result<u32, (i32, bool)>) -> bool {
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Whole seconds since the boot made this GPU (`NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME`, which 620's CPU-RM
+    /// answers as `(uptime - gpuInitUptimeValueUs) / 1e6`).
+    pub(crate) fn uptime_s(&self) -> u32 {
+        (ga10x_gsp::now_ns().saturating_sub(self.init_ns) / 1_000_000_000) as u32
+    }
+
     /// Returns the cached CE fault method buffer size (`0x2080_2a08`), querying GSP-RM at most once.
     #[inline(never)]
     pub(crate) fn ce_mthd_buf_size_status(&mut self) -> Result<Result<u32, u32>, i32> {
@@ -6378,6 +6387,7 @@ fn boot(
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
+        g.init_ns = ga10x_gsp::now_ns();
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));

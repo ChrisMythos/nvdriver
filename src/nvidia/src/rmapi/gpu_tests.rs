@@ -8551,7 +8551,7 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         word(&top, 28)
     };
 
-    // Every R610-only size (and the 595 fan and power policy ones) stays admitted by the plan (so the GSP route can translate it),
+    // Every R610-only size (and the 595 fan and power policy ones, and the GSP-only 620 ones) stays admitted by the plan (so the GSP route can translate it),
     // but a native 580 body must not answer it with the 580 layout.
     for (cmd, size) in [
         (0x2080_0102u32, 580usize),
@@ -8567,6 +8567,8 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_a61a, 6_356),
         (0x2080_8536, 25_552),
         (0x2080_853a, 15_352),
+        (0x2080_8536, 24_532),
+        (0x2080_a0f1, 9_216),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,

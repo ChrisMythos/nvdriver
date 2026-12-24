@@ -2264,6 +2264,11 @@ def close_dependencies(source):
 #define pr_warn_ratelimited pr_info
 static void pr_info(const char *fmt, ...) { (void)fmt; }
 static u32 readl(const void *p) { return *(const u32 *)p; }
+/* Kept only from the FE block, which these probes never reach without an FE mapping. */
+static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
+    (void)gpu_id; (void)cfg; (void)addr;
+    abort();
+}
 static void list_splice_init(struct list_head *from, struct list_head *to) {
     if (!list_empty(from)) {
         struct list_head *first = from->next, *last = from->prev;
