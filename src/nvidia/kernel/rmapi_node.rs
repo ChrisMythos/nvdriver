@@ -8898,6 +8898,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             promote_quarantined_retained_clients(&mut *node);
             if quarantined {
                 quarantine_gpu_clients(&mut *node, gpu_id);
+            } else {
+                // Memory of this GPU that another one may still use cannot wait for that one: a GPU added later at this
+                // address would get the late free.
+                quarantine_clients_matching(&mut *node, |node, client, _| {
+                    crate::gsp_route::detach_reaches_unsettled_gpu(node, gpu_id, client)
+                });
             }
             (&mut *node).detach_full_except(
                 &mut KernelOs,
@@ -13331,6 +13337,17 @@ where
             // their DMA backing pages while firmware stop is unconfirmed.
             quarantine_gpu_clients(node, gpu_id);
         }
+    }
+    if let Some(gpu_id) = detaching_gpu
+        && !gsp_teardown_failed
+    {
+        // Memory of this GPU that another one may still use stays: its client is held on this GPU, or quarantined if there
+        // is no room for that.
+        quarantine_clients_matching(node, |node, client, owner| {
+            !is_closed_owner(Some(owner))
+                && crate::gsp_route::detach_reaches_unsettled_gpu(node, gpu_id, client)
+                && !crate::gsp_route::hold_client_on_gpu(gpu_id, client)
+        });
     }
     let freed = node.gpu_release_full_except(os, engine, minor, |client, owner| {
         gsp_teardown_failed
