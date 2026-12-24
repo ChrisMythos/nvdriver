@@ -8230,7 +8230,8 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
 /// Caller holds `nv_rs_uvm_lock`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_gpu_has_va_space(gpu_id: u32) -> bool {
-    unsafe { gpu_has_va_space((*ptr::addr_of!(PAGE_TREES)).as_slice(), gpu_id) }
+    let mut g = PtGuard::lock();
+    gpu_has_va_space(trees(&mut g).as_slice(), gpu_id)
 }
 
 fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
