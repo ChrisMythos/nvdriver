@@ -812,9 +812,11 @@ a new entry starts at SD-26.
     `release_retained` (SD-49) does not free it either, only GSP-RM's own memory. The driver does not use the memory
     after that, but the GPU may still reach it as long as it was not reset. UVM refuses new mappings on that GPU. Only
     an `mmap` of managed memory, which maps for all GPUs of the program at once, leaves that GPU out and works for the
-    others. The pages of managed memory that such a program unmaps later stay allocated too, because no invalidate on
-    that GPU can be confirmed. The memory does not pin `nvidia_rs`, which can be unloaded then. The exception is a client
-    that holds a dma-buf imported through the display module: that module stays in use, and `nvidia_rs` with it.
+    others. On the program's other GPUs UVM goes on as before: the client's page tables there stay, and UVM frees its
+    pages only after a confirmed invalidate. The pages of managed memory that such a program unmaps later stay allocated
+    too, because no invalidate on that GPU can be confirmed. The memory does not pin `nvidia_rs`, which can be unloaded
+    then. The exception is a client that holds a dma-buf imported through the display module: that module stays in use,
+    and `nvidia_rs` with it.
   - *Lost GPU:* a GPU found lost (SD-56) counts as not confirmed stopped, so all its clients are quarantined, retained
     ones too. A GPU that is removed or whose DMA was revoked gets no RPC any more, nor does a GSP-RM that reported a
     fatal error (`rpc_refused`). The waits for a reply, for the answer to `GSP_INIT` and, on the 615+ framing, for the

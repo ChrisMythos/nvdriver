@@ -25981,6 +25981,7 @@ mod tests {
         unsafe extern "C" {
             fn nv_rs_test_kernel_write_status(status: u32);
         }
+        let _guard = lock_mirror();
         let gpu = 1u32;
         let node = Node::new();
         let rc = RcNotify {
@@ -34303,6 +34304,7 @@ mod tests {
     #[test]
     fn va_caps_range_lo_is_the_kernel_sides_space_start() {
         use nv_rs_core::rmapi::vaspace::{CMD_VA_CAPS, VA_CAPS_BYTES, VA_START_MIN};
+        let _guard = lock_mirror();
         let gpu = 0x580c_a00du32;
         // a kernel client: `0x0080_1812` is privileged (UVM sets a default space)
         let (client, owner) = (0xc1e5_801du32, KERNEL_MODESET_OWNER);
@@ -34577,6 +34579,7 @@ mod tests {
     /// administrator is refused without a request (`_nv058613rm`, `_nv058614rm`).
     #[test]
     fn rc_error_list_is_read_from_gsp_rm_by_administrators() {
+        let _guard = lock_mirror();
         let gpu = 0x580c_a004u32;
         // the host stub of `nv_rs_os_capable_admin` says no, so the kernel's own client is the privileged one
         let user = (0xc1e5_8021u32, 0x580c_0021u64);
@@ -34636,6 +34639,7 @@ mod tests {
     /// the list are errors. None of them gets nvdriver's own empty list.
     #[test]
     fn rc_error_list_has_no_native_answer_on_a_gsp_rm_gpu() {
+        let _guard = lock_mirror();
         let gpu = 0x580c_a005u32;
         let (client, subdev) = (0xc1e5_8031u32, 0x2080_8001u32);
         let ask = |gsp: &mut crate::ga10x_gsp::Ga10xGsp, expected: u32| {
@@ -34679,6 +34683,7 @@ mod tests {
         use nv_rs_core::rmapi::{channel::NoEngine, client::UserWrites, memory::NoOs, node::Call};
         const GPU_INFO: u32 = 0x2080_0102;
         const RC_COUNT: u32 = 0x2080_2205;
+        let _guard = lock_mirror();
         let gpu = 0x580c_a006u32;
         let (client, owner, subdev) = (0xc1e5_8041u32, 0x580c_0041u64, 0x2080_8001u32);
         // the MIG mode in GSP-RM's reply (none: GSP-RM refuses the question), and whether the monitor may read
