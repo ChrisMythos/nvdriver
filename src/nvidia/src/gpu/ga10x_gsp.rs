@@ -1034,14 +1034,23 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
-    AllPdbs,
-    VideoPdb(u64),
+    /// Every PDB; `true` adds the Turing membar WAR (see [`Self::MEMBAR_WAR`]).
+    AllPdbs(bool),
+    /// One VRAM PDB; `true` adds the Turing membar WAR.
+    VideoPdb(u64, bool),
+    /// One sysmem PDB (zero-FB families).
     SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
+    /// `SYS_MEMBAR_TRUE` (bit 6) and `ACK_GLOBALLY` (bits 8:7 = 1). Stock adds them to every non-BAR2 PTE
+    /// downgrade on Turing (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`),
+    /// so engine writes already translated through a dropped entry land before the pages are freed.
+    /// We set them on every client invalidate, upgrades too: stock divergence SD-24.
+    pub const MEMBAR_WAR: u32 = (1 << 6) | (1 << 7);
+
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
     /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
     /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
@@ -1060,8 +1069,8 @@ impl VfTlbInvalidate {
         const NON_LINK_TLBS: u32 = 2 << 15;
 
         let (pdb, aperture_bit, command) = match self {
-            Self::AllPdbs => (None, 0, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA),
+            Self::AllPdbs(war) => (None, 0, TRIGGER_ALL_VA | ALL_PDBS | Self::war(war)),
+            Self::VideoPdb(pdb, war) => (Some(pdb), 0, TRIGGER_ALL_VA | Self::war(war)),
             Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
@@ -1074,6 +1083,14 @@ impl VfTlbInvalidate {
         }
         write(VF_MMU_INVALIDATE, command);
         wait()
+    }
+
+    const fn war(on: bool) -> u32 {
+        if on {
+            Self::MEMBAR_WAR
+        } else {
+            0
+        }
     }
 }
 
@@ -1101,6 +1118,47 @@ pub fn gb20x_evict_sysmem(
     }
 }
 
+/// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
+/// which stock runs on Turing, Ampere and Ada after `kbusSendSysmembar` (the caller's FB flush):
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` (0x70010), then `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (VF 0xf00,
+/// `kmemsysWriteL2SysmemInvalidateReg_TU102`). Each is written `PENDING_BUSY` and polled until `PENDING`
+/// and `OUTSTANDING` (bits 1:0) clear (`kmemsysDoCacheOp_GM107`). Both share the one `GPU_TIMEOUT_DEFAULT`
+/// that `kmemsysCacheOp_GM200` sets before the first, and a register is given up only on a busy read after
+/// the timeout was seen expired, so the second still gets a read after its write when the first used the
+/// budget up. A timed-out register does not stop the sequence: stock's `kmemsysDoCacheOp_GM107` logs it and
+/// returns `NV_ERR_TIMEOUT`, and `kmemsysCacheOp_GM200` still writes the sysmem invalidate after a timed-out
+/// dirty flush (`kern_mem_sys_gm107.c:117-128`, `kern_mem_sys_gm200.c:91-110`, 620.85.02). A read of all ones
+/// (GPU lost) ends it. Returns the first register that did not complete.
+pub fn pre_hopper_evict_sysmem(
+    mut read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+    mut expired: impl FnMut() -> bool,
+) -> Option<u32> {
+    const L2_FLUSH_DIRTY: u32 = 0x7_0010;
+    const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0f00;
+    const PENDING_OR_OUTSTANDING: u32 = 0b11;
+    let mut stuck = None;
+    for reg in [L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE] {
+        write(reg, 1);
+        let mut timed_out = false;
+        loop {
+            match read(reg) {
+                u32::MAX => return stuck.or(Some(reg)),
+                v if v & PENDING_OR_OUTSTANDING == 0 => break,
+                _ if timed_out => {
+                    stuck = stuck.or(Some(reg));
+                    break;
+                }
+                _ => {
+                    timed_out = expired();
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+    stuck
+}
+
 /// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
 pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0b11;
@@ -1121,18 +1179,27 @@ fn flush_deadline_reached(deadline_ns: Option<u64>, now_ns: &mut impl FnMut() ->
 /// then polls for up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. When `deadline_ns` is
 /// `Some(deadline)`, bounds both the fast-read loop and the timed poll by `now_ns() >= deadline`
 /// (with a final register check on timeout) so bounded callers never overrun their pass budget.
+///
+/// Returns `false` if the flush is still busy, or at once when the register reads all ones: the GPU is off the bus,
+/// where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`, 620.85.02).
 pub fn fb_flush_wait_until(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
     deadline_ns: Option<u64>,
 ) -> bool {
+    // The wait's result once a read settles it, `None` while busy.
+    let mut settled = || match read() {
+        u32::MAX => Some(false),
+        v if v & FB_FLUSH_BUSY == 0 => Some(true),
+        _ => None,
+    };
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
         if flush_deadline_reached(deadline_ns, &mut now_ns) {
-            return read() & FB_FLUSH_BUSY == 0;
+            return settled() == Some(true);
         }
     }
     let end = match deadline_ns {
@@ -1140,8 +1207,8 @@ pub fn fb_flush_wait_until(
         None => now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000),
     };
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
         let expired = if deadline_ns.is_some() {
             now_ns() >= end
@@ -1149,7 +1216,7 @@ pub fn fb_flush_wait_until(
             now_ns() > end
         };
         if expired {
-            return read() & FB_FLUSH_BUSY == 0;
+            return settled() == Some(true);
         }
         pause();
     }
@@ -1157,7 +1224,7 @@ pub fn fb_flush_wait_until(
 
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+/// `poll_busy`, taken here so host tests can drive the clock. Returns as [`fb_flush_wait_until`].
 pub fn fb_flush_wait(
     read: impl FnMut() -> u32,
     now_ns: impl FnMut() -> u64,
@@ -1327,12 +1394,18 @@ impl Bar1Invalidate {
         }
     }
 
+    /// Whether client invalidates on this chip need [`VfTlbInvalidate::MEMBAR_WAR`] (Turing only; the
+    /// Ampere callback is a no-op).
+    pub const fn membar_war(self) -> bool {
+        matches!(self, Self::Turing)
+    }
+
     /// Invalidates BAR1 translations without rebinding the instance block.
     pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
         let command = match self {
             Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
             Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
-            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs(false),
         };
         command.issue(
             || io.invalidate_wait(),
@@ -4650,6 +4723,26 @@ mod tests {
     }
 
     #[test]
+    fn fb_flush_wait_stops_at_once_on_bus_loss() {
+        assert_eq!(run_fb_flush_wait(u64::MAX, u32::MAX), (false, 1, 0));
+        // Lost while the timed wait was already running.
+        let mut reads = 0;
+        assert!(!fb_flush_wait(
+            || {
+                reads += 1;
+                if reads <= FB_FLUSH_FAST_READS {
+                    1
+                } else {
+                    u32::MAX
+                }
+            },
+            || 0,
+            || panic!("paused after bus loss"),
+        ));
+        assert_eq!(reads, FB_FLUSH_FAST_READS + 1);
+    }
+
+    #[test]
     fn xal_fb_flush_wait_matches_gh100_token_and_bus_loss_rules() {
         // Bit 31 clear = idle -> immediate completion.
         assert!(xal_uflush_completed(500, 490));
@@ -4934,7 +5027,7 @@ mod tests {
         assert_eq!(sys_writes[0].0, 0xb8_30a0);
         assert_eq!(sys_writes[0].1 & 0x2, 0x2);
         let mut vid_writes = Vec::new();
-        VfTlbInvalidate::VideoPdb(0x1_2345_6000)
+        VfTlbInvalidate::VideoPdb(0x1_2345_6000, false)
             .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
             .unwrap();
         assert_eq!(vid_writes[0].0, 0xb8_30a0);
@@ -6418,19 +6511,81 @@ mod tests {
     }
 
     #[test]
+    fn pre_hopper_evict_sysmem_order_and_timeout() {
+        let log = core::cell::RefCell::new(std::vec::Vec::new());
+        let mut reads = [1u32, 2, 0, 0].into_iter();
+        let r = pre_hopper_evict_sysmem(
+            |reg| {
+                log.borrow_mut().push((reg, 0));
+                reads.next().unwrap()
+            },
+            |reg, v| log.borrow_mut().push((reg, v)),
+            || false,
+        );
+        assert_eq!(r, None);
+        assert_eq!(
+            *log.borrow(),
+            [
+                (0x7_0010, 1),
+                (0x7_0010, 0),
+                (0x7_0010, 0),
+                (0x7_0010, 0),
+                (0xb8_0f00, 1),
+                (0xb8_0f00, 0)
+            ]
+        );
+        // A timed-out dirty flush still gets the sysmem invalidate written and polled.
+        let writes = core::cell::RefCell::new(std::vec::Vec::new());
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| 1, |reg, _| writes.borrow_mut().push(reg), || true),
+            Some(0x7_0010)
+        );
+        assert_eq!(*writes.borrow(), [0x7_0010, 0xb8_0f00]);
+        let mut reads = [1u32, 1, 1, 0].into_iter();
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| reads.next().unwrap(), |_, _| {}, || true),
+            Some(0x7_0010)
+        );
+        // The first used the shared budget up: the second still gets one read after the expiry is seen.
+        let mut reads = [0u32, 1, 0].into_iter();
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| reads.next().unwrap(), |_, _| {}, || true),
+            None
+        );
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| u32::MAX, |_, _| {}, || panic!("polled after bus loss")),
+            Some(0x7_0010)
+        );
+    }
+
+    #[test]
     fn vf_tlb_invalidate_preserves_normal_commands_and_wait_errors() {
         use core::cell::Cell;
 
         let mut writes = std::vec::Vec::new();
-        VfTlbInvalidate::AllPdbs
+        VfTlbInvalidate::AllPdbs(false)
             .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
+        // Turing: the same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded BAR1 0x8000_00c5.
+        VfTlbInvalidate::AllPdbs(true)
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        VfTlbInvalidate::VideoPdb(0x1000, true)
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        assert_eq!(writes[0], (0xb8_30b0, 0x8000_00c3));
+        assert_eq!(writes[3], (0xb8_30b0, 0x8000_00c1));
+        assert_eq!(
+            crate::mmu::bar1_setup::INVALIDATE_ENTRIES & VfTlbInvalidate::MEMBAR_WAR,
+            VfTlbInvalidate::MEMBAR_WAR
+        );
+        writes.clear();
 
         let waits = Cell::new(0);
         assert_eq!(
-            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000, false).issue(
                 || {
                     waits.set(waits.get() + 1);
                     if waits.get() == 1 {

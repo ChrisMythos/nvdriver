@@ -298,6 +298,41 @@ a new entry starts at SD-26.
   `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
+### SD-24: the Turing membar WAR is set on every client TLB invalidate, not only on downgrades
+- **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
+  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop). On Turing
+  (`kern_gmmu_tu102.c:181-182`) that sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE`. On Ampere and
+  later the callback does nothing.
+- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every Turing client invalidate (`0x8000_00c1`, or
+  `0x8000_00c3` for all PDBs). Its callers do not say whether the change was a downgrade. Before this entry, both
+  bits were missing on every invalidate.
+- **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
+  go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
+  up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
+  latency and is never wrong.
+- **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
+  that does not exist yet.
+- **Suspect it when:** map-heavy workloads (UVM, many small allocations) have noticeably higher latency on Turing
+  than stock. The fix is to pass a downgrade flag from the unmap callers.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`tlb_invalidate_command`).
+- **Status:** open.
+
+### SD-25: GPU-cacheable sysmem frees do not evict the L2 on Hopper and GB10x
+- **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
+  before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
+  `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
+  Hopper and later use `kmemsysCacheOp_GH100`.
+- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
+  its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
+  Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
+- **Why:** the GH100 sequence was not derived for this change.
+- **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs.
+- **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
+  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Hopper and GB10x).
+
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
 - **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
   into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
@@ -311,6 +346,25 @@ a new entry starts at SD-26.
 - **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
   that fails on stock works here.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
+- **Status:** open.
+
+### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
+- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
+  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
+  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
+  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
+  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
+- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
+  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
+  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
+- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
+  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
+  the chipset the way RM does.
+- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
+- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
+  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
 ## UVM
@@ -417,6 +471,40 @@ a new entry starts at SD-26.
 - **Suspect it when**: `/proc/<pid>/smaps` counts UVM pages as dirty that were never written, or `pfn_pte()` warns about a
   dirty entry without write permission.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_page_prot`, comment `stock divergence SD-78`).
+- **Status**: Open.
+
+### SD-84: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
+
+- **Stock**: 580.178.04 `uvm_map_external.c`. `uvm_pte_buffer_get` (`:133-210`) queries as many PTEs from RM as fit in
+  its buffer (`MAX_PTE_BUFFER_SIZE`, 96 KiB) or as the mapping still needs, in one call: 12,288 4 KiB PTEs (48 MiB)
+  or 6,144 2 MiB PTEs of 16 bytes (12 GiB). `map_rm_pt_range` (`:280-352`) writes the queried PTEs chunk by chunk
+  (`copy_ptes`) and queries again only when the next chunk is not fully in the buffer. So a mapping up to one buffer
+  is queried whole before its first PTE is written, a failed query writes none of its PTEs, and a failed write is
+  followed by no further query.
+- **nvdriver**: `map_external_sysmem_runs_with` first asks whether one DMA segment holds the whole range. If so, that is
+  the only lookup, before the first PTE write and for any length. Otherwise `map_external_sysmem_runs_source` looks up
+  one 2 MiB window per call. In both cases a window that takes a 2 MiB PTE is staged, and the staged run is written when
+  it holds 16 windows (32 MiB), when a window does not continue it, or at the end. With one lookup per window, a full
+  batch is written before the next lookup. The differences on failure:
+  - One segment: a failed lookup writes nothing (after `NO_MEMORY` the mapping goes on with one lookup per window). For a
+    mapping larger than stock's buffer, stock has written the PTEs of the queries before the failed one. When a write
+    fails, the whole range has already been looked up.
+  - One lookup per window: up to 15 windows after a window whose write fails have already been looked up. Stock looks
+    further ahead inside one buffer, but never past its end.
+  - One lookup per window: a failed lookup first writes the windows staged before it. A failure of that write
+    (`NO_MEMORY`) is returned instead of the lookup's status.
+  - Pages that were looked up may stay DMA-mapped until the allocation is freed. The caller unmaps the written prefix
+    from the GPU in every case, with the windows of a failed batch whose PTE may be in place.
+- **Why**: Each batch is one BAR1 write-combining run and one `sfence`. A 2 MiB window has one PTE, so writing each
+  window before the next lookup leaves nothing to batch: 512 writes per GiB instead of 32. The DMA scratch buffer
+  holds one window, so a 96 KiB query as in stock does not fit it. Writing the staged windows on a failed lookup
+  reports the first failure in VA order, as with one write per window.
+- **Stock's likely reason**: The comment at `MAX_PTE_BUFFER_SIZE` says it: large enough to amortize the call into RM,
+  small enough for the CPU caches.
+- **Suspect it when**: A failed `UVM_MAP_EXTERNAL_ALLOCATION` of system memory returns another status than stock or
+  leaves DMA mappings of pages after the failed window.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_with`, `map_external_sysmem_runs_source`,
+  comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
 ## GSP
@@ -889,6 +977,23 @@ a new entry starts at SD-26.
   rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
+- **Status:** open.
+
+### SD-44: AUX sequences are serialized per output, not under one global lock
+- **Stock:** NVKMS runs every ioctl, KAPI call and deferred work item, hotplug included, under one `nvkms_lock`
+  (`nvidia-modeset-linux.c:549-553, 1073`, 620.85.02). The RM hotplug callback only schedules that work
+  (`nvkms-rm.c`, `ReceiveHotplugEvent`). No two DisplayPort AUX sequences of any two outputs ever overlap.
+- **nvdriver:** one mutex per output (`dp_aux_lock`) covers a capability refresh, a link training with its DSC and
+  FEC enable, a DSC/FEC teardown and an EDID read. Sequences of different outputs may overlap. The hotplug callback
+  only schedules work, as in stock, on a queue that a system suspend freezes. Plug events that arrive before that work
+  runs are merged into one, which can name several outputs. Not covered: AUX transfers that RM clients issue themselves,
+  and any that GSP-RM does inside the probe's `GET_CONNECT_STATE`.
+- **Why:** training can take over a second. A device-wide lock would let the AUX refresh of one output hold up the
+  modeset, and with it `commit_lock` and the page flips, of another.
+- **Stock's likely reason:** guess: one lock for all of NVKMS is simple, and DPLib was not written to be reentrant.
+- **Suspect it when:** AUX transfers or training fail only while a second DisplayPort output is probed or trained.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`dp_aux_lock`, `kms_dp_aux_mutex`,
+  `kms_hotplug_work_fn`).
 - **Status:** open.
 
 ## Display

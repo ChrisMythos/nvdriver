@@ -229,6 +229,9 @@ pub(crate) struct Ga10xMem {
     pt_wc_floor: u64,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// Turing: client TLB invalidates carry `SYS_MEMBAR` and `ACK_GLOBALLY` (stock divergence SD-24). Set with the
+    /// BAR1 window in [`Self::bar1_identity`]; false (zeroed state) until then.
+    membar_war: bool,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
@@ -1418,14 +1421,16 @@ impl Ga10xMem {
         self.invalidate_wait_until(deadline_ns, true)
     }
 
+    /// The TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
     #[inline(always)]
     fn tlb_invalidate_command(&self, pdb: u64) -> VfTlbInvalidate {
+        let war = self.membar_war;
         if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
+            VfTlbInvalidate::AllPdbs(war)
         } else if self.zero_fb {
             VfTlbInvalidate::SysmemPdb(pdb)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb)
+            VfTlbInvalidate::VideoPdb(pdb, war)
         }
     }
 
@@ -1527,6 +1532,7 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
         self.bar1_invalidate = kind;
+        self.membar_war = kind.membar_war();
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =
@@ -3348,20 +3354,24 @@ mod tests {
         assert_eq!((pte >> 1) & 3, 2); // coherent sysmem aperture
 
         // Both bounded and unbounded TLB invalidation must select SysmemPdb on ZERO_FB,
-        // AllPdbs for pdb == 0, and VideoPdb for dedicated-VRAM roots.
+        // AllPdbs for pdb == 0, and VideoPdb for dedicated-VRAM roots, both with the Turing membar WAR.
         assert!(matches!(
             mem.tlb_invalidate_command(root),
             VfTlbInvalidate::SysmemPdb(p) if p == root
         ));
-        assert!(matches!(
-            mem.tlb_invalidate_command(0),
-            VfTlbInvalidate::AllPdbs
-        ));
         mem.zero_fb = false;
-        assert!(matches!(
-            mem.tlb_invalidate_command(root),
-            VfTlbInvalidate::VideoPdb(p) if p == root
-        ));
+        for war in [false, true] {
+            mem.membar_war = war;
+            assert!(matches!(
+                mem.tlb_invalidate_command(0),
+                VfTlbInvalidate::AllPdbs(w) if w == war
+            ));
+            assert!(matches!(
+                mem.tlb_invalidate_command(root),
+                VfTlbInvalidate::VideoPdb(p, w) if (p, w) == (root, war)
+            ));
+        }
+        mem.membar_war = false;
         mem.zero_fb = true;
 
         // `fini()` releases CPU bitmap and clears `sys_cpu` while retaining `sys_pool` until GSP stop.

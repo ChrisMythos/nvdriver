@@ -20,6 +20,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pci-p2pdma.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
@@ -171,6 +172,38 @@ static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
     return nv_rs_dmabuf_importer_drains_on_notify(attachment);
 }
 
+/* Stock's option of the same name (580.178.04 nv-reg.h:930-946); 0 differs (stock divergence SD-45). */
+static unsigned int grdma_pci_topo_check_override;
+module_param_named(NVreg_GrdmaPciTopoCheckOverride, grdma_pci_topo_check_override, uint, 0444);
+MODULE_PARM_DESC(NVreg_GrdmaPciTopoCheckOverride,
+                 "PCI topology check for dma-buf importers (0 = warn, default; 1 = allow silently; 2 = refuse all)");
+
+unsigned int nv_rs_dmabuf_topo_check_override(void)
+{
+    return grdma_pci_topo_check_override;
+}
+
+/* Whether `dev` may import. Where the platform does not route peer-to-peer traffic, its DMA can be dropped or go
+ * astray without an error. The kernel's list of platforms that do misses many that work, so this only warns. */
+static bool nv_rs_dmabuf_topology_allowed(struct pci_dev *gpu, struct device *dev)
+{
+    if (grdma_pci_topo_check_override == 1)
+        return true;
+    if (grdma_pci_topo_check_override == 2)
+        return false;
+#if defined(CONFIG_X86)
+    /* A virtual machine does not show the real topology. */
+    if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
+        return true;
+#endif
+    /* Without CONFIG_PCI_P2PDMA the kernel has no list, and its stub always says no. */
+    if (IS_ENABLED(CONFIG_PCI_P2PDMA) && dev_is_pci(dev) && pci_p2pdma_distance(gpu, dev, false) < 0)
+        dev_warn_ratelimited(&gpu->dev,
+                             "dma-buf: the kernel does not list the PCIe path to %s as safe for peer-to-peer DMA: if data is wrong or missing, this is the likely cause (NVreg_GrdmaPciTopoCheckOverride=1 silences this)\n",
+                             dev_name(dev));
+    return true;
+}
+
 static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
                                struct dma_buf_attachment *attachment)
 {
@@ -188,6 +221,8 @@ static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
      * drain-on-notify dynamic importers (amdgpu, mlx5_core ODP RDMA, nvme) may also attach
      * for cross-vendor PCIe P2P and are drained via nv_rs_dmabuf_invalidate() on GPU removal. */
     if (!nv_rs_dmabuf_attach_allowed(attachment))
+        return -EOPNOTSUPP;
+    if (!nv_rs_dmabuf_topology_allowed(priv->pdev, attachment->dev))
         return -EOPNOTSUPP;
 
     mutex_lock(&priv->lock);

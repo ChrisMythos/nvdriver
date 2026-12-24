@@ -1040,6 +1040,8 @@ struct nv_rs_kms_device {
 	struct mutex conn_probe_lock;    /* serializes RM GET_CONNECT_STATE sample + publish */
 	struct nv_rs_kms_retained_session *session_retention;
 	int hotplug_irq_slot;
+	struct work_struct hotplug_work;
+	atomic_t hotplug_dpy_mask;       /* plug mask not yet taken by hotplug_work */
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	struct list_head mem_list;
 	spinlock_t retained_mem_lock;
@@ -1055,6 +1057,12 @@ struct nv_rs_kms_device {
 	 * on one GPU never blocks global nv_rs_kms_lock or other GPUs (#1650).
 	 * Lock order: nv_rs_kms_open_lock -> dev->commit_lock -> nv_rs_kms_lock. */
 	struct mutex commit_lock;
+	/* One per displayId bit (kms_dp_aux_mutex), held across a whole AUX sequence of that output: capability
+	 * refresh, link training with its DSC/FEC enable, DSC/FEC teardown, EDID read. Never two at once.
+	 * Lock order: nv_rs_kms_open_lock -> commit_lock -> dp_aux_lock -> conn_probe_lock ->
+	 * nv_rs_kms_lock -> nv_rs_dp_sink_lock. Training can hold it for over a second, so no IRQ thread takes it.
+	 * stock divergence SD-44: stock holds one nvkms_lock for all outputs. */
+	struct mutex dp_aux_lock[32];
 };
 
 static DEFINE_MUTEX(nv_rs_kms_open_lock);
@@ -1781,18 +1789,17 @@ static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit);
 static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id);
 static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev);
 
-static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
+static void kms_hotplug_work_fn(struct work_struct *work)
 {
-	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+	struct nv_rs_kms_device *dev = container_of(work, struct nv_rs_kms_device, hotplug_work);
+	u32 dpy_mask = (u32)atomic_xchg(&dev->hotplug_dpy_mask, 0);
 	u32 dp_mask, bit;
 
-	if (!dev)
-		return;
 	pr_info("nvidia_rs_modeset: hotplug/IRQ_HPD gpu=%u dpy_mask=0x%x boot_ns=%llu\n",
 		dev->gpu_id, dpy_mask,
 		(unsigned long long)ktime_get_boottime_ns());
-	/* IRQ thread (ga10x_events), so the AUX refresh may sleep. The callback
-	 * only carries the plug mask; disconnected sinks are faked from probe. */
+	/* The callback only carries the plug mask; disconnected sinks are faked
+	 * from probe. */
 	if (dev->h_client && dev->rm_disp_ready && dpy_mask != 0U) {
 		mutex_lock(&dev->conn_probe_lock);
 		dp_mask = dev->dp_dpy_mask;
@@ -1860,6 +1867,21 @@ static void kms_register_hotplug_event(u32 h_client)
 			    set, sizeof(set));
 	if (st != 0)
 		pr_warn("nvidia_rs_modeset: failed to enable display hotplug notifications: 0x%x\n", st);
+}
+
+/* Runs on the GPU's interrupt thread or the RM event worker, which also deliver the
+ * vblanks of every head: the work item waits for dp_aux_lock instead. An unplug arrives with an
+ * empty plug mask and is queued too. The queue is freezable: a system suspend
+ * waits for a running item and holds a queued one until the GPU has resumed,
+ * as stock holds its deferred work with nvkms_pm_lock. */
+static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
+{
+	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+
+	if (!dev)
+		return;
+	atomic_or((int)dpy_mask, &dev->hotplug_dpy_mask);
+	queue_work(system_freezable_wq, &dev->hotplug_work);
 }
 
 /* ---- Callbacks from nvidia_rs.ko ---- */
@@ -2959,6 +2981,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	ida_init(&dev->fb_slot_ida);
 	mutex_init(&dev->scanout_bind_lock);
 	mutex_init(&dev->commit_lock);
+	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
+		mutex_init(&dev->dp_aux_lock[i]);
+	INIT_WORK(&dev->hotplug_work, kms_hotplug_work_fn);
 	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
@@ -3004,7 +3029,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				kms_unmap_disp_bar0(dev);
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
-	mutex_destroy(&dev->commit_lock);
+				mutex_destroy(&dev->commit_lock);
+				for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
+					mutex_destroy(&dev->dp_aux_lock[i]);
 				kfree(dev->session_retention);
 				kfree(dev);
 				kms_creating_drop();
@@ -3409,6 +3436,9 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot);
 		dev->hotplug_irq_slot = -1;
 	}
+	/* Safe under nv_rs_kms_open_lock: the work and the DRM callback it runs
+	 * neither open nor close a KMS device. */
+	cancel_work_sync(&dev->hotplug_work);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
@@ -3777,6 +3807,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	ida_destroy(&dev->fb_slot_ida);
 	mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
+	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
+		mutex_destroy(&dev->dp_aux_lock[i]);
 	kfree(dev);
 }
 
@@ -4082,6 +4114,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	return 0;
 }
 
+static struct mutex *kms_dp_aux_mutex(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	return &dev->dp_aux_lock[dpy_id ? __ffs(dpy_id) : 0];
+}
+
 static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 			u8 *buf, u32 buf_len, u32 *out_len)
 {
@@ -4098,9 +4135,11 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 			return -ENOMEM;
 		edid->display_id = dpy_id;
 		edid->buffer_size = min_t(u32, buf_len, NV_RS_KMS_EDID_MAX_BYTES);
+		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
 		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				    NV0073_CMD_SPECIFIC_GET_EDID_V2,
 				    edid, sizeof(*edid));
+		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 		if (st == 0 && edid->buffer_size >= 128 &&
 		    edid->buffer_size <= buf_len) {
 			memcpy(buf, edid->edid_buffer, edid->buffer_size);
@@ -5860,6 +5899,7 @@ static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	bool flush_ok;
 	u32 c, i;
 
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
 	if (lanes != 1U && lanes != 2U && lanes != 4U)
 		return false;
 
@@ -6117,6 +6157,7 @@ static bool kms_dp_aux_transfer_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	if (!dev || !dev->h_client || dpy_id == 0 || !data || len == 0 || len > 16U)
 		return false;
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
 
 	/* Per ctrl0073dp.h:113, sinks may return fewer bytes than requested; advance
 	 * through remaining chunks until all `len` bytes complete. */
@@ -6380,7 +6421,7 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)
  * and Sink DPCD 0x00120 FEC_READY. Preserves per-displayId pending cleanup masks on failure
  * so unfinished steps are retried before reusing the link, on head disable retry, or on device
  * close until confirmed or a fresh disconnect probe retires them. */
-static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
+static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 {
 	bool sink_ok = true, fec_ok = true, fec_ready_ok = true;
 	bool need_sink, need_fec, need_fec_ready;
@@ -6424,6 +6465,16 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
 		return kms_fail(false, "dpy 0x%x: sink DSC off %d, FEC off %d, sink FEC-ready clear %d",
 				dpy_id, sink_ok, fec_ok, fec_ready_ok);
 	return true;
+}
+
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	bool ok;
+
+	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	ok = kms_dp_teardown_dsc_locked(dev, dpy_id);
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+	return ok;
 }
 
 /* Issues NV0073_CTRL_CMD_DP_CTRL (0x00731343, 28 bytes, REA _nv000100kms / DPSerializerLinkTrain)
@@ -6504,6 +6555,7 @@ static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 cmd, u3
 	u8 params[28];
 	u32 st, retry_ms = 0U;
 
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 0x08, &cmd, sizeof(cmd));
@@ -6627,12 +6679,12 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return st;
 }
 
-static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-				  u32 sor, u32 head, u32 sor_proto,
-				  const struct nv_rs_kms_mode_timings *mode,
-				  u64 pclk_hz, bool is_10bpc,
-				  bool prev_dsc_enabled,
-				  struct nv_rs_dp_dsc_plan *out_plan)
+static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 sor, u32 head, u32 sor_proto,
+				     const struct nv_rs_kms_mode_timings *mode,
+				     u64 pclk_hz, bool is_10bpc,
+				     bool prev_dsc_enabled,
+				     struct nv_rs_dp_dsc_plan *out_plan)
 {
 	u8 caps[NV0073_DP_GET_CAPS_SIZE_620];
 	struct nv_rs_kms_dp_sink sink;
@@ -6655,6 +6707,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		memset(out_plan, 0, sizeof(*out_plan));
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
+	lockdep_assert_held(&dev->commit_lock);
 
 	/* Reusing the display link invalidates any prior disconnect observation. */
 	kms_dp_clear_disconnected(dev, dpy_id);
@@ -6719,7 +6772,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			if (prev_dsc_enabled)
 				kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
 			if (((kms_dp_pending_dsc_mask(dev) & dpy_id) == 0U ||
-			     kms_dp_teardown_dsc_gsp(dev, dpy_id)) &&
+			     kms_dp_teardown_dsc_locked(dev, dpy_id)) &&
 			    kms_train_dp2x_uhbr_gsp(dev, dpy_id, sor, head, eff_max_lanes,
 						    req_mbps, eff_uhbr))
 				return true;
@@ -6892,7 +6945,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				sink_dsc_ok ? 1U : 0U, stream_ok ? 1U : 0U, stream_st,
 				out_plan->tu_size, out_plan->watermark,
 				out_plan->hblank_sym, out_plan->vblank_sym);
-			kms_dp_teardown_dsc_gsp(dev, dpy_id);
+			kms_dp_teardown_dsc_locked(dev, dpy_id);
 			memset(out_plan, 0, sizeof(*out_plan));
 			return false;
 		}
@@ -6944,7 +6997,7 @@ rm_sst:
 	if (prev_dsc_enabled)
 		kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U &&
-	    !kms_dp_teardown_dsc_gsp(dev, dpy_id))
+	    !kms_dp_teardown_dsc_locked(dev, dpy_id))
 		return kms_fail(false, "dpy 0x%x: pending DSC teardown failed", dpy_id);
 
 	/* Once manual DP mode has been latched (e.g. by a prior DSC commit), RM disables
@@ -7039,6 +7092,22 @@ rm_sst:
 		}
 	}
 	return true;
+}
+
+static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				  u32 sor, u32 head, u32 sor_proto,
+				  const struct nv_rs_kms_mode_timings *mode,
+				  u64 pclk_hz, bool is_10bpc,
+				  bool prev_dsc_enabled,
+				  struct nv_rs_dp_dsc_plan *out_plan)
+{
+	bool ok;
+
+	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	ok = kms_train_dp_link_locked(dev, dpy_id, sor, head, sor_proto, mode, pclk_hz,
+				      is_10bpc, prev_dsc_enabled, out_plan);
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+	return ok;
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
@@ -7567,8 +7636,8 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
  * connection observation is dropped.
  * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
  * dpcdOffline, and notifyHPD(false) reads REV before faking. */
-static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-					 bool connected, u32 gen)
+static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+					    bool connected, u32 gen)
 {
 	struct nv_rs_kms_dp_sink slot;
 	u8 aux_rd = 0U, block[16];
@@ -7669,6 +7738,14 @@ static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_i
 	kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
 			base_ok, slot.ext_bw, slot.ext_lanes, ext_ok, bw, lanes, true);
 	kms_dp_sink_store(dev, dpy_id, &slot, gen);
+}
+
+static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					 bool connected, u32 gen)
+{
+	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	kms_dp_refresh_sink_caps_locked(dev, dpy_id, connected, gen);
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 }
 
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check

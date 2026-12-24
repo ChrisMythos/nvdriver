@@ -18,7 +18,7 @@ use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::rm_ctrl_cache::{tail_route_is_default, Lookup, RmCtrlCache};
 use nv_rs_core::rmapi::channel::Engine;
 use nv_rs_core::rmapi::mem_mapper::{
-    classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperQueue,
+    classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperPoolState, MemMapperQueue,
 };
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::node::nvos46;
@@ -831,6 +831,9 @@ const ST_NOT_SUPPORTED: u32 = 0x56;
 const ST_OBJECT_NOT_FOUND: u32 = nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0;
 const ST_INVALID_PARAM_STRUCT: u32 = 0x3a;
 const ST_NO_MEMORY: u32 = 0x51;
+/// `NV_ERR_NOT_READY`: stock's answer to a submit that finds the mem-mapper queue full
+/// (`memmapperCtrlCmdSubmitOperations_IMPL`); userspace submits the rest again.
+const ST_NOT_READY: u32 = 0x55;
 const ST_TIMEOUT: u32 = 0x65;
 
 /// Confirmed GA10x PTE retirements performed during the current escape's `pre` hook (`0x58`
@@ -1992,13 +1995,15 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     queue: MemMapperQueue::EMPTY,
 };
 const MAX_MEM_MAPPERS: usize = 2048;
-const MAX_MM_PENDING: usize = 4096;
+/// Stock sizes each mapper's ring by its own `maxQueueSize`; this shared pool stays under the
+/// `u16` links of the queues.
+const MAX_MM_PENDING: usize = 32768;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MEM_MAPPERS_HI: usize = 0;
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
-static mut MM_PENDING_COUNT: u32 = 0;
+static mut MM_POOL_STATE: MemMapperPoolState = MemMapperPoolState { pending: 0, first_free: 0 };
 static mut MM_PUMP_CURSOR: usize = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
@@ -2033,8 +2038,8 @@ fn mm_pool() -> &'static mut [MemMapperNode; MAX_MM_PENDING] {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL) }
 }
 
-fn mm_pending_count() -> &'static mut u32 {
-    unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
+fn mm_pool_state() -> &'static mut MemMapperPoolState {
+    unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL_STATE) }
 }
 
 /// Returns `(uid_used, non_kernel_used)` for mapper slots (`nodes` false) or queued operation
@@ -2072,13 +2077,13 @@ fn mm_push(idx: usize, op: MemMapperNode) -> bool {
     }
     mem_mappers()[idx]
         .queue
-        .push(mm_pool(), mm_pending_count(), op)
+        .push(mm_pool(), mm_pool_state(), op)
 }
 
 fn mm_clear_queue(idx: usize) {
     mem_mappers()[idx]
         .queue
-        .clear(mm_pool(), mm_pending_count());
+        .clear(mm_pool(), mm_pool_state());
 }
 
 fn drop_mem_mapper(client: u32, object: u32) {
@@ -8266,7 +8271,7 @@ fn drain_mem_mapper(
         let mm = &mut mem_mappers()[idx];
         if !mm
             .queue
-            .apply_op_outcome(mm_pool(), mm_pending_count(), result)
+            .apply_op_outcome(mm_pool(), mm_pool_state(), result)
         {
             mm.notification_pending |= mm.queue.failed_status != 0;
             break;
@@ -8471,7 +8476,7 @@ fn handle_mem_mapper_ctrl(
                 break;
             }
             if !mm_push(idx, op) {
-                ret_st = ST_NO_MEMORY;
+                ret_st = ST_NOT_READY;
                 break;
             }
             processed += 1;
@@ -8483,8 +8488,9 @@ fn handle_mem_mapper_ctrl(
                 processed += 1;
             }
             Ok(false) => {
+                // Nothing of the operation is left applied, so userspace can submit it again.
                 if !mm_push(idx, op) {
-                    ret_st = ST_NO_MEMORY;
+                    ret_st = ST_NOT_READY;
                     break;
                 }
                 queueing = true;
@@ -18738,7 +18744,7 @@ mod tests {
             Ok(true)
         }));
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
-        assert_eq!(*mm_pending_count(), 0);
+        assert_eq!(mm_pool_state().pending, 0);
         mem_mapper_clear(idx);
     }
 
@@ -35510,8 +35516,8 @@ mod tests {
         assert_eq!(MAX_MEM_MAPPERS, 2048);
         assert_eq!(uid_quota, 512);
         assert_eq!(shared_slot_cap, 1984);
-        assert_eq!(q_uid_quota, 1024);
-        assert_eq!(q_shared_cap, 4032);
+        assert_eq!(q_uid_quota, 8192);
+        assert_eq!(q_shared_cap, 32_704);
 
         // 1. Single non-kernel UID scales past 128 mappers (up to 512, 16x old 32 cap).
         for n in 0..uid_quota {
@@ -35577,7 +35583,7 @@ mod tests {
         );
 
         // 3. Pending queue admission independently preserves 64 kernel-reserved nodes even when
-        //    multiple non-kernel UIDs fill the collective non-kernel queue cap (4032/4096).
+        //    multiple non-kernel UIDs fill the collective non-kernel queue cap (32704/32768).
         let uid_slots = [0usize, uid_quota, uid_quota * 2, uid_quota * 3];
         let mut pushed_non_kernel = 0usize;
         for &slot in &uid_slots {
@@ -35597,7 +35603,7 @@ mod tests {
 
         drop(_cleanup);
         assert_eq!(mem_mappers_hi(), 0);
-        assert_eq!(*mm_pending_count(), 0);
+        assert_eq!(mm_pool_state().pending, 0);
     }
 
     #[test]

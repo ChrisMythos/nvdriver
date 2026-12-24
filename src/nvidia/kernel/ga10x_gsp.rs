@@ -9184,7 +9184,7 @@ mod poll_deadline_tests {
         let post_spins = core::cell::Cell::new(0u32);
         let writes = core::cell::Cell::new(0u32);
 
-        let res = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
+        let res = fw::VfTlbInvalidate::VideoPdb(0x10_0000, false).issue(
             || {
                 let p = phase.get();
                 phase.set(p + 1);
@@ -9226,7 +9226,7 @@ mod poll_deadline_tests {
         let deadline2 = now_ns.get() + 500_000;
         let spins2 = core::cell::Cell::new(0u32);
         let writes2 = core::cell::Cell::new(0u32);
-        let res2 = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
+        let res2 = fw::VfTlbInvalidate::VideoPdb(0x10_0000, false).issue(
             || {
                 let ok = poll_busy_until_with(
                     deadline2,
@@ -9256,7 +9256,7 @@ mod poll_deadline_tests {
         now_ns.set(3_000_000);
         let deadline3 = now_ns.get() + 500_000;
         let writes3 = core::cell::Cell::new(0u32);
-        let res3 = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
+        let res3 = fw::VfTlbInvalidate::VideoPdb(0x10_0000, false).issue(
             || {
                 let ok = poll_busy_until_with(
                     deadline3,
