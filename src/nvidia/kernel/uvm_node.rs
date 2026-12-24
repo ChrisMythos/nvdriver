@@ -6553,6 +6553,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         SplitTlb::TryLock
     };
     let mut unheld_left = false;
+    // Work that no earlier pass has tried, for example of a tree whose hold has ended.
+    let mut new_work = false;
     if has_pending_free {
         // A tree whose hold has ended still has the PTEs of the ranges that were unmapped during it, also of a range
         // that another tree holds.
@@ -6560,8 +6562,11 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             if tree.managed_unmap_skipped && !managed_teardown_blocked(tree) {
                 tree.managed_unmap_skipped = false;
                 for slot in ranges.iter_mut() {
-                    slot.unheld_unmap_pending |=
-                        slot.pending_free && slot.unmap_pending && tree.active && slot.matches_tree(tree);
+                    if slot.pending_free && slot.unmap_pending && tree.active && slot.matches_tree(tree) {
+                        // Also when the range already waits for a removal from another tree.
+                        new_work = true;
+                        slot.unheld_unmap_pending = true;
+                    }
                 }
             }
         }
@@ -6591,7 +6596,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     // of its file again.
     let mut all_flushed = true;
     for tree in trees.iter_mut() {
-        tree.drain_flush_failed = false;
+        let failed_before = mem::take(&mut tree.drain_flush_failed);
         if !tree.owes_tlb_flush() {
             continue;
         }
@@ -6600,6 +6605,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             // that asked for this flush out of the next pass.
             all_flushed = false;
             tree.drain_flush_failed = true;
+            new_work |= !failed_before;
         }
     }
     let mut any_pending_failed = false;
@@ -6620,8 +6626,9 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         }
     }
     let left = !all_flushed || any_pending_failed || unheld_left;
-    if left && !tlb_pending {
-        // Work this pass found itself (a hold was lifted): nothing else has woken the worker.
+    if left && (new_work || !tlb_pending) {
+        // Work this pass found itself (a hold was lifted): nothing else has woken the worker. A set flag does not mean
+        // that it still comes: it can have used up its tries on another GPU ([`MANAGED_FLUSH_WORKER_TRIES`]).
         publish_and_schedule_deferred_tlb_drain();
     } else {
         TLB_FLUSH_PENDING.store(left, core::sync::atomic::Ordering::Release);
@@ -11152,6 +11159,7 @@ mod tests {
     }
 
     fn drains_scheduled() -> u32 {
+        // SAFETY: the declaration matches the test's C side (`tests/kernel-unit/ffi.c`), which only reads a counter.
         unsafe extern "C" {
             safe fn nv_rs_test_uvm_drains_scheduled() -> u32;
         }
@@ -11288,6 +11296,97 @@ mod tests {
             assert_eq!(drains_scheduled(), scheduled + 1 + u32::from(!flush_ok));
             release_real_flush_fixture();
         }
+    }
+
+    /// The worker has used up its tries on GPU 3, which never confirms its flush. A hold on GPU 4 then ends, and the flush
+    /// or the PTE removal there fails once: the worker is woken with new tries, and frees that range. It does not come
+    /// back for ever for GPU 3 alone.
+    #[test]
+    fn a_lifted_hold_wakes_the_worker_that_gave_up_on_another_gpu() {
+        const A: usize = 1;
+        const B: usize = 2;
+        let _guard = RealFlushGuard;
+        for removed in [true, false] {
+            push_tree(A, 3, TreeHold::Normal);
+            let held = push_tree(B, 4, TreeHold::Unstopped);
+            TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(3)));
+            let stuck = push_unmapped_page(A, 0x2_0000_0000);
+            let waiting = if removed {
+                push_unmapped_page(B, 0x3_0000_0000)
+            } else {
+                push_page_to_unmap(B, 0x3_0000_0000)
+            };
+            let give_up = || {
+                drain_deferred_tlb_and_frees(true);
+                let mut passes = 0;
+                while managed_flush_worker_retry() {
+                    drain_deferred_tlb_and_frees(true);
+                    passes += 1;
+                    assert!(passes <= MANAGED_FLUSH_WORKER_TRIES);
+                }
+                passes
+            };
+            assert_eq!(give_up(), MANAGED_FLUSH_WORKER_TRIES);
+            assert!(managed_range(stuck).pending_free && managed_range(waiting).pending_free && flush_flag());
+
+            // SAFETY: single-threaded test; the reference ends with this statement.
+            unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.as_mut_slice()[held].hold = TreeHold::Normal;
+            TLB_FLUSH_OK.with(|ok| ok.set(false));
+            let scheduled = drains_scheduled();
+            drain_deferred_tlb_and_frees(true);
+            assert!(managed_range(waiting).pending_free);
+            assert_eq!(drains_scheduled(), scheduled + 1, "removed {removed}");
+            assert!(managed_flush_worker_retry(), "removed {removed}");
+
+            TLB_FLUSH_OK.with(|ok| ok.set(true));
+            drain_deferred_tlb_and_frees(true);
+            assert!(!managed_range(waiting).pending_free && managed_range(stuck).pending_free);
+            assert!(give_up() < MANAGED_FLUSH_WORKER_TRIES);
+            assert_eq!(drains_scheduled(), scheduled + 1);
+            TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(None));
+            drain_deferred_tlb_and_frees(true);
+            assert!(!managed_range(stuck).pending_free && !flush_flag());
+            release_real_flush_fixture();
+        }
+    }
+
+    /// As above for one range on both GPUs: its 2 MiB PTE on GPU 3 cannot be split, so the range already waits for a
+    /// removal when the hold on GPU 4 ends. That the first removal there fails as well still counts as new work,
+    /// although every tree is flushed.
+    #[test]
+    fn a_lifted_hold_wakes_the_worker_for_a_range_that_already_waits() {
+        const OWNER: usize = 1;
+        const BASE: u64 = 0x2_0000_0000;
+        let page_trees = PageTreesTestGuard::lock();
+        let _guard = RealFlushGuard;
+        for gpu in [3, 4] {
+            push_tree_with_2m_pte(&page_trees, gpu, OWNER, BASE);
+        }
+        hold_tree(4, TreeHold::Unstopped);
+        let waiting = push_page_to_unmap(OWNER, BASE);
+        // SAFETY: the test holds `PageTreesTestGuard`; the reference ends with this statement.
+        unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[waiting].unheld_unmap_pending = true;
+        {
+            let _split = TlbInvalidateGuard::fails();
+            drain_deferred_tlb_and_frees(true);
+            while managed_flush_worker_retry() {
+                drain_deferred_tlb_and_frees(true);
+            }
+            assert!(managed_range(waiting).unheld_unmap_pending && flush_flag());
+
+            // SAFETY: as above.
+            for tree in unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.iter_mut() {
+                tree.hold = TreeHold::Normal;
+            }
+            let scheduled = drains_scheduled();
+            drain_deferred_tlb_and_frees(true);
+            assert!(managed_range(waiting).unheld_unmap_pending);
+            assert_eq!(drains_scheduled(), scheduled + 1);
+            assert!(managed_flush_worker_retry());
+        }
+        let _split = TlbInvalidateGuard::completes();
+        drain_deferred_tlb_and_frees(true);
+        assert!(!managed_range(waiting).pending_free && !flush_flag());
     }
 
     /// Two held trees keep a range. When the hold of one ends, the next drain removes the range from that tree and
