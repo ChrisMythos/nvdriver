@@ -119,7 +119,7 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
-### SD-95 — GV100 VF status copy requires clean command retirement
+### SD-107 — GV100 VF status copy requires clean command retirement
 
 - **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
   and can still finish the matched command. `_nv020035rm` describes the
@@ -128,12 +128,16 @@ a new entry starts at SD-26.
   clean full caller reply before copying the window. An irregular matching
   reply leaves the window reserved for a clean late retirement. A failed
   retirement leaves it reserved until software teardown.
-- **Why and symptom.** The host declines the copy and can refuse another
-  request with `STATE_IN_USE` while firmware ownership is unresolved. Stock
-  preserves the transport's report-and-continue behavior on these frames.
+- **Why.** The host declines the copy while firmware ownership is unresolved.
+- **Stock's likely reason.** Guess: one damaged frame should not stop the queue.
+  `_nv013403rm` logs a wrong number or checksum, takes the next expected number
+  from the received frame and reads on.
+- **Suspect it when.** After an irregular VF status reply, another request is
+  refused with `STATE_IN_USE`.
 - **Status.** Offline transport primitive with no runtime caller. The caller
   still needs VFE admission and a stable mapping with a fresh firmware queue.
-- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs`.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
+  `Stock divergences SD-36 and SD-107`).
 
 ## GSP-RM events and RC
 
@@ -1275,6 +1279,30 @@ a new entry starts at SD-26.
   `Tsg::retain_gr_backing`, comments `stock divergence SD-101`).
 - **Status:** open. Tested on the host only.
 
+### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
+- **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
+  `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
+  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`).
+- **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
+  kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
+  above the BAR1 window when there is a free chunk there, else anywhere in the heap)
+  until two context sets would be placed. After such an object, a free or a pass of the retained-client worker (SD-73)
+  it gives an empty chunk back (`spill_after_free`) once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
+  (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
+  `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
+  an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
+- **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
+  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator, and their context buffers are zeroed like the area's (`alloc_ctx_zeroed`).
+- **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
+- **Suspect it when:** free video memory reads up to 256 MiB lower than stock while context-heavy workloads run, a client
+  allocation of nearly all free memory fails while context buffers are live, or dmesg shows `could not lend a client-heap
+  chunk` or `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
+  `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
+  headroom was too small.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
+  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
+- **Status:** open.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
@@ -1292,21 +1320,32 @@ a new entry starts at SD-26.
 - **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
 - **nvdriver**: The host view requires an admissible final BIT P v2 entry and the full declared table extent before inspecting a policy. Candidates are limited to E32 slots and references. The normal stock construction and controller checks are outside this view.
 - **Why**: A malformed final token or truncated declaration cannot supply an authoritative policy candidate. Keeping raw references bounded lets callers check them independently.
+- **Stock's likely reason**: Guess: stock needs no check up front because it handles each item as it reads it. `_nv037435rm` goes on to the next token when one fails to unpack. `_nv013030rm` builds an object for each type-1 row and returns an error at the first row it cannot read.
 - **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
 - **Status**: Open.
 
 ## VBIOS thermal channel admission
 
-### SD-91 — Thermal ROM selection requires disjoint, complete table rows
+### SD-106 — Thermal ROM selection requires disjoint, complete table rows
 
 - **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
 - **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
 - **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
 - **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
 - **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`, comment `Stock divergences SD-106 and SD-94`).
 - **Status**: Open.
+
+### SD-105 — GV100 class 0x23 SET image uses host admission and ROM device kinds
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv000263rm` tests whether `_nv013051rm` left an object for the row's device at THERM `+0x7188` (`0x2a4978..0x2a49cb`). Without one, a class-1 row becomes a hole if THERM `+0x351` is set (`0x2a498f`, `0x2a4996`), otherwise the group fails. `_nv013051rm` sets that flag when it drops a device of kind 0x41 or 0x43..0x46 (`0x2a2bf4`). It returns 0x40 on a device row of kind 0x20, 0x21, 0x40, 0x42 or 0x60 (`0x2a2af4`). What stock does after that status was not traced beyond `_nv000264rm` passing it up.
+- **nvdriver**: Three differences. (1) Admission: the caller's `admit` callback, a host-side gate with no stock counterpart, must accept every row on a device other than device 0. Device-0 rows are emitted without it. (2) Refusals where stock can send an image: a class-1 row on a drop kind is refused with the flag set or clear, while stock leaves a hole if it dropped that device and goes on to parse the row if it kept it (`0x2a49cd`). Class-1 rows on device 0 of kind 2, 3, 0x70 or 0x71, on kind 1 at a non-zero ordinal, and on kinds 4, 5, 0x72 and 0x73 are refused too. (3) An image where stock's device parser fails: only devices that a class-1 row references are checked, so an unreferenced device of one of the five kinds that return 0x40 does not stop the image.
+- **Why**: The ROM gives device kinds, not the platform state that decides which devices stock keeps, and the encoder supports only five device classes.
+- **Stock's likely reason**: Guess: stock constructs the device objects first, so a null test is enough and needs no separate gate.
+- **Suspect it when**: The encoder refuses a ROM for which stock sends a class 0x23 SET, or returns an image for a ROM whose device table stock rejects with 0x40.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`rom_device_missing`, `write_therm_channel_group_image`, `require_thermal_gpu_device0`).
+- **Status**: Open. Host-only encoder. Its image matches the stock captures of boots 04, 06 and 0c.
 
 ## PMGR power policy
 
@@ -1372,6 +1411,30 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`evict_sysmem_from_l2`, `uflush_checked_pci`),
   `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
   caller holds).
+
+## InfoROM
+
+### SD-104: the InfoROM flash file system is found by its magic, and a damaged image version reads as absent
+- **Stock:** `_nv037083rm` takes the area's flash offset and size from an `RI` record in the VBIOS and clears bit 0 of
+  `0xe208` around its reads. `_nv037086rm` (`0x20800156`) turns only a missing `IMG` object (0x57) into `NOT_SUPPORTED`
+  and returns the reader's status for a damaged one (0x25, or 0x1f when it is too short). It copies all 16 version bytes.
+  `_nv037095rm` (`0x2080014b`) reads the whole object unless it is already loaded, and returns the same statuses: 0x25
+  for a failed block checksum or a missing first block, 0x1f when a later block is missing. When two current blocks
+  hold the same part of an object, `_nv013795rm` checks the header fields and checksum of both. It keeps the good one,
+  or the one with the higher sequence byte; if neither is good, nothing is mounted and all queries say `NOT_SUPPORTED`.
+- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100 it scans the PROM window for the `JFFS` block and writes no
+  register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`, and so does an empty version string; the 16th
+  version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
+  `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
+  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
+  the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
+- **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are.
+- **Stock's likely reason:** guess: the record is authoritative when the flash holds more than one image.
+- **Suspect it when:** `nvidia-smi -q` shows no serial number or image version on a board where stock shows them, shows
+  another image's data, or shows N/A for the image version or a version for an object where stock reports an error.
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `collect_versions`),
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
+- **Status:** open.
 
 ## RM control translation
 
