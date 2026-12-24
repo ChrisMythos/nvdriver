@@ -695,6 +695,10 @@ a new entry starts at SD-26.
     module releases them whatever the status. UVM refuses new work in the client's GPU address space, but an `mmap` of
     managed memory still maps there: it does not hold the lock of the client table, and its pages are freed only after
     a confirmed invalidate, like all others of the program.
+  - *Several GPUs:* a client whose free was only skipped on one GPU, because another client's free got no reply there,
+    stays usable on its other GPUs. Until that GPU settles, calls on it answer `NV_ERR_INVALID_STATE`. So does the free of
+    an object of another GPU if memory that goes with it is still mapped on that GPU, or is the USERD or error notifier
+    of a channel there.
   - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything. If GSP-RM refuses the free of the

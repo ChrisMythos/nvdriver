@@ -3728,6 +3728,26 @@ fn rm_free_refused(r: Result<u32, i32>) -> bool {
     matches!(r, Ok(st) if st != ST_TIMEOUT) && !rm_free_confirmed(r)
 }
 
+/// Whether the native free of `client`'s `object` (0: none) takes memory that one of the client's unsettled GPUs still
+/// uses, although `object` belongs to another GPU: through a DMA mapping there, or as USERD or error notifier of a
+/// channel there. GSP-RM has not confirmed that the channels of that GPU stopped, so neither the mapping nor the memory
+/// may go before that GPU settles (stock divergence SD-73).
+fn free_reaches_unconfirmed_gpu(node: &Node, client: u32, object: u32) -> bool {
+    if object == 0 {
+        return false;
+    }
+    let goes = |h: u32| h != 0 && (h == object || node.server.is_at_or_below(client, h, object));
+    if node.classes.any_dma_map_of(client, |gpu| is_client_unconfirmed_on_gpu(gpu, client), goes) {
+        return true;
+    }
+    let mut used = false;
+    ga10x::each_active(|g| {
+        used |= is_client_unconfirmed_on_gpu(g.gpu_id, client)
+            && objs::has_channel_with_memory(g, client, goes);
+    });
+    used
+}
+
 /// Returns `true` when `escape` targets a GPU where `client` has a bystander-detached
 /// unconfirmed root (or targets non-GPU-bound host memory that could still be mapped on that GPU),
 /// so healthy sibling GPUs remain usable while the unconfirmed GPU stays fenced until it settles.
@@ -3750,30 +3770,26 @@ fn escape_targets_unconfirmed_gpu(node: &Node, client: u32, escape: u32, top: &[
                     .and_then(|m| (m.gpu != 0).then_some(m.gpu))
             })
     };
-    match escape {
-        esc::RM_FREE if top.len() >= 12 => {
-            let parent = rd(top, 4);
-            let obj = rd(top, 8);
-            if obj == client {
-                return false;
-            }
-            if let Some(gid) = handle_gpu(client, obj).or_else(|| handle_gpu(client, parent)) {
-                return is_client_unconfirmed_on_gpu(gid, client);
+    // The free of `object`, below `parent` (a device for `NV_ESC_RM_VID_HEAP_CONTROL`).
+    let free_blocked = |parent: u32, object: u32| -> bool {
+        if object == client {
+            return false;
+        }
+        match handle_gpu(client, object).or_else(|| handle_gpu(client, parent)) {
+            Some(gid) => {
+                is_client_unconfirmed_on_gpu(gid, client)
+                    || free_reaches_unconfirmed_gpu(node, client, object)
             }
             // Non-GPU-scoped host memory could still be cross-mapped on the unconfirmed GPU.
-            true
+            None => true,
         }
-        esc::RM_VID_HEAP_CONTROL if top.len() >= 0xb8 => {
-            let dev = rd(top, 4);
-            let free_obj = nv_rs_core::rmapi::node::vid_heap_free_handle(top).unwrap_or(0);
-            if free_obj == client {
-                return false;
-            }
-            if let Some(gid) = handle_gpu(client, free_obj).or_else(|| handle_gpu(client, dev)) {
-                return is_client_unconfirmed_on_gpu(gid, client);
-            }
-            true
-        }
+    };
+    match escape {
+        esc::RM_FREE if top.len() >= 12 => free_blocked(rd(top, 4), rd(top, 8)),
+        esc::RM_VID_HEAP_CONTROL if top.len() >= 0xb8 => free_blocked(
+            rd(top, 4),
+            nv_rs_core::rmapi::node::vid_heap_free_handle(top).unwrap_or(0),
+        ),
         esc::RM_DUP_OBJECT if top.len() >= 20 => {
             let parent = rd(top, 4);
             if let Some(gid) = handle_gpu(client, parent) {
@@ -8709,10 +8725,7 @@ fn pre_free_virtual_sparse(
     // them down first (retaining pinned backings on any failed unmap) and then retire the
     // sparse reservation via `unmap_range_for_space(..., false)` so a timeout here cannot
     // clear live mapped PTEs.
-    let mut has_active_dma = false;
-    node.classes
-        .for_each_dma_map_for_handle(client, handle, |_| has_active_dma = true);
-    if has_active_dma {
+    if node.classes.any_dma_map_of(client, |_| true, |h| h == handle) {
         return None;
     }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
@@ -24876,7 +24889,6 @@ mod tests {
     fn free_of_a_device_unbinds_its_context_dmas_from_the_other_device_first() {
         use nv_rs_core::rmapi::{
             channel::NoEngine,
-            memory::{Backing, Object},
             server::{Alloc, Caller, NoObjects},
             status,
         };
@@ -24902,19 +24914,7 @@ mod tests {
                 assert!(node.server.alloc_internal_resource(client, parent, &mut new, class).is_ok());
             }
             for (_, handle, _) in memories {
-                node.classes
-                    .memory
-                    .insert(Object {
-                        client,
-                        handle,
-                        gpu,
-                        size: 0x1000,
-                        backing: Backing::Video { offset: 0, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 },
-                        p2p: 0,
-                        device_read_only: false,
-                        duped: false,
-                    })
-                    .unwrap();
+                insert_test_memory(&mut node.classes, client, gpu, handle);
             }
             for (_, memory, handle) in ctxdmas {
                 insert_test_ctxdma_of(&mut node.classes, client, gpu, handle, memory);
@@ -25197,6 +25197,29 @@ mod tests {
         insert_test_entry(classes, client, gpu, handle, kind, memory);
         classes.rebind_copied_context_dma(client, handle);
         classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    /// A page of `client`'s memory that belongs to `gpu`.
+    fn insert_test_memory<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        handle: u32,
+    ) {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        classes
+            .memory
+            .insert(Object {
+                client,
+                handle,
+                gpu,
+                size: 0x1000,
+                backing: Backing::Video { offset: 0, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
     }
 
     fn insert_test_entry<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
@@ -34477,6 +34500,64 @@ mod tests {
                 );
             }
         }
+        // So is the free of gpu1's memory that gpu0 still maps or has as USERD of a channel, and the free of the
+        // device above it. Memory that only gpu1 uses can go.
+        let (mapped, userd, own) = (0x0040_7911u32, 0x0040_7912u32, 0x0040_7913u32);
+        let free_blocked = |node: &Node, object: u32| {
+            let mut free = [0u8; 0x10];
+            let mut heap = [0u8; 0xb8];
+            for top in [&mut free[..], &mut heap[..]] {
+                wr(top, 0, cl_b);
+                wr(top, 4, dev_b1);
+            }
+            wr(&mut free, 8, object);
+            for (at, value) in [(0x08, 3), (0x2c, object), (0x30, 1)] {
+                wr(&mut heap, at, value); // NVOS32_FUNCTION_FREE
+            }
+            let blocked = [(0x29, &free[..]), (0x4a, &heap[..])]
+                .map(|(escape, top)| teardown_only_client_status(node, owner_b, 7902, true, escape, top).is_some());
+            assert_eq!(blocked[0], blocked[1], "{object:#x}");
+            blocked[0]
+        };
+        for mut handle in [mapped, userd, own] {
+            assert!(node.server.alloc_internal_resource(cl_b, dev_b1, &mut handle, 0x3e).is_ok());
+            insert_test_memory(&mut node.classes, cl_b, gpu1, handle);
+        }
+        let map = |gpu: u32, dma: u32, memory: u32| nv_rs_core::rmapi::gpu::DmaMapRecord {
+            client: cl_b,
+            dma,
+            memory,
+            resolved_mem: memory,
+            gpu,
+            space_pdb: 0x1000,
+            space_id: 0,
+            va: 0x10_0000,
+            size: 0x1000,
+            phys_gpu: gpu1,
+            phys_size: 0x1000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: false,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+            cleanup_owner: 0,
+        };
+        node.classes.record_dma_map(map(gpu1, dev_b1, own)).unwrap();
+        assert!(![mapped, userd, own, dev_b1].map(|object| free_blocked(&node, object)).contains(&true));
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu0, gsp, || {
+                objs::test_seed_channel_userd(ga10x::get(gpu0).unwrap(), cl_b, 0x007f_7901, userd);
+                assert_eq!(
+                    [mapped, userd, own, dev_b1].map(|object| free_blocked(&node, object)),
+                    [false, true, false, true]
+                );
+            });
+        });
+        node.classes.record_dma_map(map(gpu0, dev_b0, mapped)).unwrap();
+        assert_eq!(
+            [mapped, userd, own, dev_b1].map(|object| free_blocked(&node, object)),
+            [true, false, false, true]
+        );
         // UVM PTE writers (including gpu==0 sysmem map_external) on unsettled gpu0 are fenced,
         // while healthy sibling gpu1 UVM trees remain ready.
         assert_eq!(

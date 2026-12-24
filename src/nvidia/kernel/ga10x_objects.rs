@@ -4076,9 +4076,15 @@ const RC_NOTIFIER_SCOPE_TSG: u32 = 1;
 /// Whether any channel slot of `client` (including `host_retired` entries retained after an
 /// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle.
 pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
+    has_channel_with_memory(g, client, |memory| memory != 0)
+}
+
+/// Whether any channel slot of `client`, `host_retired` entries included, has a USERD or error notifier whose memory
+/// handle `goes` selects (0: none).
+pub(crate) fn has_channel_with_memory(g: &Ga10xGpu, client: u32, goes: impl Fn(u32) -> bool) -> bool {
     g.objs.active_channels()
         .iter()
-        .any(|c| c.handle != 0 && c.client == client && (c.userd_mem != 0 || c.err_mem != 0))
+        .any(|c| c.handle != 0 && c.client == client && (goes(c.userd_mem) || goes(c.err_mem)))
 }
 
 /// Channels with an error notifier each: in the client allocation `token`, or in video memory for 0.

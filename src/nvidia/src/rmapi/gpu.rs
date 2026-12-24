@@ -6192,6 +6192,12 @@ pub struct DmaMapRecord {
 }
 
 impl DmaMapRecord {
+    /// The handles the mapping depends on: the virtual DMA object, the memory handle and the resolved backing memory
+    /// (0: none).
+    fn handles(&self) -> [u32; 3] {
+        [self.dma, self.memory, self.resolved_mem]
+    }
+
     /// Clears live `(client, dma)` handle identity while preserving `cleanup_owner` so scoped
     /// `(gpu, client)` retries can still reclaim the pending record without retaining reusable
     /// handles or admitting unrelated anonymous records.
@@ -8716,7 +8722,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !self.dma_map_refs_ensure() {
             return;
         }
-        for h in [rec.dma, rec.memory, rec.resolved_mem] {
+        for h in rec.handles() {
             if h != 0 {
                 let b = Self::dma_map_ref_bucket(rec.client, h);
                 match self.dma_map_ref_buckets[b].checked_add(1) {
@@ -8755,7 +8761,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         {
             return;
         }
-        for h in [rec.dma, rec.memory, rec.resolved_mem] {
+        for h in rec.handles() {
             if h != 0 {
                 let b = Self::dma_map_ref_bucket(rec.client, h);
                 self.dma_map_ref_buckets[b] = self.dma_map_ref_buckets[b].saturating_sub(1);
@@ -8938,22 +8944,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 && e.default_space_id != 0
         })
     }
-    /// Visits every live (non-pending) `DmaMapRecord` owned by `client` referencing `handle`
-    /// as the virtual DMA object, memory handle, or resolved backing memory handle.
-    pub fn for_each_dma_map_for_handle(
+    /// Whether a live (non-pending) `DmaMapRecord` owned by `client`, on a GPU that `on_gpu` selects, references a
+    /// handle that `goes` selects: as the virtual DMA object, memory handle, or resolved backing memory handle.
+    pub fn any_dma_map_of(
         &self,
         client: u32,
-        handle: u32,
-        mut f: impl FnMut(&DmaMapRecord),
-    ) {
-        for rec in self.dma_maps.iter().flatten() {
-            if !rec.pending_cleanup
+        on_gpu: impl Fn(u32) -> bool,
+        goes: impl Fn(u32) -> bool,
+    ) -> bool {
+        self.dma_maps.iter().flatten().any(|rec| {
+            !rec.pending_cleanup
                 && rec.client == client
-                && (rec.dma == handle || rec.memory == handle || rec.resolved_mem == handle)
-            {
-                f(rec);
-            }
-        }
+                && on_gpu(rec.gpu)
+                && rec.handles().into_iter().any(&goes)
+        })
     }
     /// Returns the Device (`0x80`) default VA space page directory, if recorded.
     pub fn device_default_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
@@ -13091,9 +13095,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 };
                 if !rec.pending_cleanup
                     && rec.client == object.client
-                    && (rec.dma == object.handle
-                        || rec.memory == object.handle
-                        || rec.resolved_mem == object.handle)
+                    && rec.handles().contains(&object.handle)
                 {
                     let restore_sparse =
                         rec.dma_sparse && (rec.dma != object.handle || sparse_has_other_ref);
