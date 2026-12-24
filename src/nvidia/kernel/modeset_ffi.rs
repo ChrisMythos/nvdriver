@@ -1785,6 +1785,9 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
 /// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
 /// `h_client` directly from its retained RM backing.
 ///
+/// Best-effort: both RM locks are taken with trylock. Returns `-EBUSY` (`-16`) when
+/// either lock is held, so a timeout worker never waits on RM progress.
+///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -1800,8 +1803,14 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
+            // SAFETY: trylock of `nv_rs_rm_api_lock`; None means another holder has it.
+            let Some(_guard) = LockGuard::try_acquire() else {
+                return -16;
+            };
+            // SAFETY: trylock of the node mutex after rm_api, matching the blocking order.
+            let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else {
+                return -16;
+            };
             crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
         }
         #[cfg(nv_rs_edu_guest)]

@@ -50,6 +50,7 @@
 
 #include "nv_rs_kms_abi.h"
 #include "dp_sink_caps.h"
+#include "nv_rs_trace_emit.h"
 
 /* A display path that fails says why, named by the failing function. */
 #define kms_fail(rc, fmt, ...)                                                          \
@@ -8880,6 +8881,9 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	if (status != 0U)
 		err = (status == 0x65U) ? -ETIMEDOUT : -ENODEV;
 
+	if (w)
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_WAITER_FIRE, w->ss ? w->ss->rm_semsurf_handle : 0,
+				    w->index, w->wait_value, w->id, (s32)status);
 	if (!w || !w->ss)
 		return;
 	ss = w->ss;
@@ -8932,26 +8936,20 @@ static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
 	kfree(ss);
 }
 
-static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
+static int kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value)
 {
 	unsigned long flags;
-	u64 val = 0;
 
 	if (!ss)
-		return 0;
-	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
-		if (nv_rs_modeset_read_semsurf(ss->rm_client,
-					       ss->rm_semsurf_handle,
-					       index, &val) != 0)
-			return 0;
-		return val;
-	}
+		return -EINVAL;
+	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U)
+		return nv_rs_modeset_read_semsurf(ss->rm_client, ss->rm_semsurf_handle, index, value);
 	if (index >= ss->count)
-		return 0;
+		return -EINVAL;
 	spin_lock_irqsave(&ss->lock, flags);
-	val = ss->values[index];
+	*value = ss->values[index];
 	spin_unlock_irqrestore(&ss->lock, flags);
-	return val;
+	return 0;
 }
 
 /* Sort software advances by threshold ahead of the FIFO of ordinary
@@ -9034,6 +9032,8 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
 					NV_SEMSURF_CMD_SET_VALUE,
 					params, sizeof(params));
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_SET_VALUE, ss->rm_semsurf_handle, index, value, 0,
+				    (s32)st);
 		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
 		if (st != 0U)
@@ -9108,6 +9108,8 @@ static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
 		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
 				    NV_SEMSURF_CMD_REGISTER_WAITER,
 				    params, sizeof(params));
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_WAITER_REGISTER, ss->rm_semsurf_handle, index,
+				    wait_value, id, (s32)st);
 		if (st == 0U) {
 			kms_semsurf_waiter_put(w); /* Drop local ref; RM owns remaining ref. */
 			return 0;
