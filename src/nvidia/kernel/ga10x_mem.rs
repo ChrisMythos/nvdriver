@@ -310,6 +310,12 @@ pub(crate) struct Ga10xMem {
     pd0_cache: [(u64, u64, u64); 64],
     /// Per-VAS CPU-side table tracking (`root != 0` active slots). Valid all-zero.
     vas_pages: crate::kernel_vec::KernelVec<VasPageList>,
+    /// RM mapped system memory through the L2 (clients have to ask for it), so an MMU v2 unmap looks for such PTEs.
+    /// Never cleared.
+    pub cached_sysmem: bool,
+    /// An unmap cleared such a PTE ([`Self::unmap4k_range_opt`]), or may have ([`Self::unsparsify_range`]):
+    /// `Ga10xGpu::invalidate_l2_after_unmap` is owed once a TLB invalidate completed (`Ga10xGpu::settle_unmaps`).
+    pub l2_stale: bool,
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
     /// Client-heap chunks lent for context buffers ([`SPILL_CHUNK`]). Valid all-zero.
@@ -3275,6 +3281,8 @@ impl Ga10xMem {
         let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
+        } else {
+            self.cached_sysmem = true;
         }
         if read_only {
             flags |= 1 << 6;
@@ -3515,6 +3523,12 @@ impl Ga10xMem {
                     let (low, high) = slots.get(self, pd0, idx, ahead);
                     (pd0 + idx * 16, low, high)
                 });
+                // Unlike an unmap, this may clear several mappings, or pages a memory mapper bound anywhere in the range
+                // and left no record of. Reading a whole small page table takes about 384 us (stock divergence SD-108),
+                // so one that is there owes the L2 invalidate unread.
+                if self.cached_sysmem && slot.is_some_and(|(_, _, high)| self.pde_target(high).is_some()) {
+                    self.l2_stale = true;
+                }
                 let released = release && slot.is_some_and(|(entry, low, high)| self.release_slot(root, entry, low, high));
                 if !released {
                     all_released = false;
@@ -3780,6 +3794,12 @@ impl Ga10xMem {
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
+                        if self.cached_sysmem && !self.l2_stale {
+                            // One mapping has one set of attributes (a memory mapper's unmap over several is judged by
+                            // the first page in each 2 MiB). Valid, a system aperture (2 or 3), not volatile:
+                            // `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`.
+                            self.l2_stale = self.rd64(small_pt + pt_idx * 8) & 0b1101 == 0b0101;
+                        }
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 }
