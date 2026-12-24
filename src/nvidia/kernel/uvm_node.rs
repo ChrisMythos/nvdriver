@@ -553,6 +553,9 @@ struct SysmemPageTree {
     closed_owner: u16,
     /// Scratch flag set during `drain_deferred_tlb_and_frees` when this tree's flush failed.
     drain_flush_failed: bool,
+    /// The deferred worker has been woken for a failed flush of this tree, and the tree has owed a flush, or the
+    /// removal of a range with the next flush, ever since: another failed flush of it is no new work for the worker.
+    flush_failure_known: bool,
     /// The PTE removal of a pending managed range passed over this tree while it was held
     /// ([`managed_teardown_blocked`]). The first drain after the hold makes it up.
     managed_unmap_skipped: bool,
@@ -597,6 +600,7 @@ impl SysmemPageTree {
             clear_refused: false,
             closed_owner: 0,
             drain_flush_failed: false,
+            flush_failure_known: false,
             managed_unmap_skipped: false,
             tlb_flush_needed: false,
         }
@@ -938,6 +942,7 @@ impl SysmemPageTree {
         self.vid_loss = 0;
         self.closed_owner = 0;
         self.drain_flush_failed = false;
+        self.flush_failure_known = false;
         self.managed_unmap_skipped = false;
         self.tlb_flush_needed = false;
         self.channel_tlb_dirty = false;
@@ -1099,6 +1104,7 @@ impl SysmemPageTree {
         // the slot's next tree belongs to another file: it must not carry this retirement id.
         self.closed_owner = 0;
         self.drain_flush_failed = false;
+        self.flush_failure_known = false;
         self.managed_unmap_skipped = false;
         self.tlb_flush_needed = false;
         self.gsp_backed = false;
@@ -6688,17 +6694,19 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     // a range that waits for one GPU, for its invalidate or for the removal itself, does not flush the others of its
     // file again.
     let mut all_flushed = true;
-    for tree in trees.iter_mut() {
-        let failed_before = mem::take(&mut tree.drain_flush_failed);
-        if !tree.owes_tlb_flush() {
-            continue;
-        }
-        if !managed_tlb_flushed(tree, rmapi_lock_held) {
+    for (index, tree) in trees.iter_mut().enumerate() {
+        tree.drain_flush_failed = tree.owes_tlb_flush() && !managed_tlb_flushed(tree, rmapi_lock_held);
+        if tree.drain_flush_failed {
             // The debt stays on the tree: a hold on another tree of the file can take the range
             // that asked for this flush out of the next pass.
             all_flushed = false;
-            tree.drain_flush_failed = true;
-            new_work |= !failed_before;
+            new_work |= !mem::replace(&mut tree.flush_failure_known, true);
+        } else if tree.flush_failure_known {
+            // A removal that is still to be repeated owes the next flush too. If a success in between made its failure
+            // new work, flushes that fail in turns would give the worker new tries for ever.
+            tree.flush_failure_known = ranges
+                .iter()
+                .any(|slot| slot.pending_free && slot.unmap_pending && slot.left_in_tree(index, tree));
         }
     }
     let mut any_pending_failed = false;
@@ -11728,6 +11736,65 @@ mod tests {
         assert!(!managed_range(waiting).pending_free && !flush_flag());
     }
 
+    /// GPUs whose removal of a range keeps failing are flushed again on every pass, and those flushes fail in turns: on
+    /// two GPUs, or on every second pass of one. A failure after a success in between is no new work, so the worker is
+    /// woken once per GPU and gives up. After the trees owed nothing any more, the next failure is new work.
+    #[test]
+    fn flushes_that_fail_in_turns_do_not_keep_the_worker_busy() {
+        const OWNER: usize = 1;
+        const OTHER: usize = 2;
+        const BASE: u64 = 0x2_0000_0000;
+        let page_trees = PageTreesTestGuard::lock();
+        let _guard = RealFlushGuard;
+        let run_worker = |failing: [Option<u32>; 2]| {
+            let mut retries = 0;
+            loop {
+                TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(failing[retries as usize % 2]));
+                drain_deferred_tlb_and_frees(true);
+                if !managed_flush_worker_retry() {
+                    TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(None));
+                    return retries;
+                }
+                retries += 1;
+                assert!(retries < 3 * MANAGED_FLUSH_WORKER_TRIES, "the worker does not give up");
+            }
+        };
+        for (gpus, failing) in [(&[3, 4][..], [Some(3), Some(4)]), (&[3][..], [Some(3), None])] {
+            let woken = gpus.len() as u32;
+            for &gpu in gpus {
+                push_tree_with_2m_pte(&page_trees, gpu, OWNER, BASE);
+            }
+            push_tree(OTHER, 5, TreeHold::Normal);
+            let split = TlbInvalidateGuard::fails();
+            let slot = push_unmapped_page(OWNER, BASE);
+            let scheduled = drains_scheduled();
+            assert_eq!(run_worker(failing), MANAGED_FLUSH_WORKER_TRIES + woken - 1);
+            assert_eq!(drains_scheduled(), scheduled + woken);
+            assert!(managed_range(slot).unheld_unmap_pending && flush_flag());
+
+            drop(split);
+            {
+                let _split = TlbInvalidateGuard::completes();
+                drain_deferred_tlb_and_frees(true);
+            }
+            assert!(!managed_range(slot).pending_free && !flush_flag());
+
+            // The worker gives up on another file's GPU. Then a drain finds work on the first GPUs that woke nobody.
+            TLB_FLUSH_FAIL_OWNER.with(|owner| owner.set(Some(OTHER)));
+            push_unmapped_page(OTHER, BASE);
+            run_worker([None; 2]);
+            TLB_FLUSH_FAIL_OWNER.with(|owner| owner.set(None));
+            TLB_FLUSH_OK.with(|ok| ok.set(false));
+            push_page_to_unmap(OWNER, BASE);
+            let scheduled = drains_scheduled();
+            for _ in 0..2 {
+                drain_deferred_tlb_and_frees(true);
+                assert_eq!(drains_scheduled(), scheduled + 1);
+            }
+            release_real_flush_fixture();
+        }
+    }
+
     /// Two held trees keep a range. When the hold of one ends, the next drain removes the range from that tree and
     /// invalidates it, and the backing waits for the other one. The same when the removal had failed in the first
     /// tree before both were held.
@@ -13036,11 +13103,13 @@ mod tests {
                 trees.as_mut_slice()[0].closed_owner = 77;
                 trees.as_mut_slice()[0].tlb_flush_needed = true;
                 trees.as_mut_slice()[0].drain_flush_failed = true;
+                trees.as_mut_slice()[0].flush_failure_known = true;
                 trees.as_mut_slice()[0].destroy(&mut pools);
                 assert_eq!(trees.as_slice()[0].closed_owner, 0);
                 assert_eq!(trees.as_slice()[0].owner, 0);
                 assert!(!trees.as_slice()[0].tlb_flush_needed);
                 assert!(!trees.as_slice()[0].drain_flush_failed);
+                assert!(!trees.as_slice()[0].flush_failure_known);
 
                 // Even if an inactive slot still carried a nonzero `closed_owner`, `init`
                 // itself must clear it when starting a new tree lifetime.

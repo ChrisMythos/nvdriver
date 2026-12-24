@@ -4875,7 +4875,9 @@ fn admit(
         return Ok(None);
     };
     if block.len() != route.size {
-        return Err(Unavailable("wrong parameter block size"));
+        return Err(Unavailable(
+            "the adapter passed a parameter block of the wrong size",
+        ));
     }
     let mut result = environment.global_status;
     if result == status::OK && route.needs_va_space && !has_va_space {
