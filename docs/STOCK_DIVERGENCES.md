@@ -1285,7 +1285,7 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
-### SD-101: context buffers whose unmap or TLB invalidation failed are kept
+### SD-91: context buffers whose unmap or TLB invalidation failed are kept
 - **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
   goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
   `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
@@ -1304,10 +1304,11 @@ a new entry starts at SD-26.
   a confirmed invalidation of the root and before the root's tables. Their client does not wait for that. Without
   video memory (`ZERO_FB`) the free also needs an L2 eviction, which can fail or run out of time. A buffer that was
   already unmapped then keeps its client and its root, and the root and its tables stay with it until a retry evicts
-  it. For a buffer the tables still map, the tables go all the same, and it stays recorded without a root or a client:
-  each later client teardown tries it again, and none waits for it. Buffers of a root that never retires go in
-  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
-  group keeps the buffers, and the next GR object in it gets `EBUSY`.
+  it. For a buffer the tables still map, the tables go all the same, and it stays recorded without a root or a client.
+  No client waits for it: a later client teardown tries it again only when its own cleanup is done and it has time left
+  (`retire_ownerless_ctx`). Buffers of a root that never retires go in `release_all`, when the GSP-RM session ends. If
+  a failed `gr_object_alloc` cannot take its mappings back, the live group keeps the buffers, and the next GR object in
+  it gets `EBUSY`.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
@@ -1315,7 +1316,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
   clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
 - **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredCtx`, `reserve_unretired_ctx`, `retire_mapped_ctx_of_root`,
-  `Tsg::retain_gr_backing`, comments `stock divergence SD-101`).
+  `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap

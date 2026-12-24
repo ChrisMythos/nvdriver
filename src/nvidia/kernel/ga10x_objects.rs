@@ -145,7 +145,7 @@ impl Tsg {
         zero_u64_3(&mut self.ctx_unmapped);
     }
 
-    /// Keeps the GR context buffers on the group because the GPU may still reach them (stock divergence SD-101).
+    /// Keeps the GR context buffers on the group because the GPU may still reach them (stock divergence SD-91).
     fn retain_gr_backing(
         &mut self,
         pages: [u64; 3],
@@ -309,7 +309,7 @@ impl UnretiredVas {
 }
 
 /// Context backing of a released channel or channel group that the GPU may still reach, so its pages stay allocated: the
-/// TLB invalidation after its unmap failed, or the unmap itself did (stock divergence SD-101), or the L2 eviction that a
+/// TLB invalidation after its unmap failed, or the unmap itself did (stock divergence SD-91), or the L2 eviction that a
 /// GPU without video memory needs before the pages get a new owner.
 #[derive(Clone, Copy)]
 struct UnretiredCtx {
@@ -371,7 +371,7 @@ pub(crate) struct Objects {
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
     /// Context backings whose unmap, FB flush or TLB invalidation failed or timed out, retained so `g.mem` cannot
-    /// reuse pages the GPU may still reach (stock divergence SD-101).
+    /// reuse pages the GPU may still reach (stock divergence SD-91).
     unretired_ctx: KernelVec<UnretiredCtx>,
     /// Defensive fallback set only if kernel-heap growth fails when quarantining context backing;
     /// forces global TLB invalidation on retry (the untracked pages stay leaked until GPU reset).
@@ -2055,7 +2055,7 @@ pub(crate) fn vas_dup(
     Ok(())
 }
 
-/// Frees the context backings that the page tables of `root` still map (stock divergence SD-101), before those tables go.
+/// Frees the context backings that the page tables of `root` still map (stock divergence SD-91), before those tables go.
 /// The caller has invalidated the TLB entries of `root` and nothing uses it any more. A backing whose L2 eviction fails
 /// or finds no time (`deadline_ns`) stays recorded for the next retry, which needs `root` no more.
 ///
@@ -2434,7 +2434,7 @@ fn release_ctx_pages(
 }
 
 /// Takes back the GR context buffers of a group whose promotion did not happen. `false`: an unmap or the TLB
-/// invalidation failed and nothing was freed, so the group has to keep them (stock divergence SD-101).
+/// invalidation failed and nothing was freed, so the group has to keep them (stock divergence SD-91).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn release_gr_backing(
