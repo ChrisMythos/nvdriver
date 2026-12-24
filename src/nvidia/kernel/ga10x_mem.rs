@@ -25,6 +25,9 @@ use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_mmu_invalidate_lock(pci: *mut c_void);
+    fn nv_rs_pci_mmu_invalidate_trylock(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_mmu_invalidate_unlock(pci: *mut c_void);
     fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
@@ -1738,6 +1741,37 @@ impl Ga10xMem {
         self.invalidate_wait_until(deadline_ns, true)
     }
 
+    /// `f`, one command sequence on the VF invalidate registers, with no other issuer on the host interleaving it
+    /// (`nv_rs_pci_mmu_invalidate_lock`): CPU-RM serializes `kgmmuCommitTlbInvalidate` under its GPU lock, and
+    /// nvidia_rs's HMM invalidation callback issues one without the RM API lock. The host lock is a mutex (not an
+    /// IRQ-saving spinlock) so the up-to-200-ms busy poll does not keep local interrupts masked; every caller is in
+    /// process context.
+    fn invalidate_locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        // SAFETY: `self.regs.0` is this GPU's PCI adapter (or null in a host fixture, where the stub takes nothing);
+        // the lock sleeps if contended, which the callers' process context allows.
+        unsafe { nv_rs_pci_mmu_invalidate_lock(self.regs.0) };
+        self.run_and_unlock_invalidate(f)
+    }
+
+    /// [`Self::invalidate_locked`] for a caller with a deadline: another issuer can hold the lock for its whole hardware
+    /// timeout. `None`: the lock was not free by `deadline_ns`, and `f` did not run.
+    fn invalidate_locked_until<T>(&self, deadline_ns: u64, f: impl FnOnce() -> T) -> Option<T> {
+        // Not `poll_busy_before`: it can answer `false` after the attempt that took the lock.
+        let locked = crate::ga10x_gsp::poll_busy_until(deadline_ns, || {
+            // SAFETY: `self.regs.0` is this GPU's PCI adapter (or null in a host fixture); the call does not sleep.
+            unsafe { nv_rs_pci_mmu_invalidate_trylock(self.regs.0) }
+        });
+        locked.then(|| self.run_and_unlock_invalidate(f))
+    }
+
+    /// `f` under the invalidate lock, which the caller has just taken, and the unlock after it.
+    fn run_and_unlock_invalidate<T>(&self, f: impl FnOnce() -> T) -> T {
+        let result = f();
+        // SAFETY: the same adapter the caller took the lock on.
+        unsafe { nv_rs_pci_mmu_invalidate_unlock(self.regs.0) };
+        result
+    }
+
     /// The TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
     #[inline(always)]
     fn tlb_invalidate_command(&self, pdb: u64) -> VfTlbInvalidate {
@@ -1751,8 +1785,8 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB) bounded by one absolute monotonic `deadline_ns`
-    /// shared across both pre-trigger and post-trigger waits in `VfTlbInvalidate::issue`.
+    /// TLB invalidate of `pdb` (0 = every PDB) bounded by one absolute monotonic `deadline_ns` shared across the wait
+    /// for another issuer and both the pre-trigger and post-trigger waits in `VfTlbInvalidate::issue`.
     /// The pre-trigger wait refuses to issue register writes once `now_ns() >= deadline_ns`;
     /// the post-trigger wait observes completion up to the deadline without starting another wait.
     #[inline(never)]
@@ -1762,13 +1796,16 @@ impl Ga10xMem {
         }
         let command = self.tlb_invalidate_command(pdb);
         let post_trigger = core::cell::Cell::new(false);
-        command.issue(
-            || {
-                let allow_at_deadline = post_trigger.replace(true);
-                self.invalidate_wait_until(deadline_ns, allow_at_deadline)
-            },
-            |reg, value| self.regs.wr(reg, value),
-        )
+        self.invalidate_locked_until(deadline_ns, || {
+            command.issue(
+                || {
+                    let allow_at_deadline = post_trigger.replace(true);
+                    self.invalidate_wait_until(deadline_ns, allow_at_deadline)
+                },
+                |reg, value| self.regs.wr(reg, value),
+            )
+        })
+        .unwrap_or(Err(ETIMEDOUT))
     }
 
     /// TLB invalidate of `pdb` (0 = every PDB) with the standard 200 ms per-wait timeout
@@ -1776,11 +1813,14 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
         let command = self.tlb_invalidate_command(pdb);
-        command.issue(
-            || self.invalidate_wait(200_000),
-            |reg, value| self.regs.wr(reg, value),
-        )
+        self.invalidate_locked(|| {
+            command.issue(
+                || self.invalidate_wait(200_000),
+                |reg, value| self.regs.wr(reg, value),
+            )
+        })
     }
+
     // ---- page-table entries ----
 
     /// A directory entry to a table in video memory (or coherent sysmem on `ZERO_FB`).
@@ -2068,7 +2108,7 @@ impl Ga10xMem {
                     fb += 2 << 20;
                 }
                 let restored_hw =
-                    writes_ok && self.fb_flush_until(None).is_ok() && kind.issue(self, root).is_ok();
+                    writes_ok && self.fb_flush_until(None).is_ok() && self.invalidate_locked(|| kind.issue(self, root)).is_ok();
                 if restored_hw {
                     let upper_probe_ok = fw::bar1_static_fallback_probe_va(
                         self.client_base,
@@ -3550,7 +3590,7 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
             }
         };
         self.fb_flush_until(None).map_err(map_err)?;
-        self.bar1_invalidate.issue(self, pde3).map_err(map_err)?;
+        self.invalidate_locked(|| self.bar1_invalidate.issue(self, pde3)).map_err(map_err)?;
         self.fb_flush_until(None).map_err(map_err)?;
         Ok(())
     }
@@ -3660,6 +3700,34 @@ mod tests {
         mem.int_pages = 16;
         assert_eq!(mem.ctx_headroom(), 0x2000);
         mem
+    }
+
+    /// Another issuer holds the invalidate registers for longer than the caller has: nothing is written, the lock stays
+    /// with its owner, and once it is free the invalidate runs and leaves it free.
+    #[test]
+    fn a_bounded_tlb_invalidate_gives_up_when_another_issuer_keeps_the_registers() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid, and the register fixture serves its null adapter.
+        let mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        let soon = || crate::ga10x_gsp::now_ns() + 2_000_000;
+        // SAFETY: the fixture's lock takes any adapter.
+        let try_lock = || unsafe { nv_rs_pci_mmu_invalidate_trylock(core::ptr::null_mut()) };
+        // SAFETY: as above, called with the lock taken.
+        let unlock = || unsafe { nv_rs_pci_mmu_invalidate_unlock(core::ptr::null_mut()) };
+
+        assert!(try_lock());
+        let deadline = soon();
+        assert_eq!(mem.tlb_invalidate_until(0x1000, deadline), Err(ETIMEDOUT));
+        assert!(crate::ga10x_gsp::now_ns() >= deadline);
+        assert!(!try_lock(), "the other issuer still has the lock");
+        unlock();
+
+        assert_eq!(mem.tlb_invalidate_until(0x1000, soon() + 1_000_000_000), Ok(()));
+        assert!(try_lock(), "free again after the invalidate");
+        unlock();
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]

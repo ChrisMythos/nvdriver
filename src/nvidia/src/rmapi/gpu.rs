@@ -2777,6 +2777,8 @@ pub struct GpuFacts {
     /// VBIOS Thermal Device Table 1.0 (`BIT 'P'` v2 slot `0x14`) used to serve `0x20808536`
     /// on non-GP100/non-GV100 boards; `None` falls back to the GV100 thermal device table.
     pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
+    pub vbios_thermal_policy:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosThermalPolicy>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3147,6 +3149,7 @@ impl GpuFacts {
             perf_test_spec: None,
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
+            vbios_thermal_policy: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -13761,15 +13764,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_FB_GET_OFFLINED_PAGES => {
                 // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
-                // the method table); GSP-RM GPUs keep their GSP route. A GPU whose PBL was
-                // not read keeps the previous zero reply.
+                // the method table); GSP-RM GPUs keep their GSP route.
                 let gsp = gpu.uses_gsp_rm();
+                let physical_gv100 = gpu.is_gv100() && !gpu.props.is_virtual;
                 if !gsp {
                     if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
                         return fb_get_offlined_pages(entries, params);
                     }
                 }
                 clear(params);
+                // Stock returns why there is no list. Only the GV100 reader was checked against
+                // stock, so other GPUs keep the zero reply with `OK`. Before the first activation
+                // the status is `PblEntries::NOT_READ` (stock divergence SD-104).
+                if physical_gv100 {
+                    return self.gpus.pbl_status(entry.gpu_id);
+                }
                 status::OK
             }
             CMD_NVLINK_GET_PLATFORM_INFO => {
@@ -13801,9 +13810,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
             }
-            CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
+            CMD_THERMAL_POLICY_GET_INFO => {
+                crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
+            }
             CMD_THERMAL_POLICY_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::thermal_policy_control(params)
+                crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
             }
             CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_device_info(params)

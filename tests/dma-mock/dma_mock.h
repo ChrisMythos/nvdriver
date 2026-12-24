@@ -39,6 +39,7 @@ static inline bool try_module_get(int module){(void)module;if(mock_module_going)
 static inline void module_put(int module){(void)module;assert(mock_module_refs);mock_module_refs--;}
 static inline void mutex_init(struct mutex *m){assert(!pthread_mutex_init(&m->value,0));}
 static inline void mutex_lock(struct mutex *m){assert(!pthread_mutex_lock(&m->value));}
+static inline int mutex_trylock(struct mutex *m){return !pthread_mutex_trylock(&m->value);}
 static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m->value));}
 static inline void *kzalloc(size_t n,int flags){(void)flags;return calloc(1,n);}
 static inline void kfree(void *p){free(p);}
