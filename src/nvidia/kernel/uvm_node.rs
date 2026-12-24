@@ -7372,6 +7372,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     diagnostic: *mut ExternalMapDiagnostic,
     rm_lock_held: bool,
 ) -> i32 {
+    // SAFETY: by `# Safety`, `file` and `mm_other` are initialized and distinct (checked again here) and `block`
+    // holds `length` bytes; the caller holds the UVM lock, which guards the UVM statics.
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
@@ -8116,6 +8118,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 
 /// [`nv_rs_uvm_node_cleanup`] under [`with_rmapi_lock`].
 unsafe fn cleanup() {
+    // SAFETY: the caller holds the RM API, node and UVM locks, and fault polling has stopped: nothing else uses the
+    // UVM statics.
     unsafe {
         crate::uvm_interface_ffi::clear_iface_storage();
         // Unload frees everything (semaphore pools and every tree below, held or not), so the
