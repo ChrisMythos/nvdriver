@@ -24332,6 +24332,7 @@ mod tests {
             os_record: 0,
             order: 0,
             threshold_pending: false,
+            lost: false,
         };
         assert_eq!(
             node.classes
@@ -24613,6 +24614,17 @@ mod tests {
             assert_eq!(calls(), (MORE - free) * (1 + (0x59 << 8)));
             assert!(!node.classes.has_lost_semsurf_waiters());
         }
+
+        // While the surface is still there, one that waits for a slot can be unregistered, once.
+        register(&mut node, &mut rm_os);
+        fill_semsurf_kcb(0);
+        fail_rm_semsurf_callbacks(&mut node, rec.gpu);
+        assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, u64::MAX - 10, 0));
+        assert!(!node.classes.remove_semsurf_waiter(client, rec.id, 0, u64::MAX - 10, 0));
+        kcb.dispatch();
+        later_pass(&mut node);
+        kcb.dispatch();
+        assert_eq!(calls(), (MORE - 1) * (1 + (0x59 << 8)));
 
         // J. A free by kernel modeset, of the surface or of the client, drops the lost waiters it names: their records are
         //    released after it.

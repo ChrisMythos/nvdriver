@@ -6577,15 +6577,8 @@ pub struct SemSurfWaiter {
     /// Set by [`GpuClasses::add_semsurf_waiter`]: higher in a waiter that was registered later.
     pub order: u64,
     pub threshold_pending: bool,
-}
-
-/// [`SemSurfWaiter::semsurf_id`] of a waiter whose GPU went away. No surface has this id.
-const LOST_SEMSURF_ID: u32 = 0;
-
-impl SemSurfWaiter {
-    fn is_lost(&self) -> bool {
-        self.semsurf_id == LOST_SEMSURF_ID
-    }
+    /// Its GPU went away ([`GpuClasses::lose_gpu_semsurf_callback_waiters`]). It can still be unregistered.
+    pub lost: bool,
 }
 
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
@@ -6925,7 +6918,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         if let Some(id) = drop_id {
             for wslot in self.semsurf_waiters.iter_mut() {
-                if wslot.is_some_and(|w| w.semsurf_id == id) {
+                if wslot.is_some_and(|w| w.semsurf_id == id && !w.lost) {
                     *wslot = None;
                 }
             }
@@ -7041,7 +7034,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn lose_gpu_semsurf_callback_waiters(&mut self, gpu: u32) {
         for w in self.semsurf_waiters.iter_mut().flatten() {
             if w.gpu == gpu && w.callback_fn != 0 {
-                w.semsurf_id = LOST_SEMSURF_ID;
+                w.lost = true;
             }
         }
     }
@@ -7054,7 +7047,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 break;
             }
             if let Some(w) = slot
-                && w.is_lost()
+                && w.lost
             {
                 out[taken] = FiredSemWaiter {
                     gpu: w.gpu,
@@ -7072,14 +7065,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     pub fn has_lost_semsurf_waiters(&self) -> bool {
-        self.semsurf_waiters.iter().flatten().any(|w| w.is_lost())
+        self.semsurf_waiters.iter().flatten().any(|w| w.lost)
     }
 
     /// Removes the lost waiters that `client` registered through its surface `handle` (`handle == client`: through any).
     pub fn remove_lost_semsurf_waiters(&mut self, client: u32, handle: u32) {
         for slot in self.semsurf_waiters.iter_mut() {
             if slot.is_some_and(|w| {
-                w.is_lost() && w.client == client && (handle == client || w.handle == handle)
+                w.lost && w.client == client && (handle == client || w.handle == handle)
             }) {
                 *slot = None;
             }
@@ -7098,7 +7091,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.semsurf_waiters
             .iter()
             .flatten()
-            .any(|w| !w.is_lost() && include_client(w.client))
+            .any(|w| !w.lost && include_client(w.client))
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -7130,7 +7123,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Some(w) = *wslot else {
                     continue;
                 };
-                if w.client != client || w.semsurf_id != semsurf_id {
+                if w.client != client || w.semsurf_id != semsurf_id || w.lost {
                     continue;
                 }
                 if monitored && !dirty[..dirty_count].contains(&w.index) {
@@ -7926,7 +7919,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .semsurf_waiters
             .iter()
             .flatten()
-            .filter(|w| w.semsurf_id == rec.id && w.index == index)
+            .filter(|w| w.semsurf_id == rec.id && w.index == index && !w.lost)
             .map(|w| w.wait_val)
             .min()
             .unwrap_or(u64::MAX);
@@ -8004,10 +7997,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Some(w) = *slot else {
                     continue;
                 };
-                if w.is_lost()
-                    || gpu_filter.is_some_and(|g| g != w.gpu)
-                    || !include_client(w.client)
-                {
+                if w.lost || gpu_filter.is_some_and(|g| g != w.gpu) || !include_client(w.client) {
                     continue;
                 }
                 let Some(rec) = self
@@ -15850,6 +15840,7 @@ mod waiter_tests {
             os_record: 0,
             order: 0,
             threshold_pending: false,
+            lost: false,
         };
         let mut classes: GpuClasses<0> = GpuClasses::new();
         assert!(classes.add_semsurf_waiter(waiter(7, 8)).is_some());

@@ -5720,6 +5720,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     os_record,
                     order: 0,
                     threshold_pending: false,
+                    lost: false,
                 };
                 self.classes.register_semsurf_waiter(&rec, waiter, os)
             }
