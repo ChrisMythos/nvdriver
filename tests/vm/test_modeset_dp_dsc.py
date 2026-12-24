@@ -2264,6 +2264,11 @@ def close_dependencies(source):
 #define pr_warn_ratelimited pr_info
 static void pr_info(const char *fmt, ...) { (void)fmt; }
 static u32 readl(const void *p) { return *(const u32 *)p; }
+/* Kept only from the FE block, which these probes never reach without an FE mapping. */
+static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
+    (void)gpu_id; (void)cfg; (void)addr;
+    abort();
+}
 static void list_splice_init(struct list_head *from, struct list_head *to) {
     if (!list_empty(from)) {
         struct list_head *first = from->next, *last = from->prev;
@@ -4287,7 +4292,7 @@ struct nv_rs_kms_device {{
     bool dp_manual_enabled;
     int commit_lock; u32 h_client;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
+    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
@@ -4317,6 +4322,7 @@ static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_power_off_rc = 0;
 static int mock_validate_mode_rc = 0;
+static u32 core_idle_waits, hdmi_packet_calls;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static u32 pwr_off_dpy_log[16];
 static u32 pwr_off_log_n = 0;
@@ -4409,6 +4415,11 @@ static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const st
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{ (void)d; (void)hs; (void)pre_modeset; }}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; core_idle_waits++; return true; }}
+static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{
+    (void)d; (void)dpy; (void)head;
+    assert(core_idle_waits == ++hdmi_packet_calls);
+}}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
     (void)d;
@@ -5020,6 +5031,15 @@ int main(void) {{
         }}
         assert(core_log[sor].n == 1U && core_log[sor].d == 0U);
     }}
+
+    /* HDMI packets follow the Core update of each modeset; a flip sends none. */
+    assert(!hdmi_packet_calls);
+    dev.caps.is_gsp_rm = true;
+    c.connector_type = NV_RS_KMS_CONN_HDMI;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    c.enable = 1U;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
     return 0;
 }}
 """
