@@ -396,14 +396,28 @@ pub(crate) fn now_ns() -> u64 {
     unsafe { nv_rs_clock_monotonic_ns() }
 }
 
+/// Whether a test has set the clock ([`TestClockGuard`]): a wait of `us` then only moves it on.
+#[cfg(test)]
+fn test_clock_waited(us: u32) -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    let set = TEST_CLOCK_OVERRIDE_NS.load(SeqCst) != 0;
+    if set {
+        TEST_CLOCK_OVERRIDE_NS.fetch_add(u64::from(us).max(1) * 1_000, SeqCst);
+    }
+    set
+}
+
 pub(crate) fn sleep_us(us: u32) {
+    #[cfg(test)]
+    if test_clock_waited(us) {
+        return;
+    }
     unsafe { nv_rs_os_sleep_us(us) };
 }
 
 pub(crate) fn busy_us(us: u32) {
     #[cfg(test)]
-    if TEST_CLOCK_OVERRIDE_NS.load(core::sync::atomic::Ordering::SeqCst) != 0 {
-        TEST_CLOCK_OVERRIDE_NS.fetch_add(u64::from(us).max(1) * 1_000, core::sync::atomic::Ordering::SeqCst);
+    if test_clock_waited(us) {
         return;
     }
     unsafe { nv_rs_os_busy_us(us) };
@@ -494,6 +508,8 @@ fn rpc_pause_spins(now: u64, start: u64, budget_end: Option<u64>) -> bool {
 #[inline]
 fn rpc_poll_pause(now: u64, start: u64, budget_end: Option<u64>) {
     if rpc_pause_spins(now, start, budget_end) {
+        #[cfg(test)]
+        test_clock_waited(1);
         for _ in 0..8 {
             core::hint::spin_loop();
         }
@@ -517,6 +533,8 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
             return cond();
         }
         if keep_rpc_spinning(now, start) {
+            #[cfg(test)]
+            test_clock_waited(1);
             for _ in 0..16 {
                 core::hint::spin_loop();
                 if cond() {
@@ -8783,6 +8801,8 @@ fn async_free_reply_without_a_status_is_a_transport_error() {
 #[cfg(test)]
 #[test]
 fn async_free_start_reports_a_full_command_queue() {
+    // time passes only in waits: a busy host cannot use up a budget
+    let _clock = TestClockGuard::set(1 << 40);
     with_test_running_no_send_transport(|gsp| {
         gsp.test_set_cmdq_full(true);
         assert_eq!(gsp.start_async_rm_free(1, 0, 1), Err(ENOSPC));
@@ -8808,6 +8828,8 @@ fn async_free_start_reports_a_full_command_queue() {
 #[cfg(test)]
 #[test]
 fn async_free_and_a_request_that_waits_meanwhile_count_one_timeout() {
+    // time passes only in waits: a busy host cannot use up a budget
+    let _clock = TestClockGuard::set(1 << 40);
     with_test_gmc_pci(&[], |gsp| {
         for (waits_meanwhile, count) in [(true, 1), (false, 2), (true, 3)] {
             let seq = gsp.start_async_rm_free(1, 0, 1).unwrap();
@@ -8827,6 +8849,8 @@ fn async_free_and_a_request_that_waits_meanwhile_count_one_timeout() {
 #[cfg(test)]
 #[test]
 fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
+    // time passes only in waits: a busy host cannot use up a budget
+    let _clock = TestClockGuard::set(1 << 40);
     let send_within = |gsp: &mut Ga10xGsp, budget_ns: u64| {
         assert_eq!(gsp.short_wait_settled(u64::MAX), Ok(()));
         let end = now_ns() + budget_ns;

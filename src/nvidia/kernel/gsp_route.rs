@@ -20191,6 +20191,8 @@ mod tests {
         use crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER as RETAINED;
         use nv_rs_core::rmapi::channel::NoEngine;
         let _guard = lock_mirror();
+        // time passes only in waits: a busy host cannot use up a budget
+        let _clock = crate::ga10x_gsp::TestClockGuard::set(1 << 40);
         let (gpu, client) = (0x0200u32, 0xc1d0_0001u32);
         for display in [true, false] {
             clear_all_mirrors_for_test();
