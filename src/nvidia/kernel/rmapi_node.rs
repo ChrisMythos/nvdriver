@@ -451,6 +451,7 @@ pub(crate) unsafe fn ga10x_facts(
     zero_fb_display: Option<bool>,
     gcx: nv_rs_core::gpu::ga10x_gsp::GcxSupport,
     vbios: &Ga10xVbiosFacts,
+    bar1_mappable_end: u64,
 ) {
     unsafe {
         nv_rs_rmapi_set_gcx_support(gpu_id, gcx.gc6(), gcx.gcoff());
@@ -466,6 +467,10 @@ pub(crate) unsafe fn ga10x_facts(
             }
             apply_ga10x_vbios_facts(facts, gpu_id, vbios);
         }
+        (*node_ptr)
+            .classes
+            .memory
+            .set_bar1_mappable_end(gpu_id, bar1_mappable_end);
         (*node_ptr).gpus.set_mobile(gpu_id, mobile);
         (*node_ptr).gpus.set_zero_fb(gpu_id, zero_fb_display);
     }
@@ -5128,6 +5133,7 @@ unsafe fn finish_runtime_activation(
             f.uuid = uuid;
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
+            f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
@@ -5882,6 +5888,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
+            facts.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(facts.arch()[0], try_rd);
             facts.thermal_event_regs = if profile.id.is_pascal() {
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
             } else {
@@ -8951,6 +8958,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
+        (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
@@ -9689,6 +9697,7 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
             None,
             GcxSupport::default(),
             &vbios,
+            0,
         );
     }
     let facts = unsafe { (*raw).gpus.facts(gpu_id) }.expect("facts");

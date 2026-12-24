@@ -1312,6 +1312,20 @@ a new entry starts at SD-26.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
+### SD-121: a scheduled channel stays on the runlist while its timeslice is written
+- **Stock:** `0x0080170f` disables and preempts a scheduled channel, takes it off the runlist and unbinds it. Then it
+  writes the word and does all of this in reverse (`_nv027720rm`). It stores the value in its software scheduler too.
+- **nvdriver:** disables the channel and its group, preempts the group and writes only after a confirmed preempt. The
+  channel stays bound and on the runlist. A runlist that cannot confirm a preempt (video engines on Maxwell, the
+  runlists 1 to 5 on GV100) answers NOT_SUPPORTED (0x56), and nothing changes. Nothing else stores the value. After an
+  error the channel runs again. Stock leaves it off, but its next group schedule enables every channel again
+  (`_nv028267rm`); here a schedule of a group that runs does nothing.
+- **Why:** a disabled channel after a confirmed preempt is off the GPU, which is what the write needs.
+- **Stock's likely reason:** not known.
+- **Suspect it when:** a program gets 0x56 for `0x0080170f` on a scheduled channel, or a new timeslice has no effect.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`set_channel_properties`). Chips without GSP-RM only.
+- **Status:** open.
+
 ### SD-103: a channel's own GPFIFO schedule does part of what stock does
 - **Stock:** `_nv019339rm` (internal control of 0xa06f0103) clears physical +0x3b0 (the delayed scheduling flag) for
   each parameter set except [1, 1, 1], and passes a list of one channel to `_nv028267rm`, with the skip and disable
@@ -1755,6 +1769,21 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ## RM control translation
+
+### SD-122: the L2 layout query `0x20801328` is refused before activation, and is 0 for a partition that does not exist
+- **Stock:** `_nv057670rm` reads the registers during the query and always answers OK. On Pascal and Volta it gives LTC
+  mask 0 from the chip's largest partition count on (GPU slot `0x420`: 8 on GP100 and GV100, 6 on GP102 and GP104; not
+  established for GP106 to GP108). Below that count, and on GM20x for every number, it uses the fuse word
+  `0x21d70 + 4 * partition`, also when the board has no such partition.
+- **nvdriver:** reads the registers once, at activation. Before that, or when a read fails or gives no answer, GM20x,
+  Pascal and Volta get NOT_SUPPORTED. From the board's own partition count (`0x22438`) on, both masks are 0.
+- **Why:** the control has no register access, and the fuse word of a partition that does not exist is no layout.
+- **Stock's likely reason:** guess: its clients ask only for the partitions that exist.
+- **Suspect it when:** a client gets NOT_SUPPORTED from `0x20801328` on a GPU that is not activated, or a trace shows an
+  LTC mask of stock for a partition above the count.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_FB_1328`), `src/nvidia/src/rmapi/l2_layout.rs` (`L2Layout::partition`),
+  comments `stock divergence SD-122`.
+- **Status:** open.
 
 ### SD-100: the 595/610 clock and power replies are rebuilt from the 580 ones
 - **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B), `0x2080_a613`
