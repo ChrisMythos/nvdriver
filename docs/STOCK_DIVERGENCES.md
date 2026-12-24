@@ -800,7 +800,7 @@ a new entry starts at SD-26.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
 
-### SD-172: a GPU whose DMA was revoked counts as gone for GSP-RM's RPCs
+### SD-180: a GPU whose DMA was revoked counts as gone for GSP-RM's RPCs
 
 - **Stock:** `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`) refuses an RPC, and ends the wait for a reply after
   the status queue was drained (`:2458`), when the GPU is not attached or marked lost. It does not look at the GPU's

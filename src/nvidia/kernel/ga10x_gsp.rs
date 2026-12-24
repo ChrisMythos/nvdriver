@@ -2553,7 +2553,7 @@ impl Ga10xGsp {
     }
 
     /// The GPU is removed or its DMA is revoked (lost during a suspend, AER): GSP-RM cannot answer any more (stock
-    /// divergence SD-172).
+    /// divergence SD-180).
     fn gpu_gone(&self) -> bool {
         // SAFETY: a non-null `self.pci` is the live PCI adapter handle of this transport.
         !self.pci.is_null() && unsafe { crate::ga10x_mem::pci_gone(self.pci) }
