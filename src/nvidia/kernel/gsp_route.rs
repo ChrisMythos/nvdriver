@@ -3730,6 +3730,18 @@ fn note_free_timeout(gpu: u32, r: Result<u32, i32>) {
     }
 }
 
+/// `Ga10xGpu::rm_free` of an object, with its effect on the GPU's cooldown: no answer starts it
+/// ([`note_free_timeout`]), and a confirmed free ends one from before it, since GSP-RM answers again.
+fn rm_free_noting_cooldown(g: &mut Ga10xGpu, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
+    let backoff_gen = gpu_retry_backoff_gen(g.gpu_id);
+    let r = g.rm_free(client, parent, object);
+    if rm_free_confirmed(r) {
+        clear_gpu_retry_backoff_if_unchanged(g.gpu_id, backoff_gen);
+    }
+    note_free_timeout(g.gpu_id, r);
+    r
+}
+
 /// GSP-RM answered this FREE with a refusal, so nothing went. After an RPC error or GSP-RM's own timeout it may have
 /// run.
 fn rm_free_refused(r: Result<u32, i32>) -> bool {
@@ -8889,6 +8901,10 @@ fn post_alloc(
     match class {
         0x80 => {
             let gpu = node.classes.find(client, object)?.gpu_id;
+            // the retry worker still has to detach the client there, new devices included
+            if is_client_unconfirmed_on_gpu(gpu, client) {
+                return Some(ST_INVALID_STATE);
+            }
             let g = ga10x::get(gpu)?;
             let need = 1 + usize::from(find_root(gpu, client).is_none());
             if !has_mirror_slots(need) {
@@ -9417,7 +9433,7 @@ fn free_memory_users(
                 }
                 continue;
             }
-            let r = g.rm_free(client, tsg, chan);
+            let r = rm_free_noting_cooldown(g, client, tsg, chan);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
                 chan,
@@ -9633,7 +9649,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     if m.is_device() {
         disable_cuda_limit_for_teardown(g, m.gpu, root, Some(object));
     }
-    let r = g.rm_free(root, parent, object);
+    let r = rm_free_noting_cooldown(g, root, parent, object);
     trace(
         b"free (client, object, class, status)\0",
         root,
@@ -9753,7 +9769,6 @@ fn free_channel_groups_first(
                 if res.disp_flush_pending {
                     disp_flush_pending = true;
                 }
-                note_free_timeout(m.gpu, res.rm);
                 if res.rm.is_err() || (owner.is_none() && is_gsp_rpc_timeout(res.rm)) {
                     failed.insert(m.gpu);
                 }
@@ -12243,8 +12258,7 @@ fn pre_free_mirrored_object(
                 DeviceCudaLimitDisableEffect::Unchanged
             };
             let eff_parent = if m.parent != 0 { m.parent } else { parent };
-            let r = g.rm_free(client, eff_parent, object);
-            note_free_timeout(m.gpu, r);
+            let r = rm_free_noting_cooldown(g, client, eff_parent, object);
             trace(
                 b"free (client, object, class, status)\0",
                 client,
@@ -13411,6 +13425,10 @@ impl RetainedDropTarget for NodeRetainedDropTarget<'_> {
         // live client and its healthy sibling GPU subtrees and keeping any pending DMA cleanup
         // scoped to `(gpu, client)` and bounded by `retire_budget`.
         let now = crate::ga10x_gsp::now_ns();
+        // its memory stays until the next reboot
+        if crate::rmapi_node::is_client_dma_quarantined(self.node, client) {
+            return true;
+        }
         if detach_reaches_unsettled_gpu(self.node, gpu, client) {
             // looked at again when that GPU can have settled
             note_retained_root_backoff(gpu, client, now, RETRY_COOLDOWN_NS);
@@ -25353,6 +25371,12 @@ mod tests {
                     &mut target, retained, Some(gpu), RETRY_COOLDOWN_NS, &mut budget, || later, |_, _, _, _| Ok(0),
                 );
             };
+            // a new device on the GPU it is held on would go with the late detach
+            let mut late = 0x5c01_0005u32;
+            assert!(node.server.alloc_internal_resource(client, client, &mut late, 0x80).is_ok());
+            insert_test_entry(&mut node.classes, client, gpu1, late, nv_rs_core::rmapi::gpu::Kind::Device, 0);
+            let refused = post_alloc(&mut node, client, client, late, 0x80, &mut [0; 56], 0x9994);
+            assert_eq!(refused, mapped.then_some(ST_INVALID_STATE));
             settle(&mut node, gpu1);
             assert_eq!(has(&node, client, mem1), mapped, "gpu0 has not settled");
             settle(&mut node, gpu0);
@@ -25363,6 +25387,35 @@ mod tests {
             assert!(!is_client_unconfirmed_on_gpu(gpu1, client));
             assert_eq!(node.server.client_owner(client), Some(0x9994));
         }
+        clear_all_mirrors_for_test();
+    }
+
+    /// A client that is held on one GPU keeps its memory for good when the other GPU stops without a confirmation: the
+    /// retry worker drops the hold, not the memory.
+    #[test]
+    fn held_memory_stays_when_the_unsettled_gpu_is_quarantined() {
+        use nv_rs_core::rmapi::{channel::NoEngine, memory::NoOs};
+        let _guard = lock_mirror();
+        let (gpu0, gpu1, client) = (0x2e00u32, 0x2f00u32, 0xc1d0_0095u32);
+        let (dev0, mem0, dev1, mem1) = (0x5c01_0041u32, 0x5c01_0042u32, 0x5c01_0043u32, 0x5c01_0044u32);
+        let retained = crate::rmapi_node::RETAINED_UNCONFIRMED_OWNER;
+        clear_all_mirrors_for_test();
+        let mut node = Box::new(Node::new());
+        add_test_client(&mut node, 0x998f, client, &[(gpu0, dev0, mem0), (gpu1, dev1, mem1)]);
+        node.classes.record_dma_map(test_dma_map(client, gpu0, dev0, mem1)).unwrap();
+        assert!(mark_client_bystander_retained_on_gpu(gpu0, client, retained));
+        assert!(detach_reaches_unsettled_gpu(&node, gpu1, client) && hold_client_on_gpu(gpu1, client));
+        forget_gpu_with(gpu0, Some(&mut node.gpu_nice), true);
+        crate::rmapi_node::quarantine_gpu_clients(&mut node, gpu0);
+        assert!(!has_client_root_on_gpu(gpu0, client));
+        let mut target = NodeRetainedDropTarget { node: &mut node, os: &mut NoOs, engine: &mut NoEngine };
+        let mut budget = objs::ClientRetireBudget::new_synchronous();
+        let now = crate::ga10x_gsp::now_ns();
+        retry_retained_clients_for_gpu_target_with(
+            &mut target, retained, Some(gpu1), RETRY_COOLDOWN_NS, &mut budget, || now, |_, _, _, _| Ok(0),
+        );
+        assert!(!has_client_root_on_gpu(gpu1, client));
+        assert!(node.classes.memory.find(client, mem1).is_some());
         clear_all_mirrors_for_test();
     }
 
@@ -25400,7 +25453,8 @@ mod tests {
     }
 
     /// An explicit free that GSP-RM did not answer in time starts the GPU's cooldown, whatever was freed, so the close of
-    /// another file sends no free. So does that of a channel group that goes before its device. A refusal does not.
+    /// another file sends no free. So does that of a channel group that goes before its device, unless GSP-RM then confirms
+    /// the device. A refusal does not.
     #[test]
     fn explicit_free_without_an_answer_starts_the_cooldown() {
         use nv_rs_core::rmapi::{channel::NoEngine, server::Caller};
@@ -25416,8 +25470,8 @@ mod tests {
             (dev, false, &[refusal], false),
             (group, false, &[ST_TIMEOUT], true),
             (group, false, &[refusal], false),
-            (dev, true, &[ST_TIMEOUT, 0], true),
-            (dev, true, &[refusal, 0], false),
+            (dev, true, &[ST_TIMEOUT, refusal], true),
+            (dev, true, &[ST_TIMEOUT, 0], false),
         ];
         for (object, group_first, answers, armed) in cases {
             clear_all_mirrors_for_test();

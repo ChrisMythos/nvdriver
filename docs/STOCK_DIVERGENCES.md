@@ -714,8 +714,9 @@ a new entry starts at SD-26.
     an object of another GPU if memory that goes with it is still mapped on that GPU, or is the USERD or error notifier
     of a channel there.
     The last close of another GPU frees no such memory either: the client is held on that GPU too, and the retry worker
-    frees it there once the first one has settled. Only when the other GPU is removed there is nothing left to wait on,
-    so the client is quarantined.
+    frees it there once the first one has settled. If the GPU it is held on is stopped before that, for a system sleep
+    for example, the memory goes with the client instead. A GPU that is removed cannot hold anything, so the client is
+    quarantined.
   - *Display bindings:* a free of a context DMA, or of memory that context DMAs name, clears their display bindings
     first. If the FB flush for that is not confirmed, the free answers `NV_ERR_INVALID_STATE`, both objects stay, and the
     client accepts only its teardown as above. GSP-RM need not have refused anything. If GSP-RM refuses the free of the
@@ -734,7 +735,7 @@ a new entry starts at SD-26.
     580.178.04 `src/nvidia-modeset/src/nvkms-surface.c:146`).
   - *Cooldown:* after a timed out or failed RPC, retained clients of that GPU get no free for 30 s
     (`RETRY_COOLDOWN_NS`), and closes of other files on it do not wait for one. After a refusal only that client waits.
-    A free that a program asks for itself starts the cooldown as well, but is always sent.
+    A free that a program asks for itself starts the cooldown as well, but is always sent. A confirmed free ends it.
   - *Retry worker:* a delayed work item sends the client free again after the cooldown, one per GPU at a time and
     without waiting for the reply under the RM API lock, and frees the client when GSP-RM confirms.
   - *FB flush through GSP-RM* (GH100, GB100, GB102): what is left of a client whose free was confirmed may need one, for
