@@ -252,10 +252,50 @@ a new entry starts at SD-26.
   access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
   Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
   map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, the semaphore pool and 2 MiB
-  managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`), `src/nvidia/kernel/uvm_interface_ffi.rs`
-  (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
-  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
+  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
+  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Status**: open.
+
+### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
+- **Stock**: UVM writes page table entries in a channel push (by CPU only to bootstrap some GPUs, `uvm_mmu_use_cpu`,
+  580.178.04 `uvm_mmu.c:268-276`). A push that fails is a channel error, and `uvm_channel_check_errors` makes it a
+  global fatal error (`uvm_channel.c:2092-2125`): from then on the UVM ioctls of every process return that error
+  (`uvm_api.h:53`, `:92`), and open and mmap fail (`uvm.c:147`, `:763`). So stock does not look at the status when it
+  clears the entries of a channel buffer (`uvm_va_range_destroy_channel`, `uvm_va_range.c:537-541`), and the split of
+  a 64 KiB entry (`block_gpu_map_big_and_4k`, `uvm_va_block.c:7103`) has no rollback.
+- **nvdriver**: Integrated UVM's CPU writes the entries, and a write or clear of a table in video memory can be refused.
+  Only the GPU VA space concerned is then held back:
+  - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
+    confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
+    clear.
+  - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
+    4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
+    invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
+    either, because only one restore can be recorded.
+  - A fresh 4 KiB table whose PDE write failed and whose rollback clear was refused: the unlinked table and its
+    populated PTE range are recorded (`PendingOrphanClear`) and retried before the VA space takes new mappings, and
+    quarantine clears only after the clear and a checked TLB invalidate both succeed.
+  - A TLB invalidate that does not complete after a rollback, an unmap or a channel bind (`flush_rollback_tlb`): the
+    next external map, channel map or bind, prefetch or SKED map tries it again, and the VA space takes no new mapping
+    until one completes. A managed mmap that maps at once tries it too, unless another task holds the RM API lock,
+    which it cannot wait for. A replayable fault is cancelled without trying: its handler holds the state that an
+    invalidate needs.
+- **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
+  not have to stop UVM for every process.
+- **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
+  to write the entries.
+- **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
+  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
+  replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
+  (0x03), which the program sees as `EAGAIN`. Or: memory that was mapped as external memory stays allocated after the
+  program freed it. When the unmap, or the rollback of a failed map, is not confirmed, the page tree keeps the memory
+  pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
+  `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
@@ -538,6 +578,64 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_vram_park`, `nv_rs_modeset_dma_reclaim`).
 - **Status:** open.
 
+### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
+
+- **Stock:** 580.178.04 asks GSP-RM on every call. `0x2080_012f` (`QUERY_ECC_STATUS`) has flags `0x50158`
+  (`g_subdevice_nvoc.c`): `ROUTE_TO_PHYSICAL`, neither `CACHEABLE` nor `CACHEABLE_BY_INPUT`, so
+  `rmresControl_Prologue_IMPL` sends it. The control cache stores successful replies only (`rmapiControlCacheSet` is
+  reached with `rmStatus == NV_OK`, `control.c`).
+- **nvdriver:** the first `NV_ERR_NOT_SUPPORTED` (`0x56`) is remembered per GPU and per `flags` (< 8,
+  `grRouteInfo == 0`, clean padding, and one of the three block sizes the releases send: 1,464, 1,664 or 1,824 bytes)
+  until the driver state is torn down or GSP-RM answers any later `0x2080_012f` request successfully. Equal requests
+  are answered `0x56` without an RPC until then. The cache never holds refusals and successful ECC replies (SD-60)
+  together: an answer of one kind drops the other. The rule is the same on every route to GSP-RM, the 615+ pass-through
+  included. A refusal of any other request is not remembered; its status is GSP-RM's as well. That includes thermal events (`0x2080_8546`):
+  nothing shows that their support stays the same for the session.
+- **Why:** NVML, Vulkan and CUDA start-up repeat the query, and each one costs a GSP round trip. ECC support does not
+  change without a GPU reset.
+- **Stock's likely reason:** guess: a refusal is not a cacheable result in its design, and the answer is GSP-RM's.
+- **Suspect it when:** `nvidia-smi` or NVML reports ECC as not supported for the whole session although stock reports a
+  value, above all when the first query came early during bring-up.
+- **Code:** `src/nvidia/src/gpu/rm_ctrl_cache.rs` (`lookup`, `note_answer`, `note_ecc_answer`),
+  `src/nvidia/kernel/gsp_route.rs` (`pre`, `forward_r620_resized_gsp`, `finish_gmc_pass_through`).
+- **Status:** open.
+
+### SD-60: successful GR info, class list and all-disabled ECC replies are reused
+
+- **Stock:** 580.178.04 marks none of these commands `CACHEABLE` (`0x400`) or `CACHEABLE_BY_INPUT` (`0x20000`):
+  `0x2080_1201` / `0x2080_1228` (`GR_GET_INFO`, `_V2`) have flags `0x118` / `0x10118`, `0x0080_0292`
+  (`GPU_GET_CLASSLIST_V2`) `0x1010b`, `0x2080_012f` (`QUERY_ECC_STATUS`) `0x50158`
+  (`src/nvidia/src/rmapi/control_table.rs`). Its handlers run on every call; the ECC query goes to GSP-RM
+  (`ROUTE_TO_PHYSICAL`).
+- **nvdriver:** the first complete successful GSP-RM reply is kept per GPU until the driver state is torn down and
+  answers later equal requests without an RPC:
+  - GR info per index, only for the default route (`grRouteInfo == 0` in the request and in the reply) and only once
+    MIG is confirmed to be off; dropped, and no longer kept, once MIG becomes active. While the MIG state is unknown
+    every request is asked, because with MIG the default route names the client's own GR instance. MIG is off when it
+    does not exist on the GPU, which boot decides as stock does (`PDB_PROP_GPU_MIG_SUPPORTED`: the chip list in
+    `g_gpu_nvoc.c`, then `bIsMigSupported` of GSP-RM's static info, `gpuValidateMIGSupport_KERNEL`), or when a
+    client's `GPU_SMC_MODE` query (`0x2080_0102` index `0x2a`, in the 580, 610 or 620 size) is answered unsupported or
+    disabled;
+  - the class list, shared by `0x0080_0201` and `0x0080_0292`; not dropped when MIG becomes active;
+  - ECC status per `flags` (< 8) and buffer size (1,464, 1,664 and 1,824 B, so also the resized 595 and 620 requests), only
+    when every unit reports ECC disabled with zero counters. With ECC enabled each request is asked. A refusal, or a
+    reply that reports ECC enabled or a count, or a success without a readable reply, drops every ECC reply kept so
+    far, whatever its size and `flags`. So does a reply whose `flags` or `grRouteInfo` are not those of a request that
+    could be kept (`flags` < 8, default route, output bytes zero): stock's handler (`_nv057872rm` / `_nv031075rm`)
+    writes neither, so it answers something else. It goes to the caller and is not kept. For any other request of one
+    of these sizes the two fields are not compared: its reply is never kept, and an all-disabled one leaves the older
+    all-disabled replies in place. A successful reply of any other size drops them.
+- **Why:** Vulkan, CUDA and NVML start-up repeat these queries, and each one costs a GSP round trip. The replies
+  describe the chip, or a state (ECC) that changes only with a GPU reset.
+- **Stock's likely reason:** guess: its own handlers for GR info and the class list are cheap, and ECC counters are live.
+- **Suspect it when:** a GR unit count or the class list differs from stock or stays the same after a configuration
+  change without a driver reload, or ECC is still reported as disabled after it was enabled.
+- **Code:** `src/nvidia/src/gpu/rm_ctrl_cache.rs` (`try_get`, `try_get_info`, `note_answer`, `mig_allows_info`,
+  `ecc_status_all_disabled`, `ecc_block_key`), `src/nvidia/src/gpu/chip_arch.rs` (`may_have_mig`),
+  `src/nvidia/kernel/ga10x.rs` (`static_info`), `src/nvidia/kernel/gsp_route.rs` (`gr_info_v2_cached`,
+  `class_list_v2`, `forward_r620_resized_gsp`).
+- **Status:** open.
+
 ### SD-93: with `ga10x_gsp=0`, MAP_MEMORY_DMA is forwarded to GSP-RM
 
 - **Stock:** on a GSP GPU, CPU-RM writes the page tables itself (`virtmemMapTo_IMPL`). It sends the RPC
@@ -590,6 +688,26 @@ a new entry starts at SD-26.
   number.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
+
+## Channel preemption
+
+### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
+
+- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
+  it services the pending interrupts (`_nv037739rm`).
+- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
+- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
+  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
+  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
+- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
+  interrupts in the wait.
+- **Suspect it when**: a shader or compute kernel that runs longer than 100 ms is on the GPU, and `0xa06c0105`
+  (`NVA06C_CTRL_CMD_PREEMPT`) or the destroy of a UVM copy-engine channel returns `TIMEOUT` (0x65). `EVICT_CTX` returns OK
+  after a timeout and leaves its target channel disabled: the sign is a channel that no longer runs. A channel free
+  returns nothing: the sign is an engine recovery that stops the work of another channel
+  of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
+- **Status**: Open.
 
 ## Timer
 
