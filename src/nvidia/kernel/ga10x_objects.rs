@@ -3945,7 +3945,7 @@ pub(crate) fn release_pending_channel(
         return None;
     }
     let parent = g.objs.chan[i].parent;
-    let reply = g.rm_free(client, parent, object);
+    let reply = crate::gsp_route::rm_free_noting_cooldown(g, client, parent, object);
     if !rm_free_confirmed(reply) {
         return Some(reply);
     }
@@ -4103,10 +4103,18 @@ pub(crate) fn test_seed_notifiers(g: &mut Ga10xGpu, channels: &[(u32, u64)]) {
     }
 }
 
+/// The ALLOC of the channel `(client, handle)` was never answered.
+#[cfg(test)]
+pub(crate) fn test_mark_channel_pending(g: &mut Ga10xGpu, client: u32, handle: u32) {
+    let slot = g.objs.channel_slot(client, handle).unwrap();
+    g.objs.chan[slot].alloc_pending = true;
+}
+
 #[cfg(test)]
 pub(crate) fn test_seed_channel_userd(g: &mut Ga10xGpu, client: u32, handle: u32, userd_mem: u32) {
     g.objs.test_seed_chan(0, client, 0, handle, 0);
     g.objs.chan[0].userd_mem = userd_mem;
+    g.objs.chan_mem_add(client, userd_mem);
 }
 
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {

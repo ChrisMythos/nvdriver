@@ -3745,7 +3745,7 @@ fn note_free_timeout(gpu: u32, r: Result<u32, i32>) {
 
 /// `Ga10xGpu::rm_free` of an object, with its effect on the GPU's cooldown: no answer starts it
 /// ([`note_free_timeout`]), and a confirmed free ends one from before it, since GSP-RM answers again.
-fn rm_free_noting_cooldown(g: &mut Ga10xGpu, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
+pub(crate) fn rm_free_noting_cooldown(g: &mut Ga10xGpu, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
     let backoff_gen = gpu_retry_backoff_gen(g.gpu_id);
     let r = g.rm_free(client, parent, object);
     if rm_free_confirmed(r) {
@@ -25532,6 +25532,40 @@ mod tests {
                 })
             });
             assert_eq!(cooldown, armed, "{object:#x} group first {group_first} answers {answers:x?}");
+        }
+        clear_all_mirrors_for_test();
+    }
+
+    /// As above for a channel whose ALLOC was never answered: it goes before the memory of its USERD, and an unanswered
+    /// FREE of it starts the cooldown as well.
+    #[test]
+    fn free_of_a_pending_channel_without_an_answer_starts_the_cooldown() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let _guard = lock_mirror();
+        let (gpu, owner, client) = (0xd0fu32, 0x9992u64, 0xc1d0_0095u32);
+        let (dev, mem, chan) = (0x5c01_0041u32, 0x5c01_0042u32, 0x5c01_0043u32);
+        for (answer, armed) in [(ST_TIMEOUT, true), (nv_rs_core::rmapi::status::BUSY_RETRY.0, false)] {
+            clear_all_mirrors_for_test();
+            let mut node = Box::new(Node::new());
+            add_test_client(&mut node, owner, client, &[(gpu, dev, mem)]);
+            let mut top = [0u8; 0x10];
+            for (at, value) in [(0, client), (4, dev), (8, mem)] {
+                wr(&mut top, at, value);
+            }
+            let mut free = [0u8; 16];
+            wr(&mut free, 12, answer);
+            let cooldown = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &free[..])], |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    objs::test_seed_channel_userd(g, client, chan, mem);
+                    objs::test_mark_channel_pending(g, client, chan);
+                    let _ = pre(&mut node, &mut NoEngine, owner, true, 0x29, &mut top, &mut [], &mut []);
+                    assert!(objs::channel_using_memory(g, client, mem).is_some(), "it keeps its memory");
+                    gpu_in_retry_backoff(gpu, crate::ga10x_gsp::now_ns())
+                })
+            });
+            assert_eq!(cooldown, armed, "answer {answer:#x}");
+            assert!(node.classes.memory.find(client, mem).is_some());
         }
         clear_all_mirrors_for_test();
     }
