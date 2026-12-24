@@ -451,6 +451,20 @@ a new entry starts at SD-26.
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
+### SD-120: the memory error counts of a GV100 are read, but never cleared
+- **Stock:** `_nv044644rm` reads each count as a 32-bit word. When its overflow bit is set in the status word (bit 17
+  single-bit, 18 double-bit), it adds 2^32 (`4787b4`, `478639`) and writes the status word back. `_nv044537rm` writes
+  `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
+- **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
+  so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
+  maximum. The NVML counts stay, or fall to the new sum if that is smaller, and go on from there: too low, never too
+  high. Counts from before the start are only in the Xid 48 totals.
+- **Why:** the poll only reads, and what a write to the status word does has not been tested on a card.
+- **Stock's likely reason:** guess: it clears the interrupt with the same write, and starts each session at 0.
+- **Suspect it when:** the first Xid 48 total is larger than its `delta`, a total is above 4.29 billion, or NVML counts fall.
+- **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `update_live_ecc_snapshot` in `rmapi/gpu.rs`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -1324,6 +1338,25 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-103`).
 - **Status:** open.
 
+### SD-115: share policies are evaluated as if MIG were off, and a kernel destination's token by its process alone
+- **Stock:** the share callback of a GpuResource (`gpuresShareCallback_IMPL`, gpu_resource.c:182-283) checks a
+  RS_SHARE_TYPE_SMC_PARTITION policy with MIG in use against the GPU instances of the source's and the destination's
+  devices. This includes the REQUIRE in the server's internal list (sharing.c:355-363), which then keeps a dup across
+  instances from every user client. An RS_SHARE_TYPE_OS_SECURITY_TOKEN policy with a kernel destination compares the
+  source token with the current task's (`cliresShareCallback_IMPL`, client_resource.c:187-216): its effective uid or its
+  process.
+- **nvdriver:** the resource server does not know whether MIG is in use. It evaluates SMC_PARTITION as stock does with
+  MIG off: a REQUIRE is met and any other SMC_PARTITION policy is a GPU one. A kernel destination (the UVM bridge, the
+  DRM fence import, modeset's requester check) is matched by the calling process only, because the check has no
+  effective uid of the caller.
+- **Why:** MIG partitions are managed in GSP-RM, and the share check runs without a view of them. The euid is taken
+  once, when a client is created (`OsMemory::current_euid`), not at each check.
+- **Stock's likely reason:** not applicable (the behaviour is stock's; nvdriver lacks the state).
+- **Suspect it when:** with MIG enabled, a dup between clients of different GPU instances succeeds. Or a kernel-side
+  user of an object shared by token, from another process of the same user, is refused.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`Server::share_callback`, comment `stock divergence SD-115`).
+- **Status:** open.
+
 ### SD-117: GM107, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
 - **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
   `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips. GM107 has none of these five
@@ -1512,6 +1545,16 @@ a new entry starts at SD-26.
 - **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
 - **Status**: Open.
+
+### SD-119: some GV100 fan cooler rows are refused where stock would encode them
+
+- **Stock**: 580.178.04 `_nv027035rm` keeps the whole word of `0x204b0` as the `MAXFAN` event mask (`0x4657c0`, `_nv059084rm` `0xa8a610`) when `OBJPMU+0x928` is set, as on GV100 (`_nv052503rm` `0xa11be8`), and `_nv051586rm` (`0x96daa0`) tests only bit 27 of `0x118f10`. A fault word passes both. Stock also encodes type-1 rows, other row lengths and other PWM sources, does not limit the PWM period (`_nv051645rm`), admits equal RPM or duty bounds when `OBJPMU+0x91a` is clear (`_nv027030rm`, `_nv027031rm`), and handles a nonzero floor duty behind `OBJPMU+0x926` and a board table (`_nv013272rm`, `_nv013273rm`).
+- **nvdriver**: The host encoder of a class 0x16 row refuses all of these. A refusal writes no part of the row.
+- **Why**: A fault word is not a mask, and `0xbad.....` has bit 27 set, so it would pass as an enabled fan source. The other forms are in none of the eight VBIOS images seen, so there is no stock row to compare with.
+- **Stock's likely reason**: Guess: stock trusts register reads after devinit, and one parser serves all boards.
+- **Suspect it when**: A GV100 board with a fan gets no class 0x16 row although stock drives its fan.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::write_gv100_fan_cooler_set_row`), `src/nvidia/src/gpu/fan_cooler.rs` (`read_max_fan_event_mask`).
+- **Status**: Open. The encoder has no caller.
 
 ## VBIOS thermal channel admission
 
@@ -1725,4 +1768,18 @@ a new entry starts at SD-26.
   the first thing to suspect: check the 580 reply for non-zero bytes past the copied part.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`widen_records`, `decode_single_reply`).
 
+- **Status:** open.
+
+### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
+- **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
+  lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
+- **nvdriver:** `INVALID_ARGUMENT` for a kernel caller too. On Turing and later `0x20800123` also still refuses a
+  count without a list and a list without a count from a kernel caller, because the GSP-RM route answers it before
+  the server and does not know the caller.
+- **Why:** the plan of the list copy does not know the caller. A plan for a longer list would give a user with a bad
+  pointer a copy fault in place of `INVALID_ARGUMENT`.
+- **Stock's likely reason:** not applicable: it trusts kernel callers.
+- **Suspect it when:** a kernel client gets status `0x1f` from one of these two controls.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
+  (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
 - **Status:** open.
