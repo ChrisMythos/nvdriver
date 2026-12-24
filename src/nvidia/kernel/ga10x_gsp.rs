@@ -2954,7 +2954,8 @@ impl Ga10xGsp {
         if sent.function == 0 || !self.running {
             return Ok(());
         }
-        let poll = self.take_async_reply(sent.function, sent.seq, deadline_ns);
+        // a failed read of the queue hides the reply like a record that is still in it
+        let poll = self.take_async_reply(sent.function, sent.seq, deadline_ns).unwrap_or(AsyncFreePoll::Deferred);
         self.schedule_async_leftovers();
         if matches!(poll, AsyncFreePoll::Ready(_)) {
             self.take_stale(sent.function, sent.seq);
@@ -4713,7 +4714,10 @@ impl Ga10xGsp {
         // the queue first, as a wait does ([`Self::rpc_refused`]); that of a stopped transport is not read. What is
         // `Deferred` stays so: the event pass takes the reply if it is behind those records.
         let poll = if self.running {
-            self.take_async_reply(function::FREE, seq, u64::MAX)
+            self.take_async_reply(function::FREE, seq, u64::MAX).unwrap_or_else(|e| {
+                self.mark_stale(function::FREE, seq);
+                AsyncFreePoll::Ready(Err(e))
+            })
         } else {
             AsyncFreePoll::Pending
         };
@@ -4729,17 +4733,17 @@ impl Ga10xGsp {
     }
 
     /// Reads the status queue for the reply to `function` with sequence `seq`, without sleeping. `Ready(Ok(_))` is the RM
-    /// status of a `FREE` reply. After `deadline_ns` it reads one record at most.
+    /// status of a `FREE` reply. After `deadline_ns` it reads one record at most. `Err`: the read, or another record in
+    /// front of the reply, failed; the reply may still come.
     #[inline(never)]
-    fn take_async_reply(&mut self, function: u32, seq: u32, deadline_ns: u64) -> AsyncFreePoll {
+    fn take_async_reply(&mut self, function: u32, seq: u32, deadline_ns: u64) -> Result<AsyncFreePoll, i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
             let mut out = DrainOut::default();
             let end = deadline_ns.min(now_ns() + 1_000_000);
-            let res = self.drain_gmc_inner(function, seq, end, true, &mut out);
-            match res {
-                Ok(true) => {
+            match self.drain_gmc_inner(function, seq, end, true, &mut out)? {
+                true => {
                     let elem =
                         // SAFETY: a running transport's `elem` is its own `MAX_ELEMENT_BYTES` buffer, freed only in
                         // teardown. `&mut self` keeps other borrows out, and nothing writes to it while the slice is
@@ -4748,32 +4752,23 @@ impl Ga10xGsp {
                     let payload = status_payload(elem);
                     let m = match fw::RpcReply::parse(payload) {
                         Ok(m) if (m.length as usize) <= payload.len() && (m.length as usize) <= max => m,
-                        _ => return AsyncFreePoll::Ready(Err(EIO)),
+                        _ => return Ok(AsyncFreePoll::Ready(Err(EIO))),
                     };
                     let n = m.payload_len().min(16);
                     let from = ELEM_PAYLOAD + RPC_HEADER_BYTES;
                     let reply = &elem[from..from + n];
-                    return AsyncFreePoll::Ready(crate::ga10x::rm_free_reply_status(m.result, reply));
+                    return Ok(AsyncFreePoll::Ready(crate::ga10x::rm_free_reply_status(m.result, reply)));
                 }
-                Ok(false) if out.empty || out.incomplete => return AsyncFreePoll::Pending,
-                Ok(false) => return AsyncFreePoll::Deferred,
-                Err(e) => {
-                    self.mark_stale(function, seq);
-                    return AsyncFreePoll::Ready(Err(e));
-                }
+                false if out.empty || out.incomplete => return Ok(AsyncFreePoll::Pending),
+                false => return Ok(AsyncFreePoll::Deferred),
             }
         }
         for records in 0..64 {
             if (self.posted_count as usize) >= POSTED_EVENT_RING || (records > 0 && now_ns() > deadline_ns) {
                 break;
             }
-            let m = match self.recv_with_defer(0, true) {
-                Ok(Some(m)) => m,
-                Ok(None) => break,
-                Err(e) => {
-                    self.mark_stale(function, seq);
-                    return AsyncFreePoll::Ready(Err(e));
-                }
+            let Some(m) = self.recv_with_defer(0, true)? else {
+                break;
             };
             if m.function == function && m.sequence == seq {
                 // SAFETY: a running transport's `elem` is its own `MAX_ELEMENT_BYTES` buffer, freed only in teardown.
@@ -4781,23 +4776,20 @@ impl Ga10xGsp {
                 let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
                 let n = m.payload_len().min(16);
                 let reply = &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + n];
-                return AsyncFreePoll::Ready(crate::ga10x::rm_free_reply_status(m.result, reply));
+                return Ok(AsyncFreePoll::Ready(crate::ga10x::rm_free_reply_status(m.result, reply)));
             }
             if self.try_capture_async_free_580(&m) || self.take_stale(m.function, m.sequence) {
                 continue;
             }
-            if let Err(e) = self.event(&m) {
-                self.mark_stale(function, seq);
-                return AsyncFreePoll::Ready(Err(e));
-            }
+            self.event(&m)?;
             // as in `wait`
             self.flush_ecc_acks_in_poll();
         }
-        if self.has_pending_msgq() && !self.msgq_head_partial() {
+        Ok(if self.has_pending_msgq() && !self.msgq_head_partial() {
             AsyncFreePoll::Deferred
         } else {
             AsyncFreePoll::Pending
-        }
+        })
     }
 
     /// Cancels an in-flight async `FREE` probe (e.g. on deadline expiry) and marks its sequence
@@ -8918,6 +8910,35 @@ fn one_request_on_a_short_budget_is_on_the_way_and_counts_when_unanswered() {
             gsp.drain_events();
         });
     }
+
+    // a read of the queue that fails says nothing about the reply: the request stays on the way until a read finds it, or
+    // is given up after its time, uncounted, since the reply may be there
+    with_test_gmc_pci(&replies.each_ref().map(|r| (nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, &r[..])), |gsp| {
+        gsp.posted_count = 0;
+        let shm = gsp.shm;
+        // SAFETY: all-zeros is a `DmaBuf` without a buffer; every read of it fails.
+        let unreadable = unsafe { core::mem::zeroed::<DmaBuf>() };
+        gsp.note_short_wait(function::GSP_RM_CONTROL, 0, Some(0));
+        gsp.shm = unreadable;
+        for _ in 0..2 {
+            assert_eq!(gsp.short_wait_settled(u64::MAX), Err(false));
+        }
+        gsp.shm = shm;
+        assert_eq!(gsp.short_wait_settled(u64::MAX), Ok(()));
+        assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
+
+        gsp.note_short_wait(function::GSP_RM_CONTROL, 1, Some(0));
+        gsp.test_expire_short_wait();
+        gsp.shm = unreadable;
+        assert_eq!(gsp.short_wait_settled(u64::MAX), Err(true));
+        assert_eq!((gsp.rpc_timeouts, gsp.short_wait.function), (0, 0));
+
+        // the poll of an async free reports the failure, and its late reply is dropped
+        (gsp.async_free_active, gsp.async_free_seq) = (true, 2);
+        assert_eq!(gsp.poll_async_rm_free(2), AsyncFreePoll::Ready(Err(EIO)));
+        assert!(gsp.stale.contains(&(function::FREE, 2)) && !gsp.async_free_active);
+        gsp.shm = shm;
+    });
 
     // a wait that ends early for another reason (a failed read of the queue) leaves the request on the way as well, one
     // that ends with a reply it cannot use does not
