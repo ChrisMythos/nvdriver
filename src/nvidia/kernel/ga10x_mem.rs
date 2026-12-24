@@ -2268,6 +2268,7 @@ impl Ga10xMem {
         }
         self.wr32(phys, 0x6a10_2b1a);
         let (mut got, mut flush) = (0u32, 0u32);
+        // SAFETY: as above; the window mapped there covers both words and is unmapped once, here at the end.
         unsafe {
             nv_rs_pci_bar1_read32(pci, 0, &mut got);
             nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1);

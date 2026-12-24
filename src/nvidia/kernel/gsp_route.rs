@@ -3910,7 +3910,7 @@ fn teardown_only_client_status(
                 None => true,
             };
         (is_client_teardown_only(node, src) || src_bystander_blocked)
-            && (node.server.may_dup_from(&dup_caller, src, src_obj)
+            && (node.server.may_dup_from(&dup_caller, client, src, src_obj)
                 || find_root_by_client(src).is_some_and(|r| r.owner == owner))
     };
     if client_blocked || dup_src_blocked {
@@ -6746,8 +6746,25 @@ pub(crate) fn post(
                 if rd(top, 24) == 0 && owner == KERNEL_MODESET_OWNER {
                     register_fast_semsurf(node, rd(top, 0), rd(top, 8));
                 }
+            } else {
+                // NVOS55: hClient +0, hClientSrc +12, hObjectSrc +16, status +24
+                trace(
+                    b"dup refused (dst client, src client, src object, status)\0",
+                    rd(top, 0),
+                    rd(top, 12),
+                    rd(top, 16),
+                    rd(top, 24),
+                );
             }
         }
+        // NVOS57: hObject +4, RS_SHARE_POLICY target +8, type (u16) and action (u8) +16, status +20
+        0x35 if top.len() >= 24 => trace(
+            b"share (object, target, type | action << 16, status)\0",
+            rd(top, 4),
+            rd(top, 8),
+            rd(top, 16),
+            rd(top, 20),
+        ),
         // NV_ESC_RM_ALLOC_CONTEXT_DMA2 (`0x54`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
         // display channels reference `0x0002` solely through host-managed `disp_instmem_pa` and
         // `0x2080_0a58` (`kdispSetPushBufferParamsToPhysical_IMPL`), avoiding per-frame GSP RPCs.
@@ -27481,6 +27498,50 @@ mod tests {
             &mut dup_top
         ));
         assert_eq!(rd(&dup_top, 24), ST_INVALID_STATE);
+
+        // Another owner learns of the teardown only through a duplicate that the source's share list allows into
+        // the client it names (RS_SHARE_TYPE_CLIENT): not without the share, and not for another destination.
+        let other = Caller {
+            owner: owner + 1,
+            ..caller
+        };
+        let (dst, dst2) = (0xc1d0_9002, 0xc1d0_9003);
+        for handle in [dst, dst2] {
+            let mut alloc_dst = Alloc {
+                root: handle,
+                parent: 0,
+                new: handle,
+                class: 0x41,
+                flags: 0,
+            };
+            assert_eq!(
+                node.server
+                    .alloc(&other, &mut alloc_dst, false, &mut [], &mut NoObjects),
+                status::OK
+            );
+        }
+        let dup_into = |node: &Node, dst: u32| {
+            let mut top = [0u8; 0x1c];
+            wr(&mut top, 0, dst);
+            wr(&mut top, 12, cl);
+            wr(&mut top, 16, cl);
+            teardown_only_client_status(node, other.owner, 0, true, 0x34, &top)
+        };
+        assert_eq!(dup_into(&node, dst), None);
+        assert_eq!(
+            node.server.share_resource(
+                &caller,
+                cl,
+                cl,
+                dst,
+                nv_rs_core::rmapi::client::SHARE_TYPE_CLIENT,
+                0,
+                nv_rs_core::rmapi::client::ACCESS_DUP_OBJECT,
+            ),
+            status::OK
+        );
+        assert_eq!(dup_into(&node, dst), Some((24, ST_INVALID_STATE)));
+        assert_eq!(dup_into(&node, dst2), None);
 
         // Owner root free RM_FREE(cl, 0, cl) stays permitted and completes host teardown.
         let mut root_free_top = [0u8; 0x10];
