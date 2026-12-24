@@ -2771,7 +2771,7 @@ impl Ga10xGsp {
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
-            // with ENODEV and counts no timeout, after one more read of the queue that does not sleep
+            // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 && !refused {
@@ -2794,12 +2794,14 @@ impl Ga10xGsp {
                 return Err(ETIMEDOUT);
             }
             let poll_us = if refused { 0 } else { left.min(GONE_CHECK_US) };
+            let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
             let read = self
                 .posted_room_for_read(function, seq, poll_us)
                 .and_then(|room| if room { self.recv(poll_us) } else { Ok(None) });
             let m = match read {
                 Ok(Some(m)) => m,
-                Ok(None) if !refused => continue,
+                // the read pointer moved: a malformed message was dropped, and the reply may be behind it
+                Ok(None) if !refused || self.shm_rd32(self.queues.msgq_read_ptr()) != rptr => continue,
                 // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
                 ended => {
                     self.mark_stale(function, seq);
@@ -6214,6 +6216,8 @@ impl Ga10xGsp {
     /// passed (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
     /// function or a GMCAPI command ID (`u32::MAX`: none). `out` counts the status records taken from the queue and
     /// says whether the drain ended on an empty queue (not on a record still being published, nor on `end`).
+    /// Stock's drain has no deadline (580.178.04 `kernel_gsp.c:1846`). Nor has this one when GSP-RM cannot answer any
+    /// more: the wait ends after it, and the reply may be behind the records read so far.
     #[inline(never)]
     fn drain_gmc(
         &mut self,
@@ -6224,7 +6228,7 @@ impl Ga10xGsp {
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
-            if out.records > 0 && now_ns() > end {
+            if out.records > 0 && now_ns() > end && !self.rpc_refused() {
                 return Ok(false);
             }
             // an awaited record can sit behind posts read while the ring is full, as in `wait`
@@ -7647,6 +7651,16 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
             assert_eq!(gsp.wait(function::FREE, 2, &mut [], 1000), Ok((0, 16)));
             assert_eq!(gsp.wait(function::FREE, 3, &mut [], 1000), Err(ENODEV));
         });
+        // behind a message that is dropped: its RPC length is no good, its page count is
+        with_test_rm_replies(&records, |gsp| {
+            gsp.pci = pci;
+            let length = gsp.queues.msgq_entry(0) + fw::element_header_bytes(RPC_ABI) as u64 + 8;
+            gsp.shm_wr32(length, 0).unwrap();
+            assert_eq!(gsp.wait(function::FREE, 1, &mut [], 1000), Ok((0, 16)));
+            assert!(gsp.take_posted_event().is_none(), "the event was dropped");
+            assert_eq!(gsp.wait(function::FREE, 2, &mut [], 1000), Ok((0, 16)));
+            gsp.pci = ptr::null_mut();
+        });
     });
 
     let gmc: std::vec::Vec<_> = records
@@ -7661,15 +7675,20 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
         })
         .collect();
     let gmc: [(u8, &[u8]); 3] = [(RM_RPC, &gmc[0]), (RM_RPC, &gmc[1]), (RM_RPC, &gmc[2])];
-    let wait = |gsp: &mut Ga10xGsp, seq| {
-        let end = now_ns() + 1_000_000_000;
+    let wait_until = |gsp: &mut Ga10xGsp, seq, end| {
         gsp.wait_gmc_record(function::FREE, seq, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|(_, n)| n)
     };
+    let wait = |gsp: &mut Ga10xGsp, seq| wait_until(gsp, seq, now_ns() + 1_000_000_000);
     with_test_gmc_pci(&gmc, |gsp| {
         let _lost = TestDmaRevoked::now();
         assert_eq!(wait(gsp, 1), Ok(16));
         assert_eq!(wait(gsp, 2), Ok(16));
         assert_eq!(wait(gsp, 3), Err(ENODEV));
+    });
+    // the time is over too: the reply behind the event is taken all the same
+    with_test_gmc_pci(&gmc, |gsp| {
+        let _lost = TestDmaRevoked::now();
+        assert_eq!(wait_until(gsp, 1, 0), Ok(16));
     });
     // removed before the head that covers the replies is read, then after it
     with_test_gmc_pci(&gmc, |gsp| {
