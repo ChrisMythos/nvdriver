@@ -2297,7 +2297,7 @@ mod tests {
                 let tok = ledger.insert(slots, ptr, 16, 16, 0, false).unwrap();
                 // Attach file mapping context (taking a 2nd ref via production `retain_live`).
                 assert_eq!(ledger.retain_live(slots, tok), ptr);
-                FileMappingLedger::insert_alloc(file_maps, owner, ptr, 0, 0, 0).unwrap();
+                FileMappingLedger::insert_alloc(file_maps, owner, ptr, 0, 0, 0, 0x1000).unwrap();
                 if mode == 2 {
                     // Already freed by RM object before file release: file map holds the last ref.
                     let rel = ledger.mark_freed_and_put(slots, tok);
