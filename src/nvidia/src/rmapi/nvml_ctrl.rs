@@ -380,6 +380,70 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     None
 }
 
+/// Size and data of the BIT `'i'` token that stock 580.178.04 uses. `_nv037435rm` goes over all tokens
+/// and stores the fields of each `'i'` token of version 0 to 2, so the last one counts, not the first.
+/// The size is 0 below version 2, where stock clears the fields that only version 2 has.
+fn prom_last_bit_info(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32)> {
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(rd32)?;
+    let mut last = None;
+    for i in 0..tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        if prom_u8(rd32, p) != b'i' {
+            continue;
+        }
+        let size = match prom_u8(rd32, p + 1) {
+            0 | 1 => 0,
+            2 => u32::from(prom_u16(rd32, p + 2)),
+            _ => continue,
+        };
+        last = Some((size, prom_bit_token_pointer(rd32, p, tok_sz)));
+    }
+    last
+}
+
+/// The answer of `0x2080a084` (`_nv058403rm`) for the board with this VBIOS: BIT `'i'` version 2
+/// byte 0x45, bit 4 (`_nv000268rm`: auto boost) in reply bytes 0 and 3, bit 5 (`_nv000208rm`) in
+/// bytes 1 and 2. A few boards have bit 4 clear, but stock sets the flag for them by project, SKU
+/// and VBIOS build number (`_nv050634rm` on GM107, `_nv050635rm` on GP102).
+///
+/// `arch` is `[architecture, implementation]`. Data that ends before byte 0x45 gives 0, as in stock.
+/// `None` when a read failed or there is no `'i'` token with data in the image.
+#[inline(never)]
+pub fn read_prom_boost_caps(arch: [u32; 2], prom: impl FnMut(u64) -> Option<u32>) -> Option<u32> {
+    const DATA_BYTES: u32 = 0x46;
+    // Stock's entries: chip, project and SKU, and the first build number that is too new.
+    const BOARDS: [([u32; 2], &[u8; 8], u32); 4] = [
+        ([0x110, 7], b"20120504", 0x2132_4934),
+        ([0x110, 7], b"20100500", 0x2132_4934),
+        ([0x110, 7], b"G2000500", 0x2133_3778),
+        ([0x130, 2], b"G6110000", 0x0144_1bef),
+    ];
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let caps = prom_last_bit_info(&mut rd32).and_then(|(size, info)| {
+        if size < DATA_BYTES {
+            return Some(0);
+        }
+        if info == 0 || info > PROM_BYTES - DATA_BYTES {
+            return None;
+        }
+        let flags = prom_u8(&mut rd32, info + 0x45);
+        let build = prom_u32(&mut rd32, info + 7);
+        let project = prom_u32(&mut rd32, info + 0x34);
+        let sku = prom_u32(&mut rd32, info + 0x38);
+        let listed = BOARDS.iter().any(|&(chip, name, too_new)| {
+            (chip[0], chip[1]) == (arch[0], arch[1])
+                && project == crate::le::idx::u32(name, 0)
+                && sku == crate::le::idx::u32(name, 4)
+                && build < too_new
+        });
+        let auto_boost = listed || flags & 0x10 != 0;
+        Some((u32::from(auto_boost) * 0x0100_0001) | (u32::from((flags >> 5) & 1) * 0x0001_0100))
+    });
+    drop(rd32);
+    status.finish(caps)
+}
+
 #[cfg(test)]
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
@@ -3428,9 +3492,10 @@ pub fn perf_current_clocks_throttle_reasons(params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x2080a081 `_nv058499rm` (`NV2080_CTRL_CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS`,
-/// 1872 bytes): GV100 throttle reason counters (all 0 us).
+/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and GV100 counters (all 0: stock
+/// divergence SD-136).
 #[inline(never)]
-pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
+pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 1872 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3443,6 +3508,7 @@ pub fn perf_clocks_throttle_reasons_counters(params: &mut [u8]) -> NvStatus {
     put(params, 0x0c, mask);
     put(params, 0x10, 0x1000_0000); // non-zero timestamp_lo
     put(params, 0x14, 0x0000_0001); // timestamp_hi
+    put(params, 0x4c, active);
     status::OK
 }
 
