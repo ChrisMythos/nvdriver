@@ -95,6 +95,19 @@
 #endif
 #endif
 
+/*
+ * RHEL_RELEASE_CODE/RHEL_RELEASE_VERSION only exist on RHEL-family kernels.
+ * Wrapping the comparison in a macro keeps it usable in #if expressions on
+ * every kernel: an undefined RHEL_RELEASE_VERSION(...) would otherwise be
+ * parsed as a call and fail with "missing binary operator".
+ */
+#if defined(RHEL_RELEASE_CODE)
+#define NV_RS_RHEL_RELEASE_GE(major, minor) \
+    (RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(major, minor))
+#else
+#define NV_RS_RHEL_RELEASE_GE(major, minor) 0
+#endif
+
 struct nv_rs_rmapi_gpu {
     u32 domain;
     u8 bus, slot, function, reserved;
@@ -1502,6 +1515,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
         .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
+        .grdma_pci_topo_check_override = nv_rs_dmabuf_topo_check_override(),
     };
 
     (void)v;
@@ -3376,7 +3390,7 @@ static void nv_rs_ho_pool_init(struct nv_rs_ho_pool *pool)
         pool->shrinker.scan_objects = nv_rs_ho_shrinker_scan;
         pool->shrinker.seeks = pool->cfg->seeks;
         pool->shrinker.batch = 512;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
         shrinker_rc = register_shrinker(&pool->shrinker, "%s", pool->cfg->name);
 #else
         shrinker_rc = register_shrinker(&pool->shrinker);
@@ -11165,6 +11179,21 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
     return nv_rs_rmapi_fd_owner(descriptor, true);
 }
 
+/* Owner token of a retained `/dev/nvidiactl` export file, or 0 when `filp` is not one.
+ * The caller already holds a reference, so this does not fget. */
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp)
+{
+    struct nv_rs_rmapi_file *context;
+
+    if (!filp)
+        return 0;
+    context = filp->private_data;
+    if (filp->f_op == &nv_rs_rmapi_operations && context && context->gpu < 0)
+        return context->owner;
+    return 0;
+}
+
 /* The init-namespace TGID `pid` as the calling task's PID namespace sees it
  * (stock os_find_ns_pid: pid_vnr), or 0 when that namespace cannot see it. */
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
@@ -12125,7 +12154,7 @@ static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     char cand[32];
     size_t found_len = 0;
     bool ambiguous = false;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
     VMA_ITERATOR(vmi, mm, 0);
 #endif
 
@@ -12133,7 +12162,7 @@ static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
         return 0;
 
     mmap_read_lock(mm);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) || NV_RS_RHEL_RELEASE_GE(9, 8)
     for_each_vma(vmi, vma) {
 #else
     for (vma = mm->mmap; vma; vma = vma->vm_next) {

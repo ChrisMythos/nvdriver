@@ -670,6 +670,7 @@ u32 nv_rs_test_fast_nonstall_total_posts(void)
 }
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
+u64 nv_rs_rmapi_os_file_owner(void *filp) { (void)filp; return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }

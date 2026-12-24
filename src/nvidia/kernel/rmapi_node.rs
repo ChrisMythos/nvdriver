@@ -724,6 +724,8 @@ unsafe extern "C" {
         out_buf: *mut u8,
         inout_len: *mut u16,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_file_owner(filp: *mut core::ffi::c_void) -> u64;
 }
 
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
@@ -8941,12 +8943,15 @@ unsafe fn modeset_bar1_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64)
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64, u64, u64, bool)> {
+unsafe fn modeset_vram_window(
+    node: &mut Node,
+    gpu_id: u32,
+) -> Option<(u64, u64, u64, u64, bool, nv_rs_core::rmapi::memory::PageGeometry)> {
     let (bar1_phys_base, bar1_mapped) = unsafe { modeset_bar1_window(node, gpu_id)? };
-    let is_turing_plus = node
-        .gpus
-        .facts_mut(gpu_id)
-        .is_some_and(|f| ((f.boot0 >> 20) & 0x1ff) >= 0x160);
+    let (is_turing_plus, page_geom) = node.gpus.facts_mut(gpu_id).map_or(
+        (false, nv_rs_core::rmapi::memory::PageGeometry::V2_DEFAULT),
+        |f| (((f.boot0 >> 20) & 0x1ff) >= 0x160, f.page_geometry()),
+    );
     if let Some(g) = crate::ga10x::get(gpu_id) {
         return Some((
             g.mem.client_base,
@@ -8954,6 +8959,7 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
             bar1_phys_base,
             bar1_mapped,
             is_turing_plus,
+            page_geom,
         ));
     }
     let video = node.gpus.facts_mut(gpu_id)?.video?;
@@ -8963,6 +8969,7 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
         bar1_phys_base,
         bar1_mapped,
         is_turing_plus,
+        page_geom,
     ))
 }
 
@@ -9014,8 +9021,14 @@ pub(crate) unsafe fn modeset_vram_alloc(
         let Some(node) = live_rmapi_node_mut() else {
             return -19; // -ENODEV
         };
-        let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus)) =
-            modeset_vram_window(node, gpu_id)
+        let Some((
+            heap_base,
+            client_last,
+            bar1_phys_base,
+            bar1_mapped,
+            is_turing_plus,
+            page_geom,
+        )) = modeset_vram_window(node, gpu_id)
         else {
             return -19; // -ENODEV
         };
@@ -9060,7 +9073,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         // NV_MEMORY_ALLOCATION_PARAMS: owner (+0), flags (+8), attr (+24), size (+64), alignment (+72).
         wr32(block, 0, MODESET_VRAM_CLIENT);
         wr32(block, 8, nv_rs_core::rmapi::memory::FLAG_ALIGNMENT_FORCE);
-        // PHYSICALITY_CONTIGUOUS (2 << 27) | LOCATION_VIDMEM (0 << 25) | PAGE_SIZE_BIG/64K (2 << 23).
+        // PHYSICALITY_CONTIGUOUS (2 << 27) | LOCATION_VIDMEM (0 << 25) | PAGE_SIZE_BIG (2 << 23).
         wr32(block, 24, (2u32 << 27) | (2u32 << 23));
         wr64(block, 64, size);
         wr64(block, 72, eff_align);
@@ -9080,13 +9093,14 @@ pub(crate) unsafe fn modeset_vram_alloc(
         };
         let granted = {
             let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            match gpu::grant_client_video(
+            match gpu::grant_client_video_for_geom(
                 &mut node.classes.memory,
                 engine,
                 gpu_id,
                 block,
                 &region,
                 is_turing_plus,
+                page_geom,
             ) {
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => video,
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => {
@@ -9232,6 +9246,49 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Imports export slot 0 of a retained `/dev/nvidiactl` file into modeset client `h_client`.
+/// `h_object` is the requested handle (0 lets RM pick) and is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn import_modeset_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: &mut u32,
+) -> i32 {
+    // SAFETY: caller holds `nv_rs_rm_api_lock` then `nv_rs_rmapi_lock`; `filp` is a
+    // retained `/dev/nvidiactl` file whose owner token C resolves without `fget`.
+    unsafe {
+        if h_client == 0 || filp.is_null() || h_parent == 0 {
+            return -22; // -EINVAL
+        }
+        let fd_owner = nv_rs_rmapi_os_file_owner(filp);
+        if fd_owner == 0 {
+            return -22; // -EINVAL
+        }
+        let Some(node) = live_rmapi_node_mut() else {
+            return -19; // -ENODEV
+        };
+        let caller = Caller {
+            owner: nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let st = node.import_object_from_export_owner(
+            &caller, fd_owner, h_client, h_parent, h_object,
+        );
+        if st == nv_rs_core::rmapi::status::OK {
+            0
+        } else {
+            -22 // -EINVAL
         }
     }
 }

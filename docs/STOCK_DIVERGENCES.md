@@ -313,6 +313,25 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
 - **Status:** open.
 
+### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
+- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
+  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
+  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
+  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
+  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
+- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
+  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
+  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
+- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
+  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
+  the chipset the way RM does.
+- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
+- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
+  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -459,6 +478,40 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_ioctl`), `src/nvidia/src/uvm/ioctl.rs` (`is_teardown`).
 - **Status**: open.
 
+### SD-84: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
+
+- **Stock**: 580.178.04 `uvm_map_external.c`. `uvm_pte_buffer_get` (`:133-210`) queries as many PTEs from RM as fit in
+  its buffer (`MAX_PTE_BUFFER_SIZE`, 96 KiB) or as the mapping still needs, in one call: 12,288 4 KiB PTEs (48 MiB)
+  or 6,144 2 MiB PTEs of 16 bytes (12 GiB). `map_rm_pt_range` (`:280-352`) writes the queried PTEs chunk by chunk
+  (`copy_ptes`) and queries again only when the next chunk is not fully in the buffer. So a mapping up to one buffer
+  is queried whole before its first PTE is written, a failed query writes none of its PTEs, and a failed write is
+  followed by no further query.
+- **nvdriver**: `map_external_sysmem_runs_with` first asks whether one DMA segment holds the whole range. If so, that is
+  the only lookup, before the first PTE write and for any length. Otherwise `map_external_sysmem_runs_source` looks up
+  one 2 MiB window per call. In both cases a window that takes a 2 MiB PTE is staged, and the staged run is written when
+  it holds 16 windows (32 MiB), when a window does not continue it, or at the end. With one lookup per window, a full
+  batch is written before the next lookup. The differences on failure:
+  - One segment: a failed lookup writes nothing (after `NO_MEMORY` the mapping goes on with one lookup per window). For a
+    mapping larger than stock's buffer, stock has written the PTEs of the queries before the failed one. When a write
+    fails, the whole range has already been looked up.
+  - One lookup per window: up to 15 windows after a window whose write fails have already been looked up. Stock looks
+    further ahead inside one buffer, but never past its end.
+  - One lookup per window: a failed lookup first writes the windows staged before it. A failure of that write
+    (`NO_MEMORY`) is returned instead of the lookup's status.
+  - Pages that were looked up may stay DMA-mapped until the allocation is freed. The caller unmaps the written prefix
+    from the GPU in every case, with the windows of a failed batch whose PTE may be in place.
+- **Why**: Each batch is one BAR1 write-combining run and one `sfence`. A 2 MiB window has one PTE, so writing each
+  window before the next lookup leaves nothing to batch: 512 writes per GiB instead of 32. The DMA scratch buffer
+  holds one window, so a 96 KiB query as in stock does not fit it. Writing the staged windows on a failed lookup
+  reports the first failure in VA order, as with one write per window.
+- **Stock's likely reason**: The comment at `MAX_PTE_BUFFER_SIZE` says it: large enough to amortize the call into RM,
+  small enough for the CPU caches.
+- **Suspect it when**: A failed `UVM_MAP_EXTERNAL_ALLOCATION` of system memory returns another status than stock or
+  leaves DMA mappings of pages after the failed window.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_with`, `map_external_sysmem_runs_source`,
+  comment `stock divergence SD-84`; `Pde0Batch2m`).
+- **Status**: Open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
@@ -500,6 +553,64 @@ a new entry starts at SD-26.
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
+
+### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
+
+- **Stock:** 580.178.04 asks GSP-RM on every call. `0x2080_012f` (`QUERY_ECC_STATUS`) has flags `0x50158`
+  (`g_subdevice_nvoc.c`): `ROUTE_TO_PHYSICAL`, neither `CACHEABLE` nor `CACHEABLE_BY_INPUT`, so
+  `rmresControl_Prologue_IMPL` sends it. The control cache stores successful replies only (`rmapiControlCacheSet` is
+  reached with `rmStatus == NV_OK`, `control.c`).
+- **nvdriver:** the first `NV_ERR_NOT_SUPPORTED` (`0x56`) is remembered per GPU and per `flags` (< 8,
+  `grRouteInfo == 0`, clean padding, and one of the three block sizes the releases send: 1,464, 1,664 or 1,824 bytes)
+  until the driver state is torn down or GSP-RM answers any later `0x2080_012f` request successfully. Equal requests
+  are answered `0x56` without an RPC until then. The cache never holds refusals and successful ECC replies (SD-60)
+  together: an answer of one kind drops the other. The rule is the same on every route to GSP-RM, the 615+ pass-through
+  included. A refusal of any other request is not remembered; its status is GSP-RM's as well. That includes thermal events (`0x2080_8546`):
+  nothing shows that their support stays the same for the session.
+- **Why:** NVML, Vulkan and CUDA start-up repeat the query, and each one costs a GSP round trip. ECC support does not
+  change without a GPU reset.
+- **Stock's likely reason:** guess: a refusal is not a cacheable result in its design, and the answer is GSP-RM's.
+- **Suspect it when:** `nvidia-smi` or NVML reports ECC as not supported for the whole session although stock reports a
+  value, above all when the first query came early during bring-up.
+- **Code:** `src/nvidia/src/gpu/rm_ctrl_cache.rs` (`lookup`, `note_answer`, `note_ecc_answer`),
+  `src/nvidia/kernel/gsp_route.rs` (`pre`, `forward_r620_resized_gsp`, `finish_gmc_pass_through`).
+- **Status:** open.
+
+### SD-60: successful GR info, class list and all-disabled ECC replies are reused
+
+- **Stock:** 580.178.04 marks none of these commands `CACHEABLE` (`0x400`) or `CACHEABLE_BY_INPUT` (`0x20000`):
+  `0x2080_1201` / `0x2080_1228` (`GR_GET_INFO`, `_V2`) have flags `0x118` / `0x10118`, `0x0080_0292`
+  (`GPU_GET_CLASSLIST_V2`) `0x1010b`, `0x2080_012f` (`QUERY_ECC_STATUS`) `0x50158`
+  (`src/nvidia/src/rmapi/control_table.rs`). Its handlers run on every call; the ECC query goes to GSP-RM
+  (`ROUTE_TO_PHYSICAL`).
+- **nvdriver:** the first complete successful GSP-RM reply is kept per GPU until the driver state is torn down and
+  answers later equal requests without an RPC:
+  - GR info per index, only for the default route (`grRouteInfo == 0` in the request and in the reply) and only once
+    MIG is confirmed to be off; dropped, and no longer kept, once MIG becomes active. While the MIG state is unknown
+    every request is asked, because with MIG the default route names the client's own GR instance. MIG is off when it
+    does not exist on the GPU, which boot decides as stock does (`PDB_PROP_GPU_MIG_SUPPORTED`: the chip list in
+    `g_gpu_nvoc.c`, then `bIsMigSupported` of GSP-RM's static info, `gpuValidateMIGSupport_KERNEL`), or when a
+    client's `GPU_SMC_MODE` query (`0x2080_0102` index `0x2a`, in the 580, 610 or 620 size) is answered unsupported or
+    disabled;
+  - the class list, shared by `0x0080_0201` and `0x0080_0292`; not dropped when MIG becomes active;
+  - ECC status per `flags` (< 8) and buffer size (1,464, 1,664 and 1,824 B, so also the resized 595 and 620 requests), only
+    when every unit reports ECC disabled with zero counters. With ECC enabled each request is asked. A refusal, or a
+    reply that reports ECC enabled or a count, or a success without a readable reply, drops every ECC reply kept so
+    far, whatever its size and `flags`. So does a reply whose `flags` or `grRouteInfo` are not those of a request that
+    could be kept (`flags` < 8, default route, output bytes zero): stock's handler (`_nv057872rm` / `_nv031075rm`)
+    writes neither, so it answers something else. It goes to the caller and is not kept. For any other request of one
+    of these sizes the two fields are not compared: its reply is never kept, and an all-disabled one leaves the older
+    all-disabled replies in place. A successful reply of any other size drops them.
+- **Why:** Vulkan, CUDA and NVML start-up repeat these queries, and each one costs a GSP round trip. The replies
+  describe the chip, or a state (ECC) that changes only with a GPU reset.
+- **Stock's likely reason:** guess: its own handlers for GR info and the class list are cheap, and ECC counters are live.
+- **Suspect it when:** a GR unit count or the class list differs from stock or stays the same after a configuration
+  change without a driver reload, or ECC is still reported as disabled after it was enabled.
+- **Code:** `src/nvidia/src/gpu/rm_ctrl_cache.rs` (`try_get`, `try_get_info`, `note_answer`, `mig_allows_info`,
+  `ecc_status_all_disabled`, `ecc_block_key`), `src/nvidia/src/gpu/chip_arch.rs` (`may_have_mig`),
+  `src/nvidia/kernel/ga10x.rs` (`static_info`), `src/nvidia/kernel/gsp_route.rs` (`gr_info_v2_cached`,
+  `class_list_v2`, `forward_r620_resized_gsp`).
+- **Status:** open.
 
 ### SD-93: with `ga10x_gsp=0`, MAP_MEMORY_DMA is forwarded to GSP-RM
 
@@ -747,6 +858,23 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.
 
+### SD-44: AUX sequences are serialized per output, not under one global lock
+- **Stock:** NVKMS runs every ioctl, KAPI call and deferred work item, hotplug included, under one `nvkms_lock`
+  (`nvidia-modeset-linux.c:549-553, 1073`, 620.85.02). The RM hotplug callback only schedules that work
+  (`nvkms-rm.c`, `ReceiveHotplugEvent`). No two DisplayPort AUX sequences of any two outputs ever overlap.
+- **nvdriver:** one mutex per output (`dp_aux_lock`) covers a capability refresh, a link training with its DSC and
+  FEC enable, a DSC/FEC teardown and an EDID read. Sequences of different outputs may overlap. The hotplug callback
+  only schedules work, as in stock, on a queue that a system suspend freezes. Plug events that arrive before that work
+  runs are merged into one, which can name several outputs. Not covered: AUX transfers that RM clients issue themselves,
+  and any that GSP-RM does inside the probe's `GET_CONNECT_STATE`.
+- **Why:** training can take over a second. A device-wide lock would let the AUX refresh of one output hold up the
+  modeset, and with it `commit_lock` and the page flips, of another.
+- **Stock's likely reason:** guess: one lock for all of NVKMS is simple, and DPLib was not written to be reentrant.
+- **Suspect it when:** AUX transfers or training fail only while a second DisplayPort output is probed or trained.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`dp_aux_lock`, `kms_dp_aux_mutex`,
+  `kms_hotplug_work_fn`).
+- **Status:** open.
+
 ## Display
 
 ### SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a window gains or loses its surface
@@ -826,6 +954,33 @@ a new entry starts at SD-26.
   instance memory, for example after a GPU reinit that left both registers 0).
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_put_device_locked`, `kms_save_disp_instmem`,
   `kms_restore_disp_instmem`).
+- **Status:** open.
+
+### SD-15: SET_FLIPLOCK_GROUP is refused
+- **Stock:** 580 `SetFlipLockGroup` (`nvkms.c:4753-4840`) validates the request (devices, disps, active heads, modeset ownership) and `nvSetFlipLockGroup` enables hardware fliplock across the requested heads.
+- **nvdriver:** returns `-EINVAL` for every request, with a one-time warning. Stock's own failures are also `-EINVAL`, so only a valid request differs.
+- **Why:** nothing in `nvidia_rs_modeset` drives fliplock yet. 620 changed the layout (328 -> 72 bytes), so 620 clients are refused before the handler.
+- **Stock's likely reason:** guess: fliplock keeps multi-head flips from tearing across CRTCs that share a swap group.
+- **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused" (580 client) or "620 NVKMS cmd 58 (size 72) ... not ported" (620 client; logged once per command).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
+- **Status:** open.
+
+### SD-33: 620 clients cannot subscribe to NVKMS events
+- **Stock:** 620 `DECLARE_EVENT_INTEREST` selects the events a file queues, and `GET_NEXT_EVENT` drains them. `DECLARE_DYNAMIC_DPY_INTEREST` succeeds without doing anything (620.85.02 `nvkms.c`: `DeclareEventInterest`, `GetNextEvent`, `DeclareDynamicDpyInterest`).
+- **nvdriver:** all three return `-EINVAL` to a client that allocated its device with a 620 version string. 580 clients are served.
+- **Why:** the 620 `GET_NEXT_EVENT` layout is not ported. If a subscription were accepted, the first hotplug would leave `poll()` readable for ever. For the same reason interest that a client declared before its first `ALLOC_DEVICE` queues nothing once that call selects the 620 ABI.
+- **Stock's likely reason:** not applicable, this is a missing port.
+- **Suspect it when:** a 620 client does not notice a monitor being plugged in or removed; dmesg shows "620 NVKMS cmd 15" or "cmd 32 ... not ported".
+- **Code:** `src/nvidia/src/nvkms/mod.rs` (`CMD_620_TO_580`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_broadcast_hotplug_event`).
+- **Status:** open.
+
+### SD-99: the surface of a vblank semaphore control is imported when the control is enabled
+- **Stock:** `REGISTER_SURFACE` with `useFd` imports the RM object at registration (580.178.04 `nvkms-surface.c:506-526`); enabling a control only maps that surface for the CPU (`nvkms-vblank-sem-control.c:266-277`).
+- **nvdriver:** registration keeps the exported `struct file`; `ENABLE_VBLANK_SEM_CONTROL` imports the object from it, without a temporary user fd, and maps it. Video memory is used only when a BAR1 mapping of it already exists.
+- **Why:** most registered surfaces never get a control, and no new BAR1 space is taken for one that does.
+- **Stock's likely reason:** guess: one import serves every later use of the surface.
+- **Suspect it when:** `ENABLE_VBLANK_SEM_CONTROL` fails on a surface that was registered without an error.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (comment `stock divergence SD-99`).
 - **Status:** open.
 
 ## DRM
@@ -1087,4 +1242,20 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`evict_sysmem_from_l2`, `uflush_checked_pci`),
   `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
   caller holds).
+
+## RM control translation
+
+### SD-100: the 595/610 clock and power replies are rebuilt from the 580 ones
+- **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B), `0x2080_a613`
+  (79,936 B), `0x2080_90b0` (1,056 B) and `0x2080_a0a8` (23,180 B) in the caller's layout (recorded from 595.112.07 on a Quadro RTX 6000).
+- **nvdriver:** asks 580 GSP-RM and copies each record to its place at the wider stride. Only the part of a record
+  (and of the `0x2080_a613` tail) seen populated in both layouts is copied: bytes past it are left zero and the
+  reply is still `OK`. In `0x2080_a613`, if channel 9 is empty, `+0x1558` holds the board total from the header.
+- **Why:** the layouts are not in the open headers, and only one card's replies are recorded.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `nvidia-smi` of 595 or 610 shows N/A or an error for power, energy or clocks on a card
+  other than a TU102, or a different board power than 580 on the same card. A field missing on another card is
+  the first thing to suspect: check the 580 reply for non-zero bytes past the copied part.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`widen_records`, `decode_single_reply`).
+
 - **Status:** open.
