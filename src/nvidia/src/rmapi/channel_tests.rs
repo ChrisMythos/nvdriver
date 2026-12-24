@@ -4402,7 +4402,8 @@ fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     let rm_free_object = fn_body(route, "rm_free_object");
     assert!(pre_free.contains("free_memory_users("));
     assert!(pre_free.contains("pre_free_virtual_sparse("));
-    assert!(rm_free_object.contains(".rm_free("));
+    assert!(rm_free_object.contains("rm_free_noting_cooldown("));
+    assert!(fn_body(route, "rm_free_noting_cooldown").contains(".rm_free("));
     assert!(rm_free_object.contains("drop_subtree("));
     for body in [pre, post] {
         assert_eq!(body.matches("vid_heap_free_handle(top)").count(), 1);
