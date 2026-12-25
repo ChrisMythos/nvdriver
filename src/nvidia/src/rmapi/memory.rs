@@ -570,8 +570,10 @@ fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
     }
 }
 
+/// Sorts `extents` by `base`, and those with the same base by size, larger first: [`Table::ensure_video_cache`] then
+/// meets an object before a smaller pin at its start, and takes the pin for an alias.
 fn sort_extents_by_base(extents: &mut [Extent]) {
-    heapsort_by_key(extents, |extent| extent.base);
+    heapsort_by_key(extents, |extent| (extent.base, u64::MAX - extent.last));
 }
 
 /// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
@@ -9201,6 +9203,17 @@ mod tests {
         }
     }
 
+    /// The cached extents of GPU 7 (rebuilt when they were dropped), which must be what a fresh collection gives.
+    fn checked_video_cache(table: &mut Table) -> std::vec::Vec<Extent> {
+        table.ensure_video_cache(7).unwrap();
+        let cached = table.video_cache.as_slice()[..table.video_cache_len].to_vec();
+        let _ = table.collect_video_extents(7).unwrap();
+        sort_extents_by_base(table.scratch.as_mut_slice());
+        let len = merge_sorted_extents(table.scratch.as_mut_slice());
+        assert_eq!(cached, table.scratch.as_slice()[..len]);
+        cached
+    }
+
     #[test]
     fn video_cache_survives_frees_with_many_aliases() {
         const BUFFERS: u32 = 300;
@@ -9223,16 +9236,6 @@ mod tests {
                 assert!(table.pin_export(7, backing(i)));
             }
         };
-        let cached = |table: &mut Table| {
-            table.ensure_video_cache(7).unwrap();
-            table.video_cache.as_slice()[..table.video_cache_len].to_vec()
-        };
-        let rebuilt = |table: &mut Table| {
-            let _ = table.collect_video_extents(7).unwrap();
-            sort_extents_by_base(table.scratch.as_mut_slice());
-            let len = merge_sorted_extents(table.scratch.as_mut_slice());
-            table.scratch.as_slice()[..len].to_vec()
-        };
 
         // Aliases recorded one by one on a live cache.
         let mut table: Table = Table::new();
@@ -9240,7 +9243,7 @@ mod tests {
         fill(&mut table);
         assert!(table.video_cache_valid && !table.video_aliases_overflow);
         assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
         for i in 0..BUFFERS {
             table.remove(1, 1 + i).unwrap();
             if i % 3 == 0 {
@@ -9250,23 +9253,23 @@ mod tests {
                 table.remove(1, 0x1000 + i).unwrap();
             }
             assert!(table.video_cache_valid);
-            assert_eq!(cached(&mut table), rebuilt(&mut table));
+            checked_video_cache(&mut table);
         }
 
         // Aliases recorded by a rebuild.
         let mut table: Table = Table::new();
         fill(&mut table);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
         assert!(!table.video_aliases_overflow);
         assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
         table.remove(1, 1).unwrap();
         table.unpin_export(7, backing(0));
         assert!(table.video_cache_valid);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
         table.remove(1, 0x1000).unwrap();
         assert!(table.video_cache_valid);
         assert_eq!(table.video_cache_len, BUFFERS as usize - 1);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
 
         // An overlap the alias list cannot describe still ends in the exact rebuild.
         table
@@ -9278,10 +9281,10 @@ mod tests {
         assert!(table.video_cache_valid);
         table.unpin_export(7, backing(2));
         assert!(!table.video_cache_valid);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
         table.remove(1, 0x9000).unwrap();
         assert!(!table.video_cache_valid);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
         assert!(!table.video_aliases_overflow);
         // A freed buffer that still covers a smaller live one does too.
         table
@@ -9292,7 +9295,44 @@ mod tests {
             .unwrap();
         table.remove(1, 0x9001).unwrap();
         assert!(!table.video_cache_valid);
-        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        checked_video_cache(&mut table);
+    }
+
+    /// A desktop session maps 4 KiB at the start of 64 KiB objects: a rebuild records each pin as an alias, and a
+    /// free elsewhere keeps the cache.
+    #[test]
+    fn a_rebuilt_video_cache_takes_a_small_extent_at_an_objects_start_for_an_alias() {
+        const OBJECTS: u32 = 40;
+        for small_first in [false, true] {
+            let mut table: Table = Table::new();
+            for i in 0..OBJECTS {
+                let offset = u64::from(i) * 0x4_0000;
+                let mut sizes = [0x1_0000, 0x1000];
+                if small_first {
+                    sizes.reverse();
+                }
+                for (handle, bytes) in [1 + i, 0x1000 + i].into_iter().zip(sizes) {
+                    table
+                        .insert(video_object(7, handle, offset, bytes, 0))
+                        .unwrap();
+                }
+                let slot = table.reserve_cpu_map_pin().unwrap();
+                let pin = video_object(7, 0, offset, 0x1000, 0).backing;
+                table.commit_cpu_map_pin(slot, 0x77, 7, pin);
+            }
+            table
+                .insert(video_object(7, 0x9000, 0x1000_0000, 0x20_0000, 0))
+                .unwrap();
+            assert_eq!(checked_video_cache(&mut table).len(), OBJECTS as usize + 1);
+            assert!(!table.video_aliases_overflow, "small first: {small_first}");
+            assert_eq!(table.video_aliases_len, 2 * OBJECTS as usize);
+            table.remove(1, 0x9000).unwrap();
+            assert!(table.video_cache_valid);
+            table.release_cpu_map_pins(0x77);
+            assert!(table.video_cache_valid);
+            assert_eq!(table.video_aliases_len, OBJECTS as usize);
+            assert_eq!(checked_video_cache(&mut table).len(), OBJECTS as usize);
+        }
     }
 
     #[test]
