@@ -13205,9 +13205,11 @@ fn check_semsurf_busy_retry(monitored: bool) {
         0
     );
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(10));
+    let passes = node.classes.semsurf_chain_passes(rec.gpu);
+    assert_eq!(passes, 3);
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(None, 64, &mut os, &mut fired),
+            .poll_semsurf_waiters(None, passes, &mut os, &mut fired),
         0
     );
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(13));

@@ -11761,7 +11761,8 @@ fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
 #[inline(never)]
 pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
     let ring = &crate::ga10x_events::SEMSURF_KCB;
-    let mut queued = queue_reached_semsurf_waiters(node, Some(gpu), 64, os);
+    let passes = node.classes.semsurf_chain_passes(gpu);
+    let mut queued = queue_reached_semsurf_waiters(node, Some(gpu), passes, os);
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     while ring.try_reserve(0) {
         let Some(w) = node.classes.take_semsurf_callback_waiter(gpu) else {
@@ -20674,6 +20675,20 @@ mod tests {
         }
         // SAFETY: as above
         unsafe { nv_rs_test_fake_sem_memory(false, 0) };
+
+        // A wait that is reached only by a chain of 100 advances, each registered before the one that leads to it.
+        let mut wait = |node: &mut Node, wait_val: u64, new_val: u64, callback_fn: u64| {
+            let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(wait_val, new_val) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        wait(&mut node, 8_100, 0, callback_fn);
+        for value in (8_000..8_100).rev() {
+            wait(&mut node, value, value + 1, 0);
+        }
+        assert_eq!(node.classes.write_semsurf_value(&rec, 0, 8_000, &mut rm_os), Ok(()));
+        end_rm_semsurf_callbacks(&mut node, rec.gpu, &mut rm_os);
+        kcb.dispatch();
+        assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1, "completed, without an error");
     }
 
     std::thread_local! {

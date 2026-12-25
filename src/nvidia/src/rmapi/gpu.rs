@@ -7526,6 +7526,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
+    /// How many passes [`Self::poll_semsurf_waiters`] needs for every chain on `gpu` whatever its order: a pass that
+    /// another one has to follow has completed a waiter, so one per waiter. Above 1,024 waiters the work is the limit,
+    /// with about a million reads: a program can have any number of them.
+    pub fn semsurf_chain_passes(&self, gpu: u32) -> u32 {
+        let on_gpu = self.semsurf_waiters.iter().flatten();
+        let waiters = on_gpu.filter(|w| w.gpu == gpu).count().max(1);
+        waiters.min((1 << 20) / waiters) as u32
+    }
+
     pub fn has_semsurf_waiters(&self) -> bool {
         self.semsurf_waiters.iter().any(Option::is_some)
     }
