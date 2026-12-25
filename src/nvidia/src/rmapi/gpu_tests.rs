@@ -11436,6 +11436,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: u64,
         sem_buf: [u8; 4096],
         unmapped_io: u32,
+        kernel_writes: u32,
     }
     impl OsMemory for TestOs {
         fn alloc_pages(
@@ -11563,6 +11564,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
                 .ok_or(status::INVALID_ARGUMENT)
         }
         fn kernel_write(&mut self, _: u32, _: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+            self.kernel_writes += 1;
             let off = offset as usize;
             if off + bytes.len() <= self.sem_buf.len() {
                 self.sem_buf[off..off + bytes.len()].copy_from_slice(bytes);
@@ -11594,6 +11596,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         next_tok: 0,
         sem_buf: [0u8; 4096],
         unmapped_io: 0,
+        kernel_writes: 0,
     };
     let mut engine = NoEngine;
     let mut writes = UserWrites::default();
@@ -12096,6 +12099,27 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert!(node
         .classes
         .remove_semsurf_waiter(uclient, rec.id, 0, 35, 0));
+    assert!(!node.classes.has_semsurf_waiters());
+    // Each slot's threshold is written once, also if its waiters are far apart in the table.
+    let indexes = [0].into_iter().chain(1..=33).chain([0, 1, 33]);
+    for index in indexes {
+        let of_kernel = super::gpu::SemSurfWaiter {
+            client: kclient,
+            handle: 0x204,
+            index,
+            callback_fn: cb_ptr,
+            ..waiter
+        };
+        assert_eq!(
+            node.classes
+                .register_semsurf_waiter(&rec, of_kernel, &mut os),
+            status::OK
+        );
+    }
+    os.kernel_writes = 0;
+    node.classes
+        .drop_semsurf_callback_waiters(kclient, 0x204, &mut os);
+    assert_eq!(os.kernel_writes, 34);
     assert!(!node.classes.has_semsurf_waiters());
     exec(
         &mut node,

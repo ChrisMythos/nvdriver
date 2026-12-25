@@ -7536,7 +7536,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Takes every waiter that `gone` names off the table and cancels its callback. Then sets the threshold of each
-    /// slot that lost one, once.
+    /// slot that lost one, once: a round takes all waiters of its 16 slots, and leaves those of others to the next.
     #[inline(never)]
     fn remove_semsurf_waiters(
         &mut self,
@@ -7555,7 +7555,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 if !dirty[..dirty_count].contains(&key) {
                     if dirty_count == dirty.len() {
                         more = true;
-                        break;
+                        continue;
                     }
                     dirty[dirty_count] = key;
                     dirty_count += 1;
