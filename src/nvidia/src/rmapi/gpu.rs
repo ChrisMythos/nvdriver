@@ -7503,83 +7503,78 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         first.is_some()
     }
 
-    /// Performs the advance (`new_val`) of `w`, a waiter on `rec`, if its value was reached: `None` if it was not, else
-    /// whether the advance raised the value.
+    /// `gpu` goes away, and nothing raises a semaphore on it any more. Performs the advances (`new_val`) of its waiters
+    /// whose value was reached, also of those that only another advance reaches. Takes the waiters with a kernel callback
+    /// off the table, each if `room` is true, and gives them to `queue` with whether their value was reached.
+    ///
+    /// An advance raises the value of its own slot only. So one walk over the waiters in the order of the values finds
+    /// all that a chain reaches, however many waiters and surfaces there are and in whatever order they came.
+    #[inline(never)]
+    pub fn end_semsurf_callbacks(
+        &mut self,
+        gpu: u32,
+        room: &dyn Fn() -> bool,
+        queue: &mut dyn FnMut(FiredSemWaiter, bool),
+        os: &mut dyn OsMemory,
+    ) {
+        let slot_and_value = |w: &Option<SemSurfWaiter>| match w {
+            Some(w) => (w.semsurf_id, w.index, w.wait_val),
+            None => (u32::MAX, u64::MAX, u64::MAX),
+        };
+        memory::heapsort_large_by_key(self.semsurf_waiters.as_mut_slice(), slot_and_value);
+        let id = |s: &Option<SemSurfEntry>| s.map_or(u32::MAX, |s| s.id);
+        memory::heapsort_by_key(self.semsurfs.as_mut_slice(), id);
+        let (mut at, mut surface) = (0, 0);
+        while let Some(first) = self.semsurf_waiters.get(at) {
+            while self
+                .semsurfs
+                .get(surface)
+                .is_some_and(|s| s.id < first.semsurf_id)
+            {
+                surface += 1;
+            }
+            let rec = self
+                .semsurfs
+                .get(surface)
+                .filter(|s| s.id == first.semsurf_id);
+            // the waiters of one slot: whether one was taken, and the lowest value of those that stay
+            let (mut taken, mut lowest) = (false, u64::MAX);
+            let of_slot =
+                |w: &SemSurfWaiter| (w.semsurf_id, w.index) == (first.semsurf_id, first.index);
+            while let Some(w) = self.semsurf_waiters.get(at).filter(of_slot) {
+                let ended = w.gpu == gpu;
+                let reached =
+                    ended && rec.is_some_and(|rec| self.advance_semsurf_waiter(&rec, &w, os));
+                if ended && w.callback_fn != 0 && room() {
+                    self.semsurf_waiters[at] = None;
+                    taken = true;
+                    queue(w.fired(0), reached);
+                } else {
+                    lowest = lowest.min(w.wait_val);
+                }
+                at += 1;
+            }
+            if let Some(rec) = rec.filter(|rec| taken && rec.monitored_fence) {
+                self.set_semsurf_threshold(&rec, first.index, lowest, os);
+            }
+        }
+    }
+
+    /// Whether the value of `w`, a waiter on `rec`, was reached. Then performs its advance.
     fn advance_semsurf_waiter(
         &self,
         rec: &SemSurfEntry,
         w: &SemSurfWaiter,
         os: &mut dyn OsMemory,
-    ) -> Option<bool> {
+    ) -> bool {
         let value = self.read_semsurf_value(rec, w.index, os).ok();
-        let value = value.filter(|&value| value >= w.wait_val)?;
-        let raises = w.new_val > value;
-        Some(
-            raises
-                && self
-                    .write_semsurf_value(rec, w.index, w.new_val, os)
-                    .is_ok(),
-        )
-    }
-
-    /// Performs the advances of the waiters on `gpu` whose value was reached, also of those that only another advance
-    /// reaches. The waiters stay. It ends after `work` steps: a program can have any number of waiters and surfaces, and
-    /// with the wrong order of a chain every pass over the table performs one advance.
-    #[inline(never)]
-    pub fn advance_semsurf_waiters(&mut self, gpu: u32, mut work: usize, os: &mut dyn OsMemory) {
-        // the surface of the last waiter
-        let mut surface = (0, None);
-        let mut advanced = true;
-        while core::mem::take(&mut advanced) {
-            for at in 0..self.semsurf_waiters.len() {
-                if work == 0 {
-                    return;
-                }
-                work -= 1;
-                let advances = |w: &SemSurfWaiter| w.gpu == gpu && w.new_val != 0;
-                let Some(w) = self.semsurf_waiters[at].filter(advances) else {
-                    continue;
-                };
-                if w.semsurf_id != surface.0 {
-                    surface = (w.semsurf_id, self.find_semsurf(w.semsurf_id));
-                    work = work.saturating_sub(self.semsurfs.len());
-                }
-                if let Some(rec) = &surface.1 {
-                    advanced |= self.advance_semsurf_waiter(rec, &w, os) == Some(true);
-                }
-            }
+        let Some(value) = value.filter(|&value| value >= w.wait_val) else {
+            return false;
+        };
+        if w.new_val > value {
+            let _ = self.write_semsurf_value(rec, w.index, w.new_val, os);
         }
-    }
-
-    /// Takes the waiters with a kernel callback on `gpu` off the table, each if `room` is true, and gives it to `queue`
-    /// with whether its value was reached: the GPU goes away, and nothing raises its semaphore any more.
-    #[inline(never)]
-    pub fn take_semsurf_callback_waiters(
-        &mut self,
-        gpu: u32,
-        room: &mut dyn FnMut() -> bool,
-        queue: &mut dyn FnMut(FiredSemWaiter, bool),
-        os: &mut dyn OsMemory,
-    ) {
-        // the surface of the last waiter
-        let mut surface = (0, None);
-        for at in 0..self.semsurf_waiters.len() {
-            let has_callback = |w: &SemSurfWaiter| w.gpu == gpu && w.callback_fn != 0;
-            let Some(w) = self.semsurf_waiters[at].filter(has_callback) else {
-                continue;
-            };
-            if !room() {
-                return;
-            }
-            self.semsurf_waiters[at] = None;
-            if w.semsurf_id != surface.0 {
-                surface = (w.semsurf_id, self.find_semsurf(w.semsurf_id));
-            }
-            // its advance too: the pass before this one may have ended early
-            let rec = surface.1.as_ref();
-            let reached = rec.and_then(|rec| self.advance_semsurf_waiter(rec, &w, os));
-            queue(w.fired(0), reached.is_some());
-        }
+        true
     }
 
     /// Drops the waiters with a kernel callback that `client` registered through its surface `handle`, or through any
@@ -8434,10 +8429,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !rec.monitored_fence {
             return status::OK;
         }
-        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
-        else {
-            return status::INVALID_STATE;
-        };
         let min_wait = self
             .semsurf_waiters
             .iter()
@@ -8446,6 +8437,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map(|w| w.wait_val)
             .min()
             .unwrap_or(u64::MAX);
+        self.set_semsurf_threshold(rec, index, min_wait, os)
+    }
+
+    /// Writes the threshold of a slot of `rec`, which has thresholds.
+    fn set_semsurf_threshold(
+        &self,
+        rec: &SemSurfEntry,
+        index: u64,
+        min_wait: u64,
+        os: &mut dyn OsMemory,
+    ) -> NvStatus {
+        let Some((gpu, pages, off)) = Self::semsurf_threshold_backing(&self.memory, rec, index)
+        else {
+            return status::INVALID_STATE;
+        };
         os.kernel_write(gpu, pages, off, &min_wait.to_le_bytes())
     }
 

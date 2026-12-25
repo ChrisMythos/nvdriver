@@ -1718,8 +1718,7 @@ a new entry starts at SD-26.
   and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
   1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
   while the session ends, or only through a waiter in the other of the two tables, can count as not reached. So can one
-  that only a chain reaches, when there are more than 1,024 waiters or the chain goes through many surfaces, and one that
-  cannot be read at that moment, because the DMA mapping of its page on another GPU is being removed. When a GPU is
+  that cannot be read at that moment, because the DMA mapping of its page on another GPU is being removed. When a GPU is
   removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
 - **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
   compositor for its whole timeout.

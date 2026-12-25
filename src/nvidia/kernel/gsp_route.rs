@@ -11762,23 +11762,14 @@ fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
 #[inline(never)]
 pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
     let ring = &crate::ga10x_events::SEMSURF_KCB;
-    // enough for 1,024 waiters of one surface in any order: every pass over them performs an advance
-    node.classes.advance_semsurf_waiters(gpu, 1 << 21, os);
     let mut queued = false;
-    // no more than the ring holds, also when it is emptied meanwhile
-    let mut left = crate::ga10x_events::SEMSURF_CB_RING;
-    // the slot first: a waiter that was taken must not find the ring filled by the fast table
-    let mut room = || {
-        let reserved = left != 0 && ring.try_reserve(0);
-        left -= usize::from(reserved);
-        reserved
-    };
     let mut queue = |w: nv_rs_core::rmapi::gpu::FiredSemWaiter, reached: bool| {
         let status = if reached { 0 } else { ST_OPERATING_SYSTEM };
         let callback = (w.callback_fn, w.callback_arg);
         queued |= ring.queue_reserved(semsurf_waiter_cb(w.gpu, w.client, w.handle, callback, status));
     };
-    node.classes.take_semsurf_callback_waiters(gpu, &mut room, &mut queue, os);
+    // the slot first: a waiter that was taken must not find the ring filled by the fast table
+    node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
     if queued {
         schedule_engine_events_now();
     }

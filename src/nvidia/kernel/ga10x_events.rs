@@ -144,7 +144,7 @@ pub(crate) struct PendingKernelCb {
 }
 
 const KERNEL_CB_RING: usize = 512;
-pub(crate) const SEMSURF_CB_RING: usize = 1024;
+const SEMSURF_CB_RING: usize = 1024;
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
