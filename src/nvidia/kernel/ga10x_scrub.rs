@@ -968,6 +968,64 @@ mod tests {
         });
     }
 
+    /// The refill worker of managed memory zeroes chunks and uses them again only when little is queued before them,
+    /// because it waits under the RM API lock. Behind more they are freed like other memory, without a wait.
+    #[test]
+    fn managed_chunks_are_freed_not_recycled_behind_a_backlog() {
+        use crate::rmapi_node::{self, UVM_VRAM_RECYCLE_BACKLOG};
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use nv_rs_core::rmapi::server::INTERNAL_CLIENT_UVM_VRAM;
+        const GPU: u32 = 0x7777_00f8;
+        const CHUNK: u64 = 2 << 20;
+        const FRAME: u64 = 0x1_0000;
+        let _engines = rmapi_node::lock_test_engine_pool();
+        let rm = rmapi_node::test_rmapi_node();
+        with_test_ring(GPU, |g| {
+            // the batches' own scrubs (the first pushes of the ring) end at once, the queue before them does not move
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 100).expect("semaphore");
+            // SAFETY: the node lives until the end of the test, which alone uses it, never during a call below.
+            let memory = || unsafe { &mut (*rm.node).classes.memory };
+            assert!(memory().arm_scrub(GPU));
+            let recycle = |slabs: [u32; 2]| {
+                for slab in slabs {
+                    let object = Object {
+                        client: INTERNAL_CLIENT_UVM_VRAM,
+                        handle: slab,
+                        gpu: GPU,
+                        size: CHUNK,
+                        backing: Backing::Video {
+                            offset: u64::from(slab) * CHUNK,
+                            bytes: CHUNK,
+                            page: CHUNK,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    };
+                    memory().insert(object).expect("chunk");
+                }
+                let mut out = [(0, 0); 2];
+                // SAFETY: the node is only used in here now.
+                let n = unsafe {
+                    rmapi_node::uvm_vram_zero_for_recycle_2m_batch_locked(GPU, &slabs, &mut out)
+                };
+                let kept = slabs.map(|slab| memory().find(INTERNAL_CLIENT_UVM_VRAM, slab).is_some());
+                (n, out, kept)
+            };
+
+            assert!(memory().mark_scrubbing(GPU, 1 << 32, UVM_VRAM_RECYCLE_BACKLOG, 1000));
+            assert_eq!(recycle([1, 2]), (2, [(1, CHUNK), (2, 2 * CHUNK)], [true; 2]));
+            assert_eq!(memory().scrub_queued_bytes(GPU), UVM_VRAM_RECYCLE_BACKLOG);
+
+            assert!(memory().mark_scrubbing(GPU, 2 << 32, FRAME, 1001));
+            assert_eq!(recycle([3, 4]), (0, [(0, 0); 2], [false; 2]));
+            let queued = UVM_VRAM_RECYCLE_BACKLOG + FRAME + 2 * CHUNK;
+            assert_eq!(memory().scrub_queued_bytes(GPU), queued);
+        });
+    }
+
     /// Entry `i` of the GPFIFO names slot `i` of the pushbuffer, whose push releases the semaphore with `i + 1`.
     fn check_pushes(g: &Ga10xGpu, count: u32) {
         for i in 0..count {

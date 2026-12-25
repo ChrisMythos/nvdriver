@@ -4720,6 +4720,17 @@ impl<A: RmAlloc> Table<A> {
         self.scrub_spans.trim_end();
     }
 
+    /// Bytes of `gpu` that the copy engine has still to zero, as of the last [`Self::collect_scrubbed`].
+    pub fn scrub_queued_bytes(&self, gpu: u32) -> u64 {
+        self.scrub_spans
+            .iter()
+            .flatten()
+            .filter(|span| span.gpu == gpu && !span.parked && !span.pinned)
+            .fold(0, |sum: u64, span| {
+                sum.saturating_add((span.last - span.base).saturating_add(1))
+            })
+    }
+
     pub fn scrub_pending(&self, gpu: u32) -> usize {
         self.scrub_spans
             .iter()

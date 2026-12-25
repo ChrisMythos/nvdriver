@@ -6881,6 +6881,10 @@ pub(crate) const UVM_VRAM_BATCH_CAP: usize = 64;
 static mut UVM_VRAM_SCRUB_EXTENTS: [(u64, u64); UVM_VRAM_BATCH_CAP] = [(0, 0); UVM_VRAM_BATCH_CAP];
 #[cfg(not(nv_rs_edu_guest))]
 static mut UVM_VRAM_RECYCLE_SLABS: [(u32, u64); UVM_VRAM_BATCH_CAP] = [(0, 0); UVM_VRAM_BATCH_CAP];
+/// Bytes of queued scrubs that a recycle batch may wait for: as many as a full batch zeroes itself (2.2 ms at 60 GB/s).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const UVM_VRAM_RECYCLE_BACKLOG: u64 =
+    UVM_VRAM_BATCH_CAP as u64 * nv_rs_core::uvm::mmu_v2::PAGE_2M;
 
 /// Releases or quarantines a 2 MiB UVM VRAM chunk granted by [`uvm_vram_grant_2m_locked`].
 /// Caller holds `nv_rs_rmapi_node_lock()`.
@@ -6971,8 +6975,9 @@ pub(crate) unsafe fn uvm_vram_release_2m_batch_locked(gpu_id: u32, slab_ids: &[u
 /// If `submit_ranges` succeeds but `wait` times out (`ScrubBatchZero::TimedOutInFlight`),
 /// the CE still owns those pushes: candidate objects are removed from RM and every noted
 /// chunk is handed off to `memory.mark_scrubbing(...)` (never recycled unconfirmed and never
-/// CPU-zeroed over an in-flight CE write). On any other failure or inactive scrubber, all
-/// slabs are released cleanly through RM and `0` is returned.
+/// CPU-zeroed over an in-flight CE write). On any other failure or inactive scrubber, or
+/// behind more than [`UVM_VRAM_RECYCLE_BACKLOG`] of queued scrubs, all slabs are released
+/// cleanly through RM and `0` is returned.
 /// Caller holds `nv_rs_rmapi_node_lock()`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -7009,6 +7014,13 @@ pub(crate) unsafe fn uvm_vram_zero_for_recycle_2m_batch_locked(
         }
         if let Some(done) = nv_rs_core::rmapi::channel::Engine::video_scrub_sample(engine, gpu_id) {
             node.classes.memory.collect_scrubbed(gpu_id, done);
+        }
+        // The batch would wait under the RM API lock for every scrub queued before it. Free the chunks like other memory
+        // instead, as stock's UVM always does (`free_root_chunk`, 580.178.04 uvm_pmm_gpu.c:2028: PMA queues the scrub).
+        // The refill then takes chunks that are clean.
+        if node.classes.memory.scrub_queued_bytes(gpu_id) > UVM_VRAM_RECYCLE_BACKLOG {
+            release_uvm_vram_batch_with_node(node, engine, gpu_id, &slab_ids[..max_n]);
+            return 0;
         }
 
         let extents = &mut *ptr::addr_of_mut!(UVM_VRAM_SCRUB_EXTENTS);
