@@ -292,9 +292,11 @@ fn the_gpfifo_keeps_its_sentinel_entry_and_wraps() {
         Err(Busy::Gpfifo),
         "1023 pending: the ring is full"
     );
+    assert_eq!(r.oldest_if_full(), Some(1));
     assert_eq!(r.cpu_put, GPFIFO_ENTRIES - 1);
     assert_eq!(r.progress(1), Some(1));
     assert_eq!(r.gpu_get, 1);
+    assert_eq!(r.oldest_if_full(), None);
     let at = r.reserve().unwrap();
     let (slot, payload, put) = r.commit(at, 64);
     assert_eq!((slot, payload, put), (1023, 1024, 0), "put wraps to 0");
@@ -316,12 +318,18 @@ fn the_pushbuffer_never_hands_out_what_a_pending_push_holds() {
     r.commit(7 * MAX_PUSH_BYTES, 16);
     // head 7 * MAX + 16 >= tail 0, the end is short and the start is pending
     assert_eq!(r.reserve(), Err(Busy::Pushbuffer));
+    assert_eq!(r.oldest_if_full(), Some(1));
     // the first push completes: [0, MAX) is free, but a new push must not end where the second one starts
     assert_eq!(r.progress(1), Some(1));
     assert_eq!(
         r.reserve(),
         Err(Busy::Pushbuffer),
         "tail == MAX is not > MAX"
+    );
+    assert_eq!(
+        r.oldest_if_full(),
+        Some(2),
+        "the next one is waited for too"
     );
     assert_eq!(r.progress(2), Some(2));
     assert_eq!(r.reserve(), Ok(0), "wraps to the start");

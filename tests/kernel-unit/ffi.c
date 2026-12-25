@@ -798,7 +798,12 @@ void nv_rs_uvm_r620_nr_kick(void) {}
 void nv_rs_uvm_r620_nr_work_disarm(void) {}
 void nv_rs_uvm_r620_nr_work_stop(void) {}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_cold_capabilities, void *, bool, u32 *, bool *, bool *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_int_read32_irq, void *, u64, u32 *)
+/* The word read before a GPPut store in system memory; its value is never looked at. */
+int nv_rs_pci_bar1_int_read32_irq(void *, u64, u32 *value)
+{
+    *value = 0;
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_int_write32_irq, void *, u64, u32)
 void nv_rs_pci_context_wc_flush(void) {}
 

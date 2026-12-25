@@ -536,6 +536,14 @@ impl Ring {
         }
     }
 
+    /// The payload of the oldest pending push while [`Self::reserve`] has no room for a new one. Its completion frees
+    /// its GPFIFO entry and its pushbuffer bytes.
+    pub fn oldest_if_full(&self) -> Option<u64> {
+        self.reserve()
+            .is_err()
+            .then(|| self.entries[self.gpu_get as usize].payload)
+    }
+
     /// A push of `bytes` (> 0, at most [`MAX_PUSH_BYTES`]) written at `offset` (from [`Self::reserve`]) is submitted:
     /// `++tracking_sem.queued_value` is its payload, its GPFIFO entry is `cpu_put`, and `cpu_put` moves on
     /// (`uvm_channel_end_push`, uvm_channel.c:1513-1563). Returns (the GPFIFO slot, the payload, the new put).

@@ -2379,9 +2379,6 @@ pub(crate) struct PendingBlockMap {
 pub(crate) struct FaultBatchState {
     pub maps: [PendingBlockMap; FAULT_BATCH_MAX_MAPS],
     pub n_maps: usize,
-    /// Index of the oldest unwaited entry in `maps[..n_maps]` (O8a R13.1 oldest-first `-EBUSY`
-    /// ring-full drain; entries `0..next_wait_idx` were already confirmed complete by `wait_ce_ticket`).
-    pub next_wait_idx: usize,
     pub inval_pdbs: [uvm_push::Phys; FAULT_BATCH_MAX_INVAL_PDBS],
     pub n_inval_pdbs: usize,
 }
@@ -2389,22 +2386,7 @@ pub(crate) struct FaultBatchState {
 impl FaultBatchState {
     pub(crate) fn reset(&mut self) {
         self.n_maps = 0;
-        self.next_wait_idx = 0;
         self.n_inval_pdbs = 0;
-    }
-
-    /// Returns the oldest queued CE map that has not yet been awaited (`maps[next_wait_idx]`).
-    #[inline]
-    fn next_oldest_to_wait(&self) -> Option<PendingBlockMap> {
-        let count = self.n_maps.min(FAULT_BATCH_MAX_MAPS);
-        (self.next_wait_idx < count).then(|| self.maps[self.next_wait_idx])
-    }
-
-    /// Advances `next_wait_idx` after confirming `maps[next_wait_idx]`'s CE ticket completed.
-    #[inline]
-    fn mark_oldest_waited(&mut self) {
-        let count = self.n_maps.min(FAULT_BATCH_MAX_MAPS);
-        self.next_wait_idx = self.next_wait_idx.saturating_add(1).min(count);
     }
 
     /// Deduplicates `pdb` into `inval_pdbs` so all Upgrade mappings for the same GPU VA space
@@ -2463,33 +2445,6 @@ fn stage2_block_map_valid(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> (boo
     (clear_ce, still_valid)
 }
 
-/// Submits an async CE populate push, draining ONLY the oldest unwaited queued CE ticket(s)
-/// (`batch.maps[next_wait_idx]`) on `-EBUSY` (`-16`, `submitted == None`) so newer in-flight
-/// pipelined CE copies keep running on the GPU while ring room is freed (O8a R13.1).
-/// Returns `Ok(Ok((build, payload)))` on submit success, `Ok(Err(submit_err))` on submit error,
-/// or `Err(wait_errno)` if awaiting an earlier queued ticket failed (leaving `next_wait_idx`
-/// unchanged so Stage 2 still records `BLOCK_LEAKED` for that entry).
-fn submit_ce_with_ebusy_drain(
-    mut batch: Option<&mut FaultBatchState>,
-    mut submit: impl FnMut() -> Result<(u64, u64), S5CeErr>,
-    mut wait_oldest: impl FnMut(PendingBlockMap) -> Result<(), S5CeErr>,
-) -> Result<Result<(u64, u64), S5CeErr>, i32> {
-    let mut res = submit();
-    while let Err(ref err) = res
-        && err.errno == -16
-        && err.submitted.is_none()
-        && let Some(bs) = batch.as_deref_mut()
-        && let Some(oldest) = bs.next_oldest_to_wait()
-    {
-        if let Err(werr) = wait_oldest(oldest) {
-            return Err(werr.errno);
-        }
-        bs.mark_oldest_waited();
-        res = submit();
-    }
-    Ok(res)
-}
-
 /// Stage 2 of the O8a fault-batch CE pipeline: waits for each queued async CE DMA in FIFO order
 /// (overlapping CPU 2 MiB VID PTE installation of earlier blocks with remaining in-flight CE DMAs),
 /// strictly installing each VID PTE only AFTER its CE DMA completes (zero stale-PTE race), clearing
@@ -2502,19 +2457,15 @@ pub(crate) fn finish_fault_batch_maps(
 ) -> Result<(), i32> {
     let count = batch.n_maps.min(FAULT_BATCH_MAX_MAPS);
     if count == 0 {
-        batch.next_wait_idx = 0;
         return Ok(());
     }
-    let already_waited = batch.next_wait_idx.min(count);
     let mut first_err: Option<i32> = None;
     let full_mask = PageMask {
         words: [u64::MAX; 8],
     };
     for idx in 0..count {
         let m = batch.maps[idx];
-        if idx >= already_waited
-            && let Err(err) = wait_ce_ticket(gpu_id, m.ce_build, m.ce_payload)
-        {
+        if let Err(err) = wait_ce_ticket(gpu_id, m.ce_build, m.ce_payload) {
             // Mark BLOCK_LEAKED under ManagedRead + BlockGuard (`last_ce_payload` already saved in Stage 1).
             let r = ManagedRead::lock();
             let table = ranges(&r);
@@ -2593,7 +2544,6 @@ pub(crate) fn finish_fault_batch_maps(
         }
     }
     batch.n_maps = 0;
-    batch.next_wait_idx = 0;
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -5449,27 +5399,15 @@ fn execute_make_resident_gpu_inner(
                         Ok(v) => v,
                         Err(_) => return S5ExecOutcome::NoMemory,
                     };
-                    let submit = match submit_ce_with_ebusy_drain(
-                        batch.as_deref_mut(),
-                        || {
-                            ce_populate_vram_async(
-                                gpu_id,
-                                chunk.phys_base,
-                                &scratch.masks.zero_pages,
-                                &scratch.masks.copy_pages,
-                                chunk2m,
-                                first_dma,
-                                &scratch.dma_addrs,
-                            )
-                        },
-                        |oldest| {
-                            wait_ce_ticket(gpu_id, oldest.ce_build, oldest.ce_payload).map(|_| ())
-                        },
+                    match ce_populate_vram_async(
+                        gpu_id,
+                        chunk.phys_base,
+                        &scratch.masks.zero_pages,
+                        &scratch.masks.copy_pages,
+                        chunk2m,
+                        first_dma,
+                        &scratch.dma_addrs,
                     ) {
-                        Ok(res) => res,
-                        Err(errno) => return S5ExecOutcome::ChannelErr(errno),
-                    };
-                    match submit {
                         Ok((build, payload)) => {
                             // Record CE tracker on S5Block immediately before any later step or BlockGuard drop (I4).
                             if s5.residency.last_ce_payload != 0
@@ -7762,103 +7700,6 @@ mod r13_tests {
         assert_eq!(n, 2);
         assert!(!zero_flags[0]);
         assert!(zero_flags[1]);
-    }
-
-    #[test]
-    fn o8a_ebusy_drain_waits_oldest_first_and_preserves_inflight_pipeline() {
-        let (_, base_m) = make_s5_and_pending();
-        let mut batch = FaultBatchState {
-            maps: [base_m; FAULT_BATCH_MAX_MAPS],
-            n_maps: 0,
-            next_wait_idx: 0,
-            inval_pdbs: [uvm_push::Phys::ZERO; FAULT_BATCH_MAX_INVAL_PDBS],
-            n_inval_pdbs: 0,
-        };
-        for payload in [10u64, 20, 30, 40] {
-            let mut m = base_m;
-            m.ce_payload = payload;
-            assert!(batch.push_pending_map(m));
-        }
-
-        // First submit hits -EBUSY twice before ring space frees up: must drain oldest [10, 20]
-        // and leave [30, 40] in flight (never waiting on newest payload 40!).
-        let mut attempts = 0usize;
-        let mut waited = [0u64; 8];
-        let mut n_waited = 0usize;
-        let res = submit_ce_with_ebusy_drain(
-            Some(&mut batch),
-            || {
-                attempts += 1;
-                if attempts <= 2 {
-                    Err(S5CeErr {
-                        errno: -16,
-                        submitted: None,
-                    })
-                } else {
-                    Ok((7, 50))
-                }
-            },
-            |oldest| {
-                waited[n_waited] = oldest.ce_payload;
-                n_waited += 1;
-                Ok(())
-            },
-        );
-        assert!(matches!(res, Ok(Ok((7, 50)))));
-        assert_eq!(attempts, 3);
-        assert_eq!(&waited[..n_waited], &[10, 20]);
-        assert_eq!(batch.next_wait_idx, 2);
-
-        // Second -EBUSY in the same batch resumes at index 2 (payload 30), never re-waiting 10/20.
-        let mut attempts2 = 0usize;
-        n_waited = 0;
-        let res2 = submit_ce_with_ebusy_drain(
-            Some(&mut batch),
-            || {
-                attempts2 += 1;
-                if attempts2 == 1 {
-                    Err(S5CeErr {
-                        errno: -16,
-                        submitted: None,
-                    })
-                } else {
-                    Ok((7, 60))
-                }
-            },
-            |oldest| {
-                waited[n_waited] = oldest.ce_payload;
-                n_waited += 1;
-                Ok(())
-            },
-        );
-        assert!(matches!(res2, Ok(Ok((7, 60)))));
-        assert_eq!(&waited[..n_waited], &[30]);
-        assert_eq!(batch.next_wait_idx, 3);
-
-        // Wait failure (-ETIMEDOUT) returns Err(-110) and leaves next_wait_idx at 3 so Stage 2
-        // still handles BLOCK_LEAKED for payload 40.
-        let res3 = submit_ce_with_ebusy_drain(
-            Some(&mut batch),
-            || {
-                Err(S5CeErr {
-                    errno: -16,
-                    submitted: None,
-                })
-            },
-            |oldest| {
-                assert_eq!(oldest.ce_payload, 40);
-                Err(S5CeErr {
-                    errno: -110,
-                    submitted: Some((oldest.ce_build, oldest.ce_payload)),
-                })
-            },
-        );
-        assert!(matches!(res3, Err(-110)));
-        assert_eq!(batch.next_wait_idx, 3);
-
-        batch.reset();
-        assert_eq!(batch.n_maps, 0);
-        assert_eq!(batch.next_wait_idx, 0);
     }
 
     #[test]

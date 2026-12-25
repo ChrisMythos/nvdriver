@@ -434,6 +434,47 @@ impl Drop for Producer {
     }
 }
 
+/// The producer, taken while the ring has room for one more push. While it has none, the oldest pending push is waited
+/// for with the producer dropped, as stock waits for room instead of failing the push (`claim_chunk`,
+/// uvm_pushbuffer.c:286-305). `oldest_if_full` says under the producer which payload that is ([`oldest_if_full`]).
+fn producer_with_room<C>(
+    c: &mut C,
+    oldest_if_full: impl Fn(&mut C) -> Result<Option<u64>, i32>,
+    wait: impl Fn(&mut C, u64) -> Result<(), i32>,
+) -> Result<Producer, i32> {
+    loop {
+        let producer = Producer::lock();
+        let Some(oldest) = oldest_if_full(c)? else {
+            return Ok(producer);
+        };
+        drop(producer);
+        wait(c, oldest)?;
+    }
+}
+
+/// The payload to wait for before `g`'s ring takes another push, after its progress is read; `None`: there is room.
+/// Under the producer. EIO: the channel is not Ready.
+fn oldest_if_full(g: &mut Ga10xGpu) -> Result<Option<u64>, i32> {
+    if g.uvmch.state != ChState::Ready {
+        return Err(EIO);
+    }
+    poll(g).ok_or(EIO)?;
+    Ok(g.uvmch.ring.oldest_if_full())
+}
+
+/// [`producer_with_room`] for a caller without the RM API node's lock: the channel is found again after every wait.
+fn live_producer_with_room(gpu_id: u32) -> Result<Producer, i32> {
+    producer_with_room(
+        &mut 0u64,
+        |build| {
+            let g = live(gpu_id, None).ok_or(EIO)?;
+            *build = LIVE_BUILD.load(Ordering::Acquire);
+            oldest_if_full(g)
+        },
+        |build, oldest| wait_live(gpu_id, *build, oldest),
+    )
+}
+
 /// A push's words, stored one at a time with a volatile write into the pushbuffer region the push reserved
 /// (`uvm_push::Sink`). The region is the push's alone and no GPFIFO entry covers it until the push is submitted, so a
 /// method an encoder refuses halfway (Full) leaves words the GPU never fetches (step A review d); `cap` keeps every
@@ -500,18 +541,21 @@ pub(crate) struct Pushing {
 
 /// `uvm_push_begin` (uvm_push.c): the ring producer, a GPFIFO entry and `uvm_channel::MAX_PUSH_BYTES` of pushbuffer
 /// reserved (`Ring::reserve`), after the progress is read. The push takes at most `uvm_channel::BODY_DWORDS` of methods,
-/// so its end always fits. EIO: the channel is not Ready; EBUSY: no GPFIFO entry or pushbuffer room (wait for earlier
-/// pushes first).
+/// so its end always fits. A full ring is waited for ([`producer_with_room`]). EIO: the channel is not Ready, or left
+/// Ready meanwhile; ETIMEDOUT: the push waited for did not complete.
 pub(crate) fn begin_push(g: &mut Ga10xGpu) -> Result<Pushing, i32> {
-    begin_push_held(g, Producer::lock())
+    let producer = producer_with_room(g, oldest_if_full, |g, oldest| {
+        wait(g, oldest, uc::WAIT_SPIN_US).map(|_| ())
+    })?;
+    begin_push_held(g, producer)
 }
 
-/// [`begin_push`] under the producer `producer` the caller took first (it looked the channel up under it, [`live`]).
+/// [`begin_push`] under the producer `producer` the caller took with room in the ring ([`live_producer_with_room`]; it
+/// looked the channel up under it, [`live`]).
 fn begin_push_held(g: &mut Ga10xGpu, producer: Producer) -> Result<Pushing, i32> {
     if g.uvmch.state != ChState::Ready || g.uvmch.ch.pb_cpu.is_null() {
         return Err(EIO);
     }
-    poll(g).ok_or(EIO)?;
     let offset = g.uvmch.ring.reserve().map_err(|_| ga10x_gsp::EBUSY)?;
     // `reserve` keeps the region inside the pushbuffer, which lies inside the mapped channel buffer
     let base = unsafe { g.uvmch.ch.pb_cpu.add((offset / 4) as usize) };
@@ -1807,7 +1851,9 @@ fn push_invalidate(gpu_id: u32, pdb: Phys, update: PteUpdate) -> uc::Pushed {
     // the channel found, BAR1 WC VIDMEM page tables flushed to FB, and the push begun, encoded,
     // ended and rung under one hold of the producer
     let (pci, build, payload) = {
-        let producer = Producer::lock();
+        let Ok(producer) = live_producer_with_room(gpu_id) else {
+            return uc::Pushed::NotSubmitted;
+        };
         let Some(g) = live(gpu_id, None) else {
             return uc::Pushed::NotSubmitted;
         };
@@ -1924,9 +1970,9 @@ pub(crate) fn push_inval_and_replay(
 /// makes its push: the channel found under the producer ([`live`]), the push begun, encoded, ended and rung under that
 /// one hold with the build's token ([`Token::Built`], no `g.sys`), then waited for with [`wait_live`], which takes the
 /// producer per poll only. Nothing but the producer is taken. Ok: the GPU executed the methods before the push's
-/// tracking semaphore release. Errors: EIO the channel is not Ready or left Ready meanwhile, EBUSY no GPFIFO entry or
-/// pushbuffer room, EINVAL / E2BIG an encoder refused (nothing submitted in these three), ETIMEDOUT not completed
-/// within 4 s (the channel Invalid), or the doorbell's EIO (the channel Invalid).
+/// tracking semaphore release. A full ring is waited for first ([`producer_with_room`]). Errors: EIO the channel is not
+/// Ready or left Ready meanwhile, EINVAL / E2BIG an encoder refused (nothing submitted in these two), ETIMEDOUT not
+/// completed within 4 s (the channel Invalid), or the doorbell's EIO (the channel Invalid).
 #[inline(never)]
 pub(crate) fn push_live(
     gpu_id: u32,
@@ -1960,7 +2006,7 @@ fn push_live_async_inner(
         errno,
         submitted: None,
     };
-    let producer = Producer::lock();
+    let producer = live_producer_with_room(gpu_id).map_err(not_submitted)?;
     let Some(g) = live(gpu_id, None) else {
         return Err(not_submitted(EIO));
     };
@@ -2422,7 +2468,12 @@ pub(crate) fn rc_triggered(g: &mut Ga10xGpu, rc: &RcTriggered) -> bool {
 /// The GPU's side of the channel, for host tests.
 #[cfg(test)]
 pub(crate) mod test_gpu {
+    use super::*;
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::AtomicBool;
     use nv_rs_core::gpu::uvm_push::{ce, host};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     /// What one method group of a push makes the GPU do.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2471,5 +2522,147 @@ pub(crate) mod test_gpu {
             at += 1 + count;
         }
         ops
+    }
+
+    /// A Ready channel with a thread as its GPU: it fetches the pushes behind GPPut, records what they do and releases
+    /// the tracking semaphore. It moves no memory.
+    pub(crate) struct Channel {
+        layer: *mut Ga10xGpu,
+        _buffer: Vec<u32>,
+        paused: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        ops: Arc<Mutex<Vec<Op>>>,
+        gpu: Option<thread::JoinHandle<()>>,
+        /// The doorbell's register.
+        _regs: ga10x_gsp::RegsFixture,
+    }
+
+    impl Channel {
+        pub(crate) fn up(gpu_id: u32) -> Self {
+            let regs = ga10x_gsp::RegsFixture::on();
+            let mut buffer = vec![0u32; uc::CHANNEL_SIZE as usize / 4];
+            // all-zero is a valid layer with nothing allocated ([`UvmCh`])
+            let layer = Box::into_raw(Box::<Ga10xGpu>::new_zeroed()).cast::<Ga10xGpu>();
+            let g = unsafe { &mut *layer };
+            g.gpu_id = gpu_id;
+            let ch = &mut g.uvmch.ch;
+            (ch.pb_cpu, ch.pb_bytes) = (buffer.as_mut_ptr(), uc::CHANNEL_SIZE);
+            (ch.token, ch.userd_sysmem) = (1, true);
+            {
+                let _p = Producer::lock();
+                set_state(g, ChState::Ready);
+            }
+            let (paused, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let ops = Arc::new(Mutex::new(Vec::new()));
+            let gpu = {
+                let (paused, stop, ops) = (paused.clone(), stop.clone(), ops.clone());
+                let base = buffer.as_mut_ptr() as usize;
+                thread::spawn(move || run(base, &paused, &stop, &ops))
+            };
+            Self {
+                layer,
+                _buffer: buffer,
+                paused,
+                stop,
+                ops,
+                gpu: Some(gpu),
+                _regs: regs,
+            }
+        }
+
+        /// While this is set the GPU fetches no push.
+        pub(crate) fn paused(&self) -> Arc<AtomicBool> {
+            self.paused.clone()
+        }
+
+        pub(crate) fn take_ops(&self) -> Vec<Op> {
+            core::mem::take(&mut *self.ops.lock().unwrap())
+        }
+    }
+
+    impl Drop for Channel {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.gpu.take().unwrap().join().unwrap();
+            {
+                let _p = Producer::lock();
+                set_state(unsafe { &mut *self.layer }, ChState::Off);
+            }
+            drop(unsafe { Box::from_raw(self.layer.cast::<MaybeUninit<Ga10xGpu>>()) });
+        }
+    }
+
+    fn run(base: usize, paused: &AtomicBool, stop: &AtomicBool, ops: &Mutex<Vec<Op>>) {
+        let word = |offset: u32| unsafe { (base as *mut u32).add(offset as usize / 4) };
+        let read = |offset: u32| unsafe { ptr::read_volatile(word(offset)) };
+        let mut get = 0u32;
+        while !stop.load(Ordering::SeqCst) {
+            if paused.load(Ordering::SeqCst) || get == read(uc::USERD_OFFSET + uc::USERD_GP_PUT) {
+                thread::sleep(core::time::Duration::from_micros(5));
+                continue;
+            }
+            fence(Ordering::SeqCst);
+            let entry = Ring::gp_entry_offset(get);
+            let (lo, hi) = (read(entry), read(entry + 4));
+            let start = (u64::from(hi & 0xff) << 32 | u64::from(lo & !3)) - uc::PB_VA;
+            let dwords = hi >> host::GP_ENTRY1_LENGTH_SHIFT & host::GP_ENTRY1_LENGTH_MAX;
+            let words: Vec<u32> = (0..dwords).map(|i| read(start as u32 + i * 4)).collect();
+            for op in decode(&words) {
+                ops.lock().unwrap().push(op);
+                if let Op::Release(payload) = op {
+                    fence(Ordering::SeqCst);
+                    unsafe { ptr::write_volatile(word(uc::SEMAPHORE_OFFSET), payload) };
+                }
+            }
+            get = (get + 1) % uc::GPFIFO_ENTRIES;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 512 copies of 4 KiB, what a block of scattered pages takes: some 36 of them fill the pushbuffer.
+    #[test]
+    fn a_push_waits_for_room_in_a_full_ring() {
+        const GPU: u32 = 0x00f1;
+        let gpu = test_gpu::Channel::up(GPU);
+        let paused = gpu.paused();
+        paused.store(true, Ordering::SeqCst);
+        let full = || {
+            let _p = Producer::lock();
+            live(GPU, None).unwrap().uvmch.ring.oldest_if_full().is_some()
+        };
+        let mut pushes = 0u64;
+        while !full() {
+            push_live_async(GPU, |p| {
+                for page in 0..512u64 {
+                    p.memcopy(
+                        Address::Physical(Aperture::Vid, page << 12),
+                        Address::Physical(Aperture::Sys, page << 13),
+                        0x1000,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            pushes += 1;
+        }
+        assert!(pushes > 8, "{pushes}");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(core::time::Duration::from_millis(20));
+                paused.store(false, Ordering::SeqCst);
+            });
+            let (_, payload) = push_live_async(GPU, |p| p.membar_sys()).unwrap();
+            assert_eq!(payload, pushes + 1);
+        });
+        let pdb = Phys {
+            address: 0x2000_0000,
+            aperture: uc::pdb_aperture(false),
+        };
+        assert_eq!(tlb_invalidate(GPU, pdb, PteUpdate::Upgrade), uc::Pushed::Completed);
+        assert_eq!(gpu.take_ops().last(), Some(&test_gpu::Op::Release(pushes as u32 + 2)));
     }
 }
