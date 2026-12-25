@@ -736,6 +736,8 @@ pub fn alloc_self_test_pair<T>(
 }
 /// How many contiguous-chunk copies the bandwidth pushes hold each way (2 MiB at order 9, or the fallback chunk size).
 pub const BANDWIDTH_COPIES: u32 = 8;
+/// Pushes of one copy each that the self-test queues to time a migrate's blocks without a wait between them.
+pub const QUEUED_COPIES: u32 = 32;
 /// The memset_8 value (`memset_8`'s two components, CONST_A the low word).
 pub const MEMSET_VALUE: u64 = 0xa5a5_5a5a_c3c3_3c3c;
 /// What the PRAMIN window writes into the memset page first, so the memset must change it.

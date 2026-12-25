@@ -1429,7 +1429,8 @@ fn over_budget(start: u64) -> Result<(), Fail> {
 /// 2. copies system -> video -> system for every power-of-two size from 4 KiB up to the allocated contiguous chunk
 ///    size (2 MiB at order 9, or 64 KiB / 4 KiB after fallback), each with one DMA mapping (COHERENT_SYSMEM physical),
 ///    each checked with a checksum of the whole size;
-/// 3. bandwidth: eight copies of that contiguous chunk size in one push, each way (the CE's MB/s, unknown U9);
+/// 3. bandwidth: eight copies of that contiguous chunk size in one push, each way (the CE's MB/s, unknown U9), then
+///    [`queued_copies`];
 /// 4. [`uc::SCATTER_PAGES`] scattered 4 KiB system pages through the IOMMU, one copy each, into video memory and back
 ///    in reverse page order, every page checked;
 /// 5. 64 empty pushes (only the tracking semaphore release), their submit-to-completion round trip (unknown U10);
@@ -1586,6 +1587,16 @@ fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
     let h2d = push_wait(g, |p| copies(p, true)).map_err(err)?;
     let d2h = push_wait(g, |p| copies(p, false)).map_err(err)?;
     over_budget(start)?;
+    let (first, all) = queued_copies(g).map_err(err)?;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: queued copies, one push each (pushes, bytes each, first done ns, all done ns)\0",
+        u64::from(uc::QUEUED_COPIES),
+        u64::from(copy_bytes),
+        first,
+        all,
+    );
+    over_budget(start)?;
     // 4. scattered pages through the IOMMU, one copy each, into video memory and back in reverse page order
     let (n, nruns, sh2d, sd2h) = scatter_test(g, vram)?;
     ga10x_gsp::note(
@@ -1644,6 +1655,32 @@ fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
         0,
     );
     Ok(())
+}
+
+/// [`uc::QUEUED_COPIES`] copies to video memory, each in a push of its own as a migrate makes them
+/// (`uvm_managed::ce_populate_vram_async`), queued without a wait between them. The nanoseconds from the first doorbell
+/// until the first one and until all are done: what a block costs once the engine does not run dry.
+#[inline(never)]
+fn queued_copies(g: &mut Ga10xGpu) -> Result<(u64, u64), i32> {
+    let t = &g.uvmch.test;
+    let (vram, src_dma, bytes) = (t.vram, t.src_dma, u64::from(t.copy_bytes));
+    let start = ga10x_gsp::precise_ns();
+    let mut last = 0;
+    for _ in 0..uc::QUEUED_COPIES {
+        last = push(g, |p| {
+            p.set_flag(uvm_push::flag::CE_NEXT_PIPELINED);
+            p.set_membar(Membar::None);
+            p.memcopy(
+                Address::Physical(Aperture::Vid, vram),
+                Address::Physical(Aperture::Sys, src_dma),
+                bytes,
+            )
+        })?;
+    }
+    wait(g, last + 1 - u64::from(uc::QUEUED_COPIES), uc::WAIT_SPIN_US)?;
+    let first = ga10x_gsp::precise_ns().saturating_sub(start);
+    wait(g, last, u64::from(uc::QUEUED_COPIES) * uc::WAIT_SPIN_US)?;
+    Ok((first, ga10x_gsp::precise_ns().saturating_sub(start)))
 }
 
 /// The self-test's scattered pages (step 4): each 4 KiB system page, with a DMA mapping of its own through the
@@ -2622,6 +2659,53 @@ pub(crate) mod test_gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A push per copy, all of them queued before the first one is waited for.
+    #[test]
+    fn the_queue_measurement_makes_one_push_per_copy() {
+        use test_gpu::Op;
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+        const GPU: u32 = 0x00f2;
+        let gpu = test_gpu::Channel::up(GPU);
+        let g = live(GPU, None).unwrap();
+        // the self-test's pushes read the work-submit token from the notifier
+        let pci = unsafe { fixture_pci_create() };
+        g.sys.open(pci).unwrap();
+        g.uvmch.ch.notifier = g.sys.alloc(0x1000).unwrap();
+        let token = g.uvmch.ch.notifier + u64::from(ce_utils::WORK_SUBMIT_TOKEN_INFO32);
+        g.sys.write(token, &g.uvmch.ch.token.to_le_bytes()).unwrap();
+        let t = &mut g.uvmch.test;
+        (t.vram, t.src_dma, t.copy_bytes) = (0x4000_0000, 0x20_0000, uc::SELF_TEST_BYTES);
+        let paused = gpu.paused();
+        paused.store(true, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let queued = || {
+                    let _p = Producer::lock();
+                    live(GPU, None).unwrap().uvmch.ring.queued
+                };
+                std::thread::sleep(core::time::Duration::from_millis(50));
+                let before_the_first_is_done = queued();
+                paused.store(false, Ordering::SeqCst);
+                assert_eq!(before_the_first_is_done, u64::from(uc::QUEUED_COPIES));
+            });
+            let (first, all) = queued_copies(g).unwrap();
+            assert!(0 < first && first <= all);
+        });
+        let copy = Op::Copy {
+            dst: 0x4000_0000,
+            src: 0x20_0000,
+            bytes: uc::SELF_TEST_BYTES,
+            pipelined: true,
+        };
+        let expected: Vec<Op> = (1..=uc::QUEUED_COPIES).flat_map(|n| [copy, Op::Release(n)]).collect();
+        assert_eq!(gpu.take_ops(), expected);
+        assert!(g.sys.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
 
     /// 512 copies of 4 KiB, what a block of scattered pages takes: some 36 of them fill the pushbuffer.
     #[test]
