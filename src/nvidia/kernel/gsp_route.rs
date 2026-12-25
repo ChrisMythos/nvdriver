@@ -1013,9 +1013,9 @@ const PERF_BOOST_FLAGS_CUDA: u8 = 1 << 4;
 /// one boost, which has no end once one of them had none. They are counted, also after a finite one ran out, and the
 /// boost ends only after as many CLEARs. A CLEAR too many is refused, but ends the boost of another program. Measured
 /// on the GSP-RM of 620.85.02, also for requests of different priority. Requests without the CUDA flag are not counted:
-/// each replaces the last one of its client, and a CLEAR after its end does nothing. If a subdevice asks for both
-/// kinds, a CLEAR reaches only the CUDA ones and the other one goes on (read in 580 only, which does not have the
-/// MULTIMEDIA flag of 620).
+/// each replaces the last one of its client, but goes on without an end if that one had none, and a CLEAR after its end
+/// does nothing. If a subdevice asks for both kinds, a CLEAR reaches only the CUDA ones and the other one goes on (read
+/// in 580 only, which does not have the MULTIMEDIA flag of 620).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PerfBoosts {
     /// The flags of the last request.
@@ -1024,6 +1024,9 @@ struct PerfBoosts {
     infinite: bool,
     held: u16,
     paused: u16,
+    /// Those that a sleep took back, or may have, and that did not return. The program does not know it, and its CLEAR
+    /// for one of them would end the boost of another program.
+    lost: u16,
 }
 
 impl PerfBoosts {
@@ -1032,17 +1035,19 @@ impl PerfBoosts {
         infinite: false,
         held: 0,
         paused: 0,
+        lost: 0,
     };
 
-    /// GSP-RM answered a request or a CLEAR with status `st`.
-    fn answered(&mut self, flags: u32, duration: u32, st: u32) {
+    /// GSP-RM answered a request or a CLEAR with status `st`. `None`: it is not known what it did, and no CLEAR is to
+    /// follow for what it may not hold.
+    fn answered(&mut self, flags: u32, duration: u32, st: Option<u32>) {
         let flags = flags as u8;
         if flags & PERF_BOOST_FLAGS_CMD == 0 {
             // refused: GSP-RM holds none any more
-            self.held = if st == 0 { self.held.saturating_sub(1) } else { 0 };
+            self.held = if st.is_none_or(|st| st == 0) { self.held.saturating_sub(1) } else { 0 };
             return;
         }
-        if st != 0 {
+        if st != Some(0) {
             return;
         }
         let more = self.held > 0 && (self.flags ^ flags) & PERF_BOOST_FLAGS_CUDA == 0;
@@ -1066,6 +1071,18 @@ impl PerfBoosts {
         if self.infinite || self.flags & PERF_BOOST_FLAGS_CUDA != 0 {
             self.paused = self.paused.saturating_add(1);
         }
+    }
+
+    /// `count` requests did not return from a sleep.
+    fn lose(&mut self, count: u16) {
+        self.lost = self.lost.saturating_add(count);
+    }
+
+    /// Whether a CLEAR of the program with these flags is for a lost request, which it then ends.
+    fn clears_lost(&mut self, flags: u32) -> bool {
+        let lost = flags as u8 & PERF_BOOST_FLAGS_CMD == 0 && self.lost > 0;
+        self.lost -= u16::from(lost);
+        lost
     }
 
     /// The flags and the duration of the next request to repeat after the sleep. A CUDA boost with an end returns only
@@ -3113,7 +3130,8 @@ fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8]) -> Result<u32, i32> 
         Err(st) => return Ok(st),
     };
     let (client, object) = (table()[slot].client, table()[slot].object);
-    let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+    let r = g.rm_control_staged(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+    let r = r.map_err(|(e, _)| e);
     trace(
         b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
         object,
@@ -3121,15 +3139,14 @@ fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8]) -> Result<u32, i32> 
         duration,
         status(r),
     );
-    if let Ok(st) = r {
-        table()[slot].perf_boosts.answered(flags, duration, st);
-    }
+    table()[slot].perf_boosts.answered(flags, duration, r.ok().filter(|&st| st != ST_TIMEOUT));
     r
 }
 
 /// At most this many boosts are taken back for a sleep, each with one RPC: a program can ask for any number.
 const MAX_PAUSED_PERF_BOOSTS: u32 = if cfg!(test) { 8 } else { 1024 };
 
+/// [`perf_boost`] for a sleep. An error if it is not known what GSP-RM did.
 fn perf_boost_for_sleep(g: &mut Ga10xGpu, slot: usize, flags: u32, duration: u32) -> Result<u32, i32> {
     let mut params = [0u8; fw::LEN_INTERNAL_PERF_BOOST_SET_2X];
     wr(&mut params, 0, flags);
@@ -3145,7 +3162,7 @@ fn perf_boost_for_sleep(g: &mut Ga10xGpu, slot: usize, flags: u32, duration: u32
             u64::from(err(r)),
         );
     }
-    r
+    if r == Ok(ST_TIMEOUT) { Err(crate::ga10x_gsp::ETIMEDOUT) } else { r }
 }
 
 /// Takes back the clock boosts that programs hold on a GPU that stays on during a sleep: a program that is frozen does
@@ -3163,18 +3180,27 @@ pub(crate) fn pause_perf_boosts(g: &mut Ga10xGpu) {
                 return;
             }
             left -= 1;
-            match perf_boost_for_sleep(g, slot, flags, 0) {
-                Ok(0) => table()[slot].perf_boosts.pause(),
-                Ok(_) => break,
-                Err(_) => return,
+            let held = table()[slot].perf_boosts.held;
+            let r = perf_boost_for_sleep(g, slot, flags, 0);
+            let boosts = &mut table()[slot].perf_boosts;
+            match r {
+                Ok(0) => boosts.pause(),
+                Ok(_) => {
+                    boosts.lose(held);
+                    break;
+                }
+                Err(_) => {
+                    boosts.lose(1);
+                    return;
+                }
             }
         }
     }
 }
 
 /// Asks again for the boosts that [`pause_perf_boosts`] took back and whose subdevice still exists. What is left of a
-/// subdevice that GSP-RM refuses, or of all of them once it does not answer, is only forgotten. The caller holds the RM
-/// API node lock.
+/// subdevice that GSP-RM refuses, or of all of them once it does not answer, is lost: the program's CLEAR for it is
+/// answered without GSP-RM. The caller holds the RM API node lock.
 pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
     let mut answers = true;
     for slot in 0..mirror_hi() {
@@ -3186,6 +3212,9 @@ pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
             if ok {
                 let r = perf_boost_for_sleep(g, slot, flags, duration);
                 (ok, answers) = (r == Ok(0), r.is_ok());
+            }
+            if !ok {
+                table()[slot].perf_boosts.lose(1);
             }
         }
     }
@@ -4288,7 +4317,8 @@ pub(crate) fn pre_for_file(
         }
         // Return GSP-RM's status directly rather than falling back to the software no-op stub.
         fw::CMD_PERF_BOOST if m.class == 0x2080 => {
-            wr(top, 28, status(perf_boost(g, m_slot, params)));
+            let lost = params.len() >= 8 && table()[m_slot].perf_boosts.clears_lost(rd(params, 0));
+            wr(top, 28, if lost { 0 } else { status(perf_boost(g, m_slot, params)) });
             return Some(0);
         }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: deprecated v1 (`{ count; NvP64 list; }`), converted per
@@ -17161,7 +17191,7 @@ mod tests {
         const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
         // (requests, flags of the CLEARs for a sleep, requests after it)
         type Requests = &'static [(u32, u32)];
-        let cases: [(Requests, &[u32], Requests); 12] = [
+        let cases: [(Requests, &[u32], Requests); 13] = [
             (&[], &[], &[]),
             // libcuda's pair
             (&[(0x12, INF)], &[0x10], &[(0x12, INF)]),
@@ -17178,42 +17208,44 @@ mod tests {
             // others replace each other, and a CLEAR ends what is left
             (&[(2, INF), (1, INF)], &[0], &[(1, INF)]),
             (&[(2, INF), (2, INF), (0, 0), (0, 0)], &[], &[]),
+            // but none gives an end to one that had none
+            (&[(2, INF), (1, 5)], &[0], &[(1, INF)]),
             // after one of them, a CLEAR reaches only the CUDA one
             (&[(2, INF), (0x12, 5)], &[0x10], &[(0x12, 0)]),
         ];
         for (requests, clears, again) in cases {
             let mut b = PerfBoosts::NONE;
             for &(flags, duration) in requests {
-                b.answered(flags, duration, 0);
+                b.answered(flags, duration, Some(0));
             }
             // a second sleep finds what the first one found
             for _ in 0..2 {
                 for &flags in clears {
                     assert_eq!(b.clear_flags(), Some(flags), "{requests:x?}");
-                    b.answered(flags, 0, 0);
+                    b.answered(flags, 0, Some(0));
                     b.pause();
                 }
                 assert_eq!(b.clear_flags(), None, "{requests:x?}");
                 for &(flags, duration) in again {
                     assert_eq!(b.unpause(), Some((flags, duration)), "{requests:x?}");
-                    b.answered(flags, duration, 0);
+                    b.answered(flags, duration, Some(0));
                 }
                 assert_eq!(b.unpause(), None, "{requests:x?}");
             }
         }
         // one with an end that is not for CUDA is taken back, but does not return
         let mut b = PerfBoosts::NONE;
-        b.answered(2, 2, 0);
+        b.answered(2, 2, Some(0));
         assert_eq!(b.clear_flags(), Some(0));
-        b.answered(0, 0, 0);
+        b.answered(0, 0, Some(0));
         b.pause();
         assert_eq!((b.clear_flags(), b.unpause()), (None, None));
         // a refused request is not held, and after a refused CLEAR nothing is
         let mut b = PerfBoosts::NONE;
-        b.answered(0x12, INF, 0xffff);
+        b.answered(0x12, INF, Some(0xffff));
         assert_eq!(b, PerfBoosts::NONE);
         for (flags, st) in [(0x12, 0), (0x12, 0), (0x10, 0xffff)] {
-            b.answered(flags, INF, st);
+            b.answered(flags, INF, Some(st));
         }
         assert_eq!(b.clear_flags(), None);
     }
@@ -17316,7 +17348,7 @@ mod tests {
             let other = Mirror { gpu: gpu + 1, client: 0xc1d0_0047, object: BOOST_SUB, class: 0x2080, ..EMPTY };
             assert!(add(other));
             let other = find_slot(0xc1d0_0047, BOOST_SUB).unwrap();
-            table()[other].perf_boosts.answered(0x12, INF, 0);
+            table()[other].perf_boosts.answered(0x12, INF, Some(0));
             table()[other].perf_boosts.pause();
             let before = table()[other].perf_boosts;
             // its slot stays empty, with others behind it
@@ -17383,7 +17415,7 @@ mod tests {
         const REFUSED: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0xffff);
         let gpu = 0xd23;
         let [a, b, c] = [0xc1d0_0061, 0xc1d0_0062, 0xc1d0_0063];
-        let mut rpcs = [BOOST_OK; 12];
+        let mut rpcs = [BOOST_OK; 16];
         (rpcs[6], rpcs[8]) = (REFUSED, REFUSED);
         let sent = with_boost_gpu(gpu, &[a, b, c], &rpcs, |node| {
             for client in [a, a, b, c] {
@@ -17393,10 +17425,16 @@ mod tests {
                 ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
                 ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
             }
+            // both of `a` and the one of `b` are lost: GSP-RM gets the CLEAR for the new one, for `c`, and one too many
+            assert_eq!(program_boost(node, a, 0x12, INF), 0);
+            for client in [a, a, a, b, c, b] {
+                assert_eq!(program_boost(node, client, 0x10, 0), 0);
+            }
         });
         let (off, on) = (boost_cleared, boost_renewed);
         // the CLEAR for `b` is refused, then the first request for `a`: neither holds one in the second sleep
-        assert_eq!(sent[4..], [off(a), off(a), off(b), off(c), on(a), on(c), off(c), on(c)]);
+        assert_eq!(sent[4..12], [off(a), off(a), off(b), off(c), on(a), on(c), off(c), on(c)]);
+        assert_eq!(sent[12..], [on(a), off(a), off(c), off(b)]);
     }
 
     #[test]
@@ -17416,9 +17454,35 @@ mod tests {
                 ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
                 ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
                 ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+                // the one that GSP-RM was not asked about is still held
+                let boosts = clients.map(|client| table()[find_slot(client, BOOST_SUB).unwrap()].perf_boosts);
+                let last = if answers == 1 { (1, 0) } else { (0, 1) };
+                assert_eq!(boosts.map(|b| (b.held, b.lost)), [(0, 1), (0, 1), last]);
+                assert_eq!(program_boost(node, b, 0x10, 0), 0);
             });
             assert_eq!(sent[3..], *want);
         }
+    }
+
+    #[test]
+    fn a_timeout_status_is_no_answer_about_a_boost() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const TIMEOUT: (u32, u32) = (fw::function::GSP_RM_CONTROL, ST_TIMEOUT);
+        let gpu = 0xd26;
+        let [a, b] = [0xc1d0_0091, 0xc1d0_0092];
+        // the program's own CLEAR, then the one of the sleep for its other boost
+        let rpcs = [BOOST_OK, BOOST_OK, BOOST_OK, TIMEOUT, TIMEOUT];
+        let sent = with_boost_gpu(gpu, &[a, b], &rpcs, |node| {
+            for client in [a, a, b] {
+                assert_eq!(program_boost(node, client, 0x12, INF), 0);
+            }
+            assert_eq!(program_boost(node, a, 0x10, 0), ST_TIMEOUT);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            let boosts = [a, b].map(|client| table()[find_slot(client, BOOST_SUB).unwrap()].perf_boosts);
+            assert_eq!(boosts.map(|b| (b.held, b.paused, b.lost)), [(0, 0, 1), (1, 0, 0)]);
+        });
+        assert_eq!(sent[3..], [boost_cleared(a), boost_cleared(a)]);
     }
 
     #[test]
@@ -17429,7 +17493,7 @@ mod tests {
         let sent = with_boost_gpu(gpu, &[client], &[BOOST_OK; 2 * MAX], |_| {
             let slot = find_slot(client, BOOST_SUB).unwrap();
             for _ in 0..=MAX {
-                table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, 0);
+                table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, Some(0));
             }
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
