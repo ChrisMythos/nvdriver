@@ -560,6 +560,10 @@ struct SysmemPageTree {
     has_pending_splits: bool,
     /// An external-map rollback TLB invalidate failed: block further GPU use until an invalidate succeeds.
     tlb_rollback_pending: bool,
+    /// A migrate runs that writes PTEs and invalidates only at its end. A GPU fault on one of them needs an invalidate
+    /// with its replay, or it may repeat on the same old TLB entry until then. Stock's replay waits for the push with
+    /// the PTEs and their invalidate (uvm_gpu_replayable_faults.c:1663, 502).
+    migrate_inval_held: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -606,6 +610,7 @@ impl SysmemPageTree {
             unmapped_lost: false,
             has_pending_splits: false,
             tlb_rollback_pending: false,
+            migrate_inval_held: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
             closed_owner: 0,
@@ -1066,6 +1071,7 @@ impl SysmemPageTree {
         self.unmapped_lost = false;
         self.has_pending_splits = false;
         self.tlb_rollback_pending = false;
+        self.migrate_inval_held = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
         if !dev.is_null() {
@@ -4726,7 +4732,7 @@ pub struct MigratePass {
 }
 
 impl MigratePass {
-    /// The blocks one pass without the RM API node's lock moves, about 2 ms of copies. Another UVM call may wait for
+    /// The blocks one pass without the RM API node's lock moves, about 1.3 ms of copies. Another UVM call may wait for
     /// `nv_rs_uvm_lock` with the node's lock held, and must not hold up the RM calls of all programs for longer.
     const BLOCKS: u64 = 16;
     /// The most chunks one pass with the node's lock asks RM for.
@@ -4914,6 +4920,12 @@ impl KernelUvmBackend {
 /// With `pass` and only blocks that can be in video memory, a pass with the node's lock fills the pool and does at most
 /// one block, the one the pass before could not finish. Where that one stopped for a page table, the block is copied
 /// already and is only mapped. MORE_PROCESSING_REQUIRED: the next pass goes on without the lock.
+///
+/// A migrate queues its copies in a window ([`uvm_managed::MIGRATE_WINDOW`]) and writes each PTE when the copy is done.
+/// However the call ends, here the rest of the window is finished first, then one invalidate covers all its PTEs: the
+/// caller may write its semaphore. Until then an old TLB entry only makes the GPU fault, and that fault's replay brings
+/// an invalidate ([`SysmemPageTree::migrate_inval_held`]). A block of the window that got no PTE is where the next pass
+/// begins, also when the blocks behind it are done.
 #[inline(never)]
 fn managed_map_gpu(
     gpu_va_space: u64,
@@ -4925,19 +4937,90 @@ fn managed_map_gpu(
     if length == 0 {
         return Ok(status::OK);
     }
-    let locked = rmapi_lock_held();
-    let mut in_passes = pass.is_some();
-    let mut whole = MigratePass::default();
-    let pass = pass.unwrap_or(&mut whole);
-    let first = pass.at == 0;
-    pass.at = pass.at.max(base);
-    let only_chunks = mem::take(&mut pass.only_chunks);
+    // without a window every copy is waited for by itself
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut memory = matches!(need, nv_rs_core::uvm::managed::Need::MigrateToGpu)
+        .then(uvm_managed::migrate_window)
+        .flatten();
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut window = memory.as_mut().map(|memory| memory.get());
+    #[cfg(nv_rs_edu_guest)]
+    let mut window = None;
     let Some((owner, gpu_id, pdb)) = ({
         let mut g = PtGuard::lock();
-        find_tree_mut(&mut g, gpu_va_space).map(|t| (t.owner, t.gpu_id, t.pdb()))
+        find_tree_mut(&mut g, gpu_va_space).map(|t| {
+            t.migrate_inval_held = window.is_some();
+            (t.owner, t.gpu_id, t.pdb())
+        })
     }) else {
         return Ok(status::INVALID_STATE);
     };
+    let in_passes = pass.is_some();
+    let mut whole = MigratePass::default();
+    let pass = pass.unwrap_or(&mut whole);
+    let mut owed = false;
+    let mut st = managed_map_gpu_blocks(
+        gpu_va_space,
+        owner,
+        gpu_id,
+        base,
+        length,
+        need,
+        in_passes,
+        pass,
+        window.as_deref_mut(),
+        &mut owed,
+    );
+    let mut mapped = false;
+    if let Some(window) = window {
+        let rest = uvm_managed::finish_fault_batch_maps(gpu_id, window, 0);
+        st = st.and_then(|st| rest.map(|()| st));
+        mapped = window.n_inval_pdbs > 0;
+    }
+    let st = st.unwrap_or_else(|failed| {
+        (pass.at, pass.only_chunks) = (failed.window, false);
+        if failed.errno == uvm_managed::ENOMEM {
+            status::NO_MEMORY
+        } else {
+            status::INVALID_STATE
+        }
+    });
+    let invalidated = if owed {
+        flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade)
+    } else {
+        !mapped || uvm_managed::pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade).is_ok()
+    };
+    if let Some(tree) = find_tree_mut(&mut PtGuard::lock(), gpu_va_space) {
+        tree.migrate_inval_held = false;
+        tree.tlb_rollback_pending |= !invalidated;
+    }
+    if !invalidated && (st == status::OK || st == status::MORE_PROCESSING_REQUIRED) {
+        return Ok(nv_rs_core::rmapi::status::TIMEOUT);
+    }
+    Ok(st)
+}
+
+/// The blocks and pages of one [`managed_map_gpu`]. `window`: where a migrate queues its copies; the caller finishes
+/// what is left in it. `Err`: a block of the window that got no PTE. `owed`: other PTEs were written, and the caller,
+/// which has the RM API node's lock, invalidates.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn managed_map_gpu_blocks(
+    gpu_va_space: u64,
+    owner: usize,
+    gpu_id: u32,
+    base: u64,
+    length: u64,
+    need: nv_rs_core::uvm::managed::Need,
+    mut in_passes: bool,
+    pass: &mut MigratePass,
+    mut window: Option<&mut uvm_managed::FaultBatchState>,
+    owed: &mut bool,
+) -> Result<NvStatus, uvm_managed::BatchMapErr> {
+    let locked = rmapi_lock_held();
+    let first = pass.at == 0;
+    pass.at = pass.at.max(base);
+    let only_chunks = mem::take(&mut pass.only_chunks);
     {
         let mut g = PtGuard::lock();
         if let Some(tree) = find_tree_mut(&mut g, gpu_va_space) {
@@ -4986,7 +5069,15 @@ fn managed_map_gpu(
         };
         pass.at = pass.at.max(range.base);
         if range.tracked {
-            match uvm_managed::prefetch(&r, range, gpu_va_space, &mut pass.at, stop, need) {
+            match uvm_managed::prefetch(
+                &r,
+                range,
+                gpu_va_space,
+                &mut pass.at,
+                stop,
+                need,
+                window.as_deref_mut(),
+            ) {
                 Ok(uvm_managed::Prefetched::All(c)) => changed |= c,
                 Ok(uvm_managed::Prefetched::NeedChunk) if !locked => {
                     pass.only_chunks = true;
@@ -5002,10 +5093,22 @@ fn managed_map_gpu(
                     r = ManagedRead::lock();
                     continue;
                 }
-                Err(st) => {
-                    if uvm_managed::mode() >= 2 && locked {
-                        let _ = flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade);
+                Ok(uvm_managed::Prefetched::WindowFull) => {
+                    // the finish takes `managed_sem` itself, and the wait for a copy must not hold it
+                    drop(r);
+                    let keep = uvm_managed::MIGRATE_WINDOW - 1;
+                    if let Some(window) = window.as_deref_mut()
+                        && let Err(failed) =
+                            uvm_managed::finish_fault_batch_maps(gpu_id, window, keep)
+                    {
+                        *owed = changed;
+                        return Err(failed);
                     }
+                    r = ManagedRead::lock();
+                    continue;
+                }
+                Err(st) => {
+                    *owed = uvm_managed::mode() >= 2 && locked;
                     return Ok(st);
                 }
             }
@@ -5065,16 +5168,7 @@ fn managed_map_gpu(
         }
         va += PAGE_4K;
     }
-    drop(g);
-    if changed {
-        if !flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade) {
-            let mut g = PtGuard::lock();
-            if let Some(tree) = find_tree_mut(&mut g, gpu_va_space) {
-                tree.tlb_rollback_pending = true;
-            }
-            return Ok(nv_rs_core::rmapi::status::TIMEOUT);
-        }
-    }
+    *owed = changed;
     Ok(status::OK)
 }
 
@@ -6771,6 +6865,11 @@ enum TlbFlush {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn invalidate_route(gpu_id: u32) -> InvalidateRoute {
+    #[cfg(test)]
+    if crate::ga10x_uvmch::takes_pushes(gpu_id) {
+        // a test's channel is the one of an R620 GPU with `uvm_r620_kchan=2`
+        return InvalidateRoute::Push;
+    }
     uvm_channel::invalidate_route(
         crate::ga10x_uvmch::mode(),
         crate::ga10x::r620_gpu(gpu_id),
@@ -8152,7 +8251,7 @@ pub(crate) fn r620_finish_fault_batch(
     let Some(bs) = (unsafe { batch.as_mut() }) else {
         return Ok(());
     };
-    uvm_managed::finish_fault_batch_maps(gpu_id, bs)
+    uvm_managed::finish_fault_batch_maps(gpu_id, bs, 0).map_err(|e| e.errno)
 }
 
 #[cfg(not(nv_rs_edu_guest))]

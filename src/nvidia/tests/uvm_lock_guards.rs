@@ -213,6 +213,7 @@ fn the_fault_servicer_takes_no_global_lock() {
         (&r620, "nr_peek_pending"),
         (&managed, "service_fault"),
         (&managed, "service_fault_block"),
+        (&managed, "finish_fault_batch_maps"),
         (&managed, "pushed_only_invalidate"),
         // stage S4b: a lazy block's population on a GPU's first touch
         (&managed, "populate_counted"),

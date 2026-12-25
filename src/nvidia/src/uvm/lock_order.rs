@@ -4,9 +4,9 @@
 //! locks in rank order, respects leaf-lock nesting constraints, never lets servicer paths take the RM
 //! API node's lock, `mmap_lock`, `nv_rs_uvm_lock`, `ManagedWrite`, or the runtime worker, never makes
 //! an RPC under `managed_sem`, a block mutex, the page-tree lock, the fault service mutex, or the UVM
-//! channel's producer, and never waits for the poller to stop while holding a lock the poller (or a
-//! conflicting `ManagedWrite`) holds. Live kernel enforcement of these paths is separate from this
-//! pure core model.
+//! channel's producer, never waits for the poller to stop while holding a lock the poller (or a
+//! conflicting `ManagedWrite`) holds, and never waits for a queue of copies under `managed_sem` or
+//! anything behind it. Live kernel enforcement of these paths is separate from this pure core model.
 //!
 //! The order (plan: "RM API, mmap_lock, nv_rs_uvm_lock, managed_sem, block mutex, then pt_lock, the UvmCh ring mutex and
 //! the pool spinlock"), with the S3 fault service mutex where S3b put it (after `nv_rs_uvm_lock`), S5's leaf
@@ -105,6 +105,9 @@ pub enum Step {
     WorkerFallback,
     /// A push on the UVM kernel channel, waited for (takes and drops [`Lock::Producer`] itself).
     Push,
+    /// The wait for the oldest of several queued copies (`finish_fault_batch_maps`, for the fault service and for a
+    /// migrate to the GPU): takes and drops [`Lock::Producer`] per poll.
+    WaitQueuedCopy,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,
     /// `nv_rs_irq_quiesce` / `nv_rs_irq_close`: disables the IRQ and calls `synchronize_irq`, waiting for
@@ -412,9 +415,9 @@ pub const PATHS: &[Path] = &[
             Drop(Block),
             Take(Pt),
             Drop(Pt),
+            Drop(ManagedRead),
             Push,
             WorkerFallback,
-            Drop(ManagedRead),
             Drop(Uvm),
             Drop(RmapiNode),
         ],
@@ -773,6 +776,14 @@ pub const PATHS: &[Path] = &[
             Push,
             Drop(Block),
             Drop(ManagedRead),
+            // the end of the batch: each queued copy waited for, then its PTE
+            WaitQueuedCopy,
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Drop(Block),
+            Drop(ManagedRead),
             Push,
             Drop(FaultService),
         ],
@@ -831,6 +842,15 @@ pub const PATHS: &[Path] = &[
             Push,
             Drop(Block),
             Drop(ManagedRead),
+            // what is left in the window, as in `uvm_migrate_gpu_no_rm`
+            WaitQueuedCopy,
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Drop(Block),
+            Drop(ManagedRead),
+            Push,
             Drop(Uvm),
             Drop(RmapiNode),
         ],
@@ -843,6 +863,7 @@ pub const PATHS: &[Path] = &[
             Take(Uvm),
             Take(VramPool),
             Drop(VramPool),
+            // a block's copy is queued
             Take(ManagedRead),
             Take(Block),
             Take(Pt),
@@ -853,11 +874,45 @@ pub const PATHS: &[Path] = &[
             Take(CpuDma),
             Drop(CpuDma),
             Push,
+            Drop(Block),
+            // the window is full: the oldest copy is waited for without `ManagedRead`, then its block is mapped
+            Drop(ManagedRead),
+            WaitQueuedCopy,
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Drop(Block),
+            // a GPU fault was served for the block meanwhile: what is missing, as for a block that is not queued
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
             Take(Pt),
             Drop(Pt),
             Push,
             Drop(Block),
             Drop(ManagedRead),
+            // a block that is not queued: its own wait, PTEs and invalidate
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            // every end of the call: the rest of the window, then one invalidate for its PTEs
+            WaitQueuedCopy,
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Drop(Block),
+            Drop(ManagedRead),
+            Push,
             Drop(Uvm),
         ],
     },
@@ -1152,6 +1207,9 @@ pub enum Violation {
     ServicerTakes { at: usize },
     /// Step `at` waits for the poller to stop while holding a lock the poller takes.
     StopUnder { at: usize, lock: Lock },
+    /// Step `at` waits for a queued copy under `managed_sem` or a lock behind it. Several copies may be ahead of that
+    /// one, and the finish takes `managed_sem` next: a writer waiting between the two holds would be a deadlock.
+    CopyWaitUnder { at: usize, lock: Lock },
 }
 
 /// The locks no RPC may be made under (plan S4a: "No GSP-RM RPC is made under managed_sem or a block mutex"; the
@@ -1300,6 +1358,16 @@ pub fn check(p: &Path) -> Option<Violation> {
                     return Some(Violation::OutOfOrder { at });
                 }
             }
+            WaitQueuedCopy => {
+                if let Some(lock) = held[..n]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|l| l.rank() >= ManagedRead.rank())
+                {
+                    return Some(Violation::CopyWaitUnder { at, lock });
+                }
+            }
             StopPoller | QuiesceFaultIrq | StopNrWork => {
                 if p.servicer {
                     return Some(Violation::ServicerTakes { at });
@@ -1357,7 +1425,7 @@ pub fn edges(out: &mut [[bool; NUM_RANKS]; NUM_RANKS]) {
                         held[n] = None;
                     }
                 }
-                Push => {
+                Push | WaitQueuedCopy => {
                     for h in held[..n].iter().flatten() {
                         out[h.rank() as usize][Producer.rank() as usize] = true;
                     }

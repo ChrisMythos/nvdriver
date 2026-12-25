@@ -373,6 +373,37 @@ fn the_checker_catches_each_violation() {
         ),
         Some(Violation::OutOfOrder { at: 1 })
     );
+    const COPY_WAIT_FORBIDDEN: &[(Lock, &[Step])] = &[
+        (
+            ManagedRead,
+            &[Take(ManagedRead), WaitQueuedCopy, Drop(ManagedRead)],
+        ),
+        (
+            ManagedWrite,
+            &[Take(ManagedWrite), WaitQueuedCopy, Drop(ManagedWrite)],
+        ),
+        (Block, &[Take(Block), WaitQueuedCopy, Drop(Block)]),
+        (Pt, &[Take(Pt), WaitQueuedCopy, Drop(Pt)]),
+    ];
+    for &(lock, steps) in COPY_WAIT_FORBIDDEN {
+        assert_eq!(
+            bad(steps, false),
+            Some(Violation::CopyWaitUnder { at: 1, lock })
+        );
+    }
+    assert_eq!(
+        bad(
+            &[
+                Take(RmapiNode),
+                Take(Uvm),
+                WaitQueuedCopy,
+                Drop(Uvm),
+                Drop(RmapiNode)
+            ],
+            false
+        ),
+        None
+    );
     assert_eq!(bad(&[Drop(Pt)], false), Some(Violation::NotHeld { at: 0 }));
     assert_eq!(bad(&[Take(Pt)], false), Some(Violation::Leaked));
     // a runtime-worker fallback under managed_sem for writing or a block is allowed (mode 3 pushes; the fallback runs
@@ -614,6 +645,34 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
                     | Step::StopRefillWork
             ),
             "{step:?}"
+        );
+    }
+
+    // 6. A migrate waits for the copies of its window and writes their PTEs, then invalidates, then lets go of Uvm.
+    for name in ["uvm_migrate_gpu_no_rm", "uvm_migrate_gpu_s5"] {
+        let steps = path(name).steps;
+        let end = steps
+            .iter()
+            .rposition(|s| *s == Step::WaitQueuedCopy)
+            .unwrap();
+        let uvm = steps
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::Uvm))
+            .unwrap();
+        assert_eq!(
+            steps[end..=uvm],
+            [
+                Step::WaitQueuedCopy,
+                Step::Take(Lock::ManagedRead),
+                Step::Take(Lock::Block),
+                Step::Take(Lock::Pt),
+                Step::Drop(Lock::Pt),
+                Step::Drop(Lock::Block),
+                Step::Drop(Lock::ManagedRead),
+                Step::Push,
+                Step::Drop(Lock::Uvm),
+            ],
+            "{name}"
         );
     }
 }

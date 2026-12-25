@@ -2566,7 +2566,7 @@ pub(crate) mod test_gpu {
     pub(crate) struct Channel {
         layer: *mut Ga10xGpu,
         _buffer: Vec<u32>,
-        paused: Arc<AtomicBool>,
+        limit: Arc<AtomicU64>,
         stop: Arc<AtomicBool>,
         ops: Arc<Mutex<Vec<Op>>>,
         gpu: Option<thread::JoinHandle<()>>,
@@ -2589,17 +2589,17 @@ pub(crate) mod test_gpu {
                 let _p = Producer::lock();
                 set_state(g, ChState::Ready);
             }
-            let (paused, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (limit, stop) = (Arc::new(AtomicU64::new(u64::MAX)), Arc::new(AtomicBool::new(false)));
             let ops = Arc::new(Mutex::new(Vec::new()));
             let gpu = {
-                let (paused, stop, ops) = (paused.clone(), stop.clone(), ops.clone());
+                let (limit, stop, ops) = (limit.clone(), stop.clone(), ops.clone());
                 let base = buffer.as_mut_ptr() as usize;
-                thread::spawn(move || run(base, &paused, &stop, &ops))
+                thread::spawn(move || run(base, &limit, &stop, &ops))
             };
             Self {
                 layer,
                 _buffer: buffer,
-                paused,
+                limit,
                 stop,
                 ops,
                 gpu: Some(gpu),
@@ -2607,9 +2607,9 @@ pub(crate) mod test_gpu {
             }
         }
 
-        /// While this is set the GPU fetches no push.
-        pub(crate) fn paused(&self) -> Arc<AtomicBool> {
-            self.paused.clone()
+        /// The payload of the last push the GPU fetches; `u64::MAX` at first.
+        pub(crate) fn limit(&self) -> Arc<AtomicU64> {
+            self.limit.clone()
         }
 
         pub(crate) fn take_ops(&self) -> Vec<Op> {
@@ -2629,12 +2629,24 @@ pub(crate) mod test_gpu {
         }
     }
 
-    fn run(base: usize, paused: &AtomicBool, stop: &AtomicBool, ops: &Mutex<Vec<Op>>) {
+    /// The payload of the newest push on the live channel of `gpu_id`.
+    pub(crate) fn queued(gpu_id: u32) -> u64 {
+        let _p = Producer::lock();
+        live(gpu_id, None).unwrap().uvmch.ring.queued
+    }
+
+    /// The live channel of `gpu_id` fails, as after a wait that timed out.
+    pub(crate) fn lose(gpu_id: u32) {
+        let _p = Producer::lock();
+        invalid(live(gpu_id, None).unwrap());
+    }
+
+    fn run(base: usize, limit: &AtomicU64, stop: &AtomicBool, ops: &Mutex<Vec<Op>>) {
         let word = |offset: u32| unsafe { (base as *mut u32).add(offset as usize / 4) };
         let read = |offset: u32| unsafe { ptr::read_volatile(word(offset)) };
-        let mut get = 0u32;
+        let (mut get, mut fetched) = (0u32, 0u64);
         while !stop.load(Ordering::SeqCst) {
-            if paused.load(Ordering::SeqCst) || get == read(uc::USERD_OFFSET + uc::USERD_GP_PUT) {
+            if fetched >= limit.load(Ordering::SeqCst) || get == read(uc::USERD_OFFSET + uc::USERD_GP_PUT) {
                 thread::sleep(core::time::Duration::from_micros(5));
                 continue;
             }
@@ -2652,6 +2664,7 @@ pub(crate) mod test_gpu {
                 }
             }
             get = (get + 1) % uc::GPFIFO_ENTRIES;
+            fetched += 1;
         }
     }
 }
@@ -2679,17 +2692,13 @@ mod tests {
         g.sys.write(token, &g.uvmch.ch.token.to_le_bytes()).unwrap();
         let t = &mut g.uvmch.test;
         (t.vram, t.src_dma, t.copy_bytes) = (0x4000_0000, 0x20_0000, uc::SELF_TEST_BYTES);
-        let paused = gpu.paused();
-        paused.store(true, Ordering::SeqCst);
+        let limit = gpu.limit();
+        limit.store(0, Ordering::SeqCst);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let queued = || {
-                    let _p = Producer::lock();
-                    live(GPU, None).unwrap().uvmch.ring.queued
-                };
                 std::thread::sleep(core::time::Duration::from_millis(50));
-                let before_the_first_is_done = queued();
-                paused.store(false, Ordering::SeqCst);
+                let before_the_first_is_done = test_gpu::queued(GPU);
+                limit.store(u64::MAX, Ordering::SeqCst);
                 assert_eq!(before_the_first_is_done, u64::from(uc::QUEUED_COPIES));
             });
             let (first, all) = queued_copies(g).unwrap();
@@ -2712,8 +2721,8 @@ mod tests {
     fn a_push_waits_for_room_in_a_full_ring() {
         const GPU: u32 = 0x00f1;
         let gpu = test_gpu::Channel::up(GPU);
-        let paused = gpu.paused();
-        paused.store(true, Ordering::SeqCst);
+        let limit = gpu.limit();
+        limit.store(0, Ordering::SeqCst);
         let full = || {
             let _p = Producer::lock();
             live(GPU, None).unwrap().uvmch.ring.oldest_if_full().is_some()
@@ -2737,7 +2746,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(core::time::Duration::from_millis(20));
-                paused.store(false, Ordering::SeqCst);
+                limit.store(u64::MAX, Ordering::SeqCst);
             });
             let (_, payload) = push_live_async(GPU, |p| p.membar_sys()).unwrap();
             assert_eq!(payload, pushes + 1);

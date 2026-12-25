@@ -155,7 +155,7 @@ static S6_LAST_LOGGED: [AtomicU64; 5] = [
     AtomicU64::new(0),
 ];
 
-const ENOMEM: i32 = -12;
+pub(super) const ENOMEM: i32 = -12;
 const EFAULT: i32 = -14;
 
 pub(super) fn set_mode(mode: u32, sys2m: u32) -> bool {
@@ -2081,8 +2081,9 @@ pub(super) fn has_lazy(w: &ManagedWrite, owner: usize) -> bool {
 /// translation is missing (a tree that lost it, a test revoke). A lazy range (stage S4b): a migrate gives a block
 /// without backing its backing and maps it (charged to the process); SET_ACCESSED_BY maps populated blocks only
 /// (`managed::steps`). Each block under its mutex, the population outside the page-tree lock. Returns whether anything
-/// was written; `NV_ERR_NO_MEMORY` when a block could not be populated (stock's make_resident fails the same way). The
-/// caller holds `managed_sem` for reading.
+/// was written; `NV_ERR_NO_MEMORY` when a block could not be populated (stock's make_resident fails the same way). With
+/// `window` the copies of a migrate are queued there; without, each is waited for. The caller holds `managed_sem` for
+/// reading.
 pub(super) fn prefetch(
     r: &ManagedRead,
     range: &ManagedRange,
@@ -2090,9 +2091,10 @@ pub(super) fn prefetch(
     at: &mut u64,
     end: u64,
     need: mm::Need,
+    window: Option<&mut FaultBatchState>,
 ) -> Result<Prefetched, NvStatus> {
     if is_s5(range) {
-        return s5_prefetch(r, range, token, at, end, need);
+        return s5_prefetch(r, range, token, at, end, need, window);
     }
     let Some(geo) = geometry(range) else {
         return Ok(Prefetched::All(false));
@@ -2210,7 +2212,11 @@ pub(crate) fn s4a_counters() -> (u64, u64, u64) {
 /// BAR1 WC VIDMEM page-table writes to FB under `Producer` before submitting `tlb_invalidate_all`,
 /// never through the runtime worker). Err: the errno of a push that did not complete.
 #[cfg(not(nv_rs_edu_guest))]
-fn pushed_only_invalidate(gpu_id: u32, pdb: uvm_push::Phys, update: PteUpdate) -> Result<(), i32> {
+pub(super) fn pushed_only_invalidate(
+    gpu_id: u32,
+    pdb: uvm_push::Phys,
+    update: PteUpdate,
+) -> Result<(), i32> {
     let Some(phys) = uvm_channel::invalidate_pdb(pdb.address, pdb.aperture) else {
         return Err(-22);
     };
@@ -2221,7 +2227,11 @@ fn pushed_only_invalidate(gpu_id: u32, pdb: uvm_push::Phys, update: PteUpdate) -
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn pushed_only_invalidate(_gpu_id: u32, _pdb: uvm_push::Phys, _update: PteUpdate) -> Result<(), i32> {
+pub(super) fn pushed_only_invalidate(
+    _gpu_id: u32,
+    _pdb: uvm_push::Phys,
+    _update: PteUpdate,
+) -> Result<(), i32> {
     Err(-5)
 }
 
@@ -2358,6 +2368,10 @@ pub(crate) fn service_fault(
 pub(crate) const FAULT_BATCH_MAX_MAPS: usize = 64;
 /// Stage O8a: maximum distinct PDBs queued for coalesced Upgrade TLB invalidation in one batch.
 pub(crate) const FAULT_BATCH_MAX_INVAL_PDBS: usize = 16;
+/// The copies a migrate has queued at most. One of 2 MiB takes about 82 us and the CPU's work for the next block about
+/// 5 us, so 8 keep the copy engine busy while the thread is scheduled away for up to 0.5 ms. Everything else on the
+/// channel (replays, invalidates, CPU faults) waits behind them.
+pub(super) const MIGRATE_WINDOW: usize = 8;
 
 /// One deferred 2 MiB VID PTE installation whose async CE populate DMA is already in flight on `UvmCh`.
 /// Invariant I4: `s5.last_ce_gpu_id`, `s5.last_ce_build`, and `s5.residency.last_ce_payload` are
@@ -2374,9 +2388,12 @@ pub(crate) struct PendingBlockMap {
     pub ce_payload: u64,
     pub slab_id: u32,
     pub prot: Protection,
+    /// Queued by the fault service. Otherwise by a migrate, whose ioctl keeps the tree from going (`nv_rs_uvm_lock`).
+    pub by_fault: bool,
 }
 
-/// Heap-allocated per-pass batching state owned exclusively under `FaultService` (`uvm_r620`).
+/// Heap-allocated batching state of one user: the fault service (`uvm_r620`, under `FaultService`) or one migrate to
+/// the GPU ([`migrate_window`]).
 pub(crate) struct FaultBatchState {
     pub maps: [PendingBlockMap; FAULT_BATCH_MAX_MAPS],
     pub n_maps: usize,
@@ -2427,6 +2444,35 @@ impl FaultBatchState {
     }
 }
 
+/// The window of one migrate: too large for a kernel stack frame. None: no memory for it, or no block can be in video
+/// memory.
+#[cfg(not(nv_rs_edu_guest))]
+pub(super) fn migrate_window() -> Option<crate::ga10x_gsp::Heap<FaultBatchState>> {
+    if !mm::is_vram_mode(mode()) {
+        return None;
+    }
+    // all-zero is an empty batch, as for the fault service's own
+    unsafe { crate::ga10x_gsp::Heap::zeroed() }
+}
+
+/// The first block, in the order they were queued, that [`finish_fault_batch_maps`] could not map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchMapErr {
+    pub window: u64,
+    pub errno: i32,
+}
+
+/// Whether the whole block of `m` is still in the chunk its copy went to.
+fn stage2_block_resident(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> bool {
+    (flags & BLOCK_LEAKED) == 0
+        && !s5.residency.lost_on_session_stop
+        && s5
+            .residency
+            .vram_chunk
+            .is_some_and(|c| c.slab_id == m.slab_id && c.phys_base == m.vram_phys)
+        && s5.residency.gpu_resident.is_full()
+}
+
 /// Stage 2 validity predicate for [`finish_fault_batch_maps`]: returns `(clear_ce_tracker, still_valid)`.
 /// Requires exact `(ce_build, ce_payload)` match, unleaked backing, matching VRAM chunk, full GPU
 /// residency, and empty `gpu_mapped_vid` so a newer CE or concurrent `ReadOnly` mapping is never clobbered.
@@ -2435,37 +2481,44 @@ fn stage2_block_map_valid(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> (boo
     let matched_ce =
         s5.last_ce_build == m.ce_build && s5.residency.last_ce_payload == m.ce_payload;
     let clear_ce = matched_ce && not_leaked;
-    let still_valid = clear_ce
-        && !s5.residency.lost_on_session_stop
-        && s5.residency.gpu_mapped_vid.is_empty()
-        && s5
-            .residency
-            .vram_chunk
-            .is_some_and(|c| c.slab_id == m.slab_id && c.phys_base == m.vram_phys)
-        && s5.residency.gpu_resident.is_full();
+    let still_valid =
+        clear_ce && s5.residency.gpu_mapped_vid.is_empty() && stage2_block_resident(flags, s5, m);
     (clear_ce, still_valid)
 }
 
-/// Stage 2 of the O8a fault-batch CE pipeline: waits for each queued async CE DMA in FIFO order
-/// (overlapping CPU 2 MiB VID PTE installation of earlier blocks with remaining in-flight CE DMAs),
-/// strictly installing each VID PTE only AFTER its CE DMA completes (zero stale-PTE race), clearing
-/// `last_ce_payload` on completion, and recording each mapped PDB into `batch.inval_pdbs`.
-/// Caller holds `FaultService` ONLY (neither `ManagedRead` nor `BlockGuard`).
+/// Stage 2 of the O8a CE pipeline: waits for each queued async CE DMA in FIFO order (overlapping CPU 2 MiB VID PTE
+/// installation of earlier blocks with remaining in-flight CE DMAs), strictly installing each VID PTE only AFTER its CE
+/// DMA completes (zero stale-PTE race), clearing `last_ce_payload` on completion, and recording each mapped PDB into
+/// `batch.inval_pdbs`. The newest `keep` entries stay queued, moved to the front. An error does not stop it: the blocks
+/// behind it are finished too.
+///
+/// A block that was taken back meanwhile (CPU fault, eviction) is skipped. For one that a GPU fault was served for, a
+/// migrate looks again and maps what is missing, as stock's second pass does (uvm_migrate.c:640-690): the fault may have
+/// mapped a part of it only, or another tree of the process. The fault service skips it.
+///
+/// The caller holds neither `ManagedRead` nor a `BlockGuard`: only `FaultService`, or a migrate's `nv_rs_uvm_lock` with
+/// or without the RM API node's lock before it.
 #[inline(never)]
 pub(crate) fn finish_fault_batch_maps(
     gpu_id: u32,
     batch: &mut FaultBatchState,
-) -> Result<(), i32> {
+    keep: usize,
+) -> Result<(), BatchMapErr> {
     let count = batch.n_maps.min(FAULT_BATCH_MAX_MAPS);
-    if count == 0 {
+    let done = count.saturating_sub(keep);
+    if done == 0 {
         return Ok(());
     }
-    let mut first_err: Option<i32> = None;
+    let mut first_err: Option<BatchMapErr> = None;
     let full_mask = PageMask {
         words: [u64::MAX; 8],
     };
-    for idx in 0..count {
+    for idx in 0..done {
         let m = batch.maps[idx];
+        let failed = |errno: i32| BatchMapErr {
+            window: m.window,
+            errno,
+        };
         if let Err(err) = wait_ce_ticket(gpu_id, m.ce_build, m.ce_payload) {
             // Mark BLOCK_LEAKED under ManagedRead + BlockGuard (`last_ce_payload` already saved in Stage 1).
             let r = ManagedRead::lock();
@@ -2481,7 +2534,7 @@ pub(crate) fn finish_fault_batch_maps(
                     b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
                 }
             }
-            first_err.get_or_insert(err.errno);
+            first_err.get_or_insert(failed(err.errno));
             continue;
         }
         let mut mapped_pdb: Option<uvm_push::Phys> = None;
@@ -2492,7 +2545,8 @@ pub(crate) fn finish_fault_batch_maps(
                 && block.window() == m.window
                 && let Some(range) = table.as_slice().get(ri)
             {
-                let _bg = BlockGuard::lock(m.owner, block.window());
+                let mut look_again = false;
+                let bg = BlockGuard::lock(m.owner, block.window());
                 if let Some((b, Some(s5))) = slot_live_mut(range, bi) {
                     let (clear_ce, still_valid) = stage2_block_map_valid(b.flags(), s5, &m);
                     if clear_ce {
@@ -2505,7 +2559,7 @@ pub(crate) fn finish_fault_batch_maps(
                             map_vid_into_tree(
                                 b,
                                 m.token,
-                                Some(m.pdb),
+                                m.by_fault.then_some(m.pdb),
                                 m.window,
                                 &full_mask,
                                 m.vram_phys,
@@ -2516,14 +2570,28 @@ pub(crate) fn finish_fault_batch_maps(
                         match map_res {
                             Ok(()) => {
                                 s5.residency.apply_map_gpu_vid(&full_mask);
-                                SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                                if m.by_fault {
+                                    SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                                }
                                 mapped_pdb = Some(m.pdb);
                             }
                             Err(-19) => {}
                             Err(e) => {
-                                first_err.get_or_insert(e);
+                                first_err.get_or_insert(failed(e));
                             }
                         }
+                    } else {
+                        look_again = !m.by_fault && stage2_block_resident(b.flags(), s5, &m);
+                    }
+                }
+                drop(bg);
+                if look_again {
+                    let (mut at, end) = (m.window, m.window + PAGE_2M);
+                    let need = mm::Need::MigrateToGpu;
+                    // `NeedChunk`: it was evicted since
+                    if let Err(st) = prefetch(&r, range, m.token, &mut at, end, need, None) {
+                        let errno = if st == status::NO_MEMORY { ENOMEM } else { -5 };
+                        first_err.get_or_insert(failed(errno));
                     }
                 }
             }
@@ -2531,10 +2599,14 @@ pub(crate) fn finish_fault_batch_maps(
         if let Some(pdb) = mapped_pdb
             && let Err(e) = batch.record_inval_pdb(gpu_id, pdb)
         {
-            first_err.get_or_insert(e);
+            first_err.get_or_insert(failed(e));
         }
     }
-    batch.n_maps = 0;
+    batch.n_maps = count - done;
+    for i in 0..batch.n_maps {
+        // through `black_box`, or the loop becomes a call of `memmove`
+        batch.maps[i] = core::hint::black_box(batch.maps[done + i]);
+    }
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -2568,9 +2640,9 @@ pub(crate) fn service_fault_block(
     // Drain Stage 2 before taking ManagedRead/BlockGuard if the 64-block pipeline buffer is full.
     if let Some(bs) = batch.as_deref_mut()
         && bs.n_maps >= FAULT_BATCH_MAX_MAPS
-        && let Err(e) = finish_fault_batch_maps(gpu_id, bs)
+        && let Err(e) = finish_fault_batch_maps(gpu_id, bs, 0)
     {
-        return BlockServiced::Failed(e);
+        return BlockServiced::Failed(e.errno);
     }
     let r = ManagedRead::lock();
     let Some((owner, token, gpu_minor, tree_pdb)) = ({
@@ -4542,9 +4614,17 @@ fn merge_prepare_2m_pushed(
     Ok(false)
 }
 
+/// Whether PTEs in `window` need a page table that an ioctl without the RM API node's lock does not make, because it
+/// could not be in video memory (`vid_pt_alloc`). `leaf_2m`: the window gets one 2 MiB PTE.
+fn table_needs_rm(tree: &SysmemPageTree, window: u64, leaf_2m: bool) -> bool {
+    !rmapi_lock_held()
+        && unsafe { nv_rs_uvm_pt_location_vid() }
+        && tree.window_needs_table(window, leaf_2m)
+}
+
 /// Writes VID PTEs (`GENERIC_MEMORY 0x06`, `VOL=0`, `prot`) for `mask` into tree `token`. `expected_pdb`: the fault
-/// service's, which does not keep the tree from going; None: an ioctl's, under `nv_rs_uvm_lock`. An ioctl without the RM
-/// API node's lock makes no page table here, because it could not be in video memory (`vid_pt_alloc`): ENOMEM.
+/// service's, which does not keep the tree from going; None: an ioctl's, under `nv_rs_uvm_lock`. ENOMEM also where an
+/// ioctl [needs RM](table_needs_rm) for the page table.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn map_vid_into_tree(
@@ -4569,11 +4649,7 @@ fn map_vid_into_tree(
     {
         return Err(-19);
     }
-    if expected_pdb.is_none()
-        && !rmapi_lock_held()
-        && unsafe { nv_rs_uvm_pt_location_vid() }
-        && tree.window_needs_table(window, pte_2m.is_some() && mask.is_full())
-    {
+    if expected_pdb.is_none() && table_needs_rm(tree, window, pte_2m.is_some() && mask.is_full()) {
         return Err(ENOMEM);
     }
     b.note_gpu_pte_write();
@@ -5274,7 +5350,7 @@ fn execute_make_resident_gpu_inner(
             scratch.target = b.live_mask;
         }
         let target_live = scratch.target.and(&b.live_mask);
-        let Some((target_slot, target_mapped, pdb)) = ({
+        let Some((target_slot, target_mapped, pdb, can_queue, inval_held)) = ({
             let mut g = PtGuard::lock();
             find_tree_mut(&mut g, token).and_then(|t| {
                 if let Some(exp) = expected_pdb
@@ -5284,7 +5360,14 @@ fn execute_make_resident_gpu_inner(
                 }
                 let slot = t.slot(block.window());
                 let mapped = mm::window_mask_mapped(t, block.window(), &target_live);
-                Some((slot, mapped, t.pdb()))
+                // A migrate maps at once what the end of its window might leave without a PTE. One that needs RM ends
+                // the pass. A slot that loses its 4 KiB table takes no PTE while any such table is being invalidated.
+                // And a block with PTEs to video memory would look as if a fault had been served meanwhile.
+                let can_queue = is_fault_service
+                    || slot != mm::SlotState::Table
+                        && s5.residency.gpu_mapped_vid.is_empty()
+                        && !table_needs_rm(t, block.window(), true);
+                Some((slot, mapped, t.pdb(), can_queue, t.migrate_inval_held))
             })
         }) else {
             return S5ExecOutcome::Gone;
@@ -5554,7 +5637,7 @@ fn execute_make_resident_gpu_inner(
                         }
                         return S5ExecOutcome::ChannelErr(-5);
                     };
-                    let can_defer = is_fault_service
+                    let can_defer = can_queue
                         && pending_ce.is_some()
                         && pte_size == mm::PteSize::Pte2M
                         && scratch.masks.gpu_map_vid.is_full()
@@ -5574,6 +5657,7 @@ fn execute_make_resident_gpu_inner(
                             ce_payload,
                             slab_id: chunk.slab_id,
                             prot,
+                            by_fault: is_fault_service,
                         });
                         did_defer_map = true;
                         continue;
@@ -5640,7 +5724,8 @@ fn execute_make_resident_gpu_inner(
                 mm::PlanStep::InvalidateAndReplay { membar, .. } => {
                     if did_defer_map {
                         // Stage 2 installs the 2 MiB VID PTE after CE completes and coalesces PDB invalidate.
-                    } else if did_map {
+                    } else if did_map || inval_held {
+                        // `inval_held`: a fault on a block that is mapped, but the GPU may still have an old TLB entry
                         if membar == mm::InvalidateMembar::None
                             && is_fault_service
                             && let Some(bs) = batch.as_deref_mut()
@@ -5648,7 +5733,7 @@ fn execute_make_resident_gpu_inner(
                             if let Err(e) = bs.record_inval_pdb(gpu_id, pdb) {
                                 return S5ExecOutcome::ChannelErr(e);
                             }
-                            SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                            SERVICED_BLOCKS.fetch_add(u64::from(did_map), Ordering::Relaxed);
                         } else {
                             let update = match membar {
                                 mm::InvalidateMembar::None => PteUpdate::Upgrade,
@@ -5658,7 +5743,7 @@ fn execute_make_resident_gpu_inner(
                                 return S5ExecOutcome::ChannelErr(e);
                             }
                             if is_fault_service {
-                                SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                                SERVICED_BLOCKS.fetch_add(u64::from(did_map), Ordering::Relaxed);
                             }
                         }
                     }
@@ -6736,9 +6821,12 @@ fn execute_set_accessed_by(
 pub(super) enum Prefetched {
     /// To the end. `true`: PTEs were written and their invalidate is still owed.
     All(bool),
-    /// To `at`, and no invalidate is owed for what is before it: the block there needs a chunk, the pool is empty and RM
-    /// may have more.
+    /// To `at`, and no invalidate is owed for what is before it but not in the window: the block there needs a chunk,
+    /// the pool is empty and RM may have more.
     NeedChunk,
+    /// To `at`, as [`Prefetched::NeedChunk`]: the window has [`MIGRATE_WINDOW`] copies. The caller drops `managed_sem`,
+    /// finishes the oldest and goes on.
+    WindowFull,
 }
 
 /// Stage S5/S6 `UVM_MIGRATE(GPU)` (`Need::MigrateToGpu`) and `UVM_SET_ACCESSED_BY(GPU)` (`Need::AccessedBy`).
@@ -6750,6 +6838,7 @@ fn s5_prefetch(
     at: &mut u64,
     end: u64,
     need: mm::Need,
+    mut window: Option<&mut FaultBatchState>,
 ) -> Result<Prefetched, NvStatus> {
     let Some(geo) = geometry(range) else {
         return Ok(Prefetched::All(false));
@@ -6826,7 +6915,7 @@ fn s5_prefetch(
                         attempt == 0,
                         was_pre_pinned,
                         scratch,
-                        None,
+                        window.as_deref_mut(),
                     ) {
                         S5ExecOutcome::Done => break,
                         S5ExecOutcome::NeedChunk => {
@@ -6881,6 +6970,10 @@ fn s5_prefetch(
                         | S5ExecOutcome::NotManaged
                         | S5ExecOutcome::ChannelErr(_) => return Err(status::INVALID_STATE),
                     }
+                }
+                if window.as_deref().is_some_and(|w| w.n_maps >= MIGRATE_WINDOW) {
+                    *at = block.end.saturating_add(1).min(end);
+                    return Ok(Prefetched::WindowFull);
                 }
             }
             mm::Need::AccessedBy => {
@@ -7464,6 +7557,7 @@ mod r13_tests {
             ce_payload: 100,
             slab_id: 42,
             prot: Protection::ReadWriteAtomic,
+            by_fault: true,
         };
         (s5, pending)
     }
@@ -8063,18 +8157,24 @@ mod r13_tests {
     #[cfg(not(nv_rs_edu_guest))]
     static VRAM_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
-    /// RM's answer to a request for a chunk, under the locks it needs: the RM API node's, and `managed_sem` is free.
+    /// How many holders `managed_sem` has now.
     #[cfg(not(nv_rs_edu_guest))]
-    pub(super) fn vram_grant_override() -> Option<Result<(u32, u64), i32>> {
+    fn managed_held() -> u32 {
         unsafe extern "C" {
             fn nv_rs_test_uvm_managed_held() -> u32;
         }
+        unsafe { nv_rs_test_uvm_managed_held() }
+    }
+
+    /// RM's answer to a request for a chunk, under the locks it needs: the RM API node's, and `managed_sem` is free.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(super) fn vram_grant_override() -> Option<Result<(u32, u64), i32>> {
         let left = VRAM_LEFT.load(Ordering::Relaxed);
         if left == u64::MAX {
             return None;
         }
         assert!(rmapi_lock_held());
-        assert_eq!(unsafe { nv_rs_test_uvm_managed_held() }, 0);
+        assert_eq!(managed_held(), 0);
         if left == 0 {
             return Some(Err(-12));
         }
@@ -8082,6 +8182,8 @@ mod r13_tests {
         Some(Ok((left as u32, left * PAGE_2M)))
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    use crate::ga10x_uvmch::test_gpu::{self, Op};
     #[cfg(not(nv_rs_edu_guest))]
     use nv_rs_core::uvm::r620_service::BlockServiced;
 
@@ -8096,11 +8198,28 @@ mod r13_tests {
         tree: usize,
         blocks: u64,
         saved: (u32, u32),
-        /// Of every pass: whether it had the RM API node's lock, the blocks it copied and the chunks it got from RM.
-        passes: core::cell::RefCell<Vec<(bool, u64, u64)>>,
+        passes: core::cell::RefCell<Vec<Pass>>,
         /// The refill work fills the pool before a pass gets the node's lock.
         refill: core::cell::Cell<bool>,
-        _gpu: crate::ga10x_uvmch::test_gpu::Channel,
+        gpu: test_gpu::Channel,
+    }
+
+    /// One pass of a migrate.
+    #[cfg(not(nv_rs_edu_guest))]
+    struct Pass {
+        /// It had the RM API node's lock.
+        locked: bool,
+        /// The blocks it copied, and the chunks it got from RM.
+        copied: u64,
+        granted: u64,
+        ops: Vec<Op>,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Pass {
+        fn invalidates(&self) -> usize {
+            self.ops.iter().filter(|op| **op == Op::Invalidate).count()
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -8114,7 +8233,7 @@ mod r13_tests {
             let saved = (mode(), SYS_2M.load(Ordering::Relaxed));
             assert!(set_mode(4, 1));
             VRAM_LEFT.store(vram, Ordering::Relaxed);
-            let gpu = crate::ga10x_uvmch::test_gpu::Channel::up(Self::GPU);
+            let gpu = test_gpu::Channel::up(Self::GPU);
             let mut blocks = 0;
             {
                 let mut w = ManagedWrite::lock();
@@ -8138,7 +8257,7 @@ mod r13_tests {
                 saved,
                 passes: core::cell::RefCell::default(),
                 refill: core::cell::Cell::default(),
-                _gpu: gpu,
+                gpu,
             }
         }
 
@@ -8165,6 +8284,46 @@ mod r13_tests {
             assert!(rc >= 0, "{rc}");
         }
 
+        /// One pass. When it returns, the GPU has done everything it was given, and every PTE to video memory is to the
+        /// chunk that holds its block and was invalidated after it was written.
+        fn pass(&self, backend: &mut KernelUvmBackend, base: u64, length: u64, locked: bool) -> NvStatus {
+            let counters = || {
+                (
+                    S5_GPU_MIGRATIONS.load(Ordering::Relaxed),
+                    VRAM_LEFT.load(Ordering::Relaxed),
+                )
+            };
+            let (before, serviced) = (counters(), s4a_counters().0);
+            let mapped = self.local().len();
+            self.gpu.take_ops();
+            let mut pass = || backend.managed_prefetch_gpu(u64::from(Self::GPU), base, length);
+            let st = if locked { unsafe { with_rmapi_lock(pass) } } else { pass() };
+            let (after, ops) = (counters(), self.gpu.take_ops());
+            assert_eq!(s4a_counters().0, serviced, "a migrate serves no fault");
+            let local = self.local();
+            for &block in &local {
+                self.with_block(block, |_, s5| {
+                    assert!(s5.residency.gpu_resident.is_full() && s5.residency.gpu_mapped_vid.is_full());
+                    assert_eq!(s5.residency.last_ce_payload, 0, "{block}");
+                    let chunk = s5.residency.vram_chunk.expect("chunk").phys_base;
+                    let pte = mm::make_vid_pte(chunk, Protection::ReadWriteAtomic);
+                    assert_eq!(self.slot(block), mm::SlotState::Pte2M(pte), "{block}");
+                });
+            }
+            if uvm_ch_valid(Self::GPU) {
+                let end = [Op::Invalidate, Op::Release(test_gpu::queued(Self::GPU) as u32)];
+                assert!(ops.is_empty() || ops.ends_with(&end[1..]), "{ops:?}");
+                assert!(local.len() <= mapped || ops.ends_with(&end), "{ops:?}");
+            }
+            self.passes.borrow_mut().push(Pass {
+                locked,
+                copied: after.0 - before.0,
+                granted: before.1 - after.1,
+                ops,
+            });
+            st.unwrap()
+        }
+
         /// The passes `nv_rs_uvm_ioctl` makes for one UVM_MIGRATE. `None`: one needs the RM API node's lock and may
         /// not have it (`rm`).
         fn migrate_bytes(&self, offset: u64, length: u64, rm: bool) -> Option<NvStatus> {
@@ -8172,27 +8331,15 @@ mod r13_tests {
                 migrate: Some(MigratePass::default()),
                 ..KernelUvmBackend::default()
             };
-            let counters = || {
-                (
-                    S5_GPU_MIGRATIONS.load(Ordering::Relaxed),
-                    VRAM_LEFT.load(Ordering::Relaxed),
-                )
-            };
             let mut locked = false;
             loop {
                 if locked && self.refill.get() {
                     self.fill_pool();
                 }
-                let (copied, left) = counters();
-                let base = Self::BASE + offset;
-                let mut pass = || backend.managed_prefetch_gpu(u64::from(Self::GPU), base, length);
-                let st = if locked { unsafe { with_rmapi_lock(pass) } } else { pass() };
-                let now = counters();
-                let mut passes = self.passes.borrow_mut();
-                passes.push((locked, now.0 - copied, left - now.1));
-                assert!(passes.len() < 1000, "the passes do not come to an end");
+                let st = self.pass(&mut backend, Self::BASE + offset, length, locked);
+                assert!(self.passes.borrow().len() < 1000, "the passes do not come to an end");
                 match backend.next_pass {
-                    0 => return st.ok(),
+                    0 => return Some(st),
                     1 if !rm => return None,
                     next => locked = next == 1,
                 }
@@ -8209,7 +8356,7 @@ mod r13_tests {
 
         /// The blocks copied while the RM API node's lock was held.
         fn copied_with_rm(&self) -> u64 {
-            self.passes.borrow().iter().filter(|pass| pass.0).map(|pass| pass.1).sum()
+            self.passes.borrow().iter().filter(|pass| pass.locked).map(|pass| pass.copied).sum()
         }
 
         /// The pool as the refill work leaves it.
@@ -8296,12 +8443,14 @@ mod r13_tests {
         // no more than was needed
         assert_eq!(VRAM_LEFT.load(Ordering::Relaxed), 1000 - 600);
         assert_eq!(m.copied_with_rm(), 0);
-        for (n, &(locked, copied, granted)) in m.passes.borrow().iter().enumerate() {
-            let most = if locked { 128 } else { 0 };
-            assert!(copied <= 16 && granted <= most, "pass {n}: {locked} {copied} {granted}");
+        for (n, pass) in m.passes.borrow().iter().enumerate() {
+            let most = if pass.locked { 128 } else { 0 };
+            assert!(pass.copied <= 16 && pass.granted <= most, "pass {n}");
+            // one for all copies of a pass; the block that found no page directory was copied before and is mapped alone
+            assert!(pass.invalidates() <= 1, "pass {n}");
         }
         // three page directories of 256 blocks each, and three times a block found the pool empty
-        assert_eq!(m.passes.borrow().iter().filter(|pass| pass.0).count(), 3 + 3);
+        assert_eq!(m.passes.borrow().iter().filter(|pass| pass.locked).count(), 3 + 3);
     }
 
     /// The pool may have chunks again when a pass gets RM's lock. The copy is left to the next pass all the same.
@@ -8325,15 +8474,14 @@ mod r13_tests {
             ..KernelUvmBackend::default()
         };
         let mut pass = || {
-            let gpu = u64::from(Migrates::GPU);
-            let st = backend.managed_prefetch_gpu(gpu, Migrates::BASE, 4 * PAGE_2M);
-            (st.unwrap(), backend.next_pass)
+            let st = m.pass(&mut backend, Migrates::BASE, 4 * PAGE_2M, true);
+            (st, backend.next_pass)
         };
         // the first one finds the pool empty and only gets the chunks
         for done in 0..=4 {
             let more = done < 4;
             let want = if more { (status::MORE_PROCESSING_REQUIRED, 2) } else { (status::OK, 0) };
-            assert_eq!(unsafe { with_rmapi_lock(&mut pass) }, want);
+            assert_eq!(pass(), want);
             assert_eq!(m.local(), Vec::from_iter(0..done));
         }
     }
@@ -8345,7 +8493,7 @@ mod r13_tests {
         let m = Migrates::up(&[50], 20, 1000);
         assert_eq!(m.migrate(0, 50), Some(status::OK));
         assert_eq!(m.local(), Vec::from_iter(30..50));
-        assert_eq!(m.passes.borrow().iter().map(|pass| pass.1).sum::<u64>(), 50);
+        assert_eq!(m.passes.borrow().iter().map(|pass| pass.copied).sum::<u64>(), 50);
     }
 
     /// The table of the ranges is not in the order of their addresses, the passes are.
@@ -8527,6 +8675,16 @@ mod r13_tests {
             }
         }
 
+        /// Until the newest push is `payload` and its thread has let go of `managed_sem`.
+        fn wait_queued(payload: u64) {
+            for _ in 0..2000 {
+                if test_gpu::queued(Self::GPU) >= payload && managed_held() == 0 {
+                    return;
+                }
+                std::thread::sleep(core::time::Duration::from_millis(1));
+            }
+        }
+
         /// A GPU fault on page 7 of `block` in `tree`, served for a batch or, without one, by itself.
         fn gpu_fault(tree: usize, block: u64, batch: Option<&mut FaultBatchState>) -> BlockServiced {
             let mut page = PageMask::empty();
@@ -8570,6 +8728,38 @@ mod r13_tests {
                 assert_eq!(self.slot(block), mm::SlotState::Empty);
             }
             self.passes.borrow_mut().clear();
+        }
+
+        /// The first copies of a migrate of the only range from `first` on: a full window.
+        fn fill_window(&self, window: &mut FaultBatchState, first: u64) {
+            let r = ManagedRead::lock();
+            let range = ranges(&r).iter().find(|m| m.active && m.owner == Self::OWNER).unwrap();
+            let (mut at, end) = (Self::at(first), Self::at(self.blocks));
+            let token = u64::from(Self::GPU);
+            let full = prefetch(&r, range, token, &mut at, end, mm::Need::MigrateToGpu, Some(window));
+            assert!(matches!(full, Ok(Prefetched::WindowFull)));
+            assert_eq!(at, Self::at(first + MIGRATE_WINDOW as u64));
+        }
+
+        fn windows(window: &FaultBatchState) -> Vec<u64> {
+            let queued = &window.maps[..window.n_maps];
+            queued.iter().map(|m| (m.window - Self::BASE) / PAGE_2M).collect()
+        }
+
+        /// The chunks the copies of `ops` write, in the order of the copies.
+        fn copied_to(ops: &[Op]) -> Vec<u64> {
+            let to = |op: &Op| match *op {
+                Op::Copy { dst, bytes, pipelined, .. } => {
+                    assert_eq!((u64::from(bytes), pipelined), (PAGE_2M, true));
+                    Some(dst)
+                }
+                _ => None,
+            };
+            ops.iter().filter_map(to).collect()
+        }
+
+        fn chunk(&self, block: u64) -> Option<u64> {
+            self.with_block(block, |_, s5| s5.residency.vram_chunk.map(|chunk| chunk.phys_base))
         }
     }
 
@@ -8625,6 +8815,581 @@ mod r13_tests {
             assert_eq!(m.migrate(0, 2), Some(status::OK));
             assert_eq!(m.local(), if cap == 0 { vec![] } else { vec![0, 1] });
         }
+    }
+
+    /// Eight copies are queued before the first is waited for, in the order of the blocks, and never more. No block is
+    /// mapped before its copy is done, and one invalidate follows the last PTE.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_keeps_eight_copies_queued() {
+        let m = Migrates::touched(16, 1000);
+        let (limit, tree, before) = (m.gpu.limit(), m.tree, test_gpu::queued(Migrates::GPU));
+        limit.store(before, Ordering::SeqCst);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mapped = || {
+                    let mut g = PtGuard::lock();
+                    let tree = tree_at(&mut g, tree).unwrap();
+                    (0..16).filter(|&block| tree.slot(Migrates::at(block)) != mm::SlotState::Empty).count()
+                };
+                let mut seen = Vec::new();
+                for done in [0, 1, 5] {
+                    limit.store(before + done, Ordering::SeqCst);
+                    Migrates::wait_queued(before + done + 8);
+                    std::thread::sleep(core::time::Duration::from_millis(20));
+                    let queued = test_gpu::queued(Migrates::GPU) - before - done;
+                    // the wait for a copy keeps no writer of the range table out
+                    seen.push((queued, mapped() as u64 - done, managed_held()));
+                }
+                limit.store(u64::MAX, Ordering::SeqCst);
+                assert_eq!(seen, [(8, 0, 0); 3]);
+            });
+            assert_eq!(m.migrate_without_rm(0, 16), Some(status::OK));
+        });
+        assert_eq!(m.local(), Vec::from_iter(0..16));
+        let passes = m.passes.borrow();
+        let [pass] = &passes[..] else {
+            panic!("{} passes", passes.len());
+        };
+        let chunks: Vec<_> = (0..16).map(|block| m.chunk(block).unwrap()).collect();
+        assert_eq!(Migrates::copied_to(&pass.ops), chunks);
+        assert_eq!(pass.invalidates(), 1);
+    }
+
+    /// The oldest entries are finished, the newest stay as they are.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn finishing_a_part_of_a_window_keeps_the_newest_copies() {
+        let m = Migrates::touched(20, 1000);
+        let mut memory = migrate_window().unwrap();
+        let window = memory.get();
+        m.gpu.take_ops();
+        m.fill_window(window, 0);
+        assert_eq!(Migrates::windows(window), Vec::from_iter(0..8));
+        for (keep, left) in [(9, 0..8), (8, 0..8), (7, 1..8), (3, 5..8), (2, 6..8), (0, 8..8)] {
+            assert_eq!(finish_fault_batch_maps(Migrates::GPU, window, keep), Ok(()));
+            assert_eq!(m.local(), Vec::from_iter(0..left.start));
+            for map in &window.maps[..window.n_maps] {
+                let block = (map.window - Migrates::BASE) / PAGE_2M;
+                m.with_block(block, |_, s5| {
+                    let chunk = s5.residency.vram_chunk.unwrap();
+                    assert_eq!((map.vram_phys, map.slab_id), (chunk.phys_base, chunk.slab_id));
+                    let ticket = (s5.last_ce_build, s5.residency.last_ce_payload);
+                    assert_eq!((map.ce_build, map.ce_payload), ticket);
+                });
+            }
+            assert_eq!(Migrates::windows(window), Vec::from_iter(left));
+        }
+        // the invalidate is left to the caller
+        assert_eq!((window.n_inval_pdbs, m.gpu.take_ops().len()), (1, 2 * 8));
+    }
+
+    /// However a migrate ends, it finishes its window and invalidates once: at its end, after 16 blocks, where the pool
+    /// is empty, where a page directory is missing, on an error and with RM's lock for the whole call.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn every_end_of_a_migrate_finishes_the_window() {
+        // (lock, copied, invalidates) of each pass
+        let passes = |m: &Migrates| -> Vec<(bool, u64, usize)> {
+            let passes = m.passes.borrow();
+            passes.iter().map(|pass| (pass.locked, pass.copied, pass.invalidates())).collect()
+        };
+        {
+            let m = Migrates::touched(20, 1000);
+            assert_eq!(m.migrate(0, 20), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(0..20));
+            assert_eq!(passes(&m), [(false, 16, 1), (false, 4, 1)]);
+        }
+        {
+            let m = Migrates::touched(140, 1000);
+            assert_eq!(m.migrate(0, 118), Some(status::OK));
+            m.passes.borrow_mut().clear();
+            assert_eq!(m.migrate_without_rm(118, 15), None);
+            // 128 chunks were in the pool
+            assert_eq!((m.local().len(), passes(&m)), (128, vec![(false, 10, 1)]));
+        }
+        {
+            let m = Migrates::touched(270, 1000);
+            m.leave_tables(255..256);
+            assert_eq!(m.migrate(250, 10), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(250..260));
+            // the block with an old 4 KiB table has its own two invalidates; the one without a directory is copied by
+            // the first pass and mapped by the second
+            assert_eq!(passes(&m), [(false, 7, 1 + 2), (true, 0, 1), (false, 3, 1)]);
+        }
+        {
+            // no memory for the fourth block
+            let m = Migrates::up(&[5], 1000, 1000);
+            for block in 0..3 {
+                m.cpu_fault(block);
+            }
+            assert_eq!(m.migrate(0, 1), Some(status::OK));
+            m.fill_pool();
+            m.passes.borrow_mut().clear();
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(m.migrate(0, 5), Some(status::NO_MEMORY));
+            // with RM's lock an error always has an invalidate
+            assert_eq!((m.local(), passes(&m)), (vec![0, 1, 2], vec![(false, 2, 1), (true, 0, 1)]));
+        }
+        for left in [1000, 128 + 6] {
+            // UVM_MIGRATE_RANGE_GROUP: no passes, and here it fills the pool while copies are queued
+            let m = Migrates::touched(140, 1000);
+            VRAM_LEFT.store(left - 128, Ordering::Relaxed);
+            let st = m.pass(&mut KernelUvmBackend::default(), Migrates::BASE, 140 * PAGE_2M, true);
+            // the revoke of an evicted block has an invalidate of its own
+            let evicted = 140_u64.saturating_sub(left);
+            assert_eq!((st, passes(&m)), (status::OK, vec![(true, 140, 1 + evicted as usize)]));
+            assert_eq!(m.local(), Vec::from_iter(evicted..140));
+        }
+    }
+
+    /// Blocks whose old 4 KiB tables are detached get no PTE while another thread's invalidate of such a table is not
+    /// confirmed. The migrate begins again at the first of them, although blocks behind it are done, and comes to its
+    /// end also when that happens in every pass without RM's lock.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_of_the_window_without_a_pte_is_where_the_next_pass_begins() {
+        // the first of them is met in the middle of the migrate, or when it finishes the rest of its window
+        for (blocks, first_pass) in [(20, 11), (7, 7)] {
+            let m = Migrates::touched(blocks, 1000);
+            m.leave_detached_tables(3..6);
+            let mut backend = KernelUvmBackend {
+                migrate: Some(MigratePass::default()),
+                ..KernelUvmBackend::default()
+            };
+            let mut mapped = Vec::new();
+            for next in 3..6 {
+                let flushed = m.table_flush();
+                let st = m.pass(&mut backend, Migrates::BASE, blocks * PAGE_2M, false);
+                flushed();
+                assert_eq!((st, backend.next_pass), (status::NO_MEMORY, 1));
+                assert_eq!(backend.migrate.unwrap().at, Migrates::at(next));
+                assert_eq!(m.local(), Vec::from_iter((0..first_pass).filter(|block| !(next..6).contains(block))));
+
+                let st = m.pass(&mut backend, Migrates::BASE, blocks * PAGE_2M, true);
+                assert_eq!((st, backend.next_pass), (status::MORE_PROCESSING_REQUIRED, 2));
+                mapped = m.local();
+                assert!(mapped.contains(&next));
+            }
+            assert_eq!(mapped, Vec::from_iter(0..first_pass));
+            assert_eq!(m.pass(&mut backend, Migrates::BASE, blocks * PAGE_2M, false), status::OK);
+            assert_eq!(m.local(), Vec::from_iter(0..blocks));
+            assert_eq!(m.passes.borrow().iter().map(|pass| pass.copied).sum::<u64>(), blocks);
+            assert_eq!(m.copied_with_rm(), 0);
+        }
+    }
+
+    /// A block that still has 4 KiB PTEs to video memory gets its 2 MiB PTE before the migrate goes on: at the end of
+    /// the window it would look as if a fault had been served meanwhile.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_with_old_ptes_to_video_memory_is_mapped_again() {
+        let m = Migrates::touched(4, 1000);
+        assert_eq!(m.migrate(0, 4), Some(status::OK));
+        let fault = || {
+            m.cpu_fault(2);
+            assert_eq!(m.local(), [0, 1, 3]);
+            assert!(m.with_block(2, |_, s5| !s5.residency.gpu_mapped_vid.is_empty()));
+        };
+        fault();
+        assert_eq!(m.migrate_without_rm(0, 4), Some(status::OK));
+        assert_eq!(m.local(), [0, 1, 2, 3]);
+
+        // the PTEs are in another tree of the same process, and this one has nothing at all
+        fault();
+        let other = push_tree(Migrates::OWNER, Migrates::GPU);
+        tree_at(&mut PtGuard::lock(), other).unwrap().token = 1;
+        let mut backend = KernelUvmBackend::default();
+        let migrate = || backend.managed_prefetch_gpu(1, Migrates::BASE, 4 * PAGE_2M);
+        assert_eq!(unsafe { with_rmapi_lock(migrate) }.unwrap(), status::OK);
+        for block in 0..4 {
+            let slot = tree_at(&mut PtGuard::lock(), other).unwrap().slot(Migrates::at(block));
+            assert!(matches!(slot, mm::SlotState::Pte2M(_)), "{block}");
+        }
+        destroy_tree(other);
+    }
+
+    /// Blocks that a CPU fault, an eviction or a GPU fault takes out of the window: the finish leaves them alone.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_taken_back_before_the_finish_is_left_alone() {
+        let m = Migrates::touched(8, 1000);
+        let mut memory = migrate_window().unwrap();
+        let window = memory.get();
+        m.gpu.take_ops();
+        m.fill_window(window, 0);
+        m.cpu_fault(2);
+        // the oldest block is the first to go
+        vram_pool(&mut VramPoolGuard::lock()).pool.set_vram_cap_mb(0);
+        Migrates::leave_chunks(0);
+        let evicted = {
+            let r = ManagedRead::lock();
+            try_evict_for_gpu(&r, Migrates::GPU, Migrates::OWNER, u64::MAX)
+        };
+        let EvictAttempt::Reclaimed(chunk) = evicted else {
+            panic!("nothing evicted");
+        };
+        assert_eq!(m.chunk(0), None);
+        assert_eq!(Migrates::gpu_fault(m.tree, 4, None), BlockServiced::AllMapped);
+        let state = |block: u64| m.with_block(block, |_, s5| (s5.residency.gpu_resident, s5.residency.gpu_mapped_vid));
+        let before = [0, 2, 4].map(|block| (m.slot(block), state(block)));
+
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, window, 0), Ok(()));
+        assert_eq!([0, 2, 4].map(|block| (m.slot(block), state(block))), before);
+        assert_eq!(m.local(), [1, 3, 4, 5, 6, 7]);
+        // 0: gone. 2: a part is with the CPU, nothing is mapped. 4: the fault service mapped it.
+        assert_eq!((before[0].0, before[0].1.0.is_empty()), (mm::SlotState::Empty, true));
+        assert_eq!((before[1].0, before[1].1.0.test(0), before[1].1.0.is_empty()), (mm::SlotState::Empty, false, false));
+        assert!(before[2].1.0.is_full() && before[2].1.1.is_full());
+
+        // both copies back read the chunk after the copy into it, and not beside it
+        let ops = m.gpu.take_ops();
+        let into = Migrates::copied_to(&ops[..16]);
+        for from in [into[2], chunk.phys_base] {
+            let back = ops.iter().position(|op| matches!(op, Op::Copy { src, .. } if *src == from)).unwrap();
+            assert!(back >= 16 && into.contains(&from));
+            assert!(matches!(ops[back], Op::Copy { pipelined: false, .. }));
+        }
+        assert_eq!(chunk.phys_base, into[0]);
+        release_or_quarantine_vram_chunk(chunk, FlushOutcome::Done);
+    }
+
+    /// A GPU fault on a queued block waits for its copy and maps what it needs. That may be one page, or in another tree
+    /// of the process. The migrate still leaves every block of its window with a 2 MiB PTE in its own tree.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_with_a_gpu_fault_before_the_finish_is_mapped_whole() {
+        let m = Migrates::touched(8, 1000);
+        m.leave_detached_tables(5..6);
+        let other = push_tree(Migrates::OWNER, Migrates::GPU);
+        {
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, other).unwrap();
+            (tree.token, tree.root_phys) = (1, 0x2000);
+        }
+        let mut memory = migrate_window().unwrap();
+        let window = memory.get();
+        m.fill_window(window, 0);
+        m.with_block(3, |_, s5| s5.policy.preferred_location = Some(ProcessorId::Cpu));
+        assert_eq!(Migrates::gpu_fault(m.tree, 3, None), BlockServiced::AllMapped);
+        assert_eq!(Migrates::gpu_fault(other, 7, None), BlockServiced::AllMapped);
+        let flushed = m.table_flush();
+        assert_eq!(Migrates::gpu_fault(m.tree, 5, None), BlockServiced::AllMapped);
+        flushed();
+        assert!(!Migrates::mapped(m.tree, 3) && !Migrates::mapped(m.tree, 7) && Migrates::mapped(m.tree, 5));
+        assert_eq!([3, 5, 7].map(|block| m.slot(block)), {
+            [mm::SlotState::Table, mm::SlotState::Table, mm::SlotState::Empty]
+        });
+
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, window, 0), Ok(()));
+        assert_eq!(m.local(), Vec::from_iter(0..8));
+        assert!(Migrates::mapped(other, 7) && !Migrates::mapped(other, 3));
+
+        // the fault service leaves such a block to the next fault
+        m.to_cpu(6);
+        window.reset();
+        assert_eq!(Migrates::gpu_fault(m.tree, 6, Some(&mut *window)), BlockServiced::AllMapped);
+        assert_eq!(Migrates::gpu_fault(other, 6, None), BlockServiced::AllMapped);
+        assert_eq!((window.n_maps, finish_fault_batch_maps(Migrates::GPU, window, 0)), (1, Ok(())));
+        assert_eq!((m.slot(6), Migrates::mapped(other, 6)), (mm::SlotState::Empty, true));
+        destroy_tree(other);
+    }
+
+    /// As above, but the block cannot get its 2 MiB PTE yet: the next pass begins there, also where this one stopped
+    /// for a chunk.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_with_a_gpu_fault_may_be_left_to_the_next_pass() {
+        let m = Migrates::touched(8, 1000);
+        m.leave_detached_tables(3..4);
+        let mut memory = migrate_window().unwrap();
+        let window = memory.get();
+        m.fill_window(window, 0);
+        let flushed = m.table_flush();
+        assert_eq!(Migrates::gpu_fault(m.tree, 3, None), BlockServiced::AllMapped);
+        let failed = BatchMapErr {
+            window: Migrates::at(3),
+            errno: ENOMEM,
+        };
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, window, 0), Err(failed));
+        flushed();
+        assert_eq!(m.migrate_without_rm(0, 8), Some(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(0..8));
+
+        for block in 0..8 {
+            m.to_cpu(block);
+        }
+        Migrates::leave_chunks(5);
+        let mut backend = KernelUvmBackend {
+            migrate: Some(MigratePass::default()),
+            ..KernelUvmBackend::default()
+        };
+        let mut pass = |locked| m.pass(&mut backend, Migrates::BASE, 8 * PAGE_2M, locked);
+        let flushed = m.table_flush();
+        assert_eq!((pass(false), m.local()), (status::NO_MEMORY, vec![0, 1, 2, 4]));
+        flushed();
+        assert_eq!((pass(true), m.local()), (status::MORE_PROCESSING_REQUIRED, vec![0, 1, 2, 3, 4]));
+    }
+
+    /// The PTEs of a window are invalidated at the end of the call. Until then a GPU fault on a block that has its PTE
+    /// brings an invalidate, or its replay would find the same old TLB entry. After it there is none.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_gpu_fault_on_a_mapped_block_does_not_wait_for_the_end_of_the_migrate() {
+        let m = Migrates::touched(12, 1000);
+        let (limit, tree, before) = (m.gpu.limit(), m.tree, test_gpu::queued(Migrates::GPU));
+        limit.store(before + 2, Ordering::SeqCst);
+        let invalidates = |block: u64| {
+            let mut memory = migrate_window().unwrap();
+            let batch = memory.get();
+            assert_eq!(Migrates::gpu_fault(tree, block, Some(&mut *batch)), BlockServiced::AllMapped);
+            assert_eq!(batch.n_maps, 0);
+            batch.n_inval_pdbs
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                Migrates::wait_queued(before + 2 + 8);
+                let seen = (Migrates::mapped(tree, 1), invalidates(1));
+                limit.store(u64::MAX, Ordering::SeqCst);
+                assert_eq!(seen, (true, 1));
+            });
+            assert_eq!(m.migrate_without_rm(0, 12), Some(status::OK));
+        });
+        assert_eq!((m.local(), invalidates(1)), (Vec::from_iter(0..12), 0));
+
+        // a fault served by itself pushes the invalidate before it is reported as served
+        for held in [true, false] {
+            tree_at(&mut PtGuard::lock(), tree).unwrap().migrate_inval_held = held;
+            m.gpu.take_ops();
+            assert_eq!(Migrates::gpu_fault(tree, 1, None), BlockServiced::AllMapped);
+            assert_eq!(m.gpu.take_ops().contains(&Op::Invalidate), held);
+        }
+    }
+
+    /// The channel fails when all copies are done and mapped but the invalidate is not. The migrate does not report the
+    /// blocks as done, or its semaphore would be written, and the tree remembers what it owes.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_that_loses_its_invalidate_is_not_done() {
+        // the end of the migrate, the end of a pass, and UVM_MIGRATE_RANGE_GROUP
+        for (blocks, copies, passes) in [(3, 3, true), (20, 16, true), (3, 3, false)] {
+            let m = Migrates::touched(blocks, 1000);
+            let before = test_gpu::queued(Migrates::GPU);
+            m.gpu.limit().store(before + copies, Ordering::SeqCst);
+            let mut backend = KernelUvmBackend {
+                migrate: passes.then(MigratePass::default),
+                ..KernelUvmBackend::default()
+            };
+            let st = std::thread::scope(|s| {
+                s.spawn(|| {
+                    Migrates::wait_queued(before + copies + 1);
+                    test_gpu::lose(Migrates::GPU);
+                });
+                m.pass(&mut backend, Migrates::BASE, blocks * PAGE_2M, !passes)
+            });
+            assert_eq!((st, backend.next_pass), (nv_rs_core::rmapi::status::TIMEOUT, i32::from(passes)));
+            assert_eq!(m.local(), Vec::from_iter(0..copies));
+            assert!(tree_at(&mut PtGuard::lock(), m.tree).unwrap().tlb_rollback_pending);
+        }
+    }
+
+    /// The PTE of a 4 KiB page that never moves has its invalidate at the end too, and so has a window when the migrate
+    /// fails behind it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_invalidates_eager_pages_and_after_an_error() {
+        let m = Migrates::touched(3, 1000);
+        let mut page = 0u64;
+        let mut cpu_pages = [ptr::addr_of_mut!(page).cast::<c_void>()];
+        let eager = {
+            let mut w = ManagedWrite::lock();
+            let mut range = ManagedRange::empty();
+            (range.active, range.owner) = (true, Migrates::OWNER);
+            (range.base, range.pages) = (Migrates::at(3), 1);
+            range.cpu_pages = cpu_pages.as_mut_ptr();
+            ranges_mut(&mut w).push(range).unwrap()
+        };
+        let mut backend = KernelUvmBackend::default();
+        let mut migrate = |from: u64, length: u64| {
+            let st = m.pass(&mut backend, Migrates::at(from), length, true);
+            (st, m.passes.borrow_mut().pop().unwrap().invalidates())
+        };
+        assert_eq!(migrate(3, PAGE_4K), (status::OK, 1));
+        assert_eq!(m.slot(3), mm::SlotState::Table);
+        assert_eq!(migrate(3, PAGE_4K), (status::OK, 0));
+        // there is no page behind the eager one
+        assert_eq!(migrate(0, 3 * PAGE_2M + 2 * PAGE_4K), (status::INVALID_ADDRESS, 1));
+        assert_eq!(m.local(), [0, 1, 2]);
+        ranges_mut(&mut ManagedWrite::lock()).as_mut_slice()[eager] = ManagedRange::empty();
+    }
+
+    /// With less video memory than a window every block is evicted while its entry is still queued.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_may_evict_blocks_of_its_own_window() {
+        let m = Migrates::touched(20, 3);
+        assert_eq!(m.migrate(0, 20), Some(status::OK));
+        assert_eq!(m.local(), [17, 18, 19]);
+        // what is in each chunk: every block comes back from the chunk it went to
+        let mut chunks = std::collections::HashMap::new();
+        let mut back = Vec::new();
+        for op in m.passes.borrow().iter().flat_map(|pass| &pass.ops) {
+            if let Op::Copy { dst, src, pipelined, .. } = *op {
+                if pipelined {
+                    assert_eq!(chunks.insert(dst, src), None, "a chunk still in use");
+                } else {
+                    assert_eq!(chunks.remove(&src), Some(dst));
+                    back.push(dst);
+                }
+            }
+        }
+        assert_eq!((chunks.len(), back.len()), (3, 17));
+        for block in 0..17 {
+            let gone = m.with_block(block, |_, s5| {
+                s5.residency.cpu_resident.is_full() && s5.residency.gpu_resident.is_empty()
+            });
+            assert!(gone && m.slot(block) == mm::SlotState::Empty, "{block}");
+        }
+    }
+
+    /// A copy that did not finish: the migrate fails at its block, no PTE leads to any copy behind it, and none of their
+    /// memory is freed. What was mapped before owes an invalidate that the channel can no longer do.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_copy_that_fails_ends_the_migrate_at_its_block() {
+        for done in [0, 3] {
+            let _worker = tests::TlbInvalidateGuard::completes();
+            let m = Migrates::touched(14, 1000);
+            let before = test_gpu::queued(Migrates::GPU);
+            m.gpu.limit().store(before + done, Ordering::SeqCst);
+            let mut backend = KernelUvmBackend {
+                migrate: Some(MigratePass::default()),
+                ..KernelUvmBackend::default()
+            };
+            let mut pass = |locked| m.pass(&mut backend, Migrates::BASE, 14 * PAGE_2M, locked);
+            let st = std::thread::scope(|s| {
+                s.spawn(|| {
+                    Migrates::wait_queued(before + done + 8);
+                    test_gpu::lose(Migrates::GPU);
+                });
+                pass(false)
+            });
+            assert_eq!(st, status::INVALID_STATE);
+            assert_eq!(m.local(), Vec::from_iter(0..done));
+            let leaked = |block: &u64| m.with_block(*block, |b, _| b.flags() & BLOCK_LEAKED != 0);
+            assert_eq!(Vec::from_iter((0..14).filter(leaked)), Vec::from_iter(done..done + 8));
+            let owed = || tree_at(&mut PtGuard::lock(), m.tree).unwrap().tlb_rollback_pending;
+            assert_eq!(owed(), done != 0);
+            // with RM's lock it is the same block again, behind the invalidate that the runtime worker does
+            assert_eq!(pass(true), status::INVALID_STATE);
+            assert_eq!((backend.next_pass, backend.migrate.unwrap().at), (0, Migrates::at(done)));
+        }
+    }
+
+    /// One entry that fails does not keep the others from their PTEs.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_failed_entry_does_not_stop_the_rest_of_the_window() {
+        let m = Migrates::touched(8, 1000);
+        let mut memory = migrate_window().unwrap();
+        let window = memory.get();
+        m.fill_window(window, 0);
+        for lost in [2, 5] {
+            // a copy of an earlier channel
+            window.maps[lost].ce_build -= 1;
+        }
+        let failed = BatchMapErr {
+            window: Migrates::at(2),
+            errno: -5,
+        };
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, window, 0), Err(failed));
+        assert_eq!((window.n_maps, m.local()), (0, vec![0, 1, 3, 4, 6, 7]));
+    }
+
+    /// Without memory for a window each copy is waited for and each PTE invalidated by itself.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_without_a_window_goes_block_by_block() {
+        unsafe extern "C" {
+            fn fixture_fault_cpu_fail_alloc(fail: bool);
+            fn fixture_fault_cpu_live() -> u32;
+        }
+        let m = Migrates::touched(5, 1000);
+        let live = unsafe { fixture_fault_cpu_live() };
+        for (window, invalidates) in [(false, 3), (true, 1)] {
+            unsafe { fixture_fault_cpu_fail_alloc(!window) };
+            let st = m.migrate(if window { 3 } else { 0 }, if window { 2 } else { 3 });
+            unsafe { fixture_fault_cpu_fail_alloc(false) };
+            assert_eq!(st, Some(status::OK));
+            assert_eq!(unsafe { fixture_fault_cpu_live() }, live, "the window was not freed");
+            assert_eq!(m.passes.borrow_mut().pop().unwrap().invalidates(), invalidates);
+        }
+        assert_eq!(m.local(), [0, 1, 2, 3, 4]);
+    }
+
+    /// The fault service maps all its queued blocks at once, counts them and leaves their invalidate to the replay. A
+    /// migrate counts nothing. Where a 2 MiB PTE does not go in, both write 4 KiB PTEs, but a migrate without RM's lock
+    /// leaves the block to its next pass.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_fault_service_finishes_its_batch_as_before() {
+        for (by_fault, locked) in [(true, false), (false, true), (false, false)] {
+            let m = Migrates::touched(8, 1000);
+            m.leave_detached_tables(1..2);
+            if by_fault {
+                // the fault service queues such a block too
+                m.leave_tables(2..3);
+            }
+            let mut memory = migrate_window().unwrap();
+            let batch = memory.get();
+            let serviced = s4a_counters().0;
+            if by_fault {
+                for block in 0..8 {
+                    let served = Migrates::gpu_faults(m.tree, block, &FULL, Some(&mut *batch));
+                    assert_eq!(served, BlockServiced::AllMapped);
+                }
+            } else {
+                m.fill_window(batch, 0);
+            }
+            assert_eq!((batch.n_maps, s4a_counters().0), (8, serviced));
+            m.gpu.take_ops();
+            // the old tables of blocks 1 and 2 wait for an invalidate, so their slots take no 2 MiB PTE
+            let flushed = m.table_flush();
+            let mut finish = || finish_fault_batch_maps(Migrates::GPU, batch, 0);
+            let finished = if locked { unsafe { with_rmapi_lock(finish) } } else { finish() };
+            flushed();
+            let no_pte = BatchMapErr {
+                window: Migrates::at(1),
+                errno: ENOMEM,
+            };
+            let (result, slot) = if by_fault || locked {
+                (Ok(()), mm::SlotState::Table)
+            } else {
+                (Err(no_pte), mm::SlotState::Empty)
+            };
+            let mapped_2m = if by_fault { vec![0, 3, 4, 5, 6, 7] } else { vec![0, 2, 3, 4, 5, 6, 7] };
+            assert_eq!((finished, m.slot(1), m.local()), (result, slot, mapped_2m));
+            assert_eq!(Migrates::mapped(m.tree, 1), result.is_ok());
+            assert_eq!(s4a_counters().0 - serviced, if by_fault { 8 } else { 0 });
+            assert_eq!((batch.n_maps, batch.n_inval_pdbs), (0, 1));
+            assert!(!m.gpu.take_ops().contains(&Op::Invalidate));
+        }
+    }
+
+    /// SET_ACCESSED_BY maps what is there and moves nothing.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn accessed_by_queues_no_copy() {
+        let m = Migrates::touched(3, 1000);
+        m.gpu.take_ops();
+        let mut backend = KernelUvmBackend::default();
+        let gpu = u64::from(Migrates::GPU);
+        let map = || backend.managed_map_accessed_by(gpu, Migrates::BASE, 3 * PAGE_2M);
+        assert_eq!(unsafe { with_rmapi_lock(map) }.unwrap(), status::OK);
+        let ops = m.gpu.take_ops();
+        assert_eq!(ops.iter().filter(|op| **op == Op::Invalidate).count(), 3);
+        assert_eq!((ops.len(), m.local()), (6, vec![]));
+        assert!((0..3).all(|block| m.slot(block) != mm::SlotState::Empty && m.chunk(block).is_none()));
     }
 
     #[test]
