@@ -1145,9 +1145,10 @@ a new entry starts at SD-26.
   `osSpinLoop`, which is empty, until the reply or the timeout. It never sleeps. It yields the CPU when 2 s have passed
   since the thread entered RM or last yielded (`threadStateYieldCpuIfNecessary`, `thread_state.c:255`).
 - **nvdriver:** spins for up to 1 ms, then polls with `usleep_range` of 20 to 25 us. While another thread waits for
-  `nv_rs_rmapi_lock` it sleeps after 50 us. A thread that waits for a lock taken before that one is not counted:
-  `nv_rs_uvm_lock`, the RM API lock of `gpu_owner.c` that the display calls take, and the locks of the display module.
-  The waits at boot, suspend and unload and for the memory scrubber go the same way (`poll_sleep`).
+  `nv_rs_rmapi_lock` it sleeps after 50 us. A thread that waits for another lock which the owner holds as well is not
+  counted: the RM API lock of `gpu_owner.c` and the locks of the display module, which are taken before
+  `nv_rs_rmapi_lock`, and `nv_rs_uvm_lock`, which is taken after it. The waits at boot, suspend and unload and for the
+  memory scrubber go the same way (`poll_sleep`).
 - **Why:** a thread that waits for a mutex spins along as long as the owner is on a CPU (`mutex_spin_on_owner`,
   `osq_lock`), so each waiter would use a core until the reply.
 - **Stock's likely reason:** guess: most replies come within microseconds, and a sleep adds its wake-up to each.

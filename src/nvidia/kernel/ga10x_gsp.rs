@@ -405,7 +405,7 @@ const RPC_SPIN_NS: u64 = 1_000_000;
 /// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
 /// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
 /// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU. Threads that wait
-/// for a lock taken before that one are not counted.
+/// for another lock which the owner holds as well are not counted.
 const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
 
 #[inline]
