@@ -454,6 +454,30 @@ a new entry starts at SD-26.
   (`sync_dma_vas`, `pre_unmap_memory_dma`, `ga10x_unmap_root`, the sparse reservation and its free).
 - **Status:** open.
 
+### SD-149: GA10x MMU v2 walks read the PD0 entries they need back from video memory
+- **Stock:** the CPU-RM's walker reads no page-table entry from the GPU (580.178.04 and 620.85.02,
+  `libraries/mmu/mmu_walk*.c`): what each entry holds and which sub-level tables exist is in CPU memory (SD-108). A
+  sparse free (`_gvaspaceInternalFree` -> `mmuWalkUnmap`, `mmuWalkReleaseEntries`) writes the range's entries, flushes
+  once (`kbusFlushSingle_GV100`: one `MEM_RD32` through a CPU mapping of video memory) and invalidates the TLB once
+  (`kgmmuInvalidateTlb_GM107`: a read of `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` for one pending, three writes, the
+  poll). Three uncached reads in all.
+- **nvdriver:** keeps the address of the PD0 table of recently walked 512 MiB regions (`pd0_cache`) but nothing below.
+  A walk reads each 2 MiB slot it visits (the PD0 entry's two words; with the slot's 64 KiB entry where a range's end
+  cuts a 64 KiB page) through the BAR1 window, once per call: a free of a 64 KiB sparse range into which video memory
+  was mapped (the Vulkan CTS `memory.allocation` shape) reads 2 words, then flushes and invalidates as stock does. Five
+  uncached reads in all; each read of a word through the window is one 8-byte read on a 64-bit kernel
+  (`nv_rs_pci_bar1_wc_read64`). Maps, unmaps and sparse reservations read the slots they visit the same way.
+- **Why:** a CPU copy of the entries would have to be kept right by every place that writes a client v2 table, and one
+  that is missed writes through a stale table address (SD-108's reason).
+- **Stock's likely reason:** its walker needs the per-entry state anyway, to count entries and free tables.
+- **Suspect it when:** page-table operations cost more than stock's by a few uncached reads each on a link where those
+  are slow (Thunderbolt: about 3 µs a read), or an entry written by something other than `Ga10xMem` is acted on.
+- **Code:** `Pd0Slots::get`, `unsparsify_range`, `unmap4k_range_seen`, `sparsify_range`, `prepare_small_pt_seen` in
+  `src/nvidia/kernel/ga10x_mem.rs`; the free's bus accesses are pinned by
+  `a_sparse_free_of_the_vulkan_cts_shape_makes_these_bus_accesses_v2` and
+  `sparse_virtual_free_flushes_and_invalidates_once` (`gsp_route.rs`).
+- **Status:** open.
+
 ### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
 - **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
   (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
@@ -1220,6 +1244,36 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
 - **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
+- **Status**: Open.
+
+### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
+
+- **Stock**: 580.178.04 always keeps the programs' objects in a suspend. What of their video memory is saved follows
+  `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
+  (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
+  revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM) the
+  programs are paused, all video memory is copied to system memory, allocated or not, and GSP-RM saves itself. If any
+  step fails the GPU is torn down as before. Hibernation still ends the programs, and one GPU at a time is saved.
+  A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
+  video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
+  with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
+  is torn down. The entry gate (SD-39) stays closed while a GPU is asleep. When it does not power on, that is until the
+  second try after the sleep; an open of the per-GPU misc node gets `EAGAIN` meanwhile, and the ioctls, releases,
+  other opens and procfs files that enter the gate wait. It is one gate, so this holds for the other GPUs too. The control node's
+  open, `mmap` and `poll` do not enter it. Before the kernel
+  freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
+  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
+  A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU
+  that is refused, so it is tried again every 5 s and the programs stay blocked until then.
+  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory
+  has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
+- **Stock's likely reason** (a guess): it tracks every allocation, so it can copy less, and it has to serve systems with
+  less free memory than video memory.
+- **Why**: a program with a GPU VA space in UVM is what cannot start over by itself.
+- **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
+  after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
 - **Status**: Open.
 
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
@@ -2078,6 +2132,18 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`).
 - **Status:** open. Add a chip to `has_power_governor` when it gets a governor.
 
+### SD-163: a board without a power limit gets an empty power policy table
+
+- **Stock:** 580.178.04 lists each policy of a VBIOS power policy table in `0x2080a618`, also when the table names none
+  of them (every index 0xff). With a GTX 1080 image (`86.04.17.00.F8`) the reply has type 0x30, mask 0x1 and one policy.
+- **nvdriver:** always the reply that stock gives without a table: type 0, mask 0, no policy, every index 0xff. Byte 0x0c
+  of `0x2080a61a` is 0xff; stock has 0 there without a table. With a version 0x1x table stock sets byte 1 of the first.
+- **Why:** NVML looks only at the indices. nvdriver does not parse the other fields of a policy.
+- **Stock's likely reason:** not known. The one policy holds 5001 W, which other images use as "no limit" (a guess).
+- **Suspect it when:** a tool that reads the policy mask, not the indices, shows no policy on a Maxwell or Pascal board.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_policy_without_limit`).
+- **Status:** open.
+
 ## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
@@ -2095,6 +2161,31 @@ a new entry starts at SD-26.
 - **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
   a chip reports more than 16 PBDMAs and units above 15 are not cleared.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Status:** open.
+
+### SD-160: the CE scrubber's `GP_PUT` goes through the BAR0 window when USERD is not in the BAR1 window, or past Ada
+
+- **Stock:** the scrubber's channel (`CeUtils`, 580.178.04 and 620.85.02) keeps its USERD in video memory by default
+  (`_memUtilsAllocateUserD`, `NV_REG_STR_RM_INST_LOC_USERD_DEFAULT`, `mem_utils_gm107.c:1168` in 580.178.04, `:1052`
+  in 620.85.02), mapped once through BAR1 (`_memUtilsMapUserd_GM107`). Each submit (`channelFillGpFifo`,
+  `channel_utils.c:523-531` / `:519-527`) writes `GP_PUT` there with one `MEM_WR32`, flushes the write-combine buffer
+  and rings the doorbell: nothing is read, and no FB flush is written. On Hopper and later, 580.178.04 flushes video
+  memory before a BAR0 doorbell (`kbusFlushPcieForBar0Doorbell_GH100`, `channel_utils.c:537`; a stub before Hopper).
+- **nvdriver:** USERD comes from the BAR1 page-table window when it has a free page (`alloc_userd`), and on Turing,
+  Ampere and Ada `GP_PUT` is written there the stock way. Otherwise (no window, the window full, or Hopper and later)
+  `GP_PUT` goes through the BAR0 window (`NV_PRAMIN`), is read back, and an FB flush (`NV_UFLUSH_FB_FLUSH`, or the
+  chip's flush) is written and polled before the doorbell.
+- **Why:** the BAR0 window is the only CPU path to that page then. The read back and the flush are the ordering this
+  path had before it was measured; for the BAR0 window stock itself flushes video memory with a read of `NV_PRAMIN`
+  (`kbusFlushSingle_GV100`, `BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW`). On Hopper and later the BAR1 write is not yet
+  tried with stock's flush before the doorbell.
+- **Stock's likely reason:** not applicable: stock always has its BAR1 mapping of USERD (or, with BAR access blocked,
+  shadow buffers it copies through GSP DMA).
+- **Suspect it when:** the kernel log says `CE scrubber USERD outside the BAR1 window` and video-memory frees
+  (`NV_ESC_RM_FREE` of a VIDHEAP allocation) cost about 15 us more than stock over Thunderbolt (five uncached reads per
+  scrub submit instead of none); or, on the BAR1 path, a scrub push that the CE never starts (a scrub timeout, the
+  scrubber retired) on a chip whose BAR1 writes reach video memory after the BAR0 doorbell.
+- **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`publish_gp_put`, `alloc_userd`, comments `stock divergence SD-160`).
 - **Status:** open.
 
 ## VBIOS BIT token admission
@@ -2174,6 +2265,34 @@ a new entry starts at SD-26.
 - **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
 - **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
 - **Status:** open.
+
+## System memory allocation
+
+### SD-162: the RM API holds system memory up to 7/8 of RAM
+- **Stock:** 580.178.04 has no budget for `NV01_MEMORY_SYSTEM` (0x3e) pages. `nv_alloc_pages` (`kernel-open/nvidia/nv.c`)
+  calls `nv_alloc_system_pages` (`nv-vm.c:482-537`), which asks the page allocator for one page or chunk after another
+  with `NV_GFP_KERNEL | __GFP_RETRY_MAYFAIL` (`nv_compute_gfp_mask`, `nv-vm.c:231-276`) and returns `NV_ERR_NO_MEMORY`
+  only when the page allocator fails. Pinned user memory (0x71) has no budget either.
+- **nvdriver:** one ceiling for everything `rmapi_node.c` holds, allocations, their page arrays and DMA maps, the
+  retained pools and pinned user pages together: 7/8 of `totalram_pages()` (`nv_rs_rmapi_total_max_pages`). With
+  `runtime_engines=1` (the default) the driver's own pages may take all of it (`nv_rs_rmapi_memory_max_pages`); with
+  `runtime_engines=0`, 256 MiB per live GPU. Past it the allocation is `NV_ERR_NO_MEMORY` (0x51) before a page is
+  allocated. The page allocation itself uses stock's flags.
+  - Before this entry the driver's pages had a ceiling of their own, half of RAM. A 32 GiB host then refused the 18 GiB
+    host-visible buffer of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` (and `_varptr`):
+    `NV_ESC_RM_VID_HEAP_CONTROL` `ALLOC_SIZE`, flags `0x400d`, attr `0x4a000000` (LOCATION PCI, NONCONTIGUOUS,
+    WRITE_COMBINE), 0x51 five times, and the CTS reported NotSupported. Stock 620.85.02 grants it on the same host.
+- **Why:** an allocation of all free memory with `__GFP_RETRY_MAYFAIL` reclaims the host's page cache and swaps its
+  programs out before it fails; the ceiling keeps an eighth of RAM for the host. It was there before this entry; only
+  the half-of-RAM split for the driver's own pages is gone.
+- **Stock's likely reason:** the page allocator is the budget, and `__GFP_RETRY_MAYFAIL` keeps the OOM killer out.
+- **Suspect it when:** a system-memory (or host-visible Vulkan) allocation of more than 7/8 of RAM, or one that with the
+  driver's other pages and pinned user memory passes 7/8 of RAM, fails with 0x51 where stock allocates it; Vulkan reports
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`, the CTS NotSupported "Out of memory" for a buffer of 4 GiB or more.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_total_max_pages`, `nv_rs_rmapi_memory_max_pages`, comments
+  `stock divergence SD-162`), `src/nvidia/src/rmapi/alloc_registry.rs` (`AllocLedger::can_admit`, which applies them),
+  `tests/offline/test_rmapi_sysmem_budget.py`.
+- **Status:** open, to stay.
 
 ## System memory release
 
@@ -2398,6 +2517,26 @@ a new entry starts at SD-26.
 
 - **Status:** open.
 
+### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand
+
+- **Stock:** 580.178.04 `_nv030821rm` leaves a board with the Tesla fuse (`0x21510` bit 0) without the Quadro and NVS
+  bits only if bit 1 of OBJVBIOS+0x534 is also set (`_nv037435rm`: BIT `'i'` data byte 0x25). Without that bit it goes on
+  as for a Quadro. The boards of `_nv038618rm` (most Tesla V100, the Tesla M10) skip this step. A word that could not be
+  read is used as it is. `_nv022200rm` also clears both bits for a virtual workstation licence (`_nv030593rm` = 3) and
+  when `_nv030607rm` is true (meaning not established).
+- **nvdriver:** the fuse alone decides, with the same list of boards. A word that could not be read gives no brand: an
+  unreadable `0x214f8` gives neither NVS nor Quadro, `0x22400` no Quadro, `0x21ed4` no Titan, and `0x21510` neither NVS
+  nor Quadro on a board that is not in the list. There is no licence state.
+- **Why:** the attach reads registers, not the VBIOS. The bit is set in the VBIOS files of the Tesla P4, P40, P100 and
+  V100 that we have (8 files), and clear in the 693 other files of Maxwell, Pascal and GV100 that have the byte. An
+  unreadable word says nothing about the board.
+- **Stock's likely reason:** guess: a board with the fuse can also be sold with a VBIOS for workstations.
+- **Suspect it when:** a program that asks for the brand itself gets 0 where stock gives 1, on a Tesla that is not in the
+  list and whose VBIOS does not have the bit. A Tesla M4, M6, M40 or M60 is perhaps such a board: we have no VBIOS of
+  them. `nvidia-smi` shows `Tesla` on both.
+- **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`.
+- **Status:** open.
+
 ### SD-136: the clock event reasons come from nvdriver's own clock governor, without times
 - **Stock:** `0x2080a081` (`_nv058499rm`) asks a policy object of `Perf` (`+0x881b0`). The reply has the active reasons
   at `+0x4c`, and times from `+0x1c` on. Which limit sets a reason, and when, was not established. A recording of a
@@ -2580,6 +2719,47 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
+
+### SD-161: a GA10x GPU's BAR1 availability leaves out the static BAR1 prefix, and RUSD's memory sections follow the escape
+
+- **Stock:** the CPU-RM writes RUSD's `bar1MemoryInfo` in `kbusUpdateRusdStatistics_IMPL` (`kern_bus.c`, 580.178.04
+  1221-1285, 620.85.02 1223-1296): `bar1Size` is the BAR1 VA space's length and `bar1AvailSize` what its heap has
+  free (`eheapInfoForRange`), both in KiB. It runs at the end of every BAR1 map and unmap, failed ones included
+  (`kern_bus_gm107.c` 580.178.04 3208, 3301), and at the end of `kbusStatePostLoad_GM107` (730).
+  `memmgrGetBAR1InfoForDevice` answers `FB_GET_INFO` `BAR1_SIZE` (`0x05`), `BAR1_AVAIL_SIZE` (`0x1d`) and
+  `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) from the same heap. `pmaMemoryInfo` is written by
+  `_memmgrInitRUSDHeapSize` at `memmgrStatePostLoad` (total `pmaGetTotalMemory` less `fbOverrideStartKb`, free the
+  same) and then by `_memmgrPmaStatsUpdateCb` on every PMA allocation and free (free frames << 16), the values of
+  `HEAP_SIZE` and `HEAP_FREE`. Both use the non-polled sequence protocol (`gpushareddataWriteStart/Finish`). GSP-RM
+  writes neither. On an idle 256 MiB BAR1 Turing board stock reports 2688 KiB of BAR1 in use.
+- **nvdriver:** on the GA10x GSP-RM route with a dynamic BAR1 window (`plan_gsp_dynamic_bar1`), BAR1 VA
+  `[0, static_end)` is a permanent 1:1 map of the bottom of VRAM (106 MiB on a GA102 with a 256 MiB BAR1: GSP-RM's
+  reserved heap, the internal pool and an 8 MiB client prefix), which stock does not have. `0x1d`, `0x1f` and RUSD's
+  `bar1AvailSize` are the aperture less stock's idle 2688 KiB less what the dynamic window maps (`0x1f` also less
+  64 KiB and the window's free space outside its largest block); RUSD's `bar1Size` is the aperture
+  (`gpu::bar1_stats`). Before, `0x1d` was the window's free space, so the prefix counted as used. The 2688 KiB is
+  stock's Turing value; GA102's own idle value has not been recorded. The kernel side writes both RUSD sections:
+  `bar1MemoryInfo` at the link and after every dynamic-window map, unmap and retried unmap, as stock does, and
+  `pmaMemoryInfo` (from `HEAP_SIZE` and `HEAP_FREE`) at the link with what is already free (stock writes
+  free = total first), then at the end of each escape, close or GPU release that changed video memory, and of each
+  allocation and free the kernel side makes for itself outside an escape (a modeset scanout buffer, an HMM root),
+  instead of inside each allocation and free. A section already published with the same values is not written again.
+  A GPU without a dynamic window (a ReBAR GPU on 1:1 static BAR1) gets no `bar1MemoryInfo`: stock's static-BAR1
+  formula (VA free plus the static map's size less the PMA memory in use) is not modelled, the section keeps
+  timestamp 0, and 620 userspace tries its read 100,000 times before it falls back to `FB_GET_INFO`.
+- **Why:** 620.85.02's Vulkan budget (`libnvidia-glcore`, the function at `0xac1860`) counts `bar1Size -
+  bar1AvailSize` as the BAR1 heap's usage and gives it a budget of the heap size less that usage less a reserve.
+  With the prefix counted, usage started at 106 MiB, and after a second device's mappings the budget fell to the
+  usage (`dEQP-VK.info.device_memory_budget_multi_instance`). Without the RUSD sections, every budget query cost two
+  `FB_GET_INFO` controls and 100,000 reads of an unwritten timestamp.
+- **Stock's likely reason:** not applicable (stock has no static prefix, and its heap is the CPU-RM's own PMA).
+- **Suspect it when:** a program maps more device-local host-visible memory than the window has room for while
+  `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` - 2688 KiB more
+  than the window can map; the map then fails with `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); nvidia-smi's
+  BAR1 use differs from stock on a GA10x GPU; a ReBAR GPU's BAR1 budget queries are slow.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`), `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
+  `src/nvidia/kernel/gsp_route.rs` (`bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`, `rusd_mem_refresh`),
+  comments `stock divergence SD-161`.
 
 ### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
 

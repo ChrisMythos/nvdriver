@@ -843,7 +843,7 @@ void *nv_rs_uvm_kvzalloc(size_t size)
 }
 
 /* Budget for eagerly allocated UVM kernel pages (semaphore pools, managed mmap ranges):
- * half of RAM, like the RM sysmem budget on a runtime engine. */
+ * half of RAM. (The RM API's system memory may take 7/8 of it, stock divergence SD-162.) */
 u64 nv_rs_uvm_eager_budget_bytes(void)
 {
     return ((u64)totalram_pages() << PAGE_SHIFT) / 2;
@@ -1240,7 +1240,7 @@ struct nv_rs_hmm_block {
     DECLARE_BITMAP(releasing, NV_RS_HMM_BLOCK_PAGES);
 };
 
-extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot);
+extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id);
 extern bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id);
 extern bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id);
 extern void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address);
@@ -1306,7 +1306,7 @@ static bool nv_rs_uvm_hmm_retire_clear(struct nv_rs_hmm_block *block, u64 first,
     for (i = first; i <= last; i++) {
         if (!test_bit(i, block->mapped))
             continue;
-        if (block->kept || !nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
+        if (block->kept || !nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
             nv_rs_uvm_hmm_page_hold(block, i);
             continue;
         }
@@ -1376,7 +1376,7 @@ static bool nv_rs_uvm_hmm_retire_pass(struct nv_rs_hmm_block *block, u64 first, 
     for (i = first; i <= last; i++) {
         if (!test_bit(i, block->mapped))
             continue;
-        if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
+        if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
             nv_rs_uvm_hmm_page_hold(block, i);
             mapped_left = true;
             continue;
@@ -1703,7 +1703,7 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
                 continue;
             for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
                 if (test_bit(i, block->mapped))
-                    (void)nv_rs_uvm_hmm_clear_pte(&block->slot[i]);
+                    (void)nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id);
                 if (block->dma[i] || test_bit(i, block->mapped) || test_bit(i, block->held) ||
                     block->stale_dma[i] || block->stale_pfn[i])
                     nv_rs_uvm_hmm_page_drop(block, i);

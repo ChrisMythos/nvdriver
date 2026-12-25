@@ -2699,6 +2699,8 @@ pub struct GpuFacts {
     /// BAR0 0x21510 bit 0, the pre-GSP Maxwell/Pascal VGX branding fuse
     /// (`_nv030821rm` → `_nv032908rm`, fuse id `0xff000021`). Unknown or unreadable is false.
     pub is_vgx: bool,
+    /// The answer of `0x00800294`, from the branding registers (`brand_caps::from_attach`).
+    pub brand_caps: u32,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
     /// PCI probe saw it. 0 until the probe supplies it.
     pub pci_class: u32,
@@ -2832,6 +2834,9 @@ pub struct GpuFacts {
     /// The VBIOS has no total GPU power policy (its index is 0xff) and `vbios_pwr_limits` comes
     /// from the next one that NVML reads.
     pub vbios_pwr_limits_not_tgp: bool,
+    /// The VBIOS of a Maxwell or Pascal GPU was read and names no board power limit. `false`
+    /// when a read failed: [`Self::pwr_limits`] then gives the fallback limits.
+    pub vbios_no_pwr_limit: bool,
     /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
     /// used for live pre-GSP board power telemetry.
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
@@ -3136,6 +3141,7 @@ impl GpuFacts {
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
             is_vgx: false,
+            brand_caps: 0,
             pci_class: 0,
             display_fuse: None,
             swept: false,
@@ -3199,6 +3205,7 @@ impl GpuFacts {
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
             vbios_pwr_limits_not_tgp: false,
+            vbios_no_pwr_limit: false,
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
@@ -5169,23 +5176,61 @@ pub fn patch_fb_info_v2_gsp_reply(
 }
 
 /// Stock 580.178.04 `FB_GET_INFO_V2` BAR1 availability for a `bar1_size_bytes` aperture, as
-/// `(avail_bytes, max_contiguous_bytes)` for [`patch_fb_info_v2_gsp_reply_with_bar1`].
-///
-/// Stock on a 256 MiB BAR1 board (`10de:1e30`) answers `BAR1_AVAIL_SIZE` (`0x1d`) 259,456 KiB
-/// and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) 259,392 KiB: 2,688 KiB and 2,752 KiB below
-/// the aperture, keeping the 64 KiB gap between them. Below a 1 MiB aperture this uses the
-/// same 32 GiB fallback aperture as `fb_info_bar1_kib`.
+/// `(avail_bytes, max_contiguous_bytes)` for [`patch_fb_info_v2_gsp_reply_with_bar1`]: [`bar1_stats`] with
+/// nothing mapped.
 pub fn turing_580_bar1_avail_stats(bar1_size_bytes: u64) -> (u64, u64) {
+    bar1_stats(bar1_size_bytes, 0, 0).bytes()
+}
+
+/// What stock's BAR1 VA heap reports (`memmgrGetBAR1InfoForDevice` for `FB_GET_INFO` `BAR1_SIZE` `0x05`,
+/// `BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, and `kbusUpdateRusdStatistics_IMPL` for
+/// RUSD's `bar1MemoryInfo`, both from the same `eheapInfoForRange`), in KiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bar1Stats {
+    pub size_kib: u32,
+    pub avail_kib: u32,
+    pub max_contig_kib: u32,
+}
+
+impl Bar1Stats {
+    /// `(avail_bytes, max_contiguous_bytes)`.
+    pub fn bytes(self) -> (u64, u64) {
+        (
+            u64::from(self.avail_kib) << 10,
+            u64::from(self.max_contig_kib) << 10,
+        )
+    }
+}
+
+/// [`Bar1Stats`] of a `bar1_size_bytes` aperture of which `mapped_bytes` are mapped through nvdriver's dynamic
+/// BAR1 window and `fragmented_bytes` of the window's free space lie outside its largest free block.
+///
+/// Stock on a 256 MiB BAR1 board (`10de:1e30`) answers `BAR1_AVAIL_SIZE` 259,456 KiB and
+/// `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` 259,392 KiB with nothing mapped: 2,688 KiB (its own mappings) and 2,752 KiB
+/// below the aperture, keeping the 64 KiB gap between them. What is mapped comes off both, the fragmentation off
+/// the largest block. nvdriver's 1:1 static BAR1 prefix (`plan_gsp_dynamic_bar1`) is not counted: stock has no
+/// such mapping (stock divergence SD-161). Below a 1 MiB aperture this uses the same 32 GiB fallback aperture as
+/// `fb_info_bar1_kib`.
+pub fn bar1_stats(bar1_size_bytes: u64, mapped_bytes: u64, fragmented_bytes: u64) -> Bar1Stats {
     const STOCK_BAR1_AVAIL_DEDUCTION_KIB: u32 = 2_688;
-    const STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB: u32 = 2_752;
-    let bar1_kib = if bar1_size_bytes >= (1u64 << 20) {
-        (bar1_size_bytes >> 10).min(u64::from(u32::MAX)) as u32
+    const STOCK_BAR1_MAX_CONTIG_GAP_KIB: u32 = 64;
+    let kib = |bytes: u64| (bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let size_kib = if bar1_size_bytes >= (1u64 << 20) {
+        kib(bar1_size_bytes)
     } else {
         0x200_0000
     };
-    let avail_kib = bar1_kib.saturating_sub(STOCK_BAR1_AVAIL_DEDUCTION_KIB);
-    let max_contig_kib = bar1_kib.saturating_sub(STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB);
-    (u64::from(avail_kib) << 10, u64::from(max_contig_kib) << 10)
+    let avail_kib = size_kib
+        .saturating_sub(STOCK_BAR1_AVAIL_DEDUCTION_KIB)
+        .saturating_sub(kib(mapped_bytes));
+    let max_contig_kib = avail_kib
+        .saturating_sub(STOCK_BAR1_MAX_CONTIG_GAP_KIB)
+        .saturating_sub(kib(fragmented_bytes));
+    Bar1Stats {
+        size_kib,
+        avail_kib,
+        max_contig_kib,
+    }
 }
 
 /// Same as [`patch_fb_info_v2_gsp_reply`], plus BAR1 availability indices
@@ -14230,6 +14275,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
             }
+            CMD_PMGR_PWR_POLICY_GET_INFO
+            | CMD_PMGR_PWR_POLICY_GET_CONTROL
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET
+            | CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
+                if gpu.vbios_no_pwr_limit =>
+            {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_without_limit(method.id, params)
+            }
             CMD_PMGR_PWR_POLICY_GET_INFO => {
                 let limits = gpu.pwr_limits();
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
@@ -16090,6 +16144,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return NvStatus(0x3a);
                 }
                 params[0] = 0;
+                status::OK
+            }
+            // `_nv022199rm` -> `_nv022200rm` (4 bytes): `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS`.
+            ctrl_ext5::CMD_DEV_GPU_0294 if params.len() >= 4 => {
+                put(params, 0, gpu.brand_caps);
                 status::OK
             }
             // `_nv022208rm` -> `_nv030737rm` (`0x0080028c`, 12 bytes):
