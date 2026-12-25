@@ -4787,20 +4787,15 @@ fn managed_map_gpu(
     }
     let table = ranges(&r);
     let contains = |r: &ManagedRange, va: u64| {
-        r.active
-            && (owner == 0 || r.owner == owner)
-            && va >= r.base
-            && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+        r.active && (owner == 0 || r.owner == owner) && va >= r.base && va < r.end()
     };
-    let pages = length / PAGE_4K;
     let mut changed = false;
     for range in table.iter() {
-        let r_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
         if range.active
             && range.tracked
             && (owner == 0 || range.owner == owner)
             && range.base < base.saturating_add(length)
-            && base < r_end
+            && base < range.end()
         {
             match uvm_managed::prefetch(&r, range, gpu_va_space, base, length, need) {
                 Ok(c) => changed |= c,
@@ -4818,8 +4813,9 @@ fn managed_map_gpu(
     let Some(tree) = find_tree_mut(&mut g, gpu_va_space) else {
         return Ok(status::INVALID_STATE);
     };
-    for i in 0..pages {
-        let va = base + i * PAGE_4K;
+    let end = base.saturating_add(length / PAGE_4K * PAGE_4K);
+    let mut va = base;
+    while va < end {
         if !range.is_some_and(|r| contains(r, va)) {
             range = table.iter().find(|r| contains(*r, va));
         }
@@ -4827,6 +4823,8 @@ fn managed_map_gpu(
             return Ok(status::INVALID_ADDRESS);
         };
         if r.tracked {
+            // its blocks were mapped above; what comes after it is looked up again, so a hole is still found
+            va = r.end();
             continue;
         }
         let page_idx = ((va - r.base) / PAGE_4K) as usize;
@@ -4852,6 +4850,7 @@ fn managed_map_gpu(
             Some(written) => changed |= written,
             None => return Ok(status::NO_MEMORY),
         }
+        va += PAGE_4K;
     }
     drop(g);
     if changed {
@@ -6523,6 +6522,11 @@ impl ManagedRange {
             policy: ptr::null_mut(),
             s5_enabled: false,
         }
+    }
+
+    /// First address after the range.
+    fn end(&self) -> u64 {
+        self.base.saturating_add(u64::from(self.pages) * PAGE_4K)
     }
 
     fn matches_tree(&self, tree: &SysmemPageTree) -> bool {
@@ -12255,6 +12259,87 @@ mod tests {
         }
     }
 
+    struct CleanupRanges;
+    impl Drop for CleanupRanges {
+        fn drop(&mut self) {
+            let mut w = ManagedWrite::lock();
+            ranges_mut(&mut w).clear_and_free();
+        }
+    }
+
+    /// `managed_map_gpu` jumps over a tracked range. The range after it, a hole and the end of the request must be
+    /// found as if every page had been looked up.
+    #[test]
+    fn managed_map_gpu_finds_eager_pages_and_holes_after_a_tracked_range() {
+        let page_trees = PageTreesTestGuard::lock();
+        const TOKEN: u64 = 0x10e;
+        const OWNER: usize = 0x778;
+        // tracked A, eager page B, tracked C, one page of nothing, tracked D, a tracked range of another file.
+        // D has 0xffff_ffff pages: a walk by page takes about a minute.
+        const A: u64 = 0x7f00_0000_3000;
+        const B: u64 = A + 5 * PAGE_4K;
+        const C: u64 = B + PAGE_4K;
+        const HOLE: u64 = C + 700 * PAGE_4K;
+        const D: u64 = HOLE + PAGE_4K;
+        const FOREIGN: u64 = D + u32::MAX as u64 * PAGE_4K;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = OWNER;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+
+        let _cleanup_ranges = CleanupRanges;
+        let mut page = 0u64;
+        let mut cpu_pages = [ptr::addr_of_mut!(page).cast::<c_void>()];
+        {
+            let mut w = ManagedWrite::lock();
+            let table = ranges_mut(&mut w);
+            for (owner, base, pages, tracked) in [
+                (OWNER, D, u32::MAX, true),
+                (OWNER, A, 5, true),
+                (OWNER, B, 1, false),
+                (OWNER, C, 700, true),
+                (OWNER + 1, FOREIGN, 5, true),
+            ] {
+                let mut range = ManagedRange::empty();
+                (range.active, range.tracked) = (true, tracked);
+                (range.owner, range.base, range.pages) = (owner, base, pages);
+                if !tracked {
+                    range.cpu_pages = cpu_pages.as_mut_ptr();
+                }
+                table.push(range).unwrap();
+            }
+        }
+
+        let _tlb = TlbInvalidateGuard::completes();
+        let mut backend = KernelUvmBackend::default();
+        let mut map = |from: u64, to: u64| {
+            let pte = |va: u64| {
+                let mut pt = PtGuard::lock();
+                let tree = find_tree_mut(&mut pt, TOKEN).unwrap();
+                let (p0, i0) = tree.pde0_of(va)?;
+                let sp = tree.find_child(p0, i0)?;
+                Some(tree.read64(sp, ((va >> 12) & 0x1ff) as u32 * 8).unwrap())
+            };
+            let st = backend.managed_prefetch_gpu(TOKEN, from, to - from);
+            let mapped = pte(B).is_some_and(|pte| pte != 0);
+            for va in [A, B - PAGE_4K, C, HOLE, D] {
+                assert_eq!(pte(va).unwrap_or(0), 0, "{va:#x}");
+            }
+            (st.unwrap(), mapped)
+        };
+        assert_eq!(map(A, B), (status::OK, false));
+        assert_eq!(map(A + PAGE_4K, B - PAGE_4K), (status::OK, false));
+        assert_eq!(map(D, FOREIGN), (status::OK, false));
+        assert_eq!(map(HOLE, D), (status::INVALID_ADDRESS, false));
+        assert_eq!(map(C, D), (status::INVALID_ADDRESS, false));
+        assert_eq!(map(C + PAGE_4K, FOREIGN), (status::INVALID_ADDRESS, false));
+        assert_eq!(map(D, FOREIGN + PAGE_4K), (status::INVALID_ADDRESS, false));
+        assert_eq!(map(A, HOLE), (status::OK, true));
+    }
+
     #[test]
     fn managed_unmap_gpu_preserves_eager_range_without_replayable_fault_buffer() {
         let page_trees = PageTreesTestGuard::lock();
@@ -12297,13 +12382,6 @@ mod tests {
                 .expect("push eager managed range");
         }
 
-        struct CleanupRanges;
-        impl Drop for CleanupRanges {
-            fn drop(&mut self) {
-                let mut w = ManagedWrite::lock();
-                ranges_mut(&mut w).clear_and_free();
-            }
-        }
         let _cleanup_ranges = CleanupRanges;
 
         let mut backend = KernelUvmBackend::default();
