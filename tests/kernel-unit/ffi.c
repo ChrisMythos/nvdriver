@@ -888,13 +888,28 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_gsp_radix3_page, const void *, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_pause_user_mappings, u32, bool)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_sleep_buffer_alloc, void *, u64, void **)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_free, void *)
+/* A sleep buffer is its size only: chunks of 2 MiB at made-up bus addresses. */
+int nv_rs_sleep_buffer_alloc(void *pci, u64 bytes, void **out)
+{
+    u64 *size = malloc(sizeof(*size));
+
+    (void)pci;
+    if (!size)
+        return -ENOMEM;
+    *size = bytes;
+    *out = size;
+    return 0;
+}
+void nv_rs_sleep_buffer_free(void *handle) { free(handle); }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_abandon, void *, u32)
 void nv_rs_sleep_buffer_free_abandoned(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_sleep_buffer_retain_abandoned(u32 gpu_id) { (void)gpu_id; }
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_chunk, const void *, size_t, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_sync, void *, bool)
+u64 nv_rs_sleep_buffer_chunk(const void *handle, size_t index, u64 *dma)
+{
+    *dma = 0x100000000 + ((u64)index << 21);
+    return index < *(const u64 *)handle >> 21 ? 1u << 21 : 0;
+}
+void nv_rs_sleep_buffer_sync(void *handle, bool for_cpu) { (void)handle; (void)for_cpu; }
 UNEXPECTED_KERNEL_CALL(void *, nv_rs_sleep_buffer_at, const void *, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_sleep_buffer_fill, void *, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_sleep_buffer_mismatches, const void *, u64)

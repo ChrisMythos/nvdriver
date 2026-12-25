@@ -4004,6 +4004,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scrub_block_len: usize,
     /// Probe: spans whose fence this value has reached are left out of `scrub_block`.
     scrub_hide: Option<u32>,
+    /// Placements [`Self::earliest_unblock`] tried.
+    #[cfg(test)]
+    scrub_probes: usize,
     /// VRAM ranges a live or quarantined dynamic BAR1 translation still reaches on
     /// `bar1_pins_gpu` (#1272), loaded by [`Self::load_bar1_pins`]. They are occupied for
     /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
@@ -4176,6 +4179,8 @@ impl<A: RmAlloc> Table<A> {
             scrub_block: DynVec::new(),
             scrub_block_len: 0,
             scrub_hide: None,
+            #[cfg(test)]
+            scrub_probes: 0,
             bar1_pins: DynVec::new(),
             bar1_pins_gpu: 0,
             bar1_mappable: DynVec::new(),
@@ -5748,6 +5753,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// Drops spans whose seq `done` has reached. A free calls this before it adds
     /// another span, so a finished scrub does not sit in the table until the next alloc.
+    /// After a burst of frees the table shrinks again: each alloc and free scans it.
     pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
         // costs less than sorting all spans anew
         let mut moves = self.scrub_spans.len().saturating_mul(16);
@@ -5762,6 +5768,7 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
+        self.scrub_spans.trim_end();
     }
 
     pub fn scrub_pending(&self, gpu: u32) -> usize {
@@ -5790,6 +5797,10 @@ impl<A: RmAlloc> Table<A> {
 
     /// Earliest pending seq such that treating every span that seq has reached as free
     /// lets this request fit. `None`: no pending scrub would free a fit.
+    ///
+    /// A later seq only frees more frames, so what fits at one seq fits at every later one: ever longer steps from
+    /// the oldest seq find one that fits, and halving the last step finds the first. A probe places the request
+    /// against every span, so with a full scrub ring one for each of its thousands of seqs costs more than the scrubs.
     fn earliest_unblock(
         &mut self,
         gpu: u32,
@@ -5798,40 +5809,68 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         geom: PageGeometry,
     ) -> Result<Option<u32>, NvStatus> {
-        let mut after: Option<u32> = None;
-        let mut spins = self.scrub_spans.len().saturating_add(1);
-        while spins > 0 {
-            spins -= 1;
-            let Some(seq) = self.next_pending_seq(gpu, after) else {
+        let Some((mut seq, newest)) = self.pending_seqs(gpu) else {
+            return Ok(None);
+        };
+        // the latest seq that is known to be too early
+        let mut early = None;
+        let mut step = 1u32;
+        while !self.fits_after(seq, gpu, block, region, turing_plus, geom)? {
+            if seq == newest {
                 return Ok(None);
-            };
-            self.scrub_hide = Some(seq);
-            let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
-            self.scrub_hide = None;
-            if fits? {
-                return Ok(Some(seq));
             }
-            after = Some(seq);
+            early = Some(seq);
+            seq = seq.wrapping_add(step.min(newest.wrapping_sub(seq)));
+            step = step.saturating_mul(2);
         }
-        Ok(None)
+        while let Some(before) = early.filter(|&before| seq.wrapping_sub(before) > 1) {
+            let middle = before.wrapping_add(seq.wrapping_sub(before) / 2);
+            if self.fits_after(middle, gpu, block, region, turing_plus, geom)? {
+                seq = middle;
+            } else {
+                early = Some(middle);
+            }
+        }
+        Ok(Some(seq))
     }
 
-    fn next_pending_seq(&self, gpu: u32, after: Option<u32>) -> Option<u32> {
-        let mut best: Option<u32> = None;
+    /// The oldest and the newest seq a live span of `gpu` waits for.
+    fn pending_seqs(&self, gpu: u32) -> Option<(u32, u32)> {
+        let mut seqs: Option<(u32, u32)> = None;
         for span in self.scrub_spans.iter().flatten() {
             if span.gpu != gpu || span.parked || span.pinned {
                 continue;
             }
-            if after.is_some_and(|done| scrub_seq_reached(done, span.seq)) {
-                continue;
+            let (mut oldest, mut newest) = seqs.unwrap_or((span.seq, span.seq));
+            if scrub_seq_reached(oldest, span.seq) {
+                oldest = span.seq;
             }
-            best = Some(match best {
-                Some(prev) if span.seq != prev && scrub_seq_reached(prev, span.seq) => span.seq,
-                Some(prev) => prev,
-                None => span.seq,
-            });
+            if scrub_seq_reached(span.seq, newest) {
+                newest = span.seq;
+            }
+            seqs = Some((oldest, newest));
         }
-        best
+        seqs
+    }
+
+    /// [`Self::probe_fits`] with every span free that `seq` has reached.
+    fn fits_after(
+        &mut self,
+        seq: u32,
+        gpu: u32,
+        block: &[u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        geom: PageGeometry,
+    ) -> Result<bool, NvStatus> {
+        #[cfg(test)]
+        {
+            self.scrub_probes += 1;
+        }
+        self.scrub_hide = Some(seq);
+        let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
+        self.scrub_hide = None;
+        fits
     }
 
     /// True when a copy of `block` places. A successful probe's scatter chain is freed;
@@ -12435,6 +12474,66 @@ mod tests {
             ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
             other => panic!("expected a clean run after seq 2, got {other:?}"),
         }
+    }
+
+    /// With as many scrubs pending as the ring holds, a few placements find the first seq that frees a fit, whatever
+    /// the order of the frees and across the wrap of the seq.
+    #[test]
+    fn few_probes_find_the_first_fit_behind_a_full_scrub_ring() {
+        const PIECES: usize = 4064;
+        let region = VideoRegion {
+            base: 0,
+            last: PIECES as u64 * PAGE_2M - 1,
+        };
+        for (stride, first) in [(1, 1u32), (1493, 1), (1493, u32::MAX - 700)] {
+            let mut table: Table = Table::new();
+            assert!(table.arm_scrub(7));
+            assert!(table.note_heap_zeroed(7));
+            let mut seqs = std::vec![0u32; PIECES];
+            let mut seq = first;
+            for i in 0..PIECES {
+                let piece = i * stride % PIECES;
+                assert!(table.mark_scrubbing(7, piece as u64 * PAGE_2M, PAGE_2M, seq));
+                seqs[piece] = seq;
+                seq = seq.wrapping_add(1).max(1); // the seqs `ga10x_scrub` uses
+            }
+            for run in [1, 2, 7, 300, PIECES] {
+                let first_fit = seqs
+                    .windows(run)
+                    .map(|w| w.iter().map(|s| s.wrapping_sub(first)).max().unwrap())
+                    .min()
+                    .map(|n| first.wrapping_add(n));
+                let mut block = scrub_block(run as u64 * PAGE_2M);
+                table.scrub_probes = 0;
+                let mut waited = None;
+                let st = table.alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                    waited = waited.or(wait);
+                    // nothing ends, so that the spans stay for the next request
+                    Some(first.wrapping_sub(1))
+                });
+                assert_eq!(st, Err(status::NO_MEMORY));
+                assert_eq!(waited, first_fit, "{run} pieces, stride {stride}");
+                assert!(table.scrub_probes <= 25, "{} probes", table.scrub_probes);
+            }
+        }
+    }
+
+    /// The empty slots that a burst of frees leaves behind are not scanned by every later alloc and free.
+    #[test]
+    fn the_span_table_shrinks_when_the_scrubs_of_a_burst_have_ended() {
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        for i in 0..1000 {
+            assert!(table.mark_scrubbing(7, 2 * i * PAGE_64K, PAGE_64K, i as u32 + 1));
+        }
+        table.collect_scrubbed(7, 990);
+        assert_eq!(
+            (table.scrub_spans.len(), table.scrub_pending(7)),
+            (1000, 10)
+        );
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1001));
+        table.collect_scrubbed(7, 1000);
+        assert_eq!((table.scrub_spans.len(), table.scrub_pending(7)), (1, 1));
     }
 
     /// The same align over a live object, with no scrub span, stays `INVALID_ARGUMENT`.

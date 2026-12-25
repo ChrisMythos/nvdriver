@@ -8376,6 +8376,9 @@ mod version_negotiation_tests {
                 self.0.push(None);
                 Some(idx)
             }
+            fn pop_slot(&mut self) {
+                self.0.pop();
+            }
         }
         struct CappedAlloc<const N: usize>;
         impl<const N: usize> RmAlloc for CappedAlloc<N> {
