@@ -2751,8 +2751,9 @@ static inline void nv_rs_ho_pool_mod_reclaimable(struct nv_rs_ho_pool *pool,
 #endif
 }
 
-/* Pages in the two shrinker-backed pools, what stock's `nv_get_reclaimable_memory_usage` (620.73.04 `nv-vm.c:1150`)
- * counts for `FB_GET_INFO` `HEAP_RECLAIMABLE`. The order-0 pool has no shrinker and is not in it. */
+/* Pages in the two shrinker-backed pools, for `FB_GET_INFO` `HEAP_RECLAIMABLE`. Stock counts all of its pools
+ * (`nv_get_reclaimable_memory_usage`, 620.73.04 `nv-vm.c:1150`), and each has a shrinker. Ours of order 0 has none
+ * and is left out (stock divergence SD-203). */
 u64 nv_rs_rmapi_reclaimable_pool_pages(void);
 u64 nv_rs_rmapi_reclaimable_pool_pages(void)
 {
