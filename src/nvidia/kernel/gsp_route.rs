@@ -5859,7 +5859,7 @@ fn ns_pid(pid: u32) -> u32 {
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
-/// The processes come in the order of the mirrors, not of the clients (stock divergence SD-251).
+/// The processes come in the order of the mirrors, not of the clients (stock divergence SD-253).
 #[inline(never)]
 fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     let query = match pi::pid_query(params) {
@@ -15919,7 +15919,7 @@ mod tests {
         assert_eq!(usage(96), [0, 0, 0x2000]);
     }
 
-    /// `GET_PIDS` lists the processes in the order of their mirrors in the table (SD-251), and an object counts when
+    /// `GET_PIDS` lists the processes in the order of their mirrors in the table (SD-253), and an object counts when
     /// one of the mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
     #[test]
     fn get_pids_lists_the_holders_in_slot_order() {

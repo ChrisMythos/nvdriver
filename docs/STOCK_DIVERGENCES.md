@@ -2271,7 +2271,7 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes.
 
-### SD-251: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
+### SD-253: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
 
 - **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) walks the clients in the
   order they were allocated: `rmclientConstruct_IMPL` appends to the list behind `serverutilGetFirstClientUnderLock`.
@@ -2285,7 +2285,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** `nvidia-smi` or a monitor shows the processes in another order than stock, or other ones in a
   container or with more than 950 processes.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`) and `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`), comments
-  `stock divergence SD-251`.
+  `stock divergence SD-253`.
 - **Status:** open.
 
 ## Failed teardown
