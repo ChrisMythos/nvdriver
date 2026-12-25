@@ -7490,6 +7490,43 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         first.is_some()
     }
 
+    /// Takes waiters with a kernel callback on `gpu` off the table, up to the length of `out`, and returns how many:
+    /// the GPU goes away, and nothing raises their semaphores any more.
+    pub fn take_semsurf_callback_waiters(&mut self, gpu: u32, out: &mut [FiredSemWaiter]) -> usize {
+        let mut taken = 0;
+        for slot in self.semsurf_waiters.iter_mut() {
+            let Some(w) = slot.filter(|w| w.gpu == gpu && w.callback_fn != 0) else {
+                continue;
+            };
+            let Some(lost) = out.get_mut(taken) else {
+                break;
+            };
+            *lost = FiredSemWaiter {
+                gpu: w.gpu,
+                client: w.client,
+                handle: w.handle,
+                callback_fn: w.callback_fn,
+                callback_arg: w.callback_arg,
+                os_file: 0,
+            };
+            *slot = None;
+            taken += 1;
+        }
+        taken
+    }
+
+    /// Drops the waiters with a kernel callback that `client` registered through its surface `handle`, or through any
+    /// surface if `handle` is the client itself.
+    pub fn drop_semsurf_callback_waiters(&mut self, client: u32, handle: u32) {
+        for slot in self.semsurf_waiters.iter_mut() {
+            let of_handle =
+                |w: SemSurfWaiter| w.client == client && (w.handle == handle || handle == client);
+            if slot.is_some_and(|w| w.callback_fn != 0 && of_handle(w)) {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn has_semsurf_waiters(&self) -> bool {
         self.semsurf_waiters.iter().any(Option::is_some)
     }
