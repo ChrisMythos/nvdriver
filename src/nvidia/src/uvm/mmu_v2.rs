@@ -950,14 +950,26 @@ mod tests {
         }
         assert!(!mmap.contains("RMAPI_LOCK_HELD") && !mmap.contains("with_rmapi_lock"));
         // `.mmap` reaches the leaf writes without the RM API lock: no GA10x state read there
-        for f in ["    fn write_pte_2m(", "    fn write_pte_4k("] {
+        for (f, lost, convert) in [
+            (
+                "    fn map_pde0_2m_batch(",
+                "self.pde0_alloc(va)",
+                "self.convert_leaf_pte(",
+            ),
+            (
+                "    fn write_pte_4k(",
+                "self.vid_lost",
+                "ga10x_kind(pte, self.v3)",
+            ),
+        ] {
             let write = body(node, f);
-            assert!(
-                write.contains("self.vid_lost") && write.contains("ga10x_kind(pte, self.v3)"),
-                "{f}"
-            );
+            assert!(write.contains(lost) && write.contains(convert), "{f}");
             assert!(!write.contains("self.gpu_id"), "{f}");
         }
+        assert!(body(node, "    fn write_pte_2m(").contains("self.map_pde0_2m_batch("));
+        assert!(body(node, "    fn pde0_alloc(").contains("self.vid_lost"));
+        let convert = body(node, "    fn convert_leaf_pte(");
+        assert!(convert.contains("ga10x_kind(raw, self.v3)") && !convert.contains("self.gpu_id"));
         let vid_area = body(node, "    fn vid_write_area(");
         assert!(
             vid_area.contains("area.generation == page.vid_gen")

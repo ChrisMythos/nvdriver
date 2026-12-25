@@ -2151,23 +2151,81 @@ impl SysmemPageTree {
     /// low 64 bits = PTE with VALID=1/IS_PDE=0, high 64 bits = 0), matching
     /// `uvm_pascal_mmu.c` `page_table_depth_pascal(UVM_PAGE_SIZE_2M) == 3`.
     fn write_pte_2m(&mut self, va: u64, pte: u64) -> HugeMapResult {
-        if !self.active || self.vid_lost {
-            return HugeMapResult::NoMemory;
+        match self.map_pde0_2m_batch(va, 1, |_| pte) {
+            Ok(0) => HugeMapResult::HasSubtable,
+            Ok(_) => HugeMapResult::Mapped,
+            Err(_) => HugeMapResult::NoMemory,
         }
-        let Some((p0, i0)) = self.pde0_alloc(va) else {
-            return HugeMapResult::NoMemory;
+    }
+
+    /// How many PDE0 entries of directory `p0` from `slot` on have neither a 4 KiB nor a 64 KiB table, at most `max`
+    /// and up to the end of the directory.
+    fn tableless_slots(&self, p0: usize, slot: u16, max: u64) -> u16 {
+        let end = slot + max.min(256 - u64::from(slot)) as u16;
+        let has_table = |&s: &u16| {
+            self.find_child(p0, s).is_some() || self.find_big_child(p0, s).is_some()
         };
-        // a 64 KiB table holds the big half of the dual PDE (`pde0_split::write_2m` checks for a 4 KiB table)
-        if self.find_big_child(p0, i0).is_some() {
-            return HugeMapResult::HasSubtable;
+        (slot..end).find(has_table).unwrap_or(end) - slot
+    }
+
+    /// Writes the 2 MiB PTEs of up to `windows` windows from the 2 MiB aligned `va` on, with one
+    /// [`Self::write64_batch`]: at most [`PDE0_2M_BATCH_SLOTS`], to the end of the PDE0 directory or the first window
+    /// with a 4 KiB or 64 KiB table. `raw_pte(k)` is the PTE of window `k` before [`Self::convert_leaf_pte`]. As with
+    /// [`pde0_split::write_2m`] the new PTEs map every page, so records of unmapped pages go.
+    ///
+    /// `Ok(n)`: `n` windows were written; 0 when the first one has a table. `Err(n)`: no memory for a directory, or the
+    /// write failed. It does not say how far it came, so the caller must roll back all `n` windows of the batch.
+    #[inline(never)]
+    fn map_pde0_2m_batch(
+        &mut self,
+        va: u64,
+        windows: u64,
+        raw_pte: impl Fn(u64) -> u64,
+    ) -> Result<u64, u64> {
+        let (p0, first) = self.pde0_alloc(va).ok_or(0u64)?;
+        let count = self.tableless_slots(p0, first, windows.min(PDE0_2M_BATCH_SLOTS as u64));
+        let mut buf = mem::MaybeUninit::<[u64; PDE0_2M_BATCH_SLOTS * 2]>::uninit();
+        let words = buf.as_mut_ptr().cast::<u64>();
+        for k in 0..usize::from(count) {
+            let pte = self.convert_leaf_pte(raw_pte(k as u64));
+            // SAFETY: an entry is two words, and `k < count <= PDE0_2M_BATCH_SLOTS`.
+            unsafe {
+                ptr::write(words.add(k * 2), pte);
+                ptr::write(words.add(k * 2 + 1), 0);
+            }
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        let pte = if self.ga10x_leaf { crate::gsp_route::ga10x_kind(pte, self.v3) } else { pte };
-        let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
-        match pde0_split::write_2m(&mut entry, pte) {
-            Write2m::HasTable => HugeMapResult::HasSubtable,
-            Write2m::Written if entry.landed => HugeMapResult::Mapped,
-            Write2m::Written => HugeMapResult::NoMemory,
+        // SAFETY: the loop initialized the first `count` entries of `buf`.
+        let vals = unsafe { slice::from_raw_parts(words.cast_const(), usize::from(count) * 2) };
+        if !self.write64_batch(p0, u32::from(first) * 16, vals) {
+            return Err(u64::from(count));
+        }
+        self.forget_unmapped_range(p0, first, count);
+        Ok(u64::from(count))
+    }
+
+    /// Clears `count` PDE0 entries without tables of directory `p0` from `first` on, with one [`Self::zero64_batch`],
+    /// and drops what was recorded for them, as [`pde0_split::unmap_2m`] does for one. `false`: the clear failed, and
+    /// the records stay.
+    fn clear_pde0_2m_batch(&mut self, p0: usize, first: u16, count: u16) -> bool {
+        if !self.zero64_batch(p0, u32::from(first) * 16, u32::from(count) * 2) {
+            return false;
+        }
+        self.forget_unmapped_range(p0, first, count);
+        if self.has_pending_splits {
+            for slot in first..first + count {
+                self.set_pending_split_slot(p0, slot, false);
+            }
+        }
+        true
+    }
+
+    /// Drops the records of unmapped pages of `count` PDE0 entries of directory `p0` from `first` on.
+    fn forget_unmapped_range(&mut self, p0: usize, first: u16, count: u16) {
+        for r in self.unmapped.as_mut_slice() {
+            if r.p0 as usize == p0 && (first..first + count).contains(&r.slot) {
+                r.p0 = u32::MAX;
+                r.pages = [0; 8];
+            }
         }
     }
 
@@ -2726,11 +2784,12 @@ impl SysmemPageTree {
         self.unmap_range_in(base, length, SplitTlb::Locked)
     }
 
-    /// Unmaps `[base, base + length)`: whole 2 MiB windows ([`pde0_split::unmap_2m`], and every PTE of a 64 KiB
-    /// table), 64 KiB chunks of a window with a 64 KiB or 4 KiB table, and 4 KiB pages ([`Self::unmap_page_4k_in`]).
-    /// A 64 KiB PTE the range covers only in part is split first using `tlb`; a 2 MiB PTE is not split here, its
-    /// pages are recorded instead. `false` when a 4 KiB table, intermediate 64 KiB split invalidate, or record failed:
-    /// any 64 KiB split failing leaves the range unchanged, a record failing leaves the pages before it unmapped.
+    /// Unmaps `[base, base + length)`: whole 2 MiB windows ([`Self::clear_pde0_2m_batch`] for those without a table,
+    /// else every PTE of the window's tables), 64 KiB chunks of a window with a 64 KiB or 4 KiB table, and 4 KiB
+    /// pages ([`Self::unmap_page_4k_in`]). A 64 KiB PTE the range covers only in part is split
+    /// first using `tlb`; a 2 MiB PTE is not split here, its pages are recorded instead. `false` when a 4 KiB table,
+    /// intermediate 64 KiB split invalidate, clear, or record failed: any 64 KiB split failing leaves the range
+    /// unchanged, a clear or record failing leaves what is before it unmapped.
     fn unmap_range_in(&mut self, base: u64, length: u64, tlb: SplitTlb) -> bool {
         if self
             .prepare_unmap_boundaries_opt(base, length, false, tlb)
@@ -2747,24 +2806,25 @@ impl SysmemPageTree {
             let va = base.wrapping_add(cur);
             if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
                 if let Some((p0, i0)) = self.pde0_of(va) {
-                    let big_pt = self.find_big_child(p0, i0);
-                    if let Some(bp) = big_pt
+                    let tableless = self.tableless_slots(p0, i0, (length - cur) / PAGE_2M);
+                    if tableless > 0 {
+                        if !self.clear_pde0_2m_batch(p0, i0, tableless) {
+                            return false;
+                        }
+                        cur += u64::from(tableless) * PAGE_2M;
+                        continue;
+                    }
+                    // the big half of the dual PDE stays while the 64 KiB table is linked: without a 4 KiB table the
+                    // entry has nothing else to clear
+                    if let Some(bp) = self.find_big_child(p0, i0)
                         && !self.zero64_batch(bp, 0, 32)
                     {
                         return false;
                     }
-                    // the big half of the dual PDE stays while the 64 KiB table is linked: without a 4 KiB table the
-                    // entry has nothing else to clear
-                    if let Some(table) = self.find_child(p0, i0) {
-                        if !self.zero64_batch(table, 0, 512) {
-                            return false;
-                        }
-                    } else if big_pt.is_none() {
-                        let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
-                        pde0_split::unmap_2m(&mut entry);
-                        if !entry.landed {
-                            return false;
-                        }
+                    if let Some(table) = self.find_child(p0, i0)
+                        && !self.zero64_batch(table, 0, 512)
+                    {
+                        return false;
                     }
                 }
                 cur += PAGE_2M;
@@ -3042,6 +3102,9 @@ impl SplitTlb {
     }
 }
 
+/// 2 MiB PTEs one [`SysmemPageTree::map_pde0_2m_batch`] writes: 256 bytes of stack, 32 MiB of mapping per `sfence`.
+const PDE0_2M_BATCH_SLOTS: usize = 16;
+
 /// PDE0 entry `slot` of directory `p0` of `tree`, as [`pde0_split`] writes it. Every write goes through
 /// [`SysmemPageTree::write64`], which syncs the streaming-DMA page around the store (`nv_rs_uvm_write64_for_dev`).
 struct Pde0Slot<'a> {
@@ -3123,11 +3186,7 @@ impl Pde0Entry for Pde0Slot<'_> {
     }
 
     fn forget_unmapped(&mut self) {
-        if let Some(record) = self.tree.unmapped_record(self.p0, self.slot) {
-            let r = &mut self.tree.unmapped.as_mut_slice()[record];
-            r.p0 = u32::MAX;
-            r.pages = [0; 8];
-        }
+        self.tree.forget_unmapped_range(self.p0, self.slot, 1);
     }
 
     fn write_2m(&mut self, pte: u64) {
@@ -4503,6 +4562,59 @@ fn map_vram_4k_run(
     done
 }
 
+/// Maps the contiguous local or peer VRAM `[seg_phys, seg_phys + seg_len)` at `va_base`: 2 MiB windows in batches
+/// ([`SysmemPageTree::map_pde0_2m_batch`]), and unaligned ends and windows with a table by [`map_vram_4k_run`].
+///
+/// `Err(bytes)`: a write or an allocation failed, and the caller must roll back the first `bytes`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn map_external_vram_segment(
+    tree: &mut SysmemPageTree,
+    va_base: u64,
+    seg_phys: u64,
+    seg_len: u64,
+    is_peer_vram: bool,
+    pid: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> Result<(), u64> {
+    let mut seg_off = 0u64;
+    while seg_off < seg_len {
+        let va = va_base + seg_off;
+        let phys = seg_phys + seg_off;
+        if (va & (PAGE_2M - 1)) == 0
+            && (phys & (PAGE_2M - 1)) == 0
+            && (seg_len - seg_off) >= PAGE_2M
+        {
+            let raw_pte = |window: u64| {
+                let p = phys + window * PAGE_2M;
+                if is_peer_vram {
+                    mmu_v2::make_pte_peer_4k_kind(p, pid, prot, cached, kind)
+                } else {
+                    mmu_v2::make_pte_4k_kind(p, true, prot, cached, kind)
+                }
+            };
+            let windows = tree
+                .map_pde0_2m_batch(va, (seg_len - seg_off) / PAGE_2M, raw_pte)
+                .map_err(|windows| seg_off + windows * PAGE_2M)?;
+            if windows > 0 {
+                seg_off += windows * PAGE_2M;
+                continue;
+            }
+        }
+        let remain_pages = (seg_len - seg_off) / PAGE_4K;
+        let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
+        let n = (512 - page_in_pt).min(remain_pages) as usize;
+        let written = map_vram_4k_run(tree, va, phys, n, is_peer_vram, pid, prot, cached, kind);
+        seg_off += (written as u64) * PAGE_4K;
+        if written < n {
+            return Err(seg_off);
+        }
+    }
+    Ok(())
+}
+
 /// Runs the final checked TLB invalidate for an external mapping, or rolls back
 /// `[base, base + mapped_bytes)` with a checked rollback invalidate on any failure.
 /// If the rollback invalidate also fails, marks `tree.tlb_rollback_pending` so
@@ -5319,51 +5431,19 @@ impl Backend for KernelUvmBackend {
                         } else {
                             0
                         };
-                        let mut seg_off = 0u64;
-                        while seg_off < seg_len {
-                            let va = base + cur + seg_off;
-                            let phys = seg_phys + seg_off;
-                            if (va & (PAGE_2M - 1)) == 0
-                                && (phys & (PAGE_2M - 1)) == 0
-                                && (seg_len - seg_off) >= PAGE_2M
-                            {
-                                let pte = if is_peer_vram {
-                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind)
-                                } else {
-                                    mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
-                                };
-                                match tree.write_pte_2m(va, pte) {
-                                    HugeMapResult::Mapped => {
-                                        seg_off += PAGE_2M;
-                                        mapped_bytes = mapped_bytes.saturating_add(PAGE_2M);
-                                        continue;
-                                    }
-                                    HugeMapResult::NoMemory => return Err(status::NO_MEMORY),
-                                    HugeMapResult::HasSubtable => {}
-                                }
-                            }
-                            let remain_pages = (seg_len - seg_off) / PAGE_4K;
-                            let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
-                            let n = (512 - page_in_pt).min(remain_pages) as usize;
-                            let written = map_vram_4k_run(
-                                tree,
-                                va,
-                                phys,
-                                n,
-                                is_peer_vram,
-                                pid,
-                                prot,
-                                cached,
-                                kind,
-                            );
-                            let chunk_bytes = (written as u64) * PAGE_4K;
-                            seg_off += chunk_bytes;
-                            mapped_bytes = mapped_bytes.saturating_add(chunk_bytes);
-                            if written < n {
-                                return Err(status::NO_MEMORY);
-                            }
-                        }
-                        Ok(())
+                        let mapped = map_external_vram_segment(
+                            tree,
+                            base + cur,
+                            seg_phys,
+                            seg_len,
+                            is_peer_vram,
+                            pid,
+                            prot,
+                            cached,
+                            kind,
+                        );
+                        mapped_bytes = mapped_bytes.saturating_add(mapped.err().unwrap_or(seg_len));
+                        mapped.map_err(|_| status::NO_MEMORY)
                     },
                 )
             };
@@ -9218,6 +9298,8 @@ mod tests {
             pub(crate) frees: Vec<u64>,
             pub(crate) fail_writes: bool,
             pub(crate) fail_reads: bool,
+            /// `(batches, words)`: after `batches` good ones, a batch write stops after `words` words and fails.
+            pub(crate) tear_batch: Option<(usize, usize)>,
             pub(crate) scalar_writes: usize,
             pub(crate) batch_writes: usize,
             pub(crate) batch_zeros: usize,
@@ -9246,6 +9328,7 @@ mod tests {
                 frees: Vec::new(),
                 fail_writes: false,
                 fail_reads: false,
+                tear_batch: None,
                 scalar_writes: 0,
                 batch_writes: 0,
                 batch_zeros: 0,
@@ -9329,6 +9412,13 @@ mod tests {
                 let end = start.checked_add(vals.len())?;
                 if end > fake.words.len() || fake.fail_writes {
                     return None;
+                }
+                if let Some((batches, words)) = fake.tear_batch {
+                    fake.tear_batch = batches.checked_sub(1).map(|left| (left, words));
+                    if batches == 0 {
+                        fake.words[start..start + words].copy_from_slice(&vals[..words]);
+                        return None;
+                    }
                 }
                 fake.words[start..end].copy_from_slice(vals);
                 Some(())
@@ -14626,6 +14716,160 @@ mod tests {
             assert_eq!(cycle(&mut tree), pages);
         }
 
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// [`map_external_vram_segment`] of `windows` 2 MiB windows of local video memory, of a kind that differs on GA10x
+    /// ([`crate::gsp_route::ga10x_kind`]).
+    fn map_vram_2m(tree: &mut SysmemPageTree, va: u64, phys: u64, windows: u64) -> Result<(), u64> {
+        let (prot, kind) = (Protection::ReadWriteAtomic, mmu_v2::PTE_KIND_GENERIC_16BX2);
+        let len = windows * PAGE_2M;
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_vram_segment(tree, va, phys, len, false, 0, prot, true, kind)
+            })
+        }
+    }
+
+    /// The PDE0 entry [`map_vram_2m`] writes for a window at `phys`.
+    fn vram_2m_entry(tree: &SysmemPageTree, phys: u64) -> (u64, u64) {
+        let (prot, kind) = (Protection::ReadWriteAtomic, mmu_v2::PTE_KIND_GENERIC_16BX2);
+        let raw = mmu_v2::make_pte_4k_kind(phys, true, prot, true, kind);
+        (tree.convert_leaf_pte(raw), 0)
+    }
+
+    fn pde0_entry(tree: &SysmemPageTree, va: u64) -> (u64, u64) {
+        let (p0, i0) = tree.pde0_of(va).unwrap();
+        let offset = u32::from(i0) * 16;
+        (tree.read64(p0, offset).unwrap(), tree.read64(p0, offset + 8).unwrap())
+    }
+
+    /// 2 MiB windows of video memory are written 16 at a time and cleared a PDE0 directory at a time.
+    #[test]
+    fn vram_2m_windows_are_written_and_cleared_in_batches() {
+        const GPU: u32 = 29;
+        const PHYS: u64 = 0x8000_0000;
+        // 8 windows before the end of a 512 MiB directory, 32 after it
+        const VA: u64 = 0x2_2000_0000 - 8 * PAGE_2M;
+        let _tlb = TlbInvalidateGuard::completes();
+        for ga10x_leaf in [false, true] {
+            let _vid = fake_vid_mem::install(GPU, 1, 32);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            tree.ga10x_leaf = ga10x_leaf;
+            map_vram_2m(&mut tree, VA, PHYS, 40).unwrap();
+            for w in 0..40 {
+                let want = vram_2m_entry(&tree, PHYS + w * PAGE_2M);
+                assert_eq!(pde0_entry(&tree, VA + w * PAGE_2M), want, "window {w}");
+            }
+            assert_eq!(pde0_entry(&tree, VA - PAGE_2M), (0, 0));
+            assert_eq!(pde0_entry(&tree, VA + 40 * PAGE_2M), (0, 0));
+            assert_eq!(fake_vid_mem::with(|f| f.batch_writes), 3);
+
+            // window 39 stays
+            assert!(unsafe { with_rmapi_lock(|| tree.unmap_range(VA, 39 * PAGE_2M)) });
+            assert_eq!(fake_vid_mem::with(|f| f.batch_zeros), 2);
+            assert!((0..39).all(|w| pde0_entry(&tree, VA + w * PAGE_2M) == (0, 0)));
+            let last = vram_2m_entry(&tree, PHYS + 39 * PAGE_2M);
+            assert_eq!(pde0_entry(&tree, VA + 39 * PAGE_2M), last);
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
+    }
+
+    /// A window with a table does not join a batch, and what is recorded for a window goes with its own batch only.
+    #[test]
+    fn vram_2m_batches_stop_at_tables_and_keep_other_records() {
+        const GPU: u32 = 30;
+        const VA: u64 = 0x4_0000_0000;
+        const PHYS: u64 = 0x8000_0000;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        // window 2 has a 4 KiB table, window 4 a 64 KiB table; windows 0, 5 and 7 have a 2 MiB PTE with a hole
+        let hole = |tree: &mut SysmemPageTree, w: u64| {
+            assert!(unsafe { with_rmapi_lock(|| tree.unmap_range(VA + w * PAGE_2M, PAGE_4K)) });
+        };
+        map_vram_2m(&mut tree, VA, PHYS, 1).unwrap();
+        map_vram_2m(&mut tree, VA + 5 * PAGE_2M, PHYS, 1).unwrap();
+        map_vram_2m(&mut tree, VA + 7 * PAGE_2M, PHYS, 1).unwrap();
+        for w in [0, 5, 7] {
+            hole(&mut tree, w);
+        }
+        let (p0, _) = tree.pde0_of(VA).unwrap();
+        let pte = expected_sysmem_pte(0x5_0000_0000, false);
+        unsafe {
+            with_rmapi_lock(|| {
+                assert!(tree.write_pte_4k(VA + 2 * PAGE_2M, pte));
+                assert!(tree.alloc_big_child_with_pte(p0, 4, 0, pte, false).is_some());
+            })
+        };
+        let links = [2, 4].map(|w| pde0_entry(&tree, VA + w * PAGE_2M));
+        let records = |tree: &SysmemPageTree| [0, 5, 7].map(|s| tree.unmapped_record(p0, s).is_some());
+        assert_eq!(records(&tree), [true; 3]);
+
+        map_vram_2m(&mut tree, VA, PHYS, 6).unwrap();
+        assert_eq!(records(&tree), [false, false, true]);
+        for w in [0, 1, 3, 5] {
+            let want = vram_2m_entry(&tree, PHYS + w * PAGE_2M);
+            assert_eq!(pde0_entry(&tree, VA + w * PAGE_2M), want, "window {w}");
+        }
+        for (w, link) in [2, 4].into_iter().zip(links) {
+            assert_eq!(pde0_entry(&tree, VA + w * PAGE_2M).0, link.0);
+            let table = tree.find_child(p0, w as u16).unwrap();
+            let want = vram_2m_entry(&tree, PHYS + w * PAGE_2M + 511 * PAGE_4K).0;
+            assert_eq!(tree.read64(table, 511 * 8), Some(want), "window {w}");
+        }
+
+        hole(&mut tree, 0);
+        hole(&mut tree, 5);
+        for slot in [1, 7] {
+            tree.set_pending_split_slot(p0, slot, true);
+        }
+        // a clear that fails keeps every record
+        fake_vid_mem::with(|f| f.fail_writes = true);
+        assert!(!unsafe { with_rmapi_lock(|| tree.unmap_range(VA, 6 * PAGE_2M)) });
+        fake_vid_mem::with(|f| f.fail_writes = false);
+        assert_eq!(records(&tree), [true; 3]);
+        assert!(tree.pending_split_slot(p0, 1) && tree.pending_split_slot(p0, 7));
+
+        assert!(unsafe { with_rmapi_lock(|| tree.unmap_range(VA, 6 * PAGE_2M)) });
+        assert_eq!(records(&tree), [false, false, true]);
+        assert!(!tree.pending_split_slot(p0, 1) && tree.pending_split_slot(p0, 7));
+        assert!([0, 1, 3, 5].into_iter().all(|w| pde0_entry(&tree, VA + w * PAGE_2M) == (0, 0)));
+        for slot in [2, 4] {
+            let table = tree.find_child(p0, slot).unwrap();
+            assert!((0..512).all(|ip| tree.read64(table, ip * 8) == Some(0)));
+        }
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// A batch that fails half way may have mapped windows: the caller rolls back all of it.
+    #[test]
+    fn a_failed_vram_2m_batch_leaves_no_window_mapped() {
+        const GPU: u32 = 31;
+        const VA: u64 = 0x4_0000_0000;
+        const PHYS: u64 = 0x8000_0000;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        // batches of 16, 16 and 8 windows
+        for (batches, windows) in [(0, 16u64), (1, 32), (2, 40)] {
+            fake_vid_mem::with(|f| f.tear_batch = Some((batches, 5)));
+            let failed = map_vram_2m(&mut tree, VA, PHYS, 40).unwrap_err();
+            assert_eq!(failed, windows * PAGE_2M);
+            // the third window of the batch is live
+            let live = VA + (batches as u64 * 16 + 2) * PAGE_2M;
+            assert_ne!(pde0_entry(&tree, live).0, 0);
+            let no_mem = Some(status::NO_MEMORY);
+            let st = unsafe {
+                with_rmapi_lock(|| finish_or_rollback_external_map(&mut tree, VA, failed, no_mem))
+            };
+            assert_eq!(st, status::NO_MEMORY);
+            assert!(!tree.tlb_rollback_pending);
+            assert!((0..40).all(|w| pde0_entry(&tree, VA + w * PAGE_2M) == (0, 0)));
+        }
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
