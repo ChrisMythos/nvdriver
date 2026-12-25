@@ -12067,6 +12067,22 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert!(node.classes.has_semsurf_waiters());
     assert_eq!(os.kernel_read_u64(1, 0x10), Some(30));
+    // The kernel free drops the waiter before RM looks for the surface, and sets the threshold the same way.
+    node.classes
+        .drop_semsurf_callback_waiters(kclient, 0x204, &mut os);
+    assert!(!node.classes.has_semsurf_waiters());
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(u64::MAX));
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_CONTROL,
+        &mut ctrl_top,
+        &mut wait_20,
+        &mut writes,
+    );
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(30));
     let mut free_ss = [0u8; 16];
     free_ss[0..4].copy_from_slice(&kclient.to_le_bytes());
     free_ss[4..8].copy_from_slice(&0x202u32.to_le_bytes());

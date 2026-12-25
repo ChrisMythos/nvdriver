@@ -11763,9 +11763,10 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
     let ring = &crate::ga10x_events::SEMSURF_KCB;
     let passes = node.classes.semsurf_chain_passes(gpu);
     let mut queued = queue_reached_semsurf_waiters(node, Some(gpu), passes, os);
+    let mut at = 0;
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     while ring.try_reserve(0) {
-        let Some(w) = node.classes.take_semsurf_callback_waiter(gpu) else {
+        let Some(w) = node.classes.take_semsurf_callback_waiter(gpu, &mut at) else {
             ring.release_reserve();
             break;
         };
@@ -11782,7 +11783,7 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
 #[inline(never)]
 pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) {
     crate::ga10x_events::SEMSURF_KCB.cancel(client, if handle == client { 0 } else { handle });
-    node.classes.drop_semsurf_callback_waiters(client, handle);
+    node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
 }
 
 /// Completes RM's waiters whose value was reached, following a chain of advances for up to `passes` passes: a kernel

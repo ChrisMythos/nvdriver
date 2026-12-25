@@ -7503,25 +7503,42 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         first.is_some()
     }
 
-    /// Takes a waiter with a kernel callback on `gpu` off the table: the GPU goes away, and nothing raises its
-    /// semaphore any more.
-    pub fn take_semsurf_callback_waiter(&mut self, gpu: u32) -> Option<FiredSemWaiter> {
+    /// Takes the next waiter with a kernel callback on `gpu` off the table, from slot `at` on: the GPU goes away, and
+    /// nothing raises its semaphore any more.
+    pub fn take_semsurf_callback_waiter(
+        &mut self,
+        gpu: u32,
+        at: &mut usize,
+    ) -> Option<FiredSemWaiter> {
         let on_gpu = |w: SemSurfWaiter| w.gpu == gpu && w.callback_fn != 0;
-        let slot = self
-            .semsurf_waiters
-            .iter_mut()
-            .find(|slot| slot.is_some_and(on_gpu))?;
-        slot.take().map(|w| w.fired(0))
+        while *at < self.semsurf_waiters.len() {
+            let slot = &mut self.semsurf_waiters[*at];
+            if slot.is_some_and(on_gpu) {
+                return slot.take().map(|w| w.fired(0));
+            }
+            *at += 1;
+        }
+        None
     }
 
     /// Drops the waiters with a kernel callback that `client` registered through its surface `handle`, or through any
-    /// surface if `handle` is the client itself.
-    pub fn drop_semsurf_callback_waiters(&mut self, client: u32, handle: u32) {
-        for slot in self.semsurf_waiters.iter_mut() {
-            let of_handle =
-                |w: SemSurfWaiter| w.client == client && (w.handle == handle || handle == client);
-            if slot.is_some_and(|w| w.callback_fn != 0 && of_handle(w)) {
-                *slot = None;
+    /// surface if `handle` is the client itself. A surface that is still there gets its threshold set again.
+    pub fn drop_semsurf_callback_waiters(
+        &mut self,
+        client: u32,
+        handle: u32,
+        os: &mut dyn OsMemory,
+    ) {
+        let of_handle =
+            |w: &SemSurfWaiter| w.client == client && (w.handle == handle || handle == client);
+        for at in 0..self.semsurf_waiters.len() {
+            let waiter = self.semsurf_waiters[at].filter(|w| w.callback_fn != 0 && of_handle(w));
+            let Some(w) = waiter else {
+                continue;
+            };
+            self.semsurf_waiters[at] = None;
+            if let Some(rec) = self.find_semsurf(w.semsurf_id) {
+                self.update_semsurf_threshold(&rec, w.index, os);
             }
         }
     }
