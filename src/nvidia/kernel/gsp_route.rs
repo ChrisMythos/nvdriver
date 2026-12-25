@@ -3118,20 +3118,24 @@ fn disable_cuda_limit_for_teardown(
 
 /// NV2080_CTRL_CMD_PERF_BOOST (0x2080200a) with `params` on the subdevice of mirror `slot`: a CPU-RM control (no
 /// ROUTE_TO_PHYSICAL flag). OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a) on
-/// the caller's own (client, subdevice), so GSP-RM tracks the boosts of each. Returns its status.
+/// the caller's own (client, subdevice), so GSP-RM tracks the boosts of each. Returns its status. The program's CLEAR
+/// (`by_program`) for a boost that a sleep lost is answered here.
 ///
 /// Inlined for the stack check: without this RPC in [`pre_for_file`], LLVM pushes the arguments of its other calls, and
 /// the check adds up all pushes.
 #[inline(always)]
-fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8]) -> Result<u32, i32> {
+fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8], by_program: bool) -> Result<u32, i32> {
     let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
     let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
         Ok(v) => v,
         Err(st) => return Ok(st),
     };
+    if by_program && table()[slot].perf_boosts.clears_lost(flags) {
+        return Ok(0);
+    }
     let (client, object) = (table()[slot].client, table()[slot].object);
-    let r = g.rm_control_staged(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
-    let r = r.map_err(|(e, _)| e);
+    let sent = g.rm_control_staged(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+    let r = sent.map_err(|(e, _)| e);
     trace(
         b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
         object,
@@ -3139,7 +3143,9 @@ fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8]) -> Result<u32, i32> 
         duration,
         status(r),
     );
-    table()[slot].perf_boosts.answered(flags, duration, r.ok().filter(|&st| st != ST_TIMEOUT));
+    if !matches!(sent, Err((_, false))) {
+        table()[slot].perf_boosts.answered(flags, duration, r.ok().filter(|&st| st != ST_TIMEOUT));
+    }
     r
 }
 
@@ -3151,7 +3157,7 @@ fn perf_boost_for_sleep(g: &mut Ga10xGpu, slot: usize, flags: u32, duration: u32
     let mut params = [0u8; fw::LEN_INTERNAL_PERF_BOOST_SET_2X];
     wr(&mut params, 0, flags);
     wr(&mut params, 4, duration);
-    let r = perf_boost(g, slot, &params);
+    let r = perf_boost(g, slot, &params, false);
     if r != Ok(0) {
         crate::ga10x_gsp::error(
             g.pci,
@@ -3183,17 +3189,15 @@ pub(crate) fn pause_perf_boosts(g: &mut Ga10xGpu) {
             let held = table()[slot].perf_boosts.held;
             let r = perf_boost_for_sleep(g, slot, flags, 0);
             let boosts = &mut table()[slot].perf_boosts;
-            match r {
-                Ok(0) => boosts.pause(),
-                Ok(_) => {
-                    boosts.lose(held);
-                    break;
-                }
-                Err(_) => {
-                    boosts.lose(1);
-                    return;
-                }
+            if r == Ok(0) {
+                boosts.pause();
+                continue;
             }
+            boosts.lose(held.saturating_sub(boosts.held));
+            if r.is_err() {
+                return;
+            }
+            break;
         }
     }
 }
@@ -4317,8 +4321,7 @@ pub(crate) fn pre_for_file(
         }
         // Return GSP-RM's status directly rather than falling back to the software no-op stub.
         fw::CMD_PERF_BOOST if m.class == 0x2080 => {
-            let lost = params.len() >= 8 && table()[m_slot].perf_boosts.clears_lost(rd(params, 0));
-            wr(top, 28, if lost { 0 } else { status(perf_boost(g, m_slot, params)) });
+            wr(top, 28, status(perf_boost(g, m_slot, params, true)));
             return Some(0);
         }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: deprecated v1 (`{ count; NvP64 list; }`), converted per
@@ -17415,7 +17418,7 @@ mod tests {
         const REFUSED: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0xffff);
         let gpu = 0xd23;
         let [a, b, c] = [0xc1d0_0061, 0xc1d0_0062, 0xc1d0_0063];
-        let mut rpcs = [BOOST_OK; 16];
+        let mut rpcs = [BOOST_OK; 20];
         (rpcs[6], rpcs[8]) = (REFUSED, REFUSED);
         let sent = with_boost_gpu(gpu, &[a, b, c], &rpcs, |node| {
             for client in [a, a, b, c] {
@@ -17427,6 +17430,11 @@ mod tests {
             }
             // both of `a` and the one of `b` are lost: GSP-RM gets the CLEAR for the new one, for `c`, and one too many
             assert_eq!(program_boost(node, a, 0x12, INF), 0);
+            // a sleep takes back the new one, not a lost one
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            // one with an invalid duration says nothing about a boost
+            assert_eq!(program_boost(node, a, 0x10, 3601), 0x1f);
             for client in [a, a, a, b, c, b] {
                 assert_eq!(program_boost(node, client, 0x10, 0), 0);
             }
@@ -17434,7 +17442,7 @@ mod tests {
         let (off, on) = (boost_cleared, boost_renewed);
         // the CLEAR for `b` is refused, then the first request for `a`: neither holds one in the second sleep
         assert_eq!(sent[4..12], [off(a), off(a), off(b), off(c), on(a), on(c), off(c), on(c)]);
-        assert_eq!(sent[12..], [on(a), off(a), off(c), off(b)]);
+        assert_eq!(sent[12..], [on(a), off(a), off(c), on(a), on(c), off(a), off(c), off(b)]);
     }
 
     #[test]
@@ -17461,6 +17469,25 @@ mod tests {
                 assert_eq!(program_boost(node, b, 0x10, 0), 0);
             });
             assert_eq!(sent[3..], *want);
+        }
+    }
+
+    #[test]
+    fn a_boost_whose_clear_was_not_sent_is_still_held() {
+        let (gpu, client) = (0xd27, 0xc1d0_0095);
+        for (sent, left) in [(false, (1, 0)), (true, (0, 1))] {
+            crate::ga10x_gsp::with_test_enodev_transport(sent, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    drop_client(gpu, client);
+                    assert!(add(Mirror { gpu, client, object: BOOST_SUB, class: 0x2080, ..EMPTY }));
+                    let slot = find_slot(client, BOOST_SUB).unwrap();
+                    table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, Some(0));
+                    ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                    let boosts = table()[slot].perf_boosts;
+                    assert_eq!((boosts.held, boosts.lost), left, "sent: {sent}");
+                    drop_client(gpu, client);
+                });
+            });
         }
     }
 
