@@ -4871,7 +4871,8 @@ impl KernelUvmBackend {
 /// `managed_prefetch_gpu` (UVM_MIGRATE to a GPU, `need` `MigrateToGpu`) and `managed_map_accessed_by`
 /// (SET_ACCESSED_BY, `AccessedBy`) of the tree `gpu_va_space` over `[base, base + length)`: tracked ranges block by
 /// block (`uvm_managed::prefetch`; a lazy one populates on a migrate only, stage S4b), eager 4 KiB ranges page by page,
-/// then one Upgrade invalidate when anything was written.
+/// then one Upgrade invalidate when anything was written. A migrate that emptied the VRAM pool fills it here and goes
+/// on with the block it stopped at, so its length is not limited by the pool.
 #[inline(never)]
 fn managed_map_gpu(
     gpu_va_space: u64,
@@ -4882,7 +4883,6 @@ fn managed_map_gpu(
     if length == 0 {
         return Ok(status::OK);
     }
-    let r = ManagedRead::lock();
     let Some((owner, gpu_id, pdb)) = ({
         let mut g = PtGuard::lock();
         find_tree_mut(&mut g, gpu_va_space).map(|t| (t.owner, t.gpu_id, t.pdb()))
@@ -4897,20 +4897,35 @@ fn managed_map_gpu(
             return Ok(st);
         }
     }
-    let table = ranges(&r);
+    if matches!(need, nv_rs_core::uvm::managed::Need::MigrateToGpu) {
+        uvm_managed::vram_pool_recheck_oom_locked(gpu_id);
+    }
+    let mut r = ManagedRead::lock();
     let contains = |r: &ManagedRange, va: u64| {
         r.active && (owner == 0 || r.owner == owner) && va >= r.base && va < r.end()
     };
     let mut changed = false;
-    for range in table.iter() {
+    let end = base.saturating_add(length);
+    let (mut index, mut from) = (0usize, base);
+    while let Some(range) = ranges(&r).as_slice().get(index) {
         if range.active
             && range.tracked
             && (owner == 0 || range.owner == owner)
-            && range.base < base.saturating_add(length)
+            && range.base < end
             && base < range.end()
         {
-            match uvm_managed::prefetch(&r, range, gpu_va_space, base, length, need) {
-                Ok(c) => changed |= c,
+            match uvm_managed::prefetch(&r, range, gpu_va_space, from, end - from, need) {
+                Ok(uvm_managed::Prefetched::All(c)) => changed |= c,
+                Ok(uvm_managed::Prefetched::NeedChunk(at)) => {
+                    // The grants must not run under `managed_sem` (`lock_order.rs`). The table does not change
+                    // meanwhile: everything that adds, removes or splits a range holds `nv_rs_uvm_lock`.
+                    let left = (end.min(range.end()) - at).div_ceil(mmu_v2::PAGE_2M);
+                    drop(r);
+                    uvm_managed::vram_pool_prefill_locked(gpu_id, left as usize);
+                    r = ManagedRead::lock();
+                    from = at;
+                    continue;
+                }
                 Err(st) => {
                     if uvm_managed::mode() >= 2 {
                         let _ = flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade);
@@ -4919,7 +4934,10 @@ fn managed_map_gpu(
                 }
             }
         }
+        index += 1;
+        from = base;
     }
+    let table = ranges(&r);
     let mut range: Option<&ManagedRange> = None;
     let mut g = PtGuard::lock();
     let Some(tree) = find_tree_mut(&mut g, gpu_va_space) else {
@@ -7953,7 +7971,7 @@ pub(crate) fn r620_vram_pool_activate(gpu_id: u32) {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_vram_pool_prefill(gpu_id: u32) {
-    uvm_managed::vram_pool_prefill_locked(gpu_id);
+    uvm_managed::vram_pool_prefill_locked(gpu_id, usize::MAX);
 }
 
 #[cfg(not(nv_rs_edu_guest))]

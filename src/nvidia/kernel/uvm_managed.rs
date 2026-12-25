@@ -2089,12 +2089,12 @@ pub(super) fn prefetch(
     base: u64,
     length: u64,
     need: mm::Need,
-) -> Result<bool, NvStatus> {
+) -> Result<Prefetched, NvStatus> {
     if is_s5(range) {
         return s5_prefetch(r, range, token, base, length, need);
     }
     let Some(geo) = geometry(range) else {
-        return Ok(false);
+        return Ok(Prefetched::All(false));
     };
     let mut changed = false;
     for i in 0..(range.nblocks as usize) {
@@ -2141,7 +2141,7 @@ pub(super) fn prefetch(
         map_block_merging(b, token, &block)?;
         changed = true;
     }
-    Ok(changed)
+    Ok(Prefetched::All(changed))
 }
 
 /// `managed_populate_cpu` (UVM_MIGRATE to the CPU, stage S4b) over the lazy range `range` within `[base, base +
@@ -2924,7 +2924,35 @@ struct VramPoolState {
     rm_oom: bool,
 }
 
+/// What a block does that needs a chunk while the pool is empty ([`VramPoolState::when_empty`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyPool {
+    /// RM is asked for chunks, then the block goes on.
+    Grow,
+    /// Another block gives up its chunk.
+    Evict,
+    /// It is mapped from system memory.
+    Sysmem,
+}
+
 impl VramPoolState {
+    /// What to do while the pool is empty, in stock's order (`block_alloc_gpu_chunk`, uvm_va_block.c:1960-1988): memory
+    /// that is still free first, then the memory of other blocks. Only a migrate can ask RM (`can_grow`). The fault
+    /// service must not take the RM API lock and leaves that to the refill work.
+    fn when_empty(&self, can_grow: bool, can_evict: bool) -> EmptyPool {
+        if self.pool.needs_refill() && !self.rm_oom {
+            if can_grow {
+                EmptyPool::Grow
+            } else {
+                EmptyPool::Sysmem
+            }
+        } else if can_evict && self.pool.is_ready() && self.lru.evictable_count() > 0 {
+            EmptyPool::Evict
+        } else {
+            EmptyPool::Sysmem
+        }
+    }
+
     const fn new() -> Self {
         Self {
             active: false,
@@ -3335,16 +3363,23 @@ fn release_or_quarantine_vram_chunk(chunk: mm::VramChunk, flush: FlushOutcome) {
 
 /// Grants one 2 MiB VRAM chunk under `nv_rs_rmapi_node_lock()` and pushes it into `gpu_id`'s `UvmPmmPool`.
 /// Returns `Ok(true)` if pushed, `Ok(false)` if the pool became invalid/full/stopped concurrently, or `Err(())`
-/// if RM refused the grant (`rm_oom` set).
+/// if RM refused the grant (`rm_oom` set; any grant clears it).
 #[cfg(not(nv_rs_edu_guest))]
 fn try_grant_and_push_chunk(gpu_id: u32) -> Result<bool, ()> {
-    match unsafe { rmapi_node::uvm_vram_grant_2m_locked(gpu_id) } {
+    let granted = unsafe { rmapi_node::uvm_vram_grant_2m_locked(gpu_id) };
+    #[cfg(test)]
+    let granted = r13_tests::vram_grant_override().unwrap_or(granted);
+    match granted {
         Ok((slab_id, phys_base)) => {
             let chunk = mm::VramChunk::new(gpu_id, slab_id, phys_base);
             let pushed = {
                 let mut g = VramPoolGuard::lock();
                 let st = vram_pool(&mut g);
-                st.active && st.gpu_id == gpu_id && st.pool.push_refilled(chunk).is_ok()
+                let ours = st.active && st.gpu_id == gpu_id;
+                if ours {
+                    st.rm_oom = false;
+                }
+                ours && st.pool.push_refilled(chunk).is_ok()
             };
             if pushed {
                 S5_POOL_GRANTS.fetch_add(1, Ordering::Relaxed);
@@ -3366,12 +3401,14 @@ fn try_grant_and_push_chunk(gpu_id: u32) -> Result<bool, ()> {
     }
 }
 
-/// Stage S5 synchronous pool prefill at fault-buffer registration (`uvm_r620::gpu_retained` under
-/// `nv_rs_rmapi_node_lock`) so the very first GPU fault hits a warm `UvmPmmPool` with zero empty fallbacks.
+/// Stage S5 synchronous pool prefill under `nv_rs_rmapi_node_lock`: up to `want` chunks, and no more than `LOW_WATER` in
+/// the pool. At fault-buffer registration (`uvm_r620::gpu_retained`) it makes the very first GPU fault hit a warm
+/// `UvmPmmPool` with zero empty fallbacks; a migrate that emptied the pool gets its next chunks here
+/// ([`EmptyPool::Grow`]), because the refill work waits for the lock the migrate holds.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(super) fn vram_pool_prefill_locked(gpu_id: u32) {
-    loop {
+pub(super) fn vram_pool_prefill_locked(gpu_id: u32, want: usize) {
+    for _ in 0..want {
         let should_grant = {
             let mut g = VramPoolGuard::lock();
             let st = vram_pool(&mut g);
@@ -3393,7 +3430,24 @@ pub(super) fn vram_pool_prefill_locked(gpu_id: u32) {
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(super) fn vram_pool_prefill_locked(_gpu_id: u32) {}
+pub(super) fn vram_pool_prefill_locked(_gpu_id: u32, _want: usize) {}
+
+/// Before a migrate, under `nv_rs_rmapi_node_lock`: RM refused the last chunk it was asked for, but its memory may have
+/// been freed since. Asks for one, so that `rm_oom` holds for this call.
+#[cfg(not(nv_rs_edu_guest))]
+pub(super) fn vram_pool_recheck_oom_locked(gpu_id: u32) {
+    let oom = {
+        let mut g = VramPoolGuard::lock();
+        let st = vram_pool(&mut g);
+        st.active && st.gpu_id == gpu_id && st.rm_oom
+    };
+    if oom {
+        let _ = try_grant_and_push_chunk(gpu_id);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(super) fn vram_pool_recheck_oom_locked(_gpu_id: u32) {}
 
 /// Off-stack scratch for `vram_refill_run` and `vram_pool_last_release` (all callers hold
 /// `nv_rs_rmapi_node_lock()`, keeping kernel stack frames well below 1,024 bytes).
@@ -4609,6 +4663,9 @@ enum S5ExecOutcome {
     Gone,
     NotManaged,
     NoMemory,
+    /// The pool is empty and RM may have more ([`EmptyPool::Grow`], migrates only): the caller must drop `managed_sem`,
+    /// fill the pool and go on with this block.
+    NeedChunk,
     /// Stage S6 (`uvm_managed=4`): pool is empty at `cap_chunks` (or physical RM OOM); caller must drop its
     /// faulting `BlockGuard`, call [`try_evict_for_gpu`], re-acquire `BlockGuard`, and retry once.
     NeedEvict,
@@ -5075,8 +5132,9 @@ fn try_evict_for_gpu(
 
 /// Executes `plan_make_resident_gpu_into` for one S5/S6 block (`scratch.target` holds the window-relative target mask).
 /// Runs under `ManagedRead` + `BlockGuard`; never takes RM or global UVM locks.
-/// In mode 4 (when `allow_evict`), returns `S5ExecOutcome::NeedEvict` if the block needs a VRAM chunk and
-/// `UvmPmmPool` is empty at `cap_chunks` (or RM OOM); otherwise falls back cleanly to `PoolEmptySysmemFallback`.
+/// When the block needs a VRAM chunk and `UvmPmmPool` is empty ([`VramPoolState::when_empty`]), a migrate returns
+/// `S5ExecOutcome::NeedChunk` while RM may have more; at `cap_chunks` (or RM OOM), mode 4 (when `allow_evict`) returns
+/// `S5ExecOutcome::NeedEvict`; otherwise it falls back cleanly to `PoolEmptySysmemFallback`.
 /// Always balances LRU pin/unpin on exit (moving migrated blocks to MRU tail, or idle blocks to UNUSED).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -5158,28 +5216,31 @@ fn execute_make_resident_gpu_inner(
     mut batch: Option<&mut FaultBatchState>,
 ) -> S5ExecOutcome {
     let mut force_pool_empty = false;
+    let can_grow = !is_fault_service;
 
     for _attempt in 0..2 {
         let ch_valid = uvm_ch_valid(gpu_id);
-        let (pool_has_chunk, should_evict) = if force_pool_empty {
-            (false, false)
+        let (pool_has_chunk, empty) = if force_pool_empty {
+            (false, EmptyPool::Sysmem)
         } else if s5.residency.vram_chunk.is_some() {
-            (true, false)
+            (true, EmptyPool::Sysmem)
         } else {
             let mut vp = VramPoolGuard::lock();
             let st = vram_pool(&mut vp);
             if !st.active || st.gpu_id != gpu_id {
-                (false, false)
+                (false, EmptyPool::Sysmem)
             } else if st.pool.free_count() > 0 {
-                (true, false)
+                (true, EmptyPool::Sysmem)
             } else {
-                let at_cap = st.pool.at_cap_and_empty()
-                    || (st.rm_oom && !st.pool.is_invalid() && st.pool.free_count() == 0);
-                (false, allow_evict && at_cap && st.lru.evictable_count() > 0)
+                (false, st.when_empty(can_grow, allow_evict))
             }
         };
-        if should_evict && ch_valid && !s5.residency.lost_on_session_stop {
-            return S5ExecOutcome::NeedEvict;
+        if ch_valid && !s5.residency.lost_on_session_stop {
+            match empty {
+                EmptyPool::Grow => return S5ExecOutcome::NeedChunk,
+                EmptyPool::Evict => return S5ExecOutcome::NeedEvict,
+                EmptyPool::Sysmem => {}
+            }
         }
         // On a full-block pool-empty fallback during fault service, map the whole live block in one 2 MiB SYS PTE
         // instead of thrashing 4 KiB/64 KiB fragments while VRAM refill catches up (matching S4b sysmem behavior).
@@ -5302,7 +5363,7 @@ fn execute_make_resident_gpu_inner(
                     }
                 }
                 mm::PlanStep::EnsureVramChunk { .. } => {
-                    let (popped, lru_slot, race_need_evict) = {
+                    let (popped, lru_slot, empty) = {
                         let mut vp = VramPoolGuard::lock();
                         let st = vram_pool(&mut vp);
                         let c = if st.active && st.gpu_id == gpu_id {
@@ -5317,13 +5378,11 @@ fn execute_make_resident_gpu_inner(
                         } else {
                             mm::VRAM_LRU_NONE
                         };
-                        let need_evict = c.is_none()
-                            && allow_evict
-                            && st.active
-                            && st.gpu_id == gpu_id
-                            && (st.pool.at_cap_and_empty()
-                                || (st.rm_oom && !st.pool.is_invalid() && st.pool.free_count() == 0))
-                            && st.lru.evictable_count() > 0;
+                        let empty = if c.is_none() && st.active && st.gpu_id == gpu_id {
+                            st.when_empty(can_grow, allow_evict)
+                        } else {
+                            EmptyPool::Sysmem
+                        };
                         if st.active
                             && st.gpu_id == gpu_id
                             && (st.pool.try_arm_refill()
@@ -5331,7 +5390,7 @@ fn execute_make_resident_gpu_inner(
                         {
                             unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
                         }
-                        (c, slot, need_evict)
+                        (c, slot, empty)
                     };
                     if let Some(chunk) = popped {
                         s5.residency.apply_vram_chunk(chunk);
@@ -5340,9 +5399,13 @@ fn execute_make_resident_gpu_inner(
                             s5.lru_slot = lru_slot;
                             *pinned_lru = Some((lru_slot, chunk.slab_id));
                         }
-                    } else if race_need_evict {
-                        return S5ExecOutcome::NeedEvict;
                     } else {
+                        // someone else took the last chunk since the look above
+                        match empty {
+                            EmptyPool::Grow => return S5ExecOutcome::NeedChunk,
+                            EmptyPool::Evict => return S5ExecOutcome::NeedEvict,
+                            EmptyPool::Sysmem => {}
+                        }
                         force_pool_empty = true;
                         retry_pool_empty = true;
                         break;
@@ -6299,9 +6362,10 @@ fn s5_service_fault_mask(
         return match outcome {
             S5ExecOutcome::Done => Serviced::Mapped,
             S5ExecOutcome::Gone => Serviced::Gone,
-            S5ExecOutcome::NotManaged | S5ExecOutcome::NoMemory | S5ExecOutcome::NeedEvict => {
-                Serviced::NotManaged
-            }
+            S5ExecOutcome::NotManaged
+            | S5ExecOutcome::NoMemory
+            | S5ExecOutcome::NeedChunk
+            | S5ExecOutcome::NeedEvict => Serviced::NotManaged,
             S5ExecOutcome::ChannelErr(e) => Serviced::Failed(e),
         };
     }
@@ -6628,6 +6692,15 @@ fn execute_set_accessed_by(
     Ok(needs_fallback_flush)
 }
 
+/// How far [`prefetch`] came.
+pub(super) enum Prefetched {
+    /// To the end. `true`: PTEs were written and their invalidate is still owed.
+    All(bool),
+    /// To this address, and no invalidate is owed for what is before it: the block there needs a chunk, the pool is
+    /// empty and RM may have more.
+    NeedChunk(u64),
+}
+
 /// Stage S5/S6 `UVM_MIGRATE(GPU)` (`Need::MigrateToGpu`) and `UVM_SET_ACCESSED_BY(GPU)` (`Need::AccessedBy`).
 #[inline(never)]
 fn s5_prefetch(
@@ -6637,9 +6710,9 @@ fn s5_prefetch(
     base: u64,
     length: u64,
     need: mm::Need,
-) -> Result<bool, NvStatus> {
+) -> Result<Prefetched, NvStatus> {
     let Some(geo) = geometry(range) else {
-        return Ok(false);
+        return Ok(Prefetched::All(false));
     };
     let Some((gpu_id, gpu_minor, pdb)) = ({
         let mut g = PtGuard::lock();
@@ -6649,7 +6722,7 @@ fn s5_prefetch(
     };
     let end = base.saturating_add(length);
     let mut needs_flush = false;
-    for i in 0..(range.nblocks as usize) {
+    for i in geo.block_index(base).unwrap_or(0)..(range.nblocks as usize) {
         let Some(block) = geo.block(i) else {
             continue;
         };
@@ -6715,6 +6788,9 @@ fn s5_prefetch(
                         None,
                     ) {
                         S5ExecOutcome::Done => break,
+                        S5ExecOutcome::NeedChunk => {
+                            return Ok(Prefetched::NeedChunk(block.start.max(base)));
+                        }
                         S5ExecOutcome::NeedEvict => {
                             drop(block_guard);
                             let acquired = try_evict_for_gpu(r, gpu_id, range.owner, block.start);
@@ -6778,7 +6854,7 @@ fn s5_prefetch(
             _ => {}
         }
     }
-    Ok(needs_flush)
+    Ok(Prefetched::All(needs_flush))
 }
 
 /// Stage S5/S6 `UVM_MIGRATE(CPU)` (`uvm_migrate.c:268, 881`): revokes VID PTEs, CE copies VRAM->CPU, updates
@@ -7803,6 +7879,7 @@ mod r13_tests {
         tree.active = true;
         tree.owner = owner;
         tree.gpu_id = gpu_id;
+        tree.token = u64::from(gpu_id);
         assert_eq!(tree.alloc_page(0), Some(0));
         tree.root_phys = 0x1000;
         trees(&mut g).push(tree).expect("tree slot")
@@ -7938,6 +8015,151 @@ mod r13_tests {
         drop(w);
         s5_module_exit();
         let _ = set_mode(saved_mode, saved_sys2m);
+    }
+
+    /// The chunks RM still has for a [`Migrates`]; `u64::MAX` without one.
+    #[cfg(not(nv_rs_edu_guest))]
+    static VRAM_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    /// RM's answer to a request for a chunk, under the locks it needs: `managed_sem` must be free.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(super) fn vram_grant_override() -> Option<Result<(u32, u64), i32>> {
+        unsafe extern "C" {
+            fn nv_rs_test_uvm_managed_held() -> u32;
+        }
+        let left = VRAM_LEFT.load(Ordering::Relaxed);
+        if left == u64::MAX {
+            return None;
+        }
+        assert_eq!(unsafe { nv_rs_test_uvm_managed_held() }, 0);
+        if left == 0 {
+            return Some(Err(-12));
+        }
+        VRAM_LEFT.store(left - 1, Ordering::Relaxed);
+        Some(Ok((left as u32, left * PAGE_2M)))
+    }
+
+    /// Adjacent lazy ranges nothing has touched, a page tree and a running copy channel, for migrates to the GPU.
+    #[cfg(not(nv_rs_edu_guest))]
+    struct Migrates {
+        tree: usize,
+        blocks: u64,
+        saved: (u32, u32),
+        _gpu: crate::ga10x_uvmch::test_gpu::Channel,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Migrates {
+        const OWNER: usize = 0xdead_beef_7000;
+        const BASE: u64 = 0x7fbd_8000_0000;
+        const GPU: u32 = 0x00e4;
+
+        /// Ranges of `ranges` blocks each, on a GPU with `vram` chunks of which UVM may hold `cap`.
+        fn up(ranges: &[u64], cap: u32, vram: u64) -> Self {
+            let saved = (mode(), SYS_2M.load(Ordering::Relaxed));
+            assert!(set_mode(4, 1));
+            VRAM_LEFT.store(vram, Ordering::Relaxed);
+            let gpu = crate::ga10x_uvmch::test_gpu::Channel::up(Self::GPU);
+            let mut blocks = 0;
+            {
+                let mut w = ManagedWrite::lock();
+                for &n in ranges {
+                    let base = Self::BASE + blocks * PAGE_2M;
+                    assert_eq!(
+                        map_range(&mut w, Self::OWNER, ptr::null_mut(), base, n * PAGE_2M, true),
+                        status::OK
+                    );
+                    blocks += n;
+                }
+            }
+            let tree = push_tree(Self::OWNER, Self::GPU);
+            vram_pool_activate(Self::GPU);
+            vram_pool(&mut VramPoolGuard::lock())
+                .pool
+                .set_vram_cap_mb(cap * mm::VRAM_CHUNK_MB);
+            Self {
+                tree,
+                blocks,
+                saved,
+                _gpu: gpu,
+            }
+        }
+
+        fn migrate(&self, first: u64, blocks: u64) -> Result<NvStatus, Unavailable> {
+            super::super::managed_map_gpu(
+                u64::from(Self::GPU),
+                Self::BASE + first * PAGE_2M,
+                blocks * PAGE_2M,
+                mm::Need::MigrateToGpu,
+            )
+        }
+
+        /// The blocks whose PTE is to video memory.
+        fn local(&self) -> Vec<u64> {
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, self.tree).expect("tree");
+            (0..self.blocks)
+                .filter(|block| match tree.slot(Self::BASE + block * PAGE_2M) {
+                    mm::SlotState::Pte2M(pte) => pte & (3 << 1) == mmu_v2::PTE_APERTURE_VIDEO_MEMORY,
+                    _ => false,
+                })
+                .collect()
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Drop for Migrates {
+        fn drop(&mut self) {
+            destroy_tree(self.tree);
+            close_range(
+                &mut ManagedWrite::lock(),
+                Self::OWNER,
+                Self::BASE,
+                Self::BASE + self.blocks * PAGE_2M,
+            );
+            s5_module_exit();
+            VRAM_LEFT.store(u64::MAX, Ordering::Relaxed);
+            let _ = set_mode(self.saved.0, self.saved.1);
+        }
+    }
+
+    /// More blocks than the pool ever holds, over two ranges: the migrate goes on after every refill.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_puts_every_block_into_video_memory() {
+        let m = Migrates::up(&[300, 40], 1000, 1000);
+        vram_pool_prefill_locked(Migrates::GPU, usize::MAX);
+        let fallbacks = S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed);
+        assert_eq!(m.migrate(0, 340), Ok(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(0..340));
+        assert_eq!(S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed), fallbacks);
+        // no more than was needed
+        assert_eq!(VRAM_LEFT.load(Ordering::Relaxed), 1000 - 340);
+    }
+
+    /// With the cap reached or RM out of memory other blocks go to system memory, the oldest first.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_evicts_other_blocks_when_there_is_no_more_video_memory() {
+        for (cap, vram) in [(8, 1000), (1000, 8)] {
+            let m = Migrates::up(&[8, 5], cap, vram);
+            assert_eq!(m.migrate(0, 8), Ok(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(0..8));
+            assert_eq!(m.migrate(8, 5), Ok(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(5..13));
+        }
+    }
+
+    /// Nothing free and nothing to evict: system memory, until RM has memory again.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_asks_rm_again_after_it_was_out_of_memory() {
+        let m = Migrates::up(&[4], 1000, 0);
+        assert_eq!(m.migrate(0, 4), Ok(status::OK));
+        assert_eq!(m.local(), []);
+        VRAM_LEFT.store(4, Ordering::Relaxed);
+        assert_eq!(m.migrate(0, 4), Ok(status::OK));
+        assert_eq!(m.local(), [0, 1, 2, 3]);
     }
 
     #[test]

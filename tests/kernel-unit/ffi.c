@@ -399,7 +399,6 @@ void nv_rs_uvm_schedule_deferred_drain(void) {}
         abort(); \
     }
 
-UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
@@ -563,13 +562,18 @@ static pthread_mutex_t test_uvm_r620_fault_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t test_uvm_r620_intr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t test_uvm_vram_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static u32 test_uvm_managed_held;
+u32 nv_rs_test_uvm_managed_held(void) { return __atomic_load_n(&test_uvm_managed_held, __ATOMIC_SEQ_CST); }
+
 void nv_rs_uvm_managed_down_read(void)
 {
     if (pthread_rwlock_rdlock(&test_uvm_managed_sem))
         abort();
+    __atomic_add_fetch(&test_uvm_managed_held, 1, __ATOMIC_SEQ_CST);
 }
 void nv_rs_uvm_managed_up_read(void)
 {
+    __atomic_sub_fetch(&test_uvm_managed_held, 1, __ATOMIC_SEQ_CST);
     if (pthread_rwlock_unlock(&test_uvm_managed_sem))
         abort();
 }
@@ -577,9 +581,11 @@ void nv_rs_uvm_managed_down_write(void)
 {
     if (pthread_rwlock_wrlock(&test_uvm_managed_sem))
         abort();
+    __atomic_add_fetch(&test_uvm_managed_held, 1, __ATOMIC_SEQ_CST);
 }
 void nv_rs_uvm_managed_up_write(void)
 {
+    __atomic_sub_fetch(&test_uvm_managed_held, 1, __ATOMIC_SEQ_CST);
     if (pthread_rwlock_unlock(&test_uvm_managed_sem))
         abort();
 }
@@ -656,6 +662,11 @@ void nv_rs_uvm_vram_pool_lock_release(void)
 }
 
 void *nv_rs_uvm_dev_get(u32 gpu_id) { (void)gpu_id; return NULL; }
+void nv_rs_uvm_dev_put(void *dev_ptr)
+{
+    if (dev_ptr)
+        abort();
+}
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
 {
     (void)gpu_id;

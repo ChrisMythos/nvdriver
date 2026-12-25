@@ -804,6 +804,18 @@ pub const PATHS: &[Path] = &[
         steps: &[
             Take(RmapiNode),
             Take(Uvm),
+            // RM was out of memory: asked again
+            Take(VramPool),
+            Drop(VramPool),
+            // the pool is empty: the grants from RM run without `ManagedRead`, then the same block again
+            Take(ManagedRead),
+            Take(Block),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(Block),
+            Drop(ManagedRead),
+            Take(VramPool),
+            Drop(VramPool),
             Take(ManagedRead),
             Take(Block),
             Take(Pt),
