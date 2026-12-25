@@ -424,9 +424,11 @@ const PERF_BOOST_FLAGS_CUDA: u8 = 1 << 4;
 ///
 /// As the 580.178.04 RM keeps them (`_nv058095rm`, `_nv057380rm`, `_nv000124rm`): the CUDA requests of all programs share
 /// one boost, which has no end once one of them had none. They are counted, also after a finite one ran out, and the
-/// boost ends only after as many CLEARs. A CLEAR too many is refused, but ends the boost of another program. Measured on
-/// the GSP-RM of 620.85.02, also for requests of different priority. Requests without the CUDA flag are not counted, each
-/// replaces the one before (read in 580 only, which does not have the MULTIMEDIA flag of 620).
+/// boost ends only after as many CLEARs. A CLEAR too many is refused, but ends the boost of another program. Measured
+/// on the GSP-RM of 620.85.02, also for requests of different priority. Requests without the CUDA flag are not counted:
+/// each replaces the last one of its client, and a CLEAR after its end does nothing. If a subdevice asks for both
+/// kinds, a CLEAR reaches only the CUDA ones and the other one goes on (read in 580 only, which does not have the
+/// MULTIMEDIA flag of 620).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PerfBoosts {
     /// The flags of the last request.
@@ -471,14 +473,17 @@ impl PerfBoosts {
         (self.held > 0).then_some(u32::from(self.flags & !PERF_BOOST_FLAGS_CMD))
     }
 
-    /// That CLEAR was for a sleep.
+    /// That CLEAR was for a sleep. A boost with an end that is not for CUDA does not return: desktop programs ask for
+    /// two seconds and never clear it, so it is mostly over already.
     fn pause(&mut self) {
-        self.paused = self.paused.saturating_add(1);
+        if self.infinite || self.flags & PERF_BOOST_FLAGS_CUDA != 0 {
+            self.paused = self.paused.saturating_add(1);
+        }
     }
 
-    /// The flags and the duration of the next request to repeat after the sleep. A boost with an end returns only for a
-    /// moment, so that it does not last longer than the program wanted. It must be counted again: the program's own
-    /// CLEAR would otherwise be one too many.
+    /// The flags and the duration of the next request to repeat after the sleep. A CUDA boost with an end returns only
+    /// for a moment, so that it does not last longer than the program wanted. It must be counted again: the program's
+    /// own CLEAR would otherwise be one too many.
     fn unpause(&mut self) -> Option<(u32, u32)> {
         self.paused = self.paused.checked_sub(1)?;
         Some((
@@ -17966,7 +17971,7 @@ mod tests {
             // others replace each other, and a CLEAR ends what is left
             (&[(2, INF), (1, INF)], &[0], &[(1, INF)]),
             (&[(2, INF), (2, INF), (0, 0), (0, 0)], &[], &[]),
-            // the CUDA count starts anew after one of them
+            // after one of them, a CLEAR reaches only the CUDA one
             (&[(2, INF), (0x12, 5)], &[0x10], &[(0x12, 0)]),
         ];
         for (requests, clears, again) in cases {
@@ -17989,6 +17994,13 @@ mod tests {
                 assert_eq!(b.unpause(), None, "{requests:x?}");
             }
         }
+        // one with an end that is not for CUDA is taken back, but does not return
+        let mut b = PerfBoosts::NONE;
+        b.answered(2, 2, 0);
+        assert_eq!(b.clear_flags(), Some(0));
+        b.answered(0, 0, 0);
+        b.pause();
+        assert_eq!((b.clear_flags(), b.unpause()), (None, None));
         // a refused request is not held, and after a refused CLEAR nothing is
         let mut b = PerfBoosts::NONE;
         b.answered(0x12, INF, 0xffff);
@@ -18084,12 +18096,13 @@ mod tests {
     fn a_sleep_takes_back_the_held_boosts_and_the_resume_asks_for_them_again() {
         const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
         let gpu = 0xd21;
-        let clients = [0xc1d0_0041, 0xc1d0_0042, 0xc1d0_0043, 0xc1d0_0044, 0xc1d0_0045, 0xc1d0_0046];
-        let [one, two, finite, cleared, freed, refused] = clients;
-        let mut rpcs = std::vec![BOOST_OK; 7];
+        let clients =
+            [0xc1d0_0041, 0xc1d0_0042, 0xc1d0_0043, 0xc1d0_0044, 0xc1d0_0045, 0xc1d0_0046, 0xc1d0_0048];
+        let [one, two, finite, cleared, freed, refused, desktop] = clients;
+        let mut rpcs = std::vec![BOOST_OK; 8];
         rpcs.push((fw::function::GSP_RM_CONTROL, 0xffff));
         rpcs.push((fw::function::FREE, 0));
-        rpcs.extend([BOOST_OK; 8]);
+        rpcs.extend([BOOST_OK; 9]);
         let sent = with_boost_gpu(gpu, &clients, &rpcs, |node| {
             for (client, flags, duration, st) in [
                 (one, 0x12, INF, 0),
@@ -18099,6 +18112,7 @@ mod tests {
                 (cleared, 0x12, INF, 0),
                 (cleared, 0x10, 0, 0),
                 (freed, 0x12, INF, 0),
+                (desktop, 2, 2, 0),
                 (refused, 0x12, INF, 0xffff),
             ] {
                 assert_eq!(program_boost(node, client, flags, duration), st);
@@ -18120,14 +18134,15 @@ mod tests {
             assert_eq!(table()[other].perf_boosts, before);
             clear_mirror_slot(other);
         });
-        assert_eq!(sent[8..9], [[0; 4]]); // the free
+        assert_eq!(sent[9..10], [[0; 4]]); // the free
         assert_eq!(
-            sent[9..],
+            sent[10..],
             [
                 boost_cleared(one),
                 [two, BOOST_SUB, 0x50, 0],
                 [two, BOOST_SUB, 0x50, 0],
                 boost_cleared(finite),
+                [desktop, BOOST_SUB, 0, 0],
                 boost_renewed(one),
                 [two, BOOST_SUB, 0x52, INF],
                 [two, BOOST_SUB, 0x52, INF],
