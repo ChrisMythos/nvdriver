@@ -11758,31 +11758,27 @@ fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
 
 /// The same for the waiters with a kernel callback that RM holds (those the fast table did not take), when the GSP-RM
 /// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) gets nothing: its
-/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released. None gets an error
-/// while the ring was too full to look for those that were reached.
+/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released.
 #[inline(never)]
 pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
     let ring = &crate::ga10x_events::SEMSURF_KCB;
-    let mut passes = node.classes.semsurf_chain_passes(gpu);
+    // enough for 1,024 waiters of one surface in any order: every pass over them performs an advance
+    node.classes.advance_semsurf_waiters(gpu, 1 << 21, os);
     let mut queued = false;
-    let looked_at_all = loop {
-        let (fired, all) = queue_reached_semsurf_waiters(node, Some(gpu), &mut passes, os);
-        queued |= fired;
-        // the dispatch can make room at any time
-        if all || ring.free_slots() == 0 {
-            break all;
-        }
-    };
-    let mut at = 0;
+    // no more than the ring holds, also when it is emptied meanwhile
+    let mut left = crate::ga10x_events::SEMSURF_CB_RING;
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
-    while looked_at_all && ring.try_reserve(0) {
-        let Some(w) = node.classes.take_semsurf_callback_waiter(gpu, &mut at) else {
-            ring.release_reserve();
-            break;
-        };
+    let mut room = || {
+        let reserved = left != 0 && ring.try_reserve(0);
+        left -= usize::from(reserved);
+        reserved
+    };
+    let mut queue = |w: nv_rs_core::rmapi::gpu::FiredSemWaiter, reached: bool| {
+        let status = if reached { 0 } else { ST_OPERATING_SYSTEM };
         let callback = (w.callback_fn, w.callback_arg);
-        queued |= ring.queue_reserved(semsurf_waiter_cb(w.gpu, w.client, w.handle, callback, ST_OPERATING_SYSTEM));
-    }
+        queued |= ring.queue_reserved(semsurf_waiter_cb(w.gpu, w.client, w.handle, callback, status));
+    };
+    node.classes.take_semsurf_callback_waiters(gpu, &mut room, &mut queue, os);
     if queued {
         schedule_engine_events_now();
     }
@@ -11799,41 +11795,6 @@ pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) 
     }
     crate::ga10x_events::SEMSURF_KCB.cancel(client, if handle == client { 0 } else { handle });
     node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
-}
-
-/// Completes RM's waiters whose value was reached, following a chain of advances for up to `passes` passes in all, or 4
-/// for each batch of waiters: a kernel callback goes into the ring while it has room, an OS event is posted. Returns
-/// whether there was one, and whether the ring had room for all.
-fn queue_reached_semsurf_waiters(
-    node: &mut Node,
-    gpu_filter: Option<u32>,
-    passes: &mut u32,
-    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
-) -> (bool, bool) {
-    let mut fired = false;
-    loop {
-        let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-        let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(batch.len());
-        if cap == 0 {
-            return (fired, false);
-        }
-        *passes = (*passes).max(4);
-        let n = node.classes.poll_semsurf_waiters(gpu_filter, passes, os, &mut batch[..cap]);
-        fired |= n != 0;
-        for f in &batch[..n] {
-            if f.callback_fn != 0 {
-                let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
-                let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
-            } else if f.os_file != 0 {
-                // SAFETY: `os_file` is the open file of a registered OS event, which its close removes under the node
-                // lock that the caller holds.
-                unsafe { nv_rs_rmapi_file_post(f.os_file) };
-            }
-        }
-        if n < cap {
-            return (fired, true);
-        }
-    }
 }
 
 fn find_fast_semsurf_slot(
@@ -13255,10 +13216,33 @@ fn poll_semsurf_waiters_and_queue(
             fired_any = true;
             pass_fired = true;
         }
-        let mut os = crate::rmapi_node::memory_os::KernelOs;
-        if queue_reached_semsurf_waiters(node, gpu_filter, &mut 4, &mut os).0 {
+        loop {
+            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
+            if cap == 0 {
+                break;
+            }
+            let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
+            let n = node.classes.poll_semsurf_waiters(
+                gpu_filter,
+                &mut crate::rmapi_node::memory_os::KernelOs,
+                &mut batch[..cap],
+            );
+            if n == 0 {
+                break;
+            }
             fired_any = true;
             pass_fired = true;
+            for f in &batch[..n] {
+                if f.callback_fn != 0 {
+                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
+                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                } else if f.os_file != 0 {
+                    unsafe { nv_rs_rmapi_file_post(f.os_file) };
+                }
+            }
+            if n < cap {
+                break;
+            }
         }
         if !mm_sig && !pass_fired {
             break;
@@ -20678,12 +20662,6 @@ mod tests {
                 register(&mut node, wait_val, rec.gpu, callback_fn);
             }
             fill_semsurf_kcb(room);
-            if room == 0 {
-                // no look at the waiters, so there must be no error either, should the dispatch make room now
-                let mut os = nv_rs_core::rmapi::memory::NoOs;
-                let looked = queue_reached_semsurf_waiters(&mut node, Some(rec.gpu), &mut 1, &mut os);
-                assert_eq!(looked, (false, false));
-            }
             // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
             unsafe { crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true) };
             kcb.dispatch();
@@ -23112,9 +23090,9 @@ mod tests {
             assert_eq!(fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut reg, false, os), Some(0));
             assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
         };
-        // With an error only if the value was not reached, and the event pass is started for the callback. The pump
-        // finds no room for the first two, so the unpublish queues them; the third one it queues itself, which the test
-        // build only counts.
+        // With an error only if the value was not reached, and the event pass is started for the callback. The
+        // unpublish queues the first two: the value of the first was not reached, and the pump finds no room for the
+        // second. The third one the pump queues itself, which the test build only counts.
         for (value, ring_full, status) in [(49u64, true, 0x59), (50, true, 0), (50, false, 0)] {
             os.wr64(0x1001, 0, 0);
             arm(&mut os);
