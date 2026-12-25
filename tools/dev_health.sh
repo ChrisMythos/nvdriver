@@ -48,8 +48,13 @@ fi
 
 sudo -n true 2>/dev/null || fail "passwordless sudo is not available"
 
-if [ -f "$ROOT/tools/dev_mode.sh" ] && ! sh "$ROOT/tools/dev_mode.sh" status 2>/dev/null | grep -q ': on'; then
-    warn "dev mode is off: desktop processes can pin the module (sh tools/dev_mode.sh on)"
+DEV_MODE=0
+if [ -f "$ROOT/tools/dev_mode.sh" ]; then
+    if sh "$ROOT/tools/dev_mode.sh" status 2>/dev/null | grep -q ': on'; then
+        DEV_MODE=1
+    else
+        warn "dev mode is off: desktop processes can pin the module (sh tools/dev_mode.sh on)"
+    fi
 fi
 
 if [ "$MODE" = post ]; then
@@ -63,6 +68,10 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     trap 'rm -f "$SMI"' EXIT
     timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1
     SMI_RC=$?
+    # NVML as root gives the UVM node mode 0666 (docs/INSTALL.md); dev mode wants it root-only.
+    if [ "$DEV_MODE" -eq 1 ] && [ -e /dev/nvidia-rs-uvm ]; then
+        sudo -n chmod 0600 /dev/nvidia-rs-uvm || warn "cannot make /dev/nvidia-rs-uvm root-only again"
+    fi
     if [ "$SMI_RC" -ne 0 ]; then
         MISSING=
         for n in /dev/nvidiactl /dev/nvidia0; do

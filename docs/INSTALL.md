@@ -452,11 +452,11 @@ the setuid `nvidia-modprobe`. The first start after a boot still runs it, to mak
 not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
 
 - As with stock, `nvidia-modprobe` gives the UVM node to root with mode 0666, whatever `NVreg_DeviceFileUID`,
-  `NVreg_DeviceFileGID` and `NVreg_DeviceFileMode` say. NVML and CUDA do the same themselves when they run as root. With
-  the bind mount or the symlink it is the same node under both names.
+  `NVreg_DeviceFileGID`, `NVreg_DeviceFileMode`, your udev rules or `tools/dev_mode.sh` say. NVML and CUDA do the same
+  themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
 - The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
-  `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and change your own rules that match
-  `SUBSYSTEM=="misc"`.
+  `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
+  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
 - The number can change when the module is loaded again. Recreate containers that were started with
   `--device /dev/nvidia-uvm` before the update or the reload.
 

@@ -3765,7 +3765,8 @@ static struct miscdevice nv_rs_uvm_device = {
 
 /* Stock's device number (uvm_chardev_create in uvm.c, the minors in uvm_common.h). libnvidia-ml and libcuda look for
  * the major of "nvidia-uvm" in /proc/devices and compare it with /dev/nvidia-uvm. When that fails, every start of a
- * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails. */
+ * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails, and
+ * a failure here does not stop the load (stock divergence SD-252). */
 #define NV_RS_UVM_MINORS 2
 static dev_t nv_rs_uvm_devno;
 static struct cdev nv_rs_uvm_cdev;

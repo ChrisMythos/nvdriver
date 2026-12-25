@@ -300,14 +300,20 @@ def _symlink(path: str, target: str) -> Step:
 
 
 def _bind_node(stage_dev: str, name: str, source: str, node: NodeInfo, what: str) -> List[Step]:
-    """An empty file in the staged /dev and a bind mount of a host node over it."""
+    """An empty file in the staged /dev and a bind mount of a host node over it.
+
+    The mount is read-only: the libraries, run as root, can then not chown or chmod the host's node.
+    That does not affect opening a device node for writing.
+    """
     target = os.path.join(stage_dev, name)
     placeholder = _file(target, "", 0o644, "empty mount point for /dev/" + name)
     mount = _mount("bind %s (%s; %s) as /dev/%s" % (source, what, node.describe(), name),
                    source, target, None, ["bind"])
+    protect = _mount("make /dev/%s read-only: chown and chmod fail on it" % name,
+                     None, target, None, ["remount", "bind", "rdonly"])
     if not (node.exists and node.is_chr):
-        placeholder.status = mount.status = SOURCE_MISSING
-    return [placeholder, mount]
+        placeholder.status = mount.status = protect.status = SOURCE_MISSING
+    return [placeholder, mount, protect]
 
 
 def _cover_steps(parent: str, cover: str, host_entries: Sequence[str],
@@ -870,7 +876,7 @@ def self_check() -> None:
                                      "/dev/rs-gpu0": NodeInfo(False)})
     plan = build_plan(config(), facts(nodes=missing))
     assert len(plan.problems) == 2, plan.problems
-    assert sum(s.status == SOURCE_MISSING for s in plan.steps) == 4
+    assert sum(s.status == SOURCE_MISSING for s in plan.steps) == 6
 
     # A node of the original driver is never presented.
     original = dict(facts().nodes, **{DEFAULT_CTL_NODE: NodeInfo(True, True, 195, 255, 0o666)})
@@ -949,7 +955,9 @@ def self_check() -> None:
     stand_in = facts(nodes=uvm_original, rust_uvm_rdev="510:0\n")
     assert forbidden_majors(stand_in) == [195]
     plan = build_plan(config(), stand_in)
-    assert plan.problems == [] and work + "/dev/nvidia-uvm" in [m["target"] for m in mounts(plan)]
+    assert plan.problems == []
+    assert [m["flags"] for m in mounts(plan) if m["target"] == work + "/dev/nvidia-uvm"] == \
+        [["bind"], ["remount", "bind", "rdonly"]]
 
     # Omitting --gpu-node fails with a clear usage error unless --allow-no-gpu is passed (#57).
     parser = build_parser()
