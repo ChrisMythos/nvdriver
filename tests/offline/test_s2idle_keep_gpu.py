@@ -48,6 +48,12 @@ static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100); return in_use; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return lost ? -EIO : 0; }
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
+/* the programs' clock boosts: taken back while the GPU sleeps, and only on a GPU that still has them */
+static bool boosts_paused;
+static int boost_calls;
+static void nv_rs_ga10x_sleep_perf_boosts(u32 id, bool asleep) {
+    assert(id == 0x100 && !lost && !stopped && !suspended); ++boost_calls; boosts_paused = asleep;
+}
 /* as the PCI core: the flag is set before the part that can fail */
 static int pci_save_state(struct pci_dev *p) { ++saves; p->state_saved = true; return save_error; }
 static int teardown_error;
@@ -60,15 +66,18 @@ MAIN = r"""
 static void reset(void) {
     s2idle_keep_gpu = 1; active = ac = in_use = bound = true; suspended = lost = stopped = false;
     pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = 0;
+    boosts_paused = false; boost_calls = 0;
 }
 #define TORN_DOWN(change) do { reset(); change; assert(nv_rs_pmops_suspend(&pdev.dev) == 0); \
-    assert(teardowns == 1); assert(nv_rs_pmops_resume(&pdev.dev) == 0); } while (0)
+    assert(teardowns == 1); assert(nv_rs_pmops_resume(&pdev.dev) == 0); assert(boost_calls == 0); } while (0)
 /* the GPU stays on; its PCI state is saved only in the noirq phase, so an aborted sleep writes nothing back */
 #define STAYS_ON(change) do { reset(); change; assert(nv_rs_pmops_prepare(&pdev.dev) == 1); \
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0 && !pdev.state_saved); \
+    assert(boosts_paused && boost_calls == 1); \
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && pdev.state_saved); \
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && !pdev.state_saved); \
-    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && resumes == 0); } while (0)
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && resumes == 0); \
+    assert(!boosts_paused && boost_calls == 2); } while (0)
 #define NOT_REFUSED(change) do { reset(); s2idle_keep_gpu = 2; pm_suspend_target_state = PM_SUSPEND_MEM; change; \
     assert(nv_rs_pmops_prepare(&pdev.dev) == 1); } while (0)
 int main(void) {
@@ -93,7 +102,9 @@ int main(void) {
     /* without a saved state the PCI core would power the GPU down: give the sleep up, with nothing to write back */
     reset(); save_error = -EIO;
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
-    assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO && !pdev.state_saved);
+    assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO && !pdev.state_saved && boosts_paused);
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0);
+    assert(!boosts_paused && boost_calls == 2);
     TORN_DOWN(s2idle_keep_gpu = 0);
     TORN_DOWN(s2idle_keep_gpu = 2; lost = true);
     TORN_DOWN(pm_suspend_target_state = PM_SUSPEND_MEM);
@@ -106,7 +117,7 @@ int main(void) {
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && teardowns == 0);
     lost = true;
-    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 1 && resumes == 1);
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 1 && resumes == 1 && boost_calls == 1);
     /* it cannot be torn down: no success for a GPU whose GSP-RM is gone */
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0);

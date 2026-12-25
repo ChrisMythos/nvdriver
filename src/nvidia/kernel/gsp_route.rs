@@ -416,6 +416,78 @@ fn status(r: Result<u32, i32>) -> u32 {
     }
 }
 
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_*`: the command (0 is CLEAR), and whether the boost is for CUDA.
+const PERF_BOOST_FLAGS_CMD: u8 = 3;
+const PERF_BOOST_FLAGS_CUDA: u8 = 1 << 4;
+
+/// The `NV2080_CTRL_CMD_PERF_BOOST` requests that GSP-RM holds for one subdevice, and those taken back for a sleep.
+///
+/// As the 580.178.04 RM keeps them (`_nv058095rm`, `_nv057380rm`, `_nv000124rm`): the CUDA requests of all programs share
+/// one boost, which has no end once one of them had none. They are counted, also after a finite one ran out, and the
+/// boost ends only after as many CLEARs. A CLEAR too many is refused, but ends the boost of another program. Measured on
+/// the GSP-RM of 620.85.02, also for requests of different priority. Requests without the CUDA flag are not counted, each
+/// replaces the one before (read in 580 only, which does not have the MULTIMEDIA flag of 620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PerfBoosts {
+    /// The flags of the last request.
+    flags: u8,
+    /// One of the requests has no end.
+    infinite: bool,
+    held: u16,
+    paused: u16,
+}
+
+impl PerfBoosts {
+    const NONE: Self = Self {
+        flags: 0,
+        infinite: false,
+        held: 0,
+        paused: 0,
+    };
+
+    /// GSP-RM answered a request or a CLEAR with status `st`.
+    fn answered(&mut self, flags: u32, duration: u32, st: u32) {
+        let flags = flags as u8;
+        if flags & PERF_BOOST_FLAGS_CMD == 0 {
+            // refused: GSP-RM holds none any more
+            self.held = if st == 0 { self.held.saturating_sub(1) } else { 0 };
+            return;
+        }
+        if st != 0 {
+            return;
+        }
+        let more = self.held > 0 && (self.flags ^ flags) & PERF_BOOST_FLAGS_CUDA == 0;
+        self.infinite = duration == fw::PERF_BOOST_DURATION_INFINITE || (more && self.infinite);
+        self.held = if more && flags & PERF_BOOST_FLAGS_CUDA != 0 {
+            self.held.saturating_add(1)
+        } else {
+            1
+        };
+        self.flags = flags;
+    }
+
+    /// The flags of the CLEAR that takes one held request back.
+    fn clear_flags(&self) -> Option<u32> {
+        (self.held > 0).then_some(u32::from(self.flags & !PERF_BOOST_FLAGS_CMD))
+    }
+
+    /// That CLEAR was for a sleep.
+    fn pause(&mut self) {
+        self.paused = self.paused.saturating_add(1);
+    }
+
+    /// The flags and the duration of the next request to repeat after the sleep. A boost with an end returns only for a
+    /// moment, so that it does not last longer than the program wanted. It must be counted again: the program's own
+    /// CLEAR would otherwise be one too many.
+    fn unpause(&mut self) -> Option<(u32, u32)> {
+        self.paused = self.paused.checked_sub(1)?;
+        Some((
+            u32::from(self.flags),
+            if self.infinite { fw::PERF_BOOST_DURATION_INFINITE } else { 0 },
+        ))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Mirror {
     used: bool,
@@ -449,6 +521,8 @@ struct Mirror {
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
+    /// The clock boosts a subdevice holds in GSP-RM.
+    perf_boosts: PerfBoosts,
     /// Set on a `CLASS_ROOT` mirror once GSP-RM confirmed `FREE` (`Ok(0)`) in the async retry
     /// worker, while bounded VAS TLB retirement is still pending (`unretired_vas`), so later
     /// ticks advance hardware retirement without sending a duplicate `FREE` RPC or releasing
@@ -493,6 +567,7 @@ const EMPTY: Mirror = Mirror {
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
+    perf_boosts: PerfBoosts::NONE,
     free_confirmed: false,
     disp_fb_flush_pending: false,
     retry_after_ns: 0,
@@ -2116,6 +2191,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        perf_boosts: PerfBoosts::NONE,
         free_confirmed: false,
         disp_fb_flush_pending: false,
         retry_after_ns: 0,
@@ -2575,6 +2651,93 @@ fn disable_cuda_limit_for_teardown(
     disable_cuda_limit_mirrors_with(gpu, client, device, ic, id, |c, d| {
         g.rm_control(c, d, CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE, &mut [])
     });
+}
+
+/// NV2080_CTRL_CMD_PERF_BOOST (0x2080200a) with `params` on the subdevice of mirror `slot`: a CPU-RM control (no
+/// ROUTE_TO_PHYSICAL flag). OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a) on
+/// the caller's own (client, subdevice), so GSP-RM tracks the boosts of each. Returns its status.
+fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8]) -> Result<u32, i32> {
+    let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
+    let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
+        Ok(v) => v,
+        Err(st) => return Ok(st),
+    };
+    let (client, object) = (table()[slot].client, table()[slot].object);
+    let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+    trace(
+        b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
+        object,
+        flags,
+        duration,
+        status(r),
+    );
+    if let Ok(st) = r {
+        table()[slot].perf_boosts.answered(flags, duration, st);
+    }
+    r
+}
+
+/// At most this many boosts are taken back for a sleep, each with one RPC: a program can ask for any number.
+const MAX_PAUSED_PERF_BOOSTS: u32 = if cfg!(test) { 8 } else { 1024 };
+
+fn perf_boost_for_sleep(g: &mut Ga10xGpu, slot: usize, flags: u32, duration: u32) -> Result<u32, i32> {
+    let mut params = [0u8; fw::LEN_INTERNAL_PERF_BOOST_SET_2X];
+    wr(&mut params, 0, flags);
+    wr(&mut params, 4, duration);
+    let r = perf_boost(g, slot, &params);
+    if r != Ok(0) {
+        crate::ga10x_gsp::error(
+            g.pci,
+            b"clock boost not changed for the sleep (client, subdevice, flags, status)\0",
+            u64::from(table()[slot].client),
+            u64::from(table()[slot].object),
+            u64::from(flags),
+            u64::from(err(r)),
+        );
+    }
+    r
+}
+
+/// Takes back the clock boosts that programs hold on a GPU that stays on during a sleep: a program that is frozen does
+/// not do it, and GSP-RM would keep the highest clocks until the resume. A subdevice that GSP-RM refuses is
+/// skipped; without an answer, which may be a timeout, the pass ends. The caller holds the RM API node lock.
+pub(crate) fn pause_perf_boosts(g: &mut Ga10xGpu) {
+    let mut left = MAX_PAUSED_PERF_BOOSTS;
+    for slot in 0..mirror_hi() {
+        while table()[slot].used
+            && table()[slot].gpu == g.gpu_id
+            && let Some(flags) = table()[slot].perf_boosts.clear_flags()
+        {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            match perf_boost_for_sleep(g, slot, flags, 0) {
+                Ok(0) => table()[slot].perf_boosts.pause(),
+                Ok(_) => break,
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Asks again for the boosts that [`pause_perf_boosts`] took back and whose subdevice still exists. What is left of a
+/// subdevice that GSP-RM refuses, or of all of them once it does not answer, is only forgotten. The caller holds the RM
+/// API node lock.
+pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
+    let mut answers = true;
+    for slot in 0..mirror_hi() {
+        let mut ok = answers;
+        while table()[slot].used
+            && table()[slot].gpu == g.gpu_id
+            && let Some((flags, duration)) = table()[slot].perf_boosts.unpause()
+        {
+            if ok {
+                let r = perf_boost_for_sleep(g, slot, flags, duration);
+                (ok, answers) = (r == Ok(0), r.is_ok());
+            }
+        }
+    }
 }
 
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
@@ -3731,29 +3894,9 @@ pub(crate) fn pre(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_PERF_BOOST (0x2080200a): CPU-RM control (no ROUTE_TO_PHYSICAL flag).
-        // OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a)
-        // on the caller's own (client, subdevice) so GSP-RM tracks per-client boosts independently.
         // Return GSP-RM's status directly rather than falling back to the software no-op stub.
         fw::CMD_PERF_BOOST if m.class == 0x2080 => {
-            let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
-            let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
-                Ok(v) => v,
-                Err(st) => {
-                    wr(top, 28, st);
-                    return Some(0);
-                }
-            };
-            let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
-            let st = status(r);
-            trace(
-                b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
-                object,
-                flags,
-                duration,
-                st,
-            );
-            wr(top, 28, st);
+            wr(top, 28, status(perf_boost(g, m_slot, params)));
             return Some(0);
         }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: deprecated v1 (`{ count; NvP64 list; }`), converted per
@@ -5436,6 +5579,7 @@ fn post_dup_object(
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        perf_boosts: PerfBoosts::NONE,
         free_confirmed: false,
         disp_fb_flush_pending: false,
         retry_after_ns: 0,
@@ -7292,6 +7436,7 @@ fn post_alloc(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        perf_boosts: PerfBoosts::NONE,
         free_confirmed: false,
         disp_fb_flush_pending: false,
         retry_after_ns: 0,
@@ -16337,6 +16482,7 @@ pub(crate) fn modeset_gsp_register_mem(
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
+            perf_boosts: PerfBoosts::NONE,
             free_confirmed: false,
             disp_fb_flush_pending: false,
             retry_after_ns: 0,
@@ -17796,6 +17942,297 @@ mod tests {
         );
         assert_eq!(idle_res, Ok(0));
         assert_eq!([rd(&free_only, 0), rd(&free_only, 4), rd(&free_only, 8)], [client, 0, client]);
+    }
+
+    #[test]
+    fn perf_boosts_are_counted_as_gsp_rm_does_and_return_after_a_sleep_as_often() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        // (requests, flags of the CLEARs for a sleep, requests after it)
+        type Requests = &'static [(u32, u32)];
+        let cases: [(Requests, &[u32], Requests); 12] = [
+            (&[], &[], &[]),
+            // libcuda's pair
+            (&[(0x12, INF)], &[0x10], &[(0x12, INF)]),
+            (&[(0x12, INF), (0x10, 0)], &[], &[]),
+            // CUDA requests are counted, whatever their priority
+            (&[(0x52, INF), (0x52, INF)], &[0x50, 0x50], &[(0x52, INF), (0x52, INF)]),
+            (&[(0x12, INF), (0x52, INF)], &[0x50, 0x50], &[(0x52, INF), (0x52, INF)]),
+            (&[(0x12, INF), (0x12, INF), (0x10, 0)], &[0x10], &[(0x12, INF)]),
+            // one with an end returns for a moment, unless another one has none
+            (&[(0x12, 5), (0x12, 9)], &[0x10, 0x10], &[(0x12, 0), (0x12, 0)]),
+            (&[(0x12, INF), (0x12, 5)], &[0x10, 0x10], &[(0x12, INF), (0x12, INF)]),
+            // the end of an earlier boost says nothing about a later one
+            (&[(0x12, INF), (0x10, 0), (0x12, 5)], &[0x10], &[(0x12, 0)]),
+            // others replace each other, and a CLEAR ends what is left
+            (&[(2, INF), (1, INF)], &[0], &[(1, INF)]),
+            (&[(2, INF), (2, INF), (0, 0), (0, 0)], &[], &[]),
+            // the CUDA count starts anew after one of them
+            (&[(2, INF), (0x12, 5)], &[0x10], &[(0x12, 0)]),
+        ];
+        for (requests, clears, again) in cases {
+            let mut b = PerfBoosts::NONE;
+            for &(flags, duration) in requests {
+                b.answered(flags, duration, 0);
+            }
+            // a second sleep finds what the first one found
+            for _ in 0..2 {
+                for &flags in clears {
+                    assert_eq!(b.clear_flags(), Some(flags), "{requests:x?}");
+                    b.answered(flags, 0, 0);
+                    b.pause();
+                }
+                assert_eq!(b.clear_flags(), None, "{requests:x?}");
+                for &(flags, duration) in again {
+                    assert_eq!(b.unpause(), Some((flags, duration)), "{requests:x?}");
+                    b.answered(flags, duration, 0);
+                }
+                assert_eq!(b.unpause(), None, "{requests:x?}");
+            }
+        }
+        // a refused request is not held, and after a refused CLEAR nothing is
+        let mut b = PerfBoosts::NONE;
+        b.answered(0x12, INF, 0xffff);
+        assert_eq!(b, PerfBoosts::NONE);
+        for (flags, st) in [(0x12, 0), (0x12, 0), (0x10, 0xffff)] {
+            b.answered(flags, INF, st);
+        }
+        assert_eq!(b.clear_flags(), None);
+    }
+
+    /// Runs `run` on a GPU whose GSP-RM answers the RPCs one after another with these statuses, and none after them.
+    /// Returns `[client, object, flags, duration]` of each `INTERNAL_PERF_BOOST_SET_2X` it got, zeros for another RPC.
+    /// Each of `clients` has a subdevice [`BOOST_SUB`].
+    fn with_boost_gpu(gpu: u32, clients: &[u32], rpcs: &[(u32, u32)], run: impl FnOnce(&mut Node)) -> Vec<[u32; 4]> {
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let replies: Vec<(u32, [u8; CTRL_HDR])> = rpcs
+            .iter()
+            .map(|&(function, st)| {
+                let mut b = [0u8; CTRL_HDR];
+                wr(&mut b, 12, st);
+                (function, b)
+            })
+            .collect();
+        let replies: Vec<(u32, &[u8])> = replies.iter().map(|(f, b)| (*f, &b[..])).collect();
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for &client in clients {
+                    drop_client(gpu, client);
+                    let owner = BOOST_OWNER;
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                    let (parent, object) = (client, BOOST_SUB);
+                    assert!(add(Mirror { gpu, owner, client, parent, object, class: 0x2080, ..EMPTY }));
+                }
+                run(&mut node);
+                for &client in clients {
+                    drop_client(gpu, client);
+                }
+            });
+            (0..gsp.test_cmdq_writes())
+                .map(|page| {
+                    let b = gsp.test_cmdq_payload(page, CTRL_HDR + 8);
+                    if rd(&b, 8) != fw::CMD_INTERNAL_PERF_BOOST_SET_2X {
+                        return [0; 4];
+                    }
+                    [rd(&b, 0), rd(&b, 4), rd(&b, CTRL_HDR), rd(&b, CTRL_HDR + 4)]
+                })
+                .collect()
+        })
+    }
+    const BOOST_OWNER: u64 = 0x777d;
+    const BOOST_SUB: u32 = 0x5c00_0003;
+    const BOOST_OK: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0);
+
+    /// What a sleep sends for libcuda's boost of `client`.
+    fn boost_cleared(client: u32) -> [u32; 4] {
+        [client, BOOST_SUB, 0x10, 0]
+    }
+
+    /// What the resume sends for it.
+    fn boost_renewed(client: u32) -> [u32; 4] {
+        [client, BOOST_SUB, 0x12, fw::PERF_BOOST_DURATION_INFINITE]
+    }
+
+    /// The program frees its subdevice.
+    fn free_boost_sub(node: &mut Node, client: u32) {
+        let r = rm_free_object(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            client,
+            client,
+            BOOST_SUB,
+            false,
+            Some(&mut node.classes.memory),
+        );
+        assert!(r.is_some_and(|r| r.rm == Ok(0)));
+    }
+
+    /// The program's `NV2080_CTRL_CMD_PERF_BOOST`; the status it gets.
+    fn program_boost(node: &mut Node, client: u32, flags: u32, duration: u32) -> u32 {
+        let mut params = [0u8; 8];
+        wr(&mut params, 0, flags);
+        wr(&mut params, 4, duration);
+        let from = (client, BOOST_OWNER);
+        let (r, st) = control_through_pre(node, from, BOOST_SUB, fw::CMD_PERF_BOOST, &mut params, &mut []);
+        assert_eq!(r, Some(0));
+        st
+    }
+
+    #[test]
+    fn a_sleep_takes_back_the_held_boosts_and_the_resume_asks_for_them_again() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        let gpu = 0xd21;
+        let clients = [0xc1d0_0041, 0xc1d0_0042, 0xc1d0_0043, 0xc1d0_0044, 0xc1d0_0045, 0xc1d0_0046];
+        let [one, two, finite, cleared, freed, refused] = clients;
+        let mut rpcs = std::vec![BOOST_OK; 7];
+        rpcs.push((fw::function::GSP_RM_CONTROL, 0xffff));
+        rpcs.push((fw::function::FREE, 0));
+        rpcs.extend([BOOST_OK; 8]);
+        let sent = with_boost_gpu(gpu, &clients, &rpcs, |node| {
+            for (client, flags, duration, st) in [
+                (one, 0x12, INF, 0),
+                (two, 0x52, INF, 0),
+                (two, 0x52, INF, 0),
+                (finite, 0x12, 60, 0),
+                (cleared, 0x12, INF, 0),
+                (cleared, 0x10, 0, 0),
+                (freed, 0x12, INF, 0),
+                (refused, 0x12, INF, 0xffff),
+            ] {
+                assert_eq!(program_boost(node, client, flags, duration), st);
+            }
+            // another GPU, which sleeps too: one boost held, one taken back
+            let other = Mirror { gpu: gpu + 1, client: 0xc1d0_0047, object: BOOST_SUB, class: 0x2080, ..EMPTY };
+            assert!(add(other));
+            let other = find_slot(0xc1d0_0047, BOOST_SUB).unwrap();
+            table()[other].perf_boosts.answered(0x12, INF, 0);
+            table()[other].perf_boosts.pause();
+            let before = table()[other].perf_boosts;
+            // its slot stays empty, with others behind it
+            free_boost_sub(node, freed);
+
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            // nothing is left to ask for
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            assert_eq!(table()[other].perf_boosts, before);
+            clear_mirror_slot(other);
+        });
+        assert_eq!(sent[8..9], [[0; 4]]); // the free
+        assert_eq!(
+            sent[9..],
+            [
+                boost_cleared(one),
+                [two, BOOST_SUB, 0x50, 0],
+                [two, BOOST_SUB, 0x50, 0],
+                boost_cleared(finite),
+                boost_renewed(one),
+                [two, BOOST_SUB, 0x52, INF],
+                [two, BOOST_SUB, 0x52, INF],
+                [finite, BOOST_SUB, 0x12, 0],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_boost_whose_subdevice_or_client_or_gpu_went_during_the_sleep_is_not_asked_for_again() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const FREE: (u32, u32) = (fw::function::FREE, 0);
+        let gpu = 0xd22;
+        // the last one keeps the freed ones below the end of the table
+        let [sub, client, idle] = [0xc1d0_0051, 0xc1d0_0052, 0xc1d0_0053];
+        let rpcs = [BOOST_OK, BOOST_OK, BOOST_OK, BOOST_OK, FREE, FREE];
+        let sent = with_boost_gpu(gpu, &[sub, client, idle], &rpcs, |node| {
+            for c in [sub, client] {
+                assert_eq!(program_boost(node, c, 0x12, INF), 0);
+            }
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            free_boost_sub(node, sub);
+            let st = free_client(
+                &mut node.gpu_nice,
+                &mut node.classes.events,
+                Some(&mut node.classes.memory),
+                client,
+                BOOST_OWNER,
+            );
+            assert_eq!(st, 0);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[2..], [boost_cleared(sub), boost_cleared(client), [0; 4], [0; 4]]);
+
+        let sent = with_boost_gpu(gpu, &[sub], &[BOOST_OK, BOOST_OK], |node| {
+            assert_eq!(program_boost(node, sub, 0x12, INF), 0);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            forget_gpu(gpu, Some(&mut node.gpu_nice));
+            // the same handles on the GPU after it was set up again
+            let (client, object) = (sub, BOOST_SUB);
+            assert!(add(Mirror { gpu, client, object, class: 0x2080, ..EMPTY }));
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[1..], [boost_cleared(sub)]);
+    }
+
+    #[test]
+    fn a_subdevice_that_gsp_rm_refuses_does_not_keep_the_others_from_their_turn() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const REFUSED: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0xffff);
+        let gpu = 0xd23;
+        let [a, b, c] = [0xc1d0_0061, 0xc1d0_0062, 0xc1d0_0063];
+        let mut rpcs = [BOOST_OK; 12];
+        (rpcs[6], rpcs[8]) = (REFUSED, REFUSED);
+        let sent = with_boost_gpu(gpu, &[a, b, c], &rpcs, |node| {
+            for client in [a, a, b, c] {
+                assert_eq!(program_boost(node, client, 0x12, INF), 0);
+            }
+            for _ in 0..2 {
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            }
+        });
+        let (off, on) = (boost_cleared, boost_renewed);
+        // the CLEAR for `b` is refused, then the first request for `a`: neither holds one in the second sleep
+        assert_eq!(sent[4..], [off(a), off(a), off(b), off(c), on(a), on(c), off(c), on(c)]);
+    }
+
+    #[test]
+    fn a_gsp_rm_that_does_not_answer_ends_the_pass_and_leaves_nothing_for_a_later_resume() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        let gpu = 0xd25;
+        let clients = [0xc1d0_0081, 0xc1d0_0082, 0xc1d0_0083];
+        let [a, b, c] = clients;
+        let (off, on) = (boost_cleared, boost_renewed);
+        let _regs = crate::ga10x_gsp::RegsFixture::on(); // a timeout logs registers
+        // `answers`: the CLEAR for `a` only, or all three
+        for (answers, want) in [(1, &[off(a), off(b), on(a)][..]), (3, &[off(a), off(b), off(c), on(a)])] {
+            let sent = with_boost_gpu(gpu, &clients, &std::vec![BOOST_OK; 3 + answers], |node| {
+                for client in clients {
+                    assert_eq!(program_boost(node, client, 0x12, INF), 0);
+                }
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            });
+            assert_eq!(sent[3..], *want);
+        }
+    }
+
+    #[test]
+    fn a_program_with_countless_boosts_does_not_hold_up_the_sleep() {
+        let gpu = 0xd24;
+        let client = 0xc1d0_0071;
+        const MAX: usize = MAX_PAUSED_PERF_BOOSTS as usize;
+        let sent = with_boost_gpu(gpu, &[client], &[BOOST_OK; 2 * MAX], |_| {
+            let slot = find_slot(client, BOOST_SUB).unwrap();
+            for _ in 0..=MAX {
+                table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, 0);
+            }
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[..MAX], [boost_cleared(client); MAX]);
+        assert_eq!(sent[MAX..], [boost_renewed(client); MAX]);
     }
 
     #[test]

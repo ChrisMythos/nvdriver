@@ -6475,6 +6475,11 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 
 #[cfg(test)]
 impl Ga10xGsp {
+    /// Number of CMDQ pages written since test transport initialization.
+    pub(crate) fn test_cmdq_writes(&self) -> u32 {
+        self.shm_rd32(self.queues.cmdq_write_ptr())
+    }
+
     /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
     pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
         let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;
@@ -6727,6 +6732,31 @@ fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
     });
 }
 
+#[cfg(test)]
+unsafe extern "C" {
+    /// The register window of `tests/kernel-unit/ffi.c` on or off.
+    fn fixture_gsp_regs(on: bool);
+}
+
+/// That register window, on from [`Self::on`] until the guard drops.
+#[cfg(test)]
+pub(crate) struct RegsFixture;
+
+#[cfg(test)]
+impl RegsFixture {
+    pub(crate) fn on() -> Self {
+        unsafe { fixture_gsp_regs(true) };
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for RegsFixture {
+    fn drop(&mut self) {
+        unsafe { fixture_gsp_regs(false) };
+    }
+}
+
 /// A 615 transport over the DMA and GSP register fixtures: the status queue linked, `records` (NVDM type, payload)
 /// published in it one element each, and the posted ring full.
 #[cfg(test)]
@@ -6735,18 +6765,10 @@ fn with_test_gmc_status<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xG
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs(on: bool);
-    }
-    struct RegsOff;
-    impl Drop for RegsOff {
-        fn drop(&mut self) {
-            unsafe { fixture_gsp_regs(false) };
-        }
     }
     let pci = unsafe { fixture_pci_create() };
     assert!(!pci.is_null());
-    unsafe { fixture_gsp_regs(true) };
-    let _regs_off = RegsOff;
+    let _regs = RegsFixture::on();
     let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
     let mut state = alloc_state().unwrap();
     let gsp = state.get();

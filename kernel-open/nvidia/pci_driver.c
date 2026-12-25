@@ -40,6 +40,7 @@ extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
 extern bool nv_rs_ga10x_gsp_alive(u32 gpu_id);
+extern void nv_rs_ga10x_sleep_perf_boosts(u32 gpu_id, bool asleep);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
@@ -892,6 +893,8 @@ static int nv_rs_pmops_suspend(struct device *dev)
 
     if (owner && nv_rs_pm_stays_on(pdev, owner)) {
         dev_info(dev, "programs use the GPU: it stays powered during suspend-to-idle\n");
+        /* The programs are frozen from before this until after .resume. */
+        nv_rs_ga10x_sleep_perf_boosts(nv_rs_pdev_gpu_id(pdev), true);
         return 0;
     }
     return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
@@ -928,9 +931,13 @@ static int nv_rs_pmops_resume(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    bool stayed_on = owner && nv_rs_pm_running(owner);
 
-    /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. */
-    if (owner && nv_rs_pm_running(owner) && !nv_rs_pm_session_alive(pdev, owner)) {
+    /* A GPU that stayed on needs no resume, unless it was lost meanwhile: then it ends as in a suspend. A sleep that is
+     * given up later also comes here: the PM core resumes every device whose .suspend succeeded. */
+    if (stayed_on && nv_rs_pm_session_alive(pdev, owner)) {
+        nv_rs_ga10x_sleep_perf_boosts(nv_rs_pdev_gpu_id(pdev), false);
+    } else if (stayed_on) {
         dev_err(dev, "the GPU did not stay powered during suspend-to-idle\n");
         if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
             return -EIO;
