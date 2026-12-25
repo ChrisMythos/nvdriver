@@ -5484,6 +5484,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(st) => return st,
                 };
                 let mut count = 0usize;
+                // In the order of the entries, not of the clients (stock divergence SD-251).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;

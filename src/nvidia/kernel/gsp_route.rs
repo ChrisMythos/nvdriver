@@ -1940,13 +1940,17 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    find_slot_of(client, object, |class| class != CLASS_ROOT)
+    find_slot_of(table(), client, object, |class| class != CLASS_ROOT)
 }
 
 /// [`find_slot`] for an object of a class `wanted` takes. A retained mirror can have the same handles as a newer one of
-/// another class: this looks past the newer one.
-fn find_slot_of(client: u32, object: u32, wanted: impl Fn(u32) -> bool) -> Option<usize> {
-    let t = table();
+/// another class: this looks past the newer one. `t` is [`table`], from the caller, which may hold a borrow of it.
+fn find_slot_of(
+    t: &[Mirror; MAX_MIRRORS],
+    client: u32,
+    object: u32,
+    wanted: impl Fn(u32) -> bool,
+) -> Option<usize> {
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
@@ -5855,6 +5859,7 @@ fn ns_pid(pid: u32) -> u32 {
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
+/// The processes come in the order of the mirrors, not of the clients (stock divergence SD-251).
 #[inline(never)]
 fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     let query = match pi::pid_query(params) {
@@ -5862,7 +5867,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    for m in &table()[..mirror_hi()] {
+    let mirrors = &*table();
+    for m in &mirrors[..mirror_hi()] {
         if !m.used || m.gpu != gpu {
             continue;
         }
@@ -5870,7 +5876,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && find_slot_of(m.client, m.parent, is_gsp_channel_class).is_some()
+                    && find_slot_of(mirrors, m.client, m.parent, is_gsp_channel_class).is_some()
             }
             pi::PidQuery::MpsCompute => {
                 m.class == 0x2080
@@ -15913,8 +15919,8 @@ mod tests {
         assert_eq!(usage(96), [0, 0, 0x2000]);
     }
 
-    /// `GET_PIDS` lists the processes in the order of their mirrors in the table, and an object counts when one of the
-    /// mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
+    /// `GET_PIDS` lists the processes in the order of their mirrors in the table (SD-251), and an object counts when
+    /// one of the mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
     #[test]
     fn get_pids_lists_the_holders_in_slot_order() {
         const GPU: u32 = 0x0007_0010;

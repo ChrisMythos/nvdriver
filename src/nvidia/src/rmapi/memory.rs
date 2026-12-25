@@ -7730,7 +7730,9 @@ impl<A: RmAlloc> Table<A> {
         let Some((k0, k1)) = backing_index_key(gpu, backing) else {
             return false;
         };
-        if self.backing_objects_live > 0 && self.object_holds(gpu, backing, usize::MAX) {
+        if self.backing_objects_live > 0
+            && self.object_holds(&self.backing_index, gpu, backing, usize::MAX)
+        {
             return true;
         }
         if self.export_pins_live > 0 {
@@ -7756,8 +7758,15 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
     }
-    /// Whether an object in another slot than `skip` holds the memory of `backing` on `gpu`.
-    fn object_holds(&self, gpu: u32, backing: Backing, skip: usize) -> bool {
+    /// Whether an object in another slot than `skip` holds the memory of `backing` on `gpu`. `index` is
+    /// `backing_index` or a substitute for it; the objects are scanned when it is not active.
+    fn object_holds(
+        &self,
+        index: &HandleIndex<A>,
+        gpu: u32,
+        backing: Backing,
+        skip: usize,
+    ) -> bool {
         let Some((k0, k1)) = backing_index_key(gpu, backing) else {
             return false;
         };
@@ -7766,8 +7775,8 @@ impl<A: RmAlloc> Table<A> {
                 && self.objects[slot]
                     .is_some_and(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
         };
-        if self.backing_index.is_active() {
-            self.backing_index.find(k0, k1, holds).is_some()
+        if index.is_active() {
+            index.find(k0, k1, holds).is_some()
         } else {
             (0..self.objects.len()).any(holds)
         }
@@ -8100,9 +8109,22 @@ impl<A: RmAlloc> Table<A> {
         mut pid_of: impl FnMut(u32) -> u32,
         mut each: impl FnMut(u32, u64, &dyn Fn() -> VideoShare),
     ) {
-        // Stock asks once per client (`_gpuMatchClientPid`). The objects of a client need not lie together, so eight
-        // `(client, pid)` are kept, by the low bits of the handle. They start as client 0, the kernel's, which has no
-        // process.
+        // An index that could not grow once stays off. One made here keeps this call from a scan of all objects for
+        // each object; without memory for that, it is the scan.
+        let mut substitute = HandleIndex::new();
+        let index = if self.backing_index.is_active() {
+            &self.backing_index
+        } else {
+            for (slot, object) in self.objects.iter().enumerate() {
+                if let Some((k0, k1)) = object.and_then(|o| backing_index_key(o.gpu, o.backing)) {
+                    substitute.insert(k0, k1, slot);
+                }
+            }
+            &substitute
+        };
+        // Stock asks per client, not per object (`_gpuMatchClientPid`). The objects of a client need not lie together,
+        // so eight `(client, pid)` are kept, by the low bits of the handle. They start as client 0, the kernel's, which
+        // has no process.
         let mut pids = [(0u32, 0u32); 8];
         for (slot, object) in self.objects.iter().enumerate() {
             let Some(object) = object else {
@@ -8116,7 +8138,7 @@ impl<A: RmAlloc> Table<A> {
                 *known = (object.client, pid_of(object.client));
             }
             let share = || {
-                if !self.object_holds(gpu, object.backing, slot) {
+                if !self.object_holds(index, gpu, object.backing, slot) {
                     VideoShare::Private
                 } else if object.duped {
                     VideoShare::Duped
@@ -10761,7 +10783,7 @@ mod tests {
     }
 
     /// Random allocations (whole and scattered), duplicates, kernel references, pins and frees on two GPUs:
-    /// `video_usage` gives what the sorted list gives, with the backing index and without it.
+    /// `video_usage` gives what the sorted list gives, with the backing index, with one made for the call and without.
     #[test]
     fn video_usage_gives_what_a_sorted_list_of_the_extents_gives() {
         for (clients, indexed) in [(7, true), (12, true), (12, false)] {
@@ -10838,7 +10860,12 @@ mod tests {
                     _ => {}
                 }
                 for gpu in [7, 8] {
+                    // without the table's index, every other call has no memory for one of its own
+                    let scan = !indexed && handle % 2 == 0;
+                    crate::rmapi::slab::fail::set(scan.then_some("u32"));
                     let (seen, mut asked) = video_usage_of(&table, gpu);
+                    assert_eq!(crate::rmapi::slab::fail::hits() != 0, scan);
+                    crate::rmapi::slab::fail::set(None);
                     assert_eq!(seen, video_usage_by_sort(&table, gpu), "{handle:#x}, {gpu}");
                     shared += seen.iter().filter(|s| s.2 == VideoShare::Owned).count();
                     // `video_usage` has an entry for each of these seven clients and the kernel's
