@@ -11757,15 +11757,24 @@ fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
 
 /// The same for the waiters with a kernel callback that RM holds (those the fast table did not take), when the GSP-RM
 /// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) gets nothing: its
-/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released.
+/// fence ends by its own timeout, but the reference that the waiter has on the fence is not released. None gets an error
+/// while the ring was too full to look for those that were reached.
 #[inline(never)]
 pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
     let ring = &crate::ga10x_events::SEMSURF_KCB;
     let passes = node.classes.semsurf_chain_passes(gpu);
-    let mut queued = queue_reached_semsurf_waiters(node, Some(gpu), passes, os);
+    let mut queued = false;
+    let looked_at_all = loop {
+        let (fired, all) = queue_reached_semsurf_waiters(node, Some(gpu), passes, os);
+        queued |= fired;
+        // the dispatch can make room at any time
+        if all || ring.free_slots() == 0 {
+            break all;
+        }
+    };
     let mut at = 0;
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
-    while ring.try_reserve(0) {
+    while looked_at_all && ring.try_reserve(0) {
         let Some(w) = node.classes.take_semsurf_callback_waiter(gpu, &mut at) else {
             ring.release_reserve();
             break;
@@ -11792,19 +11801,20 @@ pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) 
 }
 
 /// Completes RM's waiters whose value was reached, following a chain of advances for up to `passes` passes: a kernel
-/// callback goes into the ring while it has room, an OS event is posted. Returns whether there was one.
+/// callback goes into the ring while it has room, an OS event is posted. Returns whether there was one, and whether the
+/// ring had room for all.
 fn queue_reached_semsurf_waiters(
     node: &mut Node,
     gpu_filter: Option<u32>,
     passes: u32,
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
-) -> bool {
+) -> (bool, bool) {
     let mut fired = false;
     loop {
         let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
         let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(batch.len());
         if cap == 0 {
-            break;
+            return (fired, false);
         }
         let n = node.classes.poll_semsurf_waiters(gpu_filter, passes, os, &mut batch[..cap]);
         fired |= n != 0;
@@ -11819,10 +11829,9 @@ fn queue_reached_semsurf_waiters(
             }
         }
         if n < cap {
-            break;
+            return (fired, true);
         }
     }
-    fired
 }
 
 fn find_fast_semsurf_slot(
@@ -13244,7 +13253,7 @@ fn poll_semsurf_waiters_and_queue(
             fired_any = true;
             pass_fired = true;
         }
-        if queue_reached_semsurf_waiters(node, gpu_filter, 4, &mut crate::rmapi_node::memory_os::KernelOs) {
+        if queue_reached_semsurf_waiters(node, gpu_filter, 4, &mut crate::rmapi_node::memory_os::KernelOs).0 {
             fired_any = true;
             pass_fired = true;
         }
@@ -20666,6 +20675,12 @@ mod tests {
                 register(&mut node, wait_val, rec.gpu, callback_fn);
             }
             fill_semsurf_kcb(room);
+            if room == 0 {
+                // no look at the waiters, so there must be no error either, should the dispatch make room now
+                let mut os = nv_rs_core::rmapi::memory::NoOs;
+                let looked = queue_reached_semsurf_waiters(&mut node, Some(rec.gpu), 1, &mut os);
+                assert_eq!(looked, (false, false));
+            }
             // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
             unsafe { crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true) };
             kcb.dispatch();

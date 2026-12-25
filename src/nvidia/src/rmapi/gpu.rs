@@ -7537,6 +7537,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     /// Takes every waiter that `gone` names off the table and cancels its callback. Then sets the threshold of each
     /// slot that lost one, once: a round takes all waiters of its 16 slots, and leaves those of others to the next.
+    /// A surface without thresholds needs no second round.
     #[inline(never)]
     fn remove_semsurf_waiters(
         &mut self,
@@ -7547,12 +7548,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let mut dirty = [(0u32, 0u64); 16];
             let mut dirty_count = 0usize;
             let mut more = false;
+            // the surface of the last waiter, and whether it has thresholds
+            let mut surface = (0u32, false);
             for wslot in self.semsurf_waiters.iter_mut() {
                 let Some(w) = wslot.filter(gone) else {
                     continue;
                 };
+                if w.semsurf_id != surface.0 {
+                    let mut surfaces = self.semsurfs.iter().flatten();
+                    let monitored = surfaces.any(|s| s.id == w.semsurf_id && s.monitored_fence);
+                    surface = (w.semsurf_id, monitored);
+                }
                 let key = (w.semsurf_id, w.index);
-                if !dirty[..dirty_count].contains(&key) {
+                if surface.1 && !dirty[..dirty_count].contains(&key) {
                     if dirty_count == dirty.len() {
                         more = true;
                         continue;
