@@ -7032,11 +7032,12 @@ impl<A: RmAlloc> Table<A> {
     /// Calls `each(client, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
     /// object's length (`Memory::Length`). An object is shared when another object holds the
-    /// same memory (`pMemDesc->DupCount != 1`); found in O(N log N) using `self.scratch`.
+    /// same memory (`pMemDesc->DupCount != 1`); `share` looks that up in the sorted `self.scratch` when it is called,
+    /// so the objects of clients nobody asks about cost no lookup.
     pub fn video_usage(
         &mut self,
         gpu: u32,
-        mut each: impl FnMut(u32, u64, VideoShare),
+        mut each: impl FnMut(u32, u64, &dyn Fn() -> VideoShare),
     ) -> Result<(), NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
@@ -7061,22 +7062,24 @@ impl<A: RmAlloc> Table<A> {
             if object.gpu != gpu || bytes == 0 {
                 continue;
             }
-            let last = offset.saturating_add(bytes - 1);
-            let first = sorted.partition_point(|e| e.base < offset);
-            let holders = sorted[first..]
-                .iter()
-                .take_while(|e| e.base == offset)
-                .filter(|e| e.last == last)
-                .take(2)
-                .count();
-            let share = if holders <= 1 {
-                VideoShare::Private
-            } else if object.duped {
-                VideoShare::Duped
-            } else {
-                VideoShare::Owned
+            let share = || {
+                let last = offset.saturating_add(bytes - 1);
+                let first = sorted.partition_point(|e| e.base < offset);
+                let holders = sorted[first..]
+                    .iter()
+                    .take_while(|e| e.base == offset)
+                    .filter(|e| e.last == last)
+                    .take(2)
+                    .count();
+                if holders <= 1 {
+                    VideoShare::Private
+                } else if object.duped {
+                    VideoShare::Duped
+                } else {
+                    VideoShare::Owned
+                }
             };
-            each(object.client, object.size, share);
+            each(object.client, object.size, &share);
         }
         Ok(())
     }
@@ -8886,7 +8889,9 @@ mod tests {
         }
         let mut seen = std::vec::Vec::new();
         table
-            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
+            .video_usage(7, |client, bytes, share| {
+                seen.push((client, bytes, share()))
+            })
             .unwrap();
         seen.sort_by_key(|&(client, bytes, _)| (client, bytes));
         assert_eq!(
@@ -8902,7 +8907,9 @@ mod tests {
         table.remove(1, 2).unwrap();
         let mut seen = std::vec::Vec::new();
         table
-            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
+            .video_usage(7, |client, bytes, share| {
+                seen.push((client, bytes, share()))
+            })
             .unwrap();
         assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
     }
