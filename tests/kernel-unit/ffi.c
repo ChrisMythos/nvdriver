@@ -983,7 +983,6 @@ void fixture_bar1_read_fails(int rc)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_zero, void *, u64, u64)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 64u
@@ -1144,6 +1143,16 @@ int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
     for (u32 i = 0; i < count; i++)
         bar1_put(rel_off + 4ull * i, &value, 4);
     log_access('F', rel_off, count);
+    return 0;
+}
+/* Zeroes by BAR1 offset, not by the offset in the mapped window: logged only ('C', offset, bytes). */
+int nv_rs_pci_bar1_zero(void *pci, u64 offset, u64 bytes)
+{
+    if (pci || !gsp_regs_on) {
+        fputs("unexpected kernel call: nv_rs_pci_bar1_zero\n", stderr);
+        abort();
+    }
+    log_access('C', offset, (u32)bytes);
     return 0;
 }
 int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u64 step_bytes, u64 flags, u32 count)

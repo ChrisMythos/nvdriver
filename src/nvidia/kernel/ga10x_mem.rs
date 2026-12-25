@@ -1403,7 +1403,7 @@ impl Ga10xMem {
     /// A context buffer: from a lent client-heap chunk ([`Self::spill_add`]) when one has room, else from the area,
     /// but while chunks are lent only above [`Self::ctx_headroom`]: page tables, instance blocks and USERD can go
     /// nowhere else, and context buffers that filled the area failed them (#2489). Not zeroed: the caller zeroes it
-    /// faster itself (`ga10x_objects::alloc_ctx_zeroed`, through the CE scrubber). Free it with [`Self::free`].
+    /// faster itself (`ga10x_objects::alloc_ctx_zeroed`). Free it with [`Self::free`].
     #[inline(never)]
     pub fn alloc_ctx(&mut self, size: u64, align: u64) -> Option<u64> {
         if let Some(pa) = self.spill_alloc(size, align) {
@@ -1429,6 +1429,13 @@ impl Ga10xMem {
     /// Room the area keeps for what only it can hold while context buffers have lent chunks to go to: an eighth.
     pub fn ctx_headroom(&self) -> u64 {
         ((self.int_pages as u64) << 12) / 8
+    }
+
+    /// `[pa, pa + bytes)` lies in the kernel-side area and in the 1:1 BAR1 window, where [`Self::zero`] is fast. Not
+    /// [`Self::pt_wc_off`]: that is the permanent mapping for page tables, whose fill does not read back.
+    pub fn area_in_bar1(&self, pa: u64, bytes: u64) -> bool {
+        let end = self.int_top.min(self.bar1_mapped);
+        pa >= self.int_floor && pa <= end && bytes <= end - pa
     }
 
     pub fn any_lent(&self) -> bool {

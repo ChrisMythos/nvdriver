@@ -426,6 +426,11 @@ fn inflight(g: &Ga10xGpu) -> Result<u32, i32> {
     Ok(g.scrub.last_submit.wrapping_sub(done))
 }
 
+/// Pushes are queued on a working channel, and one more would wait for them.
+pub(crate) fn has_queued(g: &Ga10xGpu) -> bool {
+    is_active(g) && inflight(g).is_ok_and(|n| n != 0)
+}
+
 /// Waits until `chunks` more pushes make no more than `limit` in flight ([`GPFIFO_ROOM`] or less). A failed semaphore
 /// read fails closed.
 fn drain_for(g: &mut Ga10xGpu, chunks: u32, limit: u32) -> Result<(), i32> {
@@ -1790,6 +1795,44 @@ mod tests {
             }
             assert!((0..8 * PB_SLOT_DWORDS as u64).all(|i| word(PB_OFF + i * 4) == 0));
             assert_eq!(word(SEM_OFF), 4, "a push over the semaphore");
+        });
+    }
+
+    /// A context buffer in the kernel-side area does not wait behind the scrubs of a burst of frees where the CPU has a
+    /// window to zero it through. Elsewhere it takes its place in the queue.
+    #[test]
+    fn a_context_buffer_does_not_wait_for_queued_scrubs() {
+        with_test_ring(0x7777_00f8, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            g.mem.bar1_mapped = g.mem.int_top;
+            assert!(!has_queued(g));
+            // no scrub ends: the semaphore stays 0
+            assert_eq!(submit_range(g, 0, 0x1_0000), Ok(()));
+            assert!(has_queued(g));
+            let pa = objs::alloc_ctx_zeroed(g, 0x1800).expect("a context buffer");
+            assert_eq!(accesses().last(), Some(&(b'C', pa, 0x2000)));
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (1, STATE_ACTIVE));
+
+            // no window: the copy engine zeroes it, behind the scrub (the semaphore says that both have ended)
+            g.mem.bar1_mapped = 0;
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 2).expect("both end");
+            let (before, queued) = (accesses().iter().filter(|a| a.0 == b'C').count(), has_queued(g));
+            assert!(queued && objs::alloc_ctx_zeroed(g, 0x1800).is_some());
+            assert_eq!(accesses().iter().filter(|a| a.0 == b'C').count(), before);
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (2, STATE_ACTIVE));
+
+            let (floor, top) = (g.mem.int_floor, g.mem.int_top);
+            assert!(!g.mem.area_in_bar1(floor, 0x1000));
+            g.mem.bar1_mapped = top;
+            assert!(g.mem.area_in_bar1(floor, top - floor));
+            for (pa, bytes) in [(floor - 0x1000, 0x1000), (top - 0x1000, 0x2000), (top + 0x1000, 0x1000), (floor, u64::MAX)] {
+                assert!(!g.mem.area_in_bar1(pa, bytes), "{pa:#x} {bytes:#x}");
+            }
+            g.mem.bar1_mapped = pa + 0x1000;
+            assert!(g.mem.area_in_bar1(pa, 0x1000) && !g.mem.area_in_bar1(pa, 0x2000));
+
+            assert!(!has_queued(g));
+            g.mem.bar1_mapped = 0;
         });
     }
 
