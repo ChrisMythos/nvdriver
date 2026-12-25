@@ -612,6 +612,10 @@ class Executor:
         flags = 0
         for name in detail["flags"]:
             flags |= MOUNT_FLAGS[name]
+        if "remount" in detail["flags"]:
+            # In a user namespace the kernel refuses a remount that drops one of these. statvfs() reports
+            # them with the values mount() takes.
+            flags |= os.statvfs(target).f_flag & (os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC)
         source, fstype, data = (None if detail[key] is None else str(detail[key]).encode()
                                 for key in ("source", "fstype", "data"))
         if self.libc.mount(source, target.encode(), fstype, ctypes.c_ulong(flags), data) != 0:

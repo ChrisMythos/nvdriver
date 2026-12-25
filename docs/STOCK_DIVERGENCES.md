@@ -1115,8 +1115,9 @@ a new entry starts at SD-26.
 - **nvdriver:** reserves both minors under stock's name and serves only minor 0. The commands of the tools node are
   answered on the UVM file (`TOOLS_NODE_COMMANDS`). When a step fails, `/dev/nvidia-rs-uvm` is a misc device and the
   load goes on.
-- **Why:** NVML and CUDA look only for the name in `/proc/devices` and for minor 0. The misc device worked before; the
-  number only saves them a run of `nvidia-modprobe` at every start.
+- **Why:** NVML and CUDA only compare the numbers of both nodes with the major in `/proc/devices`; they do not need a
+  tools node that opens. The misc device worked before; the right number saves them a run of `nvidia-modprobe` at every
+  start.
 - **Stock's likely reason:** Guess: a profiler or debugger opens the tools node and passes the UVM file of the process
   it watches (`uvmFd`), so the two need different file operations.
 - **Suspect it when:** a profiler or debugger gets `ENXIO` from `/dev/nvidia-uvm-tools`, or every start of an NVML or
