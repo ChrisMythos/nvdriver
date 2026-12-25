@@ -186,7 +186,6 @@ impl Default for Gp100InfoRom {
     }
 }
 
-// Zeroes a buffer byte by byte (no `memset` call in the kernel object).
 use crate::le::idx::zero;
 
 /// A block header, as read.
