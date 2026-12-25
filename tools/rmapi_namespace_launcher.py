@@ -54,6 +54,8 @@ NVIDIA_MAJOR = 195  # hard-coded in libcuda: mov $0xc3,%edi at 0x4961a4
 CTL_MINOR = 255
 DEFAULT_CTL_NODE = "/dev/nvidia-rs-rmapi-ctl"
 DEFAULT_UVM_NODE = "/dev/nvidia-rs-uvm"
+# "<major>:<minor>" of the Rust UVM node when it stands in for nvidia-uvm (absent while it is a misc device).
+RUST_UVM_RDEV_PATH = "/sys/class/nvidia-rs-compat/nvidia-rs-uvm/dev"
 MODPROBE = "/usr/bin/nvidia-modprobe"
 PARAMS_PATH = "/proc/driver/nvidia/params"
 MODULES = ("nvidia", "nvidia_uvm")
@@ -135,6 +137,7 @@ class HostFacts:
     module_initstate: Dict[str, Optional[str]]
     sys_module_entries: List[str]
     chrdev_majors: Dict[str, int]
+    rust_uvm_rdev: Optional[str]
     modprobe_exists: bool
     strace_path: Optional[str]
     env: Dict[str, str]
@@ -220,6 +223,7 @@ def gather_host_facts(config: Config) -> HostFacts:
         module_initstate=initstate,
         sys_module_entries=list_dir("/sys/module"),
         chrdev_majors=parse_chrdev_majors(read_text("/proc/devices") or ""),
+        rust_uvm_rdev=read_text(RUST_UVM_RDEV_PATH),
         modprobe_exists=os.path.lexists(MODPROBE),
         strace_path=shutil.which("strace"),
         env={name: os.environ[name] for name in REPORTED_ENV if name in os.environ},
@@ -244,10 +248,12 @@ def render_params(host_text: Optional[str]) -> str:
 
 
 def forbidden_majors(facts: HostFacts) -> List[int]:
-    """Majors owned by the original driver stack; no such node may be presented."""
+    """Majors owned by the original driver stack; no such node may be presented. The Rust driver
+    registers "nvidia-uvm" itself when it stands in for that module, and that major is its own."""
+    rust_uvm = int((facts.rust_uvm_rdev or "-1:").partition(":")[0])
     majors = {NVIDIA_MAJOR}
     majors.update(major for name, major in facts.chrdev_majors.items()
-                  if name in ORIGINAL_CHRDEV_NAMES)
+                  if name in ORIGINAL_CHRDEV_NAMES and major != rust_uvm)
     return sorted(majors)
 
 
@@ -785,7 +791,7 @@ def self_check() -> None:
             module_initstate={"nvidia": "live", "nvidia_uvm": "live"},
             sys_module_entries=["kernel", "nvidia", "nvidia_uvm"],
             chrdev_majors={"misc": 10, "nvidia": 195, "nvidia-uvm": 510},
-            modprobe_exists=False, strace_path="/usr/bin/strace", env={})
+            rust_uvm_rdev=None, modprobe_exists=False, strace_path="/usr/bin/strace", env={})
         return dataclasses.replace(base, **changes)
 
     def config(**changes) -> Config:
@@ -890,6 +896,11 @@ def self_check() -> None:
                                "  8 sd\n") == {"misc": 10, "nvidia": 195}
     assert render_params("A: 1\n") == "ModifyDeviceFiles: 0\nA: 1\n"
     assert forbidden_majors(facts()) == [195, 510]
+    # The Rust driver stands in for nvidia-uvm: the same node is presented.
+    stand_in = facts(nodes=uvm_original, rust_uvm_rdev="510:0\n")
+    assert forbidden_majors(stand_in) == [195]
+    plan = build_plan(config(), stand_in)
+    assert plan.problems == [] and work + "/dev/nvidia-uvm" in [m["target"] for m in mounts(plan)]
 
     # Omitting --gpu-node fails with a clear usage error unless --allow-no-gpu is passed (#57).
     parser = build_parser()

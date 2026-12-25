@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+#include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -2062,6 +2063,45 @@ static struct miscdevice nv_rs_uvm_device = {
     .mode = 0666,
 };
 
+/* Stock's device number (uvm_chardev_create in uvm.c, the minors in uvm_common.h). libnvidia-ml and libcuda look for
+ * the major of "nvidia-uvm" in /proc/devices and compare it with /dev/nvidia-uvm. When that fails, every start of a
+ * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails. */
+#define NV_RS_UVM_MINORS 2
+static dev_t nv_rs_uvm_devno;
+static struct cdev nv_rs_uvm_cdev;
+static struct device *nv_rs_uvm_chardev; /* NULL: nv_rs_uvm_device is registered instead */
+
+static int nv_rs_uvm_chardev_create(void)
+{
+    struct class *class = nv_rs_devnode_class();
+    int err = -ENOMEM;
+
+    if (class)
+        err = nv_rs_chrdev_add(&nv_rs_uvm_cdev, &nv_rs_uvm_fops, &nv_rs_uvm_devno, 1, NV_RS_UVM_MINORS, "nvidia-uvm");
+    if (!err) {
+        struct device *dev = device_create(class, NULL, nv_rs_uvm_devno, NULL, "%s", nv_rs_uvm_device.name);
+
+        if (!IS_ERR(dev)) {
+            nv_rs_uvm_chardev = dev;
+            return 0;
+        }
+        err = PTR_ERR(dev);
+        cdev_del(&nv_rs_uvm_cdev);
+        unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
+    }
+    pr_warn("nvidia_rs: no nvidia-uvm character device (%d); /dev/%s becomes a misc device\n", err,
+            nv_rs_uvm_device.name);
+    return err;
+}
+
+static void nv_rs_uvm_chardev_destroy(void)
+{
+    device_unregister(nv_rs_uvm_chardev);
+    nv_rs_uvm_chardev = NULL;
+    cdev_del(&nv_rs_uvm_cdev);
+    unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
+}
+
 /* Stock 580.178.04 nvidia-uvm option (uvm_mmu.c:70-97): unset = video memory with a system memory fallback,
  * sys = system memory. vid keeps the fallback here: tables made under .mmap cannot reach the video memory
  * allocator. Other values keep the default, as in stock. */
@@ -2079,15 +2119,16 @@ bool nv_rs_uvm_pt_location_vid(void)
 static bool uvm_sysfs_compat;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)");
+                 "Expose /sys/module/nvidia_uvm and the nvidia-uvm device major for built-in UVM when nvidia_rs owns major 195 (default 0)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
+    bool as_stock = uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes();
     int err = nv_rs_uvm_set_client_abi(0);
     unsigned int i;
-    int status;
+    int status = 0;
 
     if (err)
         return err;
@@ -2099,13 +2140,13 @@ int nv_rs_uvm_node_init(void)
     for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)
         mutex_init(&nv_rs_uvm_block_mutex[i]);
     nv_rs_uvm_r620_resolve_mode();
-    status = misc_register(&nv_rs_uvm_device);
-
+    if (!as_stock || nv_rs_uvm_chardev_create())
+        status = misc_register(&nv_rs_uvm_device);
     if (status)
         return status;
 
     /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
-    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
+    if (as_stock && module->parent)
         nv_rs_sysfs_nvidia_uvm_linked =
             sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
     return 0;
@@ -2147,7 +2188,10 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_uvm_r620_fault_poll_stop();
     nv_rs_uvm_r620_vram_refill_stop();
     nv_rs_uvm_r620_kill_flush();
-    misc_deregister(&nv_rs_uvm_device);
+    if (nv_rs_uvm_chardev)
+        nv_rs_uvm_chardev_destroy();
+    else
+        misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();

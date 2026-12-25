@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
+struct cdev;
+struct class;
 struct device;
+struct file_operations;
 struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
@@ -50,6 +53,11 @@ void nv_rs_rmapi_stop_backing_reclaim(void);
 /* Query after RM node initialization, before publishing UVM compatibility names. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
 bool nv_rs_rmapi_uses_compat_devnodes(void);
+/* The class of the nodes that are not misc devices ("nvidia-rs-compat"), with mode 0666. */
+struct class *nv_rs_devnode_class(void);
+/* Takes a new major `name` with `minors` minors, from *devno on, and serves the first `served` of them. */
+int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno, unsigned int served,
+                     unsigned int minors, const char *name);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */

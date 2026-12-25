@@ -434,7 +434,7 @@ else
 fi
 
 udevadm trigger --subsystem-match=drm --action=add || true
-udevadm trigger --subsystem-match=misc --action=add || true
+udevadm trigger --subsystem-match=misc --subsystem-match=nvidia-rs-compat --action=add || true
 udevadm settle --timeout=10 || true
 EOF
 } > /usr/local/sbin/nvidia-rs-boot.sh
