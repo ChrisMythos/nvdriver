@@ -70,7 +70,7 @@ const INIT_TIMEOUT_US: u64 = 500_000;
 /// memory, which every load queues. Stock's waits end after `GPU_TIMEOUT_DEFAULT` (`_scrubWaitAndSave`,
 /// `scrubberDestruct`): 4 s, or 30 s in compute mode (`osGetTimeoutParams`, `os.c:2005`; 1.8 s on a vGPU host):
 /// stock divergence SD-255.
-const SCRUB_TIMEOUT_US: u64 = 2_000_000;
+pub(crate) const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 /// Minimum cooldown between `SCRUB_VAS` retirement retries once `SCRUB_CLIENT` is
 /// confirmed stopped, preventing ordinary allocator settlement from stalling other
 /// RMAPI clients under `nv_rs_rmapi_node_lock`.
@@ -883,6 +883,14 @@ pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
     read_sem(g)
 }
 
+/// Whether nothing is left to wait for: scrub `seq` has ended, the channel has stopped, or it was made anew and has not
+/// counted as far as `seq` ([`rearm`] starts again at 1).
+pub(crate) fn wait_over(g: &mut Ga10xGpu, seq: u32) -> bool {
+    sample(g).is_none_or(|done| {
+        ce::scrub_seq_reached(done, seq) || !ce::scrub_seq_reached(g.scrub.last_submit, seq)
+    })
+}
+
 /// Consumes a scrub-channel RC or a retire the RM node has not handled yet.
 /// `Some(true)`: the client is stopped (`SCRUB_VAS` may still be quarantined, so
 /// `retired_clean` stays `false` and re-arming stays blocked until it retires).
@@ -1174,7 +1182,7 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use core::ffi::c_void;
 
@@ -2014,7 +2022,7 @@ mod tests {
 
     /// Runs `test` on a GPU with the scrubber's ring and its USERD, the fourth page of a 64 KiB area at 16 MiB
     /// ([`RING_TEST_AREA`]) that the BAR1 window covers, as on Ampere.
-    fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
+    pub(crate) fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
         let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RegsReset;
         impl Drop for RegsReset {
@@ -2051,6 +2059,42 @@ mod tests {
         });
         // SAFETY: `dma_pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+    }
+
+    /// The channel is up, and `last` is the last scrub that has ended.
+    pub(crate) fn scrubs_ended(g: &mut Ga10xGpu, last: u32) {
+        g.scrub.state = STATE_ACTIVE;
+        g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, last).expect("semaphore");
+    }
+
+    /// A new channel in place of the old one, after its first push ([`init_inner`]).
+    pub(crate) fn channel_made_anew(g: &mut Ga10xGpu) {
+        (g.scrub.gp_put, g.scrub.last_submit) = (1, 1);
+        scrubs_ended(g, 1);
+    }
+
+    /// A wait ends with its scrub, and also when that scrub cannot end any more: a new channel counts from 1 again, a
+    /// stopped one or a GPU that is gone does not count.
+    #[test]
+    fn a_wait_is_over_when_its_scrub_cannot_end_any_more() {
+        const GPU: u32 = 0x7777_00fa;
+        with_test_ring(GPU, |g| {
+            scrubs_ended(g, 0);
+            for i in 0..3 {
+                assert_eq!(submit_range(g, i * 0x1_0000, 0x1_0000), Ok(()));
+            }
+            let over = |g: &mut Ga10xGpu| [1, 2, 3].map(|seq| wait_over(g, seq));
+            assert_eq!(over(g), [false; 3]);
+            scrubs_ended(g, 2);
+            assert_eq!(over(g), [true, true, false]);
+            channel_made_anew(g);
+            assert_eq!(over(g), [true; 3]);
+            assert_eq!(submit_range(g, 0, 0x1_0000), Ok(()));
+            assert_eq!(over(g), [true, false, true], "its own second scrub");
+            g.scrub.state = STATE_FAILED;
+            assert_eq!(over(g), [true; 3]);
+        });
+        assert!(crate::gsp_route::scrub_wait_over(GPU, 3));
     }
 
     /// USERD goes to the BAR1 window, from its top, while the window has a free page, and below it otherwise.

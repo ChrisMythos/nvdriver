@@ -14339,6 +14339,11 @@ pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
 }
 
+/// [`crate::ga10x_scrub::wait_over`]; also when the GPU is gone.
+pub(crate) fn scrub_wait_over(gpu: u32, seq: u32) -> bool {
+    ga10x::get(gpu).is_none_or(|g| crate::ga10x_scrub::wait_over(g, seq))
+}
+
 pub(crate) fn scrub_chunks() -> usize {
     crate::ga10x_scrub::noted_len()
 }
