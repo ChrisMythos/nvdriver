@@ -1716,11 +1716,12 @@ a new entry starts at SD-26.
 - **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
   waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
   and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
-  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. When a GPU is removed,
-  `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
+  while the session ends, or only through a waiter in the other of the two tables, can count as not reached. When a GPU
+  is removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
 - **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
   compositor for its whole timeout.
-- **Stock's likely reason:** its channels come back after a suspend and go on with their work.
+- **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.
 - **Suspect it when:** a fence or a `sync_file` reports `-ENODEV` after a suspend.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`unpublish_fast_semsurf_gpu`, `end_rm_semsurf_callbacks`),
   `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_rm_callback_ex`),

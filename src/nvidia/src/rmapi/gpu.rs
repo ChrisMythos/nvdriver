@@ -7059,6 +7059,19 @@ pub struct SemSurfWaiter {
     pub threshold_pending: bool,
 }
 
+impl SemSurfWaiter {
+    fn fired(&self, os_file: u64) -> FiredSemWaiter {
+        FiredSemWaiter {
+            gpu: self.gpu,
+            client: self.client,
+            handle: self.handle,
+            callback_fn: self.callback_fn,
+            callback_arg: self.callback_arg,
+            os_file,
+        }
+    }
+}
+
 /// Notification emitted when a [`SemSurfWaiter`] is satisfied (`cur >= wait_val`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FiredSemWaiter {
@@ -7490,29 +7503,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         first.is_some()
     }
 
-    /// Takes waiters with a kernel callback on `gpu` off the table, up to the length of `out`, and returns how many:
-    /// the GPU goes away, and nothing raises their semaphores any more.
-    pub fn take_semsurf_callback_waiters(&mut self, gpu: u32, out: &mut [FiredSemWaiter]) -> usize {
-        let mut taken = 0;
-        for slot in self.semsurf_waiters.iter_mut() {
-            let Some(w) = slot.filter(|w| w.gpu == gpu && w.callback_fn != 0) else {
-                continue;
-            };
-            let Some(lost) = out.get_mut(taken) else {
-                break;
-            };
-            *lost = FiredSemWaiter {
-                gpu: w.gpu,
-                client: w.client,
-                handle: w.handle,
-                callback_fn: w.callback_fn,
-                callback_arg: w.callback_arg,
-                os_file: 0,
-            };
-            *slot = None;
-            taken += 1;
-        }
-        taken
+    /// Takes a waiter with a kernel callback on `gpu` off the table: the GPU goes away, and nothing raises its
+    /// semaphore any more.
+    pub fn take_semsurf_callback_waiter(&mut self, gpu: u32) -> Option<FiredSemWaiter> {
+        let on_gpu = |w: SemSurfWaiter| w.gpu == gpu && w.callback_fn != 0;
+        let slot = self
+            .semsurf_waiters
+            .iter_mut()
+            .find(|slot| slot.is_some_and(on_gpu))?;
+        slot.take().map(|w| w.fired(0))
     }
 
     /// Drops the waiters with a kernel callback that `client` registered through its surface `handle`, or through any
@@ -8400,13 +8399,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
     /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
-    /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
-    /// same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
+    /// to `out`. Repeats up to `passes` times when a `new_val` write may satisfy chained waiters on
+    /// the same slot; each pass reads the semaphore of every waiter, and a program can have any
+    /// number of them. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
     /// subsequent retry pass.
     #[inline(never)]
     pub fn poll_semsurf_waiters(
         &mut self,
         gpu_filter: Option<u32>,
+        passes: u32,
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> usize {
@@ -8484,14 +8485,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     0
                 };
                 if w.callback_fn != 0 || os_file != 0 {
-                    out[emitted] = FiredSemWaiter {
-                        gpu: w.gpu,
-                        client: w.client,
-                        handle: w.handle,
-                        callback_fn: w.callback_fn,
-                        callback_arg: w.callback_arg,
-                        os_file,
-                    };
+                    out[emitted] = w.fired(os_file);
                     emitted += 1;
                 }
             }
@@ -8507,7 +8501,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 continue;
             }
             chain_passes += 1;
-            if !wrote_new || chain_passes >= 4 {
+            if !wrote_new || chain_passes >= passes {
                 break;
             }
         }

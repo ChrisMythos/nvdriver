@@ -11926,7 +11926,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(os.kernel_read_u64(1, 0x10), Some(10));
     let mut fired = [super::gpu::FiredSemWaiter::default(); 4];
     assert_eq!(
-        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        node.classes
+            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
         0
     );
 
@@ -11979,7 +11980,8 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert_eq!(
-        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        node.classes
+            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
         1
     );
     assert_eq!(fired[0].client, kclient);
@@ -13089,14 +13091,16 @@ fn check_semsurf_busy_retry(monitored: bool) {
             status::BUSY_RETRY
         );
         assert_eq!(
-            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            node.classes
+                .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
             0
         );
         assert_eq!(threshold(&mut os), u64::MAX);
         assert!(node.classes.has_semsurf_waiters());
         os.busy_write = false;
         assert_eq!(
-            node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+            node.classes
+                .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
             0
         );
         assert_eq!(threshold(&mut os), 5);
@@ -13135,7 +13139,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
     // Polling waiters during `BUSY_RETRY` keeps the waiter pending without dropping it.
     let mut fired = [FiredSemWaiter::default(); 4];
     assert_eq!(
-        node.classes.poll_semsurf_waiters(None, &mut os, &mut fired),
+        node.classes
+            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
         0
     );
     assert!(node.classes.has_semsurf_waiters());
@@ -13166,7 +13171,46 @@ fn check_semsurf_busy_retry(monitored: bool) {
         Ok(())
     );
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
-    let _ = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
+    let _ = node
+        .classes
+        .poll_semsurf_waiters(None, 4, &mut os, &mut fired);
+    assert!(!node.classes.has_semsurf_waiters());
+
+    // A chain of advances, each registered before the one that leads to it: every pass completes
+    // one of them.
+    for wait_val in (6..=12u64).rev() {
+        let mut advance = [0u8; 32];
+        advance[8..16].copy_from_slice(&wait_val.to_le_bytes());
+        advance[16..24].copy_from_slice(&(wait_val + 1).to_le_bytes());
+        ctop[8..12].copy_from_slice(&0x00da_0003u32.to_le_bytes());
+        ctop[24..28].copy_from_slice(&32u32.to_le_bytes());
+        exec(
+            &mut node,
+            &mut os,
+            &mut engine,
+            escape::RM_CONTROL,
+            &mut ctop,
+            &mut advance,
+            &mut writes,
+        );
+        assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
+    }
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 6, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes
+            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+        0
+    );
+    assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(10));
+    assert_eq!(
+        node.classes
+            .poll_semsurf_waiters(None, 64, &mut os, &mut fired),
+        0
+    );
+    assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(13));
     assert!(!node.classes.has_semsurf_waiters());
 }
 
