@@ -67,6 +67,7 @@ struct nv_rs_uvm_migrate_pass {
 
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
+extern const void *nv_rs_uvm_file_template(void);
 extern int nv_rs_uvm_file_init(void *file);
 extern int nv_rs_uvm_set_client_abi(u32 rm_api);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
@@ -1377,7 +1378,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     if (!handle)
         return -ENOMEM;
     init_rwsem(&handle->vma_prot_lock);
-    handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
+    handle->state = kvmalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
     if (!handle->state) {
         kfree(handle);
         return -ENOMEM;
@@ -1391,6 +1392,7 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     address_space_init_once(handle->mapping);
     handle->mapping->host = inode;
     handle->mapping->a_ops = inode->i_mapping->a_ops;
+    memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());
     nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
     nv_rs_rmapi_node_unlock();
