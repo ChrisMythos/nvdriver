@@ -598,6 +598,20 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     write + 1
 }
 
+/// Whether two of the extents, sorted by base, overlap.
+fn sorted_extents_alias(extents: &[Extent]) -> bool {
+    let mut max_last = 0u64;
+    for (i, ext) in extents.iter().enumerate() {
+        if i > 0 && ext.base <= max_last {
+            return true;
+        }
+        if i == 0 || ext.last > max_last {
+            max_last = ext.last;
+        }
+    }
+    false
+}
+
 /// Number of per-`(client, space)` virtual address-space extent caches (avoids thrashing
 /// between concurrent clients such as a game and the Wayland compositor).
 const VIRT_CACHE_SLOTS: usize = 4;
@@ -1300,12 +1314,95 @@ struct ScrubSpan {
     pinned: bool,
 }
 
+impl ScrubSpan {
+    fn extent(&self) -> Extent {
+        Extent {
+            base: self.base,
+            last: self.last,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SpanSelect {
     All,
     Parked,
     /// `None`: the channel was not sampled, so no span has been reached.
     Unreached(Option<u32>),
+}
+
+/// Every pending span of `gpu`, as extents sorted by base and merged. A burst of frees leaves thousands of spans with
+/// few gaps between them, and each placement has to keep clear of all of them.
+struct ScrubUnion<A: RmAlloc = DefaultAlloc> {
+    gpu: u32,
+    valid: bool,
+    /// Two spans overlap (a free parked over its own queued pieces): the list cannot tell what a span that goes away
+    /// leaves, so it goes invalid then.
+    aliased: bool,
+    len: usize,
+    extents: DynVec<Extent, A>,
+}
+
+impl<A: RmAlloc> ScrubUnion<A> {
+    const fn new() -> Self {
+        Self {
+            gpu: 0,
+            valid: false,
+            aliased: false,
+            len: 0,
+            extents: DynVec::new(),
+        }
+    }
+
+    fn as_slice(&self) -> &[Extent] {
+        &self.extents.as_slice()[..self.len]
+    }
+
+    fn insert(&mut self, gpu: u32, ext: Extent) {
+        if self.gpu == gpu {
+            video_cache_insert_extent(
+                &mut self.extents,
+                &mut self.len,
+                &mut self.valid,
+                &mut self.aliased,
+                ext,
+            );
+        }
+    }
+
+    /// Takes out `ext`, a whole span. That can move every extent behind it, so thousands of spans that end at once would
+    /// cost far more than a new list: they may move `moves` extents together, and past that the list goes invalid.
+    fn remove(&mut self, gpu: u32, ext: Extent, moves: &mut usize) {
+        if self.gpu != gpu {
+            return;
+        }
+        if *moves < self.len {
+            self.valid = false;
+            return;
+        }
+        *moves -= self.len;
+        video_cache_remove_extent(
+            &mut self.extents,
+            &mut self.len,
+            &mut self.valid,
+            self.aliased,
+            ext,
+        );
+    }
+}
+
+/// Appends the extents of those `spans` that `takes` accepts to `into`.
+fn push_span_extents<A: RmAlloc>(
+    spans: &Slab<ScrubSpan, 0, A>,
+    takes: impl Fn(&ScrubSpan) -> bool,
+    into: &mut DynVec<Extent, A>,
+) -> Result<(), NvStatus> {
+    for span in spans.iter().flatten() {
+        if takes(span) && !into.try_push(span.extent()) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+    }
+    Ok(())
 }
 
 fn span_needs_zero(span: &ScrubSpan, gpu: u32, which: SpanSelect) -> bool {
@@ -3142,8 +3239,13 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// The hold list could not record another gpu. Every video alloc fails closed.
     scrub_hold_overflow: bool,
     /// Frames with SCRUBBING set. A frame is allocatable only when this and the occupied
-    /// set are both clear (spec 5.2 lines 697-698).
+    /// set are both clear (spec 5.2 lines 697-698). Whatever changes a span changes `scrub_union` with it or makes it
+    /// invalid: a span that the union misses is granted while it is still dirty.
     scrub_spans: Slab<ScrubSpan, 0, A>,
+    scrub_union: ScrubUnion<A>,
+    /// Times `scrub_union` was made anew from the spans.
+    #[cfg(test)]
+    scrub_union_loads: usize,
     /// Occupied extents plus still-scrubbing frames, for one placement decision.
     scrub_block: DynVec<Extent, A>,
     scrub_block_len: usize,
@@ -3304,6 +3406,9 @@ impl<A: RmAlloc> Table<A> {
             scrub_hold: DynVec::new(),
             scrub_hold_overflow: false,
             scrub_spans: Slab::new(),
+            scrub_union: ScrubUnion::new(),
+            #[cfg(test)]
+            scrub_union_loads: 0,
             scrub_block: DynVec::new(),
             scrub_block_len: 0,
             scrub_hide: None,
@@ -3966,16 +4071,11 @@ impl<A: RmAlloc> Table<A> {
         }
         // A pinned span (a free under a pin, held until a grant releases it) occupies
         // after the pin itself has retired (R2 LOW-3).
-        for span in self.scrub_spans.iter().flatten() {
-            if span.gpu == gpu && span.pinned {
-                if !self.scratch.try_push(Extent {
-                    base: span.base,
-                    last: span.last,
-                }) {
-                    return Err(status::INSUFFICIENT_RESOURCES);
-                }
-            }
-        }
+        push_span_extents(
+            &self.scrub_spans,
+            |span| span.gpu == gpu && span.pinned,
+            &mut self.scratch,
+        )?;
         let scratch = &mut self.scratch;
         if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
             if bytes == 0 {
@@ -4206,6 +4306,7 @@ impl<A: RmAlloc> Table<A> {
     /// it: the next boot may arm again. Stock does this after `scrubberDestruct`
     /// waits out pending work, then constructs the scrubber on the next load.
     pub fn drop_scrub_channel(&mut self, gpu: u32) {
+        self.scrub_union.valid = false;
         let mut i = 0;
         while i < self.scrub_spans.len() {
             // A pinned span is not a push on this channel. It stays dirty and occupied.
@@ -4330,6 +4431,7 @@ impl<A: RmAlloc> Table<A> {
         while i < self.scrub_spans.len() {
             let copied = self.scrub_spans[i].filter(|span| span_needs_zero(span, gpu, which));
             if let Some(span) = copied {
+                self.scrub_union.valid = false;
                 let len = span.last.saturating_sub(span.base).saturating_add(1);
                 let n = len.min(budget);
                 if n == 0 || !zero(span.base, n) {
@@ -4392,6 +4494,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(last) = base.checked_add(len - 1) else {
             return false;
         };
+        self.scrub_union.insert(gpu, Extent { base, last });
         let mut i = 0;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].as_mut() {
@@ -4415,7 +4518,8 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        self.scrub_spans
+        let recorded = self
+            .scrub_spans
             .insert(ScrubSpan {
                 gpu,
                 base,
@@ -4424,7 +4528,11 @@ impl<A: RmAlloc> Table<A> {
                 parked,
                 pinned,
             })
-            .is_some()
+            .is_some();
+        if !recorded {
+            self.scrub_union.valid = false;
+        }
+        recorded
     }
 
     /// The first pinned span of `gpu` at slot `from` or later, as `(slot, extent)`.
@@ -4432,13 +4540,7 @@ impl<A: RmAlloc> Table<A> {
         let mut i = from;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].filter(|s| s.gpu == gpu && s.pinned) {
-                return Some((
-                    i,
-                    Extent {
-                        base: span.base,
-                        last: span.last,
-                    },
-                ));
+                return Some((i, span.extent()));
             }
             i += 1;
         }
@@ -4447,6 +4549,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// Forgets the span at `slot`. The caller zeros or frees its frames.
     pub fn clear_scrub_span(&mut self, slot: usize) {
+        self.scrub_union.valid = false;
         self.scrub_spans.clear_slot(slot);
     }
 
@@ -4601,13 +4704,16 @@ impl<A: RmAlloc> Table<A> {
     /// another span, so a finished scrub does not sit in the table until the next alloc.
     /// After a burst of frees the table shrinks again: each alloc and free scans it.
     pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
+        // costs less than sorting all spans anew
+        let mut moves = self.scrub_spans.len().saturating_mul(16);
         let mut i = 0;
         while i < self.scrub_spans.len() {
-            let drop = self.scrub_spans[i].is_some_and(|span| {
+            let ended = self.scrub_spans[i].as_ref().filter(|span| {
                 span.gpu == gpu && !span.parked && !span.pinned && scrub_seq_reached(done, span.seq)
             });
-            if drop {
+            if let Some(ext) = ended.map(ScrubSpan::extent) {
                 self.scrub_spans.clear_slot(i);
+                self.scrub_union.remove(gpu, ext, &mut moves);
             }
             i += 1;
         }
@@ -4738,54 +4844,83 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Makes `scrub_union` hold every pending span of `gpu`.
+    #[inline(never)]
+    fn load_scrub_union(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        if self.scrub_union.valid && self.scrub_union.gpu == gpu {
+            #[cfg(test)]
+            assert_eq!(self.scrub_union.as_slice(), self.pending_by_sort(gpu));
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.scrub_union_loads += 1;
+        }
+        let union = &mut self.scrub_union;
+        union.valid = false;
+        union.gpu = gpu;
+        union.extents.clear();
+        push_span_extents(
+            &self.scrub_spans,
+            |span| span.gpu == gpu,
+            &mut union.extents,
+        )?;
+        sort_extents_by_base(union.extents.as_mut_slice());
+        union.aliased = sorted_extents_alias(union.extents.as_slice());
+        union.len = merge_sorted_extents(union.extents.as_mut_slice());
+        union.valid = true;
+        Ok(())
+    }
+
     /// Builds `scrub_block` as the occupied cache plus visible SCRUBBING spans.
     /// False: nothing scrubbing is visible, so the caller uses `video_cache` unchanged.
     #[inline(never)]
     fn rebuild_scrub_occupied(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         let hide = self.scrub_hide;
-        let mut visible = self.bar1_pin_count(gpu) != 0;
-        for span in self.scrub_spans.iter().flatten() {
-            if visible {
-                break;
-            }
-            if span.gpu == gpu && span_occupies(span, hide) {
-                visible = true;
-            }
-        }
-        if !visible {
+        let pins = self.bar1_pin_count(gpu);
+        let visible = if hide.is_some() {
+            self.visible_span(gpu)
+        } else {
+            self.load_scrub_union(gpu)?;
+            self.scrub_union.len != 0
+        };
+        if !visible && pins == 0 {
             return Ok(false);
         }
         self.scrub_block.clear();
-        let occupied = self.video_cache_len;
-        let mut i = 0;
-        while i < occupied {
+        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        // A probe leaves spans out. It takes the others one by one, so that the union stays whole for the next placement.
+        let pending = if hide.is_some() {
+            &[]
+        } else {
+            self.scrub_union.as_slice()
+        };
+        // Both are sorted, so merge them.
+        let (mut i, mut j) = (0, 0);
+        while i < occupied.len() || j < pending.len() {
+            let from_occupied =
+                j == pending.len() || (i < occupied.len() && occupied[i].base <= pending[j].base);
+            let ext = if from_occupied {
+                i += 1;
+                occupied[i - 1]
+            } else {
+                j += 1;
+                pending[j - 1]
+            };
             // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
-            let ext = core::hint::black_box(self.video_cache.as_slice()[i]);
-            if !self.scrub_block.try_push(ext) {
+            if !self.scrub_block.try_push(core::hint::black_box(ext)) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
-            i += 1;
         }
-        let slots = self.scrub_spans.len();
-        i = 0;
-        while i < slots {
-            let copied = self.scrub_spans[i];
-            if let Some(span) = copied {
-                if span.gpu == gpu && span_occupies(&span, hide) {
-                    let ext = Extent {
-                        base: span.base,
-                        last: span.last,
-                    };
-                    if !self.scrub_block.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
-                }
-            }
-            i += 1;
+        if hide.is_some() {
+            push_span_extents(
+                &self.scrub_spans,
+                |span| span.gpu == gpu && span_occupies(span, hide),
+                &mut self.scrub_block,
+            )?;
         }
         // VRAM a dynamic BAR1 translation still reaches (#1272) is occupied as well.
         // Per-element copy, as above, so LLVM does not emit memcpy.
-        let pins = self.bar1_pin_count(gpu);
         i = 0;
         while i < pins {
             let ext = core::hint::black_box(self.bar1_pins.as_slice()[i]);
@@ -4794,7 +4929,9 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        sort_extents_by_base(self.scrub_block.as_mut_slice());
+        if hide.is_some() || pins != 0 {
+            sort_extents_by_base(self.scrub_block.as_mut_slice());
+        }
         self.scrub_block_len = merge_sorted_extents(self.scrub_block.as_mut_slice());
         Ok(true)
     }
@@ -4886,16 +5023,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        let mut aliased = false;
-        let mut max_last = 0u64;
-        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
-            if i > 0 && ext.base <= max_last {
-                aliased = true;
-            }
-            if i == 0 || ext.last > max_last {
-                max_last = ext.last;
-            }
-        }
+        let aliased = sorted_extents_alias(self.scratch.as_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let slot = &mut self.virt_caches[victim];
         while slot.extents.len() < merged_len {
@@ -9629,6 +9757,240 @@ mod tests {
             ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
             other => panic!("expected the scrubbed frame after the wait, got {other:?}"),
         }
+    }
+
+    fn merged_by(extents: &[Extent], sort: impl FnOnce(&mut [Extent])) -> std::vec::Vec<Extent> {
+        let mut v = extents.to_vec();
+        sort(&mut v);
+        let len = merge_sorted_extents(&mut v);
+        v.truncate(len);
+        v
+    }
+
+    impl<A: RmAlloc> Table<A> {
+        /// The pending spans of `gpu` that occupy at `hide`, sorted and merged anew with `others`.
+        fn occupied_by_sort(
+            &self,
+            gpu: u32,
+            hide: Option<u32>,
+            others: &[Extent],
+        ) -> std::vec::Vec<Extent> {
+            let mut extents = others.to_vec();
+            let spans = self.scrub_spans.iter().flatten();
+            extents.extend(
+                spans
+                    .filter(|span| span.gpu == gpu && span_occupies(span, hide))
+                    .map(ScrubSpan::extent),
+            );
+            merged_by(&extents, sort_extents_by_base)
+        }
+
+        /// What [`Table::load_scrub_union`] keeps.
+        pub(super) fn pending_by_sort(&self, gpu: u32) -> std::vec::Vec<Extent> {
+            self.occupied_by_sort(gpu, None, &[])
+        }
+    }
+
+    /// Whatever happens to the spans of two GPUs, a placement sees the occupied memory that a sort of all spans gives.
+    /// [`Table::load_scrub_union`] checks the list it keeps in the same way in every test.
+    #[test]
+    fn the_kept_pending_scrubs_follow_every_change_of_a_span() {
+        const FRAMES: u64 = 96;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut table: Table = Table::new();
+        for (handle, gpu) in [(1, 7), (2, 8), (3, 7)] {
+            let object = Object {
+                client: 1,
+                handle,
+                gpu,
+                size: PAGE_64K,
+                backing: Backing::Video {
+                    offset: u64::from(handle) * 20 * PAGE_64K,
+                    bytes: PAGE_64K,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.insert(object).unwrap();
+        }
+        // across the wrap of the seq
+        let mut seq = u32::MAX - 900;
+        let (mut placements, mut hidden) = (0, 0);
+        for _ in 0..20_000 {
+            let gpu = 7 + random(2) as u32;
+            assert!(table.arm_scrub(gpu));
+            let base = random(FRAMES) * PAGE_64K;
+            let len = (1 + random(5)) * PAGE_64K;
+            match random(32) {
+                0..=13 => {
+                    // pieces of one free share a seq
+                    seq = seq.wrapping_add(random(3).min(1) as u32);
+                    assert!(table.mark_scrubbing(gpu, base, len, seq));
+                }
+                14 => assert!(table.mark_parked(gpu, base, len)),
+                15 => assert!(table.mark_pinned(gpu, base, len)),
+                16..=21 => table.collect_scrubbed(gpu, seq.wrapping_sub(random(12) as u32)),
+                22 => table.drop_scrub_channel(gpu),
+                23 | 24 => {
+                    let (mut left, budget) = (random(4), random(12) * PAGE_64K);
+                    table.sync_zero_pending(gpu, budget, &mut |_, _| {
+                        left = left.wrapping_sub(1);
+                        left != u64::MAX
+                    });
+                }
+                25 => {
+                    if let Some((slot, _)) = table.next_pinned_span(gpu, random(8) as usize) {
+                        table.clear_scrub_span(slot);
+                    }
+                }
+                _ => {}
+            }
+            // mostly the GPU of the last placement, as in a program
+            let gpu = 7 + u32::from(random(8) == 0);
+            let hide = (random(4) == 0).then(|| seq.wrapping_sub(random(12) as u32));
+            table.bar1_pins.clear();
+            table.bar1_pins_gpu = 7;
+            if random(4) == 0 {
+                let base = random(FRAMES) * PAGE_64K;
+                let last = base + PAGE_64K - 1;
+                assert!(table.bar1_pins.try_push(Extent { base, last }));
+            }
+            table.ensure_video_cache(gpu).unwrap();
+            table.scrub_hide = hide;
+            let merged = table.rebuild_scrub_occupied(gpu).unwrap();
+            table.scrub_hide = None;
+            let mut live = table.video_cache.as_slice()[..table.video_cache_len].to_vec();
+            if gpu == 7 {
+                live.extend_from_slice(table.bar1_pins.as_slice());
+            }
+            let expected = table.occupied_by_sort(gpu, hide, &live);
+            if merged {
+                assert_eq!(
+                    &table.scrub_block.as_slice()[..table.scrub_block_len],
+                    expected
+                );
+            } else {
+                assert_eq!(
+                    &table.video_cache.as_slice()[..table.video_cache_len],
+                    expected
+                );
+            }
+            placements += 1;
+            hidden += usize::from(hide.is_some());
+        }
+        // the list was kept for most placements, or this test shows little
+        let kept = placements - hidden - table.scrub_union_loads;
+        assert!(kept > 5000, "{kept} of {placements} placements");
+    }
+
+    /// Behind a burst of frees the pending spans are sorted once, not on every allocation, and not again after a probe
+    /// for an allocation that has to wait.
+    #[test]
+    fn a_burst_of_frees_is_sorted_once() {
+        const PIECES: u64 = 1000;
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        let mut region = VideoRegion {
+            base: 0,
+            last: (PIECES + 1) * PAGE_2M - 1,
+        };
+        let mut seq = 0;
+        for i in 0..PIECES {
+            seq += 1;
+            assert!(table.mark_scrubbing(7, i * 7 % PIECES * PAGE_2M, PAGE_2M, seq));
+        }
+        let mut done = 0;
+        for _ in 0..100 {
+            let mut block = scrub_block(PAGE_2M);
+            let grant = table.alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                assert_eq!(wait, None);
+                Some(done)
+            });
+            let Ok(ScrubGrant::Clean(video)) = grant else {
+                panic!("{grant:?}");
+            };
+            seq += 1;
+            done += 1;
+            assert!(table.mark_scrubbing(7, video.offset, PAGE_2M, seq));
+        }
+        assert_eq!(table.scrub_union_loads, 1);
+        // no clean memory left
+        table.collect_scrubbed(7, seq);
+        region.last = PIECES * PAGE_2M - 1;
+        for i in 0..PIECES {
+            seq += 1;
+            assert!(table.mark_scrubbing(7, i * 7 % PIECES * PAGE_2M, PAGE_2M, seq));
+        }
+        done = seq - PIECES as u32;
+        table.scrub_union_loads = 0;
+        for _ in 0..20 {
+            let mut waits = 0;
+            let mut block = scrub_block(2 * PAGE_2M);
+            let grant = table.alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                waits += u32::from(wait.is_some());
+                done = wait.unwrap_or(done);
+                Some(done)
+            });
+            let Ok(ScrubGrant::Clean(video)) = grant else {
+                panic!("{grant:?}");
+            };
+            assert_eq!(waits, 1);
+            seq += 1;
+            assert!(table.mark_scrubbing(7, video.offset, 2 * PAGE_2M, seq));
+        }
+        assert!(
+            table.scrub_union_loads <= 1,
+            "{} loads",
+            table.scrub_union_loads
+        );
+    }
+
+    /// A span that the table could not record is not kept as occupied either: its caller zeros the frames.
+    #[test]
+    fn a_span_that_was_not_recorded_does_not_occupy() {
+        use crate::rmapi::slab::fail;
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        table.load_scrub_union(7).unwrap();
+        fail::set(Some("ScrubSpan"));
+        let recorded = table.mark_scrubbing(7, 0, PAGE_64K, 1);
+        fail::set(None);
+        assert!(!recorded);
+        table.load_scrub_union(7).unwrap();
+        assert_eq!(table.scrub_union.as_slice(), []);
+    }
+
+    /// Thousands of scattered scrubs that end at once are not taken out of the list one by one, each time with a move
+    /// of all others: past a limit the next placement makes the list anew.
+    #[test]
+    fn many_scrubs_that_end_at_once_make_the_list_anew() {
+        const SPANS: u32 = 4000;
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        for i in 0..SPANS {
+            assert!(table.mark_scrubbing(7, u64::from(i) * 2 * PAGE_64K, PAGE_64K, i + 1));
+        }
+        table.load_scrub_union(7).unwrap();
+        table.collect_scrubbed(7, 10);
+        table.load_scrub_union(7).unwrap();
+        assert_eq!(table.scrub_union_loads, 1);
+        table.collect_scrubbed(7, SPANS - 1);
+        table.load_scrub_union(7).unwrap();
+        assert_eq!(table.scrub_union_loads, 2);
+        let base = u64::from(SPANS - 1) * 2 * PAGE_64K;
+        let last = base + PAGE_64K - 1;
+        assert_eq!(table.scrub_union.as_slice(), [Extent { base, last }]);
     }
 
     /// CE scrubber absent: frees do not become SCRUBBING, and alloc stays on the synchronous
