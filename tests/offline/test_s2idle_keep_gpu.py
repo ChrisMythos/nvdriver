@@ -100,7 +100,16 @@ int main(void) {
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && saves == 0);
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && pdev.state_saved);
     pdev.state_saved = false;
-    /* without a saved state the PCI core would power the GPU down: give the sleep up, with nothing to write back */
+    /* without a saved state the PCI core would power the GPU down: give the sleep up, with nothing to write back, if
+     * possible before a GPU is torn down */
+    for (int keep = 1; keep <= 2; keep++) {
+        reset(); s2idle_keep_gpu = keep; save_error = -EIO;
+        assert(nv_rs_pmops_prepare(&pdev.dev) == -EIO && saves == 1 && !pdev.state_saved);
+        active = false;
+        assert(nv_rs_pmops_prepare(&pdev.dev) == 1 && saves == 1);
+    }
+    reset(); s2idle_keep_gpu = 0; save_error = -EIO;
+    assert(nv_rs_pmops_prepare(&pdev.dev) == 1 && saves == 0);
     reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
     save_error = -EIO;
@@ -118,8 +127,6 @@ int main(void) {
     TORN_DOWN(supplied = 0);
     TORN_DOWN(supplied = -ENOSYS); /* a kernel without CONFIG_POWER_SUPPLY cannot tell */
     TORN_DOWN(in_use = false);
-    TORN_DOWN(save_error = -EIO); /* known before another GPU is torn down */
-    assert(!pdev.state_saved);
     TORN_DOWN(lost = true);
     TORN_DOWN(stopped = true);
     /* it stayed on, but was lost while the system slept */

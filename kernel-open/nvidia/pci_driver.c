@@ -940,11 +940,20 @@ static int nv_rs_pmops_prepare(struct device *dev)
     nv_rs_pm_gate_timeouts = nv_rs_gate_timeouts();
     if (!owner)
         return 1;
-    /* No device is suspended yet: the sleep ends here and nothing is lost. */
+    /* No device is suspended yet: a sleep that is refused here costs nothing. */
     if (READ_ONCE(s2idle_keep_gpu) == 2 && nv_rs_pm_target() > PM_SUSPEND_TO_IDLE && nv_rs_pm_running(owner) &&
         nv_rs_pm_session_alive(pdev, owner)) {
         dev_warn(dev, "s2idle_keep_gpu=2: only suspend-to-idle keeps the programs on this GPU; sleep refused\n");
         return -EBUSY;
+    }
+    /* The noirq phase saves the PCI state of a GPU that stays on, when other GPUs are torn down already. An error (no
+     * buffer for it) is there from the start, so try it now. */
+    if (READ_ONCE(s2idle_keep_gpu) && nv_rs_pm_running(owner)) {
+        int error = nv_rs_pm_save_state(pdev);
+
+        if (error)
+            return error;
+        pdev->state_saved = false;
     }
     gpu = nv_rs_gpu_owner_state(owner);
     /* With DPM_FLAG_SMART_PREPARE set at probe, returning 0 forces
@@ -993,11 +1002,8 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
         dev_warn(dev, "system sleep refused: it was refused for another GPU\n");
         return -EBUSY;
     }
-    /* The gate stays closed meanwhile. The noirq phase saves the PCI state; an error there ends the sleep when other
-     * GPUs are torn down already, so it is tried here, where an error (no buffer) only ends this GPU's session. */
-    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_stays_on(pdev, owner) &&
-        nv_rs_pm_save_state(pdev) == 0) {
-        pdev->state_saved = false;
+    /* The gate stays closed meanwhile. */
+    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_stays_on(pdev, owner)) {
         dev_info(dev, "programs use the GPU: it stays powered during suspend-to-idle\n");
         return 0;
     }
