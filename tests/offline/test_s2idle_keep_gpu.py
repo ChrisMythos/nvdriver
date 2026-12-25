@@ -54,7 +54,8 @@ static bool nv_rs_gpu_pm_has_resume_failed(const void *g) { (void)g; return fals
 static int power_supply_is_system_supplied(void) { return supplied; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100 && gate_closed); return in_use; }
-static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return lost ? -EIO : 0; }
+/* waits for ever on a GPU without GSP-RM, whose worker holds the mutex */
+static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; assert(!stopped); return lost ? -EIO : 0; }
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
 /* as the PCI core: the flag is set before the part that can fail */
 static int pci_save_state(struct pci_dev *p) { ++saves; p->state_saved = true; return save_error; }
@@ -100,9 +101,11 @@ int main(void) {
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && pdev.state_saved);
     pdev.state_saved = false;
     /* without a saved state the PCI core would power the GPU down: give the sleep up, with nothing to write back */
-    reset(); save_error = -EIO;
+    reset();
     assert(nv_rs_pmops_suspend(&pdev.dev) == 0);
+    save_error = -EIO;
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == -EIO && !pdev.state_saved);
+    assert(nv_rs_pmops_resume(&pdev.dev) == 0 && teardowns == 0 && !gate_closed);
     /* a call is still inside, or another GPU gave up: the sleep is refused before the GPU is touched */
     reset(); gate_error = -EBUSY;
     assert(nv_rs_pmops_suspend(&pdev.dev) == -EBUSY && teardowns == 0 && !gate_closed);
@@ -115,6 +118,8 @@ int main(void) {
     TORN_DOWN(supplied = 0);
     TORN_DOWN(supplied = -ENOSYS); /* a kernel without CONFIG_POWER_SUPPLY cannot tell */
     TORN_DOWN(in_use = false);
+    TORN_DOWN(save_error = -EIO); /* known before another GPU is torn down */
+    assert(!pdev.state_saved);
     TORN_DOWN(lost = true);
     TORN_DOWN(stopped = true);
     /* it stayed on, but was lost while the system slept */
@@ -144,7 +149,8 @@ class S2idleKeepGpu(unittest.TestCase):
         functions = [
             re.search(rf"^static \w+ {name}\([^;{{]*\n{{.*?^}}\n", source, re.S | re.M).group(0)
             for name in (
-                "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_target", "nv_rs_pmops_prepare",
+                "nv_rs_pm_running", "nv_rs_pm_session_alive", "nv_rs_pm_save_state", "nv_rs_pm_target",
+                "nv_rs_pmops_prepare",
                 "nv_rs_pm_stays_on", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume", "nv_rs_pmops_suspend",
                 "nv_rs_pmops_suspend_noirq", "nv_rs_pmops_resume_noirq", "nv_rs_pmops_resume")
         ]

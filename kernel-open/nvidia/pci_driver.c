@@ -902,11 +902,21 @@ static bool nv_rs_pm_running(struct nv_rs_gpu_owner *owner)
            nv_rs_gpu_owner_runtime_active(owner);
 }
 
-/* The GPU answers, and the GSP-RM that holds the programs' state is still the one that was booted. */
+/* The GSP-RM that holds the programs' state is still the one that was booted, and the GPU answers. In this order: the
+ * second test takes the operation mutex, which the runtime worker of a GPU without GSP-RM holds until it is stopped. */
 static bool nv_rs_pm_session_alive(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
-    return nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) == 0 &&
-           nv_rs_ga10x_gsp_alive(nv_rs_pdev_gpu_id(pdev));
+    return nv_rs_ga10x_gsp_alive(nv_rs_pdev_gpu_id(pdev)) &&
+           nv_rs_gpu_pm_verify_alive(nv_rs_gpu_owner_state(owner)) == 0;
+}
+
+static int nv_rs_pm_save_state(struct pci_dev *pdev)
+{
+    int error = pci_save_state(pdev);
+
+    if (error)
+        pdev->state_saved = false; /* set before the part that failed */
+    return error;
 }
 
 /* The state a suspend in progress leads to; PM_SUSPEND_ON in a hibernation. */
@@ -983,8 +993,11 @@ static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
         dev_warn(dev, "system sleep refused: it was refused for another GPU\n");
         return -EBUSY;
     }
-    /* The gate stays closed meanwhile. */
-    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_stays_on(pdev, owner)) {
+    /* The gate stays closed meanwhile. The noirq phase saves the PCI state; an error there ends the sleep when other
+     * GPUs are torn down already, so it is tried here, where an error (no buffer) only ends this GPU's session. */
+    if (action == NV_RS_PM_ACTION_STANDBY && owner && nv_rs_pm_stays_on(pdev, owner) &&
+        nv_rs_pm_save_state(pdev) == 0) {
+        pdev->state_saved = false;
         dev_info(dev, "programs use the GPU: it stays powered during suspend-to-idle\n");
         return 0;
     }
@@ -1015,14 +1028,8 @@ static int nv_rs_pmops_suspend_noirq(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    int error;
 
-    if (!owner || !nv_rs_pm_running(owner))
-        return 0;
-    error = pci_save_state(pdev);
-    if (error)
-        pdev->state_saved = false; /* set before the part that failed */
-    return error;
+    return owner && nv_rs_pm_running(owner) ? nv_rs_pm_save_state(pdev) : 0;
 }
 
 static int nv_rs_pmops_resume_noirq(struct device *dev)
