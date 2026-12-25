@@ -1431,7 +1431,7 @@ impl Ga10xMem {
         ((self.int_pages as u64) << 12) / 8
     }
 
-    /// `[pa, pa + bytes)` lies in the kernel-side area and in the 1:1 BAR1 window, where [`Self::zero`] is fast. Not
+    /// `[pa, pa + bytes)` lies in the kernel-side area and in the 1:1 BAR1 window ([`Self::zero_through_bar1`]). Not
     /// [`Self::pt_wc_off`]: that is the permanent mapping for page tables, whose fill does not read back.
     pub fn area_in_bar1(&self, pa: u64, bytes: u64) -> bool {
         let end = self.int_top.min(self.bar1_mapped);
@@ -2490,15 +2490,35 @@ impl Ga10xMem {
     /// for any tail at or above `bar1_mapped`, failing closed if any byte cannot be zeroed.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        self.zero_with(phys, bytes, |at, len| self.fill(at, 0, len))
+    }
+
+    /// [`Self::zero`] without the slow BAR0 window: an error when BAR1 does not show all of the range or cannot be
+    /// mapped. A part of it may be zeroed then.
+    #[inline(never)]
+    pub fn zero_through_bar1(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        self.zero_with(phys, bytes, |_, _| Err(EIO))
+    }
+
+    /// Zeroes through BAR1, and what that cannot do with `other`.
+    #[inline(always)]
+    fn zero_with(
+        &self,
+        phys: u64,
+        bytes: u64,
+        other: impl FnMut(u64, u64) -> Result<(), i32>,
+    ) -> Result<(), i32> {
         fw::zero_vram_range(
             phys,
             bytes,
             self.bar1_mapped,
             EINVAL,
+            // SAFETY: `regs.0` is the live PCI adapter handle; the call checks the range against BAR1.
             |at, len| unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } == 0,
-            |at, len| self.fill(at, 0, len),
+            other,
         )
     }
+
     // ---- VA spaces the kernel side manages ----
 
     /// The page directories of a new kernel-managed VA space down to the PD0 that covers GSP-RM's reserved range,

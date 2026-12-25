@@ -64,7 +64,8 @@ const INIT_TIMEOUT_US: u64 = 500_000;
 /// For a wait on the queue, up to all of it. The length of the ring does not add to that: a queued frame is SCRUBBING, so
 /// it is not granted and freed again before its push has ended, and a full ring is at most one zero of the video
 /// memory, which every load queues. Stock's waits end after `GPU_TIMEOUT_DEFAULT` (`_scrubWaitAndSave`,
-/// `scrubberDestruct`): 4 s, or 30 s in compute mode (`osGetTimeoutParams`, `os.c:2005`; 1.8 s on a vGPU host).
+/// `scrubberDestruct`): 4 s, or 30 s in compute mode (`osGetTimeoutParams`, `os.c:2005`; 1.8 s on a vGPU host):
+/// stock divergence SD-255.
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 /// Minimum cooldown between `SCRUB_VAS` retirement retries once `SCRUB_CLIENT` is
 /// confirmed stopped, preventing ordinary allocator settlement from stalling other
@@ -592,6 +593,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
 
     // 6. Self-test: SET_OBJECT(copy_class) on subchannel 4 + 1-word semaphore release (seq = 1).
+    // SAFETY: the caller holds the RM API node's lock, and the scratch is not used past the encoding.
     let dwords = unsafe {
         ce::encode_init_push_class(copy_class, SCRUB_SEM_VA, 1, slot_scratch())
     }
@@ -1668,9 +1670,23 @@ mod tests {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_gsp_regs(on: bool);
+        fn fixture_bar1_zero_fails_after(calls: u32);
     }
 
     use crate::ga10x_mem::fixture_log::accesses;
+
+    fn ring_word(g: &Ga10xGpu, at: u64) -> u32 {
+        g.scrub.ring.try_rd32(g.sys.dma(), at).expect("ring word")
+    }
+
+    /// The push that GPFIFO entry `slot` names: its place in the ring's buffer and its words. The payload is the third
+    /// word from the end.
+    fn ring_push(g: &Ga10xGpu, slot: u64) -> (u64, std::vec::Vec<u32>) {
+        let entry = GPFIFO_OFF + slot * 8;
+        let (low, high) = (ring_word(g, entry), ring_word(g, entry + 4));
+        let push = (u64::from(high & 0xff) << 32 | u64::from(low)) - SCRUB_GPFIFO_VA;
+        (push, (0..u64::from(high >> 10)).map(|i| ring_word(g, push + i * 4)).collect())
+    }
 
     /// Each submit's bus accesses after the pushbuffer and GPFIFO entry (system memory, not on the bus): on Ampere with
     /// USERD in the BAR1 window, `GP_PUT` through the window and the doorbell, nothing read (stock
@@ -1749,19 +1765,15 @@ mod tests {
                 assert_eq!(submit_range(g, base, BYTES), Ok(()), "free {i}");
                 assert_eq!((noted_len(), noted_chunk(0)), (1, (base, BYTES, i + 1)));
             }
-            let word = |g: &Ga10xGpu, at: u64| g.scrub.ring.try_rd32(g.sys.dma(), at).expect("ring word");
             for i in 0..BURST {
-                let entry = GPFIFO_OFF + u64::from(i) * 8;
-                let (low, high) = (word(g, entry), word(g, entry + 4));
-                let push = (u64::from(high & 0xff) << 32 | u64::from(low)) - SCRUB_GPFIFO_VA;
+                let (push, words) = ring_push(g, u64::from(i));
                 assert_eq!(push, PB_OFF + u64::from(i) * PB_SLOT_BYTES);
-                // the payload is the third word from the end
-                assert_eq!(word(g, push + u64::from((high >> 10) - 3) * 4), i + 1, "push {i}");
+                assert_eq!(words[words.len() - 3], i + 1, "push {i}");
             }
             for i in BURST..3 * GPFIFO_ENTRIES {
                 g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, i + 1 - BURST).expect("one scrub ends");
                 assert_eq!(submit_range(g, 0, BYTES), Ok(()), "free {i}");
-                assert_eq!(word(g, SEM_OFF), i + 1 - BURST, "a push over the semaphore");
+                assert_eq!(ring_word(g, SEM_OFF), i + 1 - BURST, "a push over the semaphore");
             }
             assert_eq!((g.scrub.gp_put, g.scrub.last_submit), (0, 3 * GPFIFO_ENTRIES));
         });
@@ -1782,19 +1794,15 @@ mod tests {
             };
             assert!(copy(g, path) == ce::ScrubCeOutcome::Done);
             assert_eq!(g.scrub.last_submit, 4, "pushes for 100 runs");
-            let word = |at: u64| g.scrub.ring.try_rd32(g.sys.dma(), at).expect("ring word");
             for i in 0..4 {
-                let entry = GPFIFO_OFF + i * 8;
-                let (low, high) = (word(entry), word(entry + 4));
-                let push = (u64::from(high & 0xff) << 32 | u64::from(low)) - SCRUB_GPFIFO_VA;
-                let dwords = u64::from(high >> 10);
-                assert_eq!((push, dwords > PB_SLOT_DWORDS as u64), (LONG_PUSH_OFF, true), "push {i}");
+                let (push, words) = ring_push(g, i);
+                assert_eq!((push, words.len() > PB_SLOT_DWORDS), (LONG_PUSH_OFF, true), "push {i}");
                 if i == 3 {
-                    assert_eq!(word(push + (dwords - 3) * 4), 4, "its payload");
+                    assert_eq!(words[words.len() - 3], 4, "its payload");
                 }
             }
-            assert!((0..8 * PB_SLOT_DWORDS as u64).all(|i| word(PB_OFF + i * 4) == 0));
-            assert_eq!(word(SEM_OFF), 4, "a push over the semaphore");
+            assert!((0..8 * PB_SLOT_DWORDS as u64).all(|i| ring_word(g, PB_OFF + i * 4) == 0));
+            assert_eq!(ring_word(g, SEM_OFF), 4, "a push over the semaphore");
         });
     }
 
@@ -1831,7 +1839,32 @@ mod tests {
             g.mem.bar1_mapped = pa + 0x1000;
             assert!(g.mem.area_in_bar1(pa, 0x1000) && !g.mem.area_in_bar1(pa, 0x2000));
 
+            // the window shows the buffer, but only the part below 16 MiB can be mapped: the copy engine zeroes all of
+            // it, and nothing goes through the BAR0 window
+            let mut map = [0u64; 1];
+            g.mem.test_set_pool(RING_TEST_AREA - 0x8000, 16, map.as_mut_ptr());
+            g.mem.bar1_mapped = g.mem.int_top;
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 3).expect("the push ends");
+            assert!(has_queued(g));
+            // SAFETY: a fixture switch with a plain argument.
+            unsafe { fixture_bar1_zero_fails_after(1) };
+            let pa = objs::alloc_ctx_zeroed(g, 0x9000);
+            // SAFETY: as above.
+            unsafe { fixture_bar1_zero_fails_after(u32::MAX) };
+            assert_eq!(pa, Some(RING_TEST_AREA - 0x8000));
+            let log = accesses();
+            assert_eq!(log.iter().rfind(|a| a.0 == b'C'), Some(&(b'C', RING_TEST_AREA - 0x8000, 0x8000)));
+            assert!(!log.iter().any(|a| a.1 == 0x1700), "the BAR0 window was moved");
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (3, STATE_ACTIVE));
+            let pushed = ring_push(g, 2).1;
+            let (dwords, bytes) = encode_scrub_push(g, RING_TEST_AREA - 0x8000, 0x9000, 3).expect("a push");
+            // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+            assert_eq!((pushed, bytes), (unsafe { slot_scratch() }[..dwords].to_vec(), 0x9000));
+
+            // an empty queue: the copy engine zeroes the buffer, also where the window shows it. This push never ends.
             assert!(!has_queued(g));
+            assert!(objs::alloc_ctx_zeroed(g, 0x1000).is_some());
+            assert_eq!((g.scrub.last_submit, g.scrub.state), (4, STATE_FAILED));
             g.mem.bar1_mapped = 0;
         });
     }

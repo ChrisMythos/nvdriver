@@ -2816,13 +2816,12 @@ pub(crate) fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
     let bytes = size.next_multiple_of(0x1000);
     // The copy engine zeroes the buffer after every scrub that is queued. After a burst of frees those can be all of
     // the video memory, 0.4 s under the RM API lock on an RTX 4090. The CPU may write at once: no scrub is ever queued
-    // for the area. Lent chunks are rare and mostly above the window, so they keep the copy engine.
-    let zeroed = if g.mem.area_in_bar1(pa, bytes) && crate::ga10x_scrub::has_queued(g) {
-        g.mem.zero(pa, bytes)
-    } else {
-        crate::ga10x_scrub::zero_vram(g, pa, bytes)
-    };
-    if zeroed.is_err() {
+    // for the area. Lent chunks are rare, so they keep the copy engine. It also takes the whole buffer when the window
+    // cannot be mapped: BAR0 is slower than the wait.
+    let by_cpu = g.mem.area_in_bar1(pa, bytes)
+        && crate::ga10x_scrub::has_queued(g)
+        && g.mem.zero_through_bar1(pa, bytes).is_ok();
+    if !by_cpu && crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
         ga10x_gsp::error(g.pci, b"context buffer not zeroed, kept out of use (address, bytes)\0", pa, bytes, 0, 0);
         return None;
     }

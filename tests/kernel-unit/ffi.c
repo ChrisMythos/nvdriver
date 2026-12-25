@@ -1145,13 +1145,20 @@ int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
     log_access('F', rel_off, count);
     return 0;
 }
-/* Zeroes by BAR1 offset, not by the offset in the mapped window: logged only ('C', offset, bytes). */
+/* Zeroes by BAR1 offset, not by the offset in the mapped window: logged only ('C', offset, bytes). From the call after
+ * `fixture_bar1_zero_fails_after(n)` on, n calls work and later ones cannot map the window. */
+static u32 bar1_zeroes_left = UINT32_MAX;
+void fixture_bar1_zero_fails_after(u32 calls) { bar1_zeroes_left = calls; }
 int nv_rs_pci_bar1_zero(void *pci, u64 offset, u64 bytes)
 {
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_bar1_zero\n", stderr);
         abort();
     }
+    if (bar1_zeroes_left == 0)
+        return -ENOMEM;
+    if (bar1_zeroes_left != UINT32_MAX)
+        bar1_zeroes_left--;
     log_access('C', offset, (u32)bytes);
     return 0;
 }

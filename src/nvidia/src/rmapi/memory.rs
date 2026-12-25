@@ -5801,6 +5801,11 @@ impl<A: RmAlloc> Table<A> {
     /// A later seq only frees more frames, so what fits at one seq fits at every later one: ever longer steps from
     /// the oldest seq find one that fits, and halving the last step finds the first. A probe places the request
     /// against every span, so with a full scrub ring one for each of its thousands of seqs costs more than the scrubs.
+    ///
+    /// A probe can also fail for lack of memory, for example when a later seq frees smaller runs and the place needs
+    /// more scatter records. The request then has its frames, so an earlier seq can still fit, and no later one is too
+    /// early. The error is returned when no earlier seq fits. A search through all seqs gives the same answer, unless
+    /// the memory for one probe is missing only for a moment.
     fn earliest_unblock(
         &mut self,
         gpu: u32,
@@ -5815,23 +5820,24 @@ impl<A: RmAlloc> Table<A> {
         // the latest seq that is known to be too early
         let mut early = None;
         let mut step = 1u32;
-        while !self.fits_after(seq, gpu, block, region, turing_plus, geom)? {
+        let mut probe = self.fits_after(seq, gpu, block, region, turing_plus, geom);
+        while probe == Ok(false) {
             if seq == newest {
                 return Ok(None);
             }
             early = Some(seq);
             seq = seq.wrapping_add(step.min(newest.wrapping_sub(seq)));
             step = step.saturating_mul(2);
+            probe = self.fits_after(seq, gpu, block, region, turing_plus, geom);
         }
         while let Some(before) = early.filter(|&before| seq.wrapping_sub(before) > 1) {
             let middle = before.wrapping_add(seq.wrapping_sub(before) / 2);
-            if self.fits_after(middle, gpu, block, region, turing_plus, geom)? {
-                seq = middle;
-            } else {
-                early = Some(middle);
+            match self.fits_after(middle, gpu, block, region, turing_plus, geom) {
+                Ok(false) => early = Some(middle),
+                not_early => (seq, probe) = (middle, not_early),
             }
         }
-        Ok(Some(seq))
+        probe.map(|_| Some(seq))
     }
 
     /// The oldest and the newest seq a live span of `gpu` waits for.
@@ -12516,6 +12522,72 @@ mod tests {
                 assert!(table.scrub_probes <= 25, "{} probes", table.scrub_probes);
             }
         }
+    }
+
+    /// Without memory for more scatter records, the search still gives what a probe of every seq in turn gives: the
+    /// first seq that is not too early, and the error of its probe if that has one.
+    #[test]
+    fn a_probe_without_scatter_records_does_not_hide_an_earlier_fit() {
+        use crate::rmapi::slab::fail;
+        const FRAMES: u64 = 24;
+        const SEQS: u32 = 16;
+        let region = VideoRegion {
+            base: 0,
+            last: FRAMES * PAGE_64K - 1,
+        };
+        let geom = PageGeometry::V2_DEFAULT;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        // answers: a fit, an error; and fits where a later seq has no memory for its records
+        let (mut fits, mut errors, mut later_errors) = (0, 0, 0);
+        for round in 0..3000u32 {
+            let first = (u32::MAX - 8).wrapping_add(round % 16); // half of the rounds wrap
+            let mut table: Table = Table::new();
+            assert!(table.arm_scrub(7));
+            assert!(table.note_heap_zeroed(7));
+            for frame in 0..FRAMES {
+                let seq = first.wrapping_add(random(u64::from(SEQS)) as u32);
+                assert!(table.mark_scrubbing(7, frame * PAGE_64K, PAGE_64K, seq));
+            }
+            // room for so many scatter records, and no memory for more
+            for _ in 0..random(8) {
+                assert!(table
+                    .scatter_segments
+                    .insert(ScatterSegment {
+                        logical_offset: 0,
+                        extent: Extent { base: 0, last: 0 },
+                        next: 0,
+                    })
+                    .is_some());
+            }
+            for slot in table.scatter_segments.iter_mut() {
+                *slot = None;
+            }
+            let block = make_video_block((1 + random(8)) * PAGE_64K, 1, 0, PAGE_64K);
+            fail::set(Some("ScatterSegment"));
+            let probes: std::vec::Vec<_> = (0..SEQS)
+                .map(|i| table.fits_after(first.wrapping_add(i), 7, &block, &region, true, geom))
+                .collect();
+            let got = table.earliest_unblock(7, &block, &region, true, geom);
+            fail::set(None);
+            let at = probes.iter().position(|p| *p != Ok(false)).unwrap();
+            let want = probes[at].map(|_| Some(first.wrapping_add(at as u32)));
+            assert_eq!(got, want, "round {round}: {probes:?}");
+            match got {
+                Ok(_) => fits += 1,
+                Err(_) => errors += 1,
+            }
+            later_errors += u32::from(got.is_ok() && probes[at..].iter().any(Result::is_err));
+        }
+        assert!(
+            fits > 1000 && errors > 1000 && later_errors > 30,
+            "{fits} fits, {errors} errors, {later_errors} fits before an error"
+        );
     }
 
     /// The empty slots that a burst of frees leaves behind are not scanned by every later alloc and free.
