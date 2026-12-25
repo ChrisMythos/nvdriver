@@ -5922,8 +5922,8 @@ pub(crate) fn post(
                         wr(top, 12, st);
                     }
                 }
-                // The native free also took the context DMAs that depended on `object` (its
-                // memory): their display bindings go with them.
+                // The native free may also have taken context DMAs with `object` (a device): their display
+                // bindings go with them.
                 if disp_bind_may_have_client(root) {
                     let node = &*node;
                     ga10x::each_active(|g| unbind_freed_ctxdmas(g, node, root));
@@ -6609,7 +6609,8 @@ fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
 }
 
 /// Before nvdriver frees `client`'s `object` (NV_ESC_RM_FREE, or VID_HEAP_CONTROL FREE / HW_FREE): free a host-only
-/// modeset ContextDma here, free the GA10x channels that use the object, and unmap a sparse virtual range.
+/// modeset ContextDma here, free the GA10x channels that use the object, unmap a sparse virtual range, and unbind the
+/// object's context DMAs from the display.
 /// `Some(status)`: the free is answered here with it.
 #[inline(never)]
 fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) -> Option<u32> {
@@ -6654,13 +6655,20 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
             }
         }
     }
-    if object == client || find(client, object).is_some() {
+    if object == client {
         return None;
     }
-    if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
-        return Some(st);
+    if find(client, object).is_none() {
+        if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object)
+            .or_else(|| pre_free_virtual_sparse(node, client, parent, object, owner))
+        {
+            return Some(st);
+        }
     }
-    pre_free_virtual_sparse(node, client, parent, object, owner)
+    if node.server.client_owner(client) == Some(owner) {
+        unbind_ctxdmas_of(node, client, object);
+    }
+    None
 }
 
 
@@ -10512,9 +10520,8 @@ fn disp_instmem_unbind(
     0
 }
 
-/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
-#[inline(never)]
-fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
+/// Unbinds all hash entries of `client` whose context DMA `goes` names.
+fn disp_instmem_unbind_where(g: &mut Ga10xGpu, client: u32, goes: impl Fn(u32) -> bool) {
     if g.disp_instmem_pa == 0 {
         return;
     }
@@ -10522,7 +10529,7 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     let hi = usize::from(g.disp_binds_hi);
     for i in 0..hi {
         let b = g.disp_binds[i];
-        if b.used && b.client == client && b.ctxdma == h_ctxdma {
+        if b.used && b.client == client && goes(b.ctxdma) {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -10532,51 +10539,40 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     }
 }
 
-/// Unbinds the display bindings of `client` whose context DMA is gone: neither a context DMA of the
-/// class table (what `disp_instmem_bind` binds) nor a host-only modeset context DMA (the raw bind,
-/// whose memory free `purge_and_unbind_modeset` handles). A free of a memory object frees the
-/// context DMAs naming it as dependants (`ctxdmaConstruct`'s `refAddDependant`), and the bindings
-/// are keyed by those handles, not by the one the free named.
+/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
 #[inline(never)]
-fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) {
-    if g.disp_instmem_pa == 0 || g.disp_binds_hi == 0 {
+fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
+    disp_instmem_unbind_where(g, client, |h| h == h_ctxdma);
+}
+
+/// Before the native free of `client`'s context DMA or memory `object`: unbinds the context DMA, or those that name the
+/// memory, which the free takes with it (`ctxdmaConstruct`'s `refAddDependant`). Stock's `_ctxdmaDestruct` starts with
+/// the same unbind, so the display engine lets go of the memory before the memory goes back.
+#[inline(never)]
+fn unbind_ctxdmas_of(node: &Node, client: u32, object: u32) {
+    if !disp_bind_may_have_client(client) {
         return;
     }
-    let mut cleared = false;
-    for i in 0..usize::from(g.disp_binds_hi) {
-        let b = g.disp_binds[i];
-        if b.used
-            && b.client == client
-            && node.classes.find(client, b.ctxdma).is_none()
-            && lookup_modeset_ctxdma(g.gpu_id, client, b.ctxdma).is_none()
-        {
-            clear_disp_bind_slot(g, i);
-            cleared = true;
-        }
-    }
-    if cleared {
-        let _ = g.fb_flush();
-    }
+    let goes = |h| h == object || node.classes.context_dma_memory(client, h) == Some(object);
+    ga10x::each_active(|g| disp_instmem_unbind_where(g, client, goes));
+}
+
+/// Unbinds the display bindings of `client` whose context DMA is gone: neither a context DMA of the
+/// class table (what `disp_instmem_bind` binds) nor a host-only modeset context DMA (the raw bind,
+/// whose memory free `purge_and_unbind_modeset` handles). [`unbind_ctxdmas_of`] left those that went with an object
+/// other than their memory, such as the device.
+#[inline(never)]
+fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) {
+    let gpu = g.gpu_id;
+    disp_instmem_unbind_where(g, client, |h| {
+        node.classes.find(client, h).is_none() && lookup_modeset_ctxdma(gpu, client, h).is_none()
+    });
 }
 
 /// Unbinds all hash entries for `client` on client teardown.
 #[inline(never)]
 fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
-    if g.disp_instmem_pa == 0 {
-        return;
-    }
-    let mut cleared = false;
-    let hi = usize::from(g.disp_binds_hi);
-    for i in 0..hi {
-        let b = g.disp_binds[i];
-        if b.used && b.client == client {
-            clear_disp_bind_slot(g, i);
-            cleared = true;
-        }
-    }
-    if cleared {
-        let _ = g.fb_flush();
-    }
+    disp_instmem_unbind_where(g, client, |_| true);
 }
 
 /// Updates an existing `NV01_CONTEXT_DMA` descriptor in `disp_instmem_pa` (`0x0002_0101`).
@@ -16339,7 +16335,7 @@ mod tests {
         let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
         let mut node = Node::new();
         // the program listens for the loss of its GPU on its subdevice
-        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         let mut esc = [0u8; 16];
         (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
         node.classes.events.alloc_os_event(file, &mut esc).unwrap();
@@ -20650,36 +20646,81 @@ mod tests {
         let mut node = Node::new();
         insert_test_ctxdma(&mut node.classes, client, gpu, live);
         insert_test_ctxdma(&mut node.classes, other, gpu, gone);
-        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
-        let flush_reply = [0u8; CTRL_HDR];
-        let bound = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::GSP_RM_CONTROL, &flush_reply)],
-            |gsp| {
-                ga10x::with_test_control_gpu(gpu, gsp, || {
-                    let g = ga10x::get(gpu).unwrap();
-                    g.mem.zero_fb = true;
-                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
-                    g.disp_instmem_pa = 0x10_0000;
-                    for (i, (c, h)) in [(client, live), (client, gone), (other, gone)]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        g.disp_binds[i] = crate::ga10x::DispInstBind {
-                            used: true,
-                            client: c,
-                            ctxdma: h,
-                            chn_num: 1,
-                            hash_slot: i as u16,
-                            inst_32b_idx: i as u16,
-                        };
-                    }
-                    g.disp_binds_hi = 3;
-                    unbind_freed_ctxdmas(g, &node, client);
-                    [g.disp_binds[0].used, g.disp_binds[1].used, g.disp_binds[2].used]
-                })
-            },
-        );
+        let binds = [(client, live), (client, gone), (other, gone)];
+        let bound = with_test_disp_binds(gpu, &binds, true, || {
+            unbind_freed_ctxdmas(ga10x::get(gpu).unwrap(), &node, client);
+        });
         assert_eq!(bound, [true, false, true]);
+    }
+
+    /// Runs `run` on a GPU whose display has the bindings `binds` of `(client, context DMA)`; it needs one FB flush if
+    /// `flushes`, else none. Returns which of the bindings are left.
+    fn with_test_disp_binds(gpu: u32, binds: &[(u32, u32)], flushes: bool, run: impl FnOnce()) -> std::vec::Vec<bool> {
+        let flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        let replies = [(fw::function::GSP_RM_CONTROL, &flush[..])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies[..usize::from(flushes)], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.mem.zero_fb = true;
+                g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                g.disp_instmem_pa = 0x10_0000;
+                for (i, &(client, ctxdma)) in binds.iter().enumerate() {
+                    g.disp_binds[i] = crate::ga10x::DispInstBind {
+                        used: true,
+                        client,
+                        ctxdma,
+                        chn_num: 1,
+                        hash_slot: i as u16,
+                        inst_32b_idx: i as u16,
+                    };
+                    disp_bind_track_mark(gpu, client);
+                }
+                g.disp_binds_hi = binds.len() as u16;
+                run();
+                disp_bind_track_remove_gpu(gpu);
+                let g = ga10x::get(gpu).unwrap();
+                g.disp_binds[..binds.len()].iter().map(|b| b.used).collect()
+            })
+        })
+    }
+
+    /// A free of memory, or of a context DMA, unbinds that context DMA from the display before the native free, which
+    /// gives the memory back. Only for the owner of the client, and not one of other memory.
+    #[test]
+    fn a_context_dma_is_unbound_before_its_memory_goes() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+        let (gpu, owner, client) = (0xd08, 0x9997, 0xc1d0_0080);
+        let (memory, other_memory) = (0x5c00_0d01, 0x5c00_0d02);
+        let (ctxdma, other_ctxdma) = (0x5c00_0c11, 0x5c00_0c12);
+        let mut node = Node::new();
+        let caller = Caller { owner, pid: 0, admin: false, gpu_access: 1, pinned: false };
+        let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+        assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects).0, 0);
+        for (handle, names) in [(memory, ctxdma), (other_memory, other_ctxdma)] {
+            let backing = Backing::Video { offset: 0, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 };
+            let object =
+                Object { client, handle, gpu, size: 0x1000, backing, p2p: 0, device_read_only: false, duped: false };
+            node.classes.memory.insert(object).unwrap();
+            insert_test_entry(&mut node.classes, client, gpu, names, nv_rs_core::rmapi::gpu::Kind::ContextDma, handle);
+            node.classes.rebind_copied_context_dma(client, names);
+            assert_eq!(node.classes.context_dma_memory(client, names), Some(handle));
+        }
+        let mirror = Mirror { gpu, owner, client, parent: client, object: memory, class: 0x40, ..EMPTY };
+        for (caller, object, mirrored, left) in [
+            (owner, memory, false, [false, true]),
+            (owner, memory, true, [false, true]),
+            (owner, ctxdma, false, [false, true]),
+            (owner, other_memory, false, [true, false]),
+            (owner + 1, memory, false, [true, true]),
+        ] {
+            assert!(!mirrored || add(mirror));
+            let bound = with_test_disp_binds(gpu, &[(client, ctxdma), (client, other_ctxdma)], left != [true; 2], || {
+                assert_eq!(pre_free(&mut node, caller, client, client, object), None);
+            });
+            drop_client(gpu, client);
+            assert_eq!(bound, left, "{caller:x} {object:x} {mirrored}");
+        }
     }
 
     fn insert_test_ctxdma<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
@@ -20688,7 +20729,7 @@ mod tests {
         gpu: u32,
         handle: u32,
     ) -> u64 {
-        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma);
+        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma, 0);
         classes.context_dma_object_id(client, handle).unwrap()
     }
 
@@ -20698,6 +20739,7 @@ mod tests {
         gpu: u32,
         handle: u32,
         kind: nv_rs_core::rmapi::gpu::Kind,
+        instance: u32,
     ) {
         classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
@@ -20706,7 +20748,7 @@ mod tests {
                 parent: client,
                 kind,
                 gpu_id: gpu,
-                instance: 0,
+                instance,
                 cache_instance: None,
                 watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
                 va_mode: 0,
@@ -20719,7 +20761,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
-                ctxdma_memory_id: 0,
+                ctxdma_memory_id: u32::from(instance != 0),
                 is_notifier: false,
                 resource_locks: [0; 3],
             })
@@ -20737,7 +20779,7 @@ mod tests {
         let mut node = Node::new();
         // the armed sources are subdevices of the GPU ([`notify_subdevices`] posts only those)
         for (c, h) in [(client, sub), (other, other_sub)] {
-            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         }
         for (c, fd, f) in [(client, 20u32, file), (other, 21, other_file)] {
             let mut esc = [0u8; 16];
