@@ -1940,12 +1940,18 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
+    find_slot_of(client, object, |class| class != CLASS_ROOT)
+}
+
+/// [`find_slot`] for an object of a class `wanted` takes. A retained mirror can have the same handles as a newer one of
+/// another class: this looks past the newer one.
+fn find_slot_of(client: u32, object: u32, wanted: impl Fn(u32) -> bool) -> Option<usize> {
     let t = table();
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT {
+        if m.used && m.client == client && m.object == object && wanted(m.class) {
             return Some(idx);
         }
         cur = m.next;
@@ -5856,8 +5862,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    let mirrors = table();
-    for m in mirrors.iter() {
+    for m in &table()[..mirror_hi()] {
         if !m.used || m.gpu != gpu {
             continue;
         }
@@ -5865,12 +5870,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && mirrors.iter().any(|p| {
-                        p.used
-                            && p.client == m.client
-                            && p.object == m.parent
-                            && is_gsp_channel_class(p.class)
-                    })
+                    && find_slot_of(m.client, m.parent, is_gsp_channel_class).is_some()
             }
             pi::PidQuery::MpsCompute => {
                 m.class == 0x2080
@@ -15871,6 +15871,82 @@ mod tests {
             // nothing past the two sections
             assert!((5..0x1000 / 8).all(|i| word(i) == 0));
         });
+    }
+
+    /// `GET_PIDS` lists the processes in the order of their mirrors in the table, and an object counts when one of the
+    /// mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
+    #[test]
+    fn get_pids_lists_the_holders_in_slot_order() {
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+        const GPU: u32 = 0x0007_0010;
+        const OTHER_GPU: u32 = 0x0007_0011;
+        const DEVICE: u32 = 0x80;
+        const SUBDEVICE: u32 = 0x2080;
+        const CHANNEL: u32 = 0xc56f;
+        const COMPUTE: u32 = 0xc7c0;
+        let mut node = std::boxed::Box::new(Node::new());
+        let mut client = |pid: u32| {
+            let caller = Caller {
+                owner: u64::from(pid),
+                pid,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            };
+            let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+            let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
+            assert_eq!(st.0, 0);
+            root.new
+        };
+        let [a, b, c, d] = [4100, 4200, 4300, 4400].map(&mut client);
+        let mirror = |gpu: u32, client: u32, parent: u32, class: u32| {
+            assert!(add(Mirror { gpu, owner: 1, client, parent, object: class, class, ..EMPTY }));
+        };
+        for client in [a, b, c] {
+            mirror(GPU, client, DEVICE, SUBDEVICE);
+            mirror(GPU, client, DEVICE, CHANNEL);
+            mirror(GPU, client, CHANNEL, COMPUTE);
+        }
+        // the second process exits, and a new one gets its slots
+        drop_client(GPU, b);
+        mirror(GPU, d, DEVICE, SUBDEVICE);
+        mirror(GPU, d, DEVICE, CHANNEL);
+        mirror(GPU, d, CHANNEL, COMPUTE);
+        // a newer mirror of another file with the handles of `a`'s channel, which is no channel
+        assert!(add(Mirror {
+            gpu: OTHER_GPU,
+            owner: 2,
+            client: a,
+            parent: DEVICE,
+            object: CHANNEL,
+            class: DEVICE,
+            ..EMPTY
+        }));
+        // not listed: an object under no channel, one on another GPU, one of a client without a process
+        mirror(GPU, c, DEVICE, 0xc797);
+        mirror(OTHER_GPU, b, DEVICE, SUBDEVICE);
+        mirror(GPU, 0x7fff_0001, DEVICE, SUBDEVICE);
+
+        let ask = |id_type: u32, id: u32| {
+            let mut p = std::vec![0xa5u8; pi::GET_PIDS_PARAMS];
+            wr(&mut p, 0, id_type);
+            wr(&mut p, 4, id);
+            assert_eq!(get_pids(&node, GPU, &mut p), 0);
+            let n = rd(&p, 8) as usize;
+            // the entries past the count keep what the caller sent
+            assert!(p[12 + 4 * n..].iter().all(|&b| b == 0xa5));
+            (0..n).map(|i| rd(&p, 12 + 4 * i)).collect::<std::vec::Vec<_>>()
+        };
+        let got = [ask(0, SUBDEVICE), ask(0, COMPUTE), ask(0, 0xc797), ask(1, COMPUTE)];
+        for client in [a, c, d, 0x7fff_0001] {
+            drop_client(GPU, client);
+        }
+        for client in [a, b] {
+            drop_client(OTHER_GPU, client);
+        }
+        assert_eq!(got[0], [4100, 4400, 4300]);
+        assert_eq!(got[1], [4100, 4400, 4300]);
+        assert!(got[2].is_empty() && got[3].is_empty());
     }
 
     /// Video memory the kernel side takes for itself outside any escape (an HMM root, a modeset scanout buffer)
