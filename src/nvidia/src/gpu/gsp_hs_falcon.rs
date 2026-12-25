@@ -2245,7 +2245,7 @@ mod tests {
             FalconRegs::GA102_GSP.reg_base + flcn_off::MAILBOX0,
             0x8000_0000,
         );
-        let mut bl_buf = [0u8; 112];
+        let mut bl_buf: [u8; 112] = core::array::from_fn(|i| i as u8 + 1);
         idx::put_u32(&mut bl_buf, 32, 4); // ctxDma = 4
         idx::put_u32(&mut bl_buf, 84, 84); // dmemDescSize
         idx::put_u32(&mut bl_buf, 88, 2); // ADDR_FBMEM
