@@ -2075,7 +2075,8 @@ pub(super) fn has_lazy(w: &ManagedWrite, owner: usize) -> bool {
 }
 
 /// `managed_prefetch_gpu` (UVM_MIGRATE to a GPU, `need` `MigrateToGpu`) and `managed_map_accessed_by`
-/// (SET_ACCESSED_BY, `AccessedBy`) over the tracked range `range` within `[base, base + length)` in the tree `token`.
+/// (SET_ACCESSED_BY, `AccessedBy`) over the tracked range `range` within `[*at, end)` in the tree `token`. Where it does
+/// not come to the end, `at` is moved to the block it stopped at (S5 blocks only).
 /// An eager range's every block is mapped from mmap to close in every owner tree, so this only remaps a block whose
 /// translation is missing (a tree that lost it, a test revoke). A lazy range (stage S4b): a migrate gives a block
 /// without backing its backing and maps it (charged to the process); SET_ACCESSED_BY maps populated blocks only
@@ -2086,12 +2087,12 @@ pub(super) fn prefetch(
     r: &ManagedRead,
     range: &ManagedRange,
     token: u64,
-    base: u64,
-    length: u64,
+    at: &mut u64,
+    end: u64,
     need: mm::Need,
 ) -> Result<Prefetched, NvStatus> {
     if is_s5(range) {
-        return s5_prefetch(r, range, token, base, length, need);
+        return s5_prefetch(r, range, token, at, end, need);
     }
     let Some(geo) = geometry(range) else {
         return Ok(Prefetched::All(false));
@@ -2101,7 +2102,7 @@ pub(super) fn prefetch(
         let Some(block) = geo.block(i) else {
             continue;
         };
-        if block.end < base || block.start >= base.saturating_add(length) {
+        if block.end < *at || block.start >= end {
             continue;
         }
         if is_slot_dead(range, i) {
@@ -3401,10 +3402,10 @@ fn try_grant_and_push_chunk(gpu_id: u32) -> Result<bool, ()> {
     }
 }
 
-/// Stage S5 synchronous pool prefill under `nv_rs_rmapi_node_lock`: up to `want` chunks, and no more than `LOW_WATER` in
-/// the pool. At fault-buffer registration (`uvm_r620::gpu_retained`) it makes the very first GPU fault hit a warm
-/// `UvmPmmPool` with zero empty fallbacks; a migrate that emptied the pool gets its next chunks here
-/// ([`EmptyPool::Grow`]), because the refill work waits for the lock the migrate holds.
+/// Stage S5 synchronous pool prefill under `nv_rs_rmapi_node_lock`: until the pool has `want` chunks or `LOW_WATER`, with
+/// at most `want` grants. At fault-buffer registration (`uvm_r620::gpu_retained`) it makes the very first GPU fault hit a
+/// warm `UvmPmmPool` with zero empty fallbacks; a migrate gets its next chunks here ([`EmptyPool::Grow`]), because the
+/// refill work may wait for the lock the migrate holds.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_pool_prefill_locked(gpu_id: u32, want: usize) {
@@ -3412,7 +3413,11 @@ pub(super) fn vram_pool_prefill_locked(gpu_id: u32, want: usize) {
         let should_grant = {
             let mut g = VramPoolGuard::lock();
             let st = vram_pool(&mut g);
-            st.active && st.gpu_id == gpu_id && !st.rm_oom && st.pool.needs_refill()
+            st.active
+                && st.gpu_id == gpu_id
+                && !st.rm_oom
+                && st.pool.needs_refill()
+                && st.pool.free_count() < want
         };
         if !should_grant {
             break;
@@ -5300,7 +5305,7 @@ fn execute_make_resident_gpu_inner(
             &mut scratch.plan,
         );
 
-        // the first pass of a migrate: what it cannot do as well as the second one is left to that
+        // a pass of a migrate without RM's lock: what it cannot do as well as one with it is left to that
         let without_rm = !is_fault_service && !rmapi_lock_held();
         match scratch.plan.outcome() {
             mm::PlanOutcome::NoOp => return S5ExecOutcome::Done,
@@ -6721,9 +6726,9 @@ fn execute_set_accessed_by(
 pub(super) enum Prefetched {
     /// To the end. `true`: PTEs were written and their invalidate is still owed.
     All(bool),
-    /// To this address, and no invalidate is owed for what is before it: the block there needs a chunk, the pool is
-    /// empty and RM may have more.
-    NeedChunk(u64),
+    /// To `at`, and no invalidate is owed for what is before it: the block there needs a chunk, the pool is empty and RM
+    /// may have more.
+    NeedChunk,
 }
 
 /// Stage S5/S6 `UVM_MIGRATE(GPU)` (`Need::MigrateToGpu`) and `UVM_SET_ACCESSED_BY(GPU)` (`Need::AccessedBy`).
@@ -6732,20 +6737,20 @@ fn s5_prefetch(
     r: &ManagedRead,
     range: &ManagedRange,
     token: u64,
-    base: u64,
-    length: u64,
+    at: &mut u64,
+    end: u64,
     need: mm::Need,
 ) -> Result<Prefetched, NvStatus> {
     let Some(geo) = geometry(range) else {
         return Ok(Prefetched::All(false));
     };
+    let base = *at;
     let Some((gpu_id, gpu_minor, pdb)) = ({
         let mut g = PtGuard::lock();
         find_tree_mut(&mut g, token).map(|t| (t.gpu_id, t.gpu_minor, t.pdb()))
     }) else {
         return Err(status::INVALID_STATE);
     };
-    let end = base.saturating_add(length);
     let mut needs_flush = false;
     for i in geo.block_index(base).unwrap_or(0)..(range.nblocks as usize) {
         let Some(block) = geo.block(i) else {
@@ -6759,6 +6764,7 @@ fn s5_prefetch(
         {
             continue;
         }
+        *at = block.start.max(base);
         let mut block_guard = BlockGuard::lock(range.owner, block.window());
         let Some((b, Some(_))) = ensure_slot(range, i, &block) else {
             return Err(status::NO_MEMORY);
@@ -6814,7 +6820,7 @@ fn s5_prefetch(
                     ) {
                         S5ExecOutcome::Done => break,
                         S5ExecOutcome::NeedChunk => {
-                            return Ok(Prefetched::NeedChunk(block.start.max(base)));
+                            return Ok(Prefetched::NeedChunk);
                         }
                         S5ExecOutcome::NeedEvict => {
                             drop(block_guard);
@@ -8072,6 +8078,10 @@ mod r13_tests {
         tree: usize,
         blocks: u64,
         saved: (u32, u32),
+        /// Of every pass: whether it had the RM API node's lock, the blocks it copied and the chunks it got from RM.
+        passes: core::cell::RefCell<Vec<(bool, u64, u64)>>,
+        /// The refill work fills the pool before a pass gets the node's lock.
+        refill: core::cell::Cell<bool>,
         _gpu: crate::ga10x_uvmch::test_gpu::Channel,
     }
 
@@ -8108,24 +8118,57 @@ mod r13_tests {
                 tree,
                 blocks,
                 saved,
+                passes: core::cell::RefCell::default(),
+                refill: core::cell::Cell::default(),
                 _gpu: gpu,
             }
         }
 
-        /// `None`: the ioctl has to be done again with the RM API node's lock.
-        fn migrate_bytes(&self, offset: u64, length: u64) -> Option<NvStatus> {
-            let mut backend = KernelUvmBackend::default();
-            let base = Self::BASE + offset;
-            let st = backend.managed_prefetch_gpu(u64::from(Self::GPU), base, length).ok()?;
-            (!backend.needs_rm_lock).then_some(st)
+        /// The passes `nv_rs_uvm_ioctl` makes for one UVM_MIGRATE. `None`: one needs the RM API node's lock and may
+        /// not have it (`rm`).
+        fn migrate_bytes(&self, offset: u64, length: u64, rm: bool) -> Option<NvStatus> {
+            let mut backend = KernelUvmBackend {
+                migrate: Some(MigratePass::default()),
+                ..KernelUvmBackend::default()
+            };
+            let counters = || {
+                (
+                    S5_GPU_MIGRATIONS.load(Ordering::Relaxed),
+                    VRAM_LEFT.load(Ordering::Relaxed),
+                )
+            };
+            let mut locked = false;
+            loop {
+                if locked && self.refill.get() {
+                    self.fill_pool();
+                }
+                let (copied, left) = counters();
+                let base = Self::BASE + offset;
+                let mut pass = || backend.managed_prefetch_gpu(u64::from(Self::GPU), base, length);
+                let st = if locked { unsafe { with_rmapi_lock(pass) } } else { pass() };
+                let now = counters();
+                let mut passes = self.passes.borrow_mut();
+                passes.push((locked, now.0 - copied, left - now.1));
+                assert!(passes.len() < 1000, "the passes do not come to an end");
+                match backend.next_pass {
+                    0 => return st.ok(),
+                    1 if !rm => return None,
+                    next => locked = next == 1,
+                }
+            }
         }
 
         fn migrate_without_rm(&self, first: u64, blocks: u64) -> Option<NvStatus> {
-            self.migrate_bytes(first * PAGE_2M, blocks * PAGE_2M)
+            self.migrate_bytes(first * PAGE_2M, blocks * PAGE_2M, false)
         }
 
         fn migrate(&self, first: u64, blocks: u64) -> Option<NvStatus> {
-            unsafe { with_rmapi_lock(|| self.migrate_without_rm(first, blocks)) }
+            self.migrate_bytes(first * PAGE_2M, blocks * PAGE_2M, true)
+        }
+
+        /// The blocks copied while the RM API node's lock was held.
+        fn copied_with_rm(&self) -> u64 {
+            self.passes.borrow().iter().filter(|pass| pass.0).map(|pass| pass.1).sum()
         }
 
         /// The pool as the refill work leaves it.
@@ -8198,7 +8241,93 @@ mod r13_tests {
         assert_eq!(m.local(), []);
         VRAM_LEFT.store(4, Ordering::Relaxed);
         assert_eq!(m.migrate(0, 4), Some(status::OK));
-        assert_eq!(m.local(), [0, 1, 2, 3]);
+        assert_eq!((m.local(), m.copied_with_rm()), (vec![0, 1, 2, 3], 0));
+    }
+
+    /// The first prefetch of a fresh range: RM's lock is held for page tables and chunks, never for a copy, and a pass
+    /// without it ends after a few blocks, because another UVM call may wait for it with RM's lock held.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_copies_without_rm() {
+        let m = Migrates::up(&[300, 300], 1000, 1000);
+        assert_eq!(m.migrate(0, 600), Some(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(0..600));
+        // no more than was needed
+        assert_eq!(VRAM_LEFT.load(Ordering::Relaxed), 1000 - 600);
+        assert_eq!(m.copied_with_rm(), 0);
+        for (n, &(locked, copied, granted)) in m.passes.borrow().iter().enumerate() {
+            let most = if locked { 128 } else { 0 };
+            assert!(copied <= 16 && granted <= most, "pass {n}: {locked} {copied} {granted}");
+        }
+        // three page directories of 256 blocks each, and three times a block found the pool empty
+        assert_eq!(m.passes.borrow().iter().filter(|pass| pass.0).count(), 3 + 3);
+    }
+
+    /// The pool may have chunks again when a pass gets RM's lock. The copy is left to the next pass all the same.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_pass_with_rm_does_not_copy_after_a_refill() {
+        let m = Migrates::up(&[2], 1000, 1000);
+        m.refill.set(true);
+        assert_eq!(m.migrate(0, 2), Some(status::OK));
+        assert_eq!((m.local(), m.copied_with_rm()), (vec![0, 1], 0));
+    }
+
+    /// `nv_rs_uvm_file_ioctl` also asks for RM's lock when a deferred TLB flush does not complete, and may do so before
+    /// every pass. Each pass with the lock then still finishes a block.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_ends_when_every_pass_has_the_lock() {
+        let m = Migrates::up(&[4], 1000, 1000);
+        let mut backend = KernelUvmBackend {
+            migrate: Some(MigratePass::default()),
+            ..KernelUvmBackend::default()
+        };
+        let mut pass = || {
+            let gpu = u64::from(Migrates::GPU);
+            let st = backend.managed_prefetch_gpu(gpu, Migrates::BASE, 4 * PAGE_2M);
+            (st.unwrap(), backend.next_pass)
+        };
+        // the first one finds the pool empty and only gets the chunks
+        for done in 0..=4 {
+            let more = done < 4;
+            let want = if more { (status::MORE_PROCESSING_REQUIRED, 2) } else { (status::OK, 0) };
+            assert_eq!(unsafe { with_rmapi_lock(&mut pass) }, want);
+            assert_eq!(m.local(), Vec::from_iter(0..done));
+        }
+    }
+
+    /// A pass goes on where the one before it stopped: it does not fetch back what the migrate itself has evicted.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_of_more_than_the_cap_copies_every_block_once() {
+        let m = Migrates::up(&[50], 20, 1000);
+        assert_eq!(m.migrate(0, 50), Some(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(30..50));
+        assert_eq!(m.passes.borrow().iter().map(|pass| pass.1).sum::<u64>(), 50);
+    }
+
+    /// The table of the ranges is not in the order of their addresses, the passes are.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_goes_through_the_ranges_by_address() {
+        let mut m = Migrates::up(&[20, 20], 1000, 1000);
+        {
+            let mut w = ManagedWrite::lock();
+            let at = |block: u64| Migrates::BASE + block * PAGE_2M;
+            close_range(&mut w, Migrates::OWNER, at(0), at(20));
+            assert_eq!(
+                map_range(&mut w, Migrates::OWNER, ptr::null_mut(), at(40), 20 * PAGE_2M, true),
+                status::OK
+            );
+            let bases = ranges(&w).iter().map(|range| range.base);
+            assert_eq!(bases.collect::<Vec<_>>(), [at(40), at(20)]);
+            m.blocks = 60;
+        }
+        assert_eq!(m.migrate(20, 40), Some(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(20..60));
+        // the pass that made the page directory found enough chunks in the pool
+        assert_eq!(VRAM_LEFT.load(Ordering::Relaxed), 1000 - 40);
     }
 
     /// Without RM's lock a migrate moves what the pool has chunks and the tree has tables for. Then it wants the lock.
@@ -8296,23 +8425,20 @@ mod r13_tests {
             let (p0, i0) = tree.pde0_of(Migrates::BASE).unwrap();
             (local, tree.find_big_child(p0, i0).is_some(), tree.find_child(p0, i0).is_some())
         };
-        assert_eq!(unsafe { with_rmapi_lock(|| m.migrate_bytes(0, PAGES_64K)) }, Some(status::OK));
+        assert_eq!(m.migrate_bytes(0, PAGES_64K, true), Some(status::OK));
         assert_eq!(state(), (vec![], true, false));
 
         vram_pool(&mut VramPoolGuard::lock())
             .pool
             .set_vram_cap_mb(8 * mm::VRAM_CHUNK_MB);
         m.fill_pool();
-        assert_eq!(m.migrate_bytes(PAGES_64K, PAGE_4K), None);
+        assert_eq!(m.migrate_bytes(PAGES_64K, PAGE_4K, false), None);
         assert_eq!(state(), (vec![], true, false));
         rmapi_node::test_node_lock_busy(true);
-        let first_pass = m.migrate_bytes(PAGE_4K, 4 * PAGE_4K);
+        let first_pass = m.migrate_bytes(PAGE_4K, 4 * PAGE_4K, false);
         rmapi_node::test_node_lock_busy(false);
         assert_eq!((first_pass, state().0), (None, vec![]));
-        assert_eq!(
-            unsafe { with_rmapi_lock(|| m.migrate_bytes(PAGE_4K, 4 * PAGE_4K)) },
-            Some(status::OK)
-        );
+        assert_eq!(m.migrate_bytes(PAGE_4K, 4 * PAGE_4K, true), Some(status::OK));
         assert_eq!(state().0, [1, 2, 3, 4]);
     }
 

@@ -799,7 +799,7 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "uvm_migrate_gpu_s5 (managed S5: UVM_MIGRATE to GPU under RmapiNode -> Uvm -> ManagedRead -> Block -> VramPool / Pt / Producer)",
+        name: "uvm_migrate_gpu_s5 (managed S5: UVM_MIGRATE_RANGE_GROUP to GPU, and a pass of UVM_MIGRATE that gets chunks and page tables from RM, under RmapiNode -> Uvm -> ManagedRead -> Block -> VramPool / Pt / Producer)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
@@ -836,7 +836,7 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "uvm_migrate_gpu_no_rm (managed S5: first pass of UVM_MIGRATE to GPU, Uvm -> ManagedRead -> Block -> \
+        name: "uvm_migrate_gpu_no_rm (managed S5: a copying pass of UVM_MIGRATE to GPU, Uvm -> ManagedRead -> Block -> \
                VramPool / Pt / Producer; it never waits for RmapiNode or the refill work, whose holder may wait for Uvm)",
         servicer: false,
         steps: &[

@@ -664,7 +664,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 "User memory access may take mmap_lock under the node mutex",
             )
 
-    def test_uvm_ioctl_two_phase_drops_uvm_lock_before_rm_lock(self):
+    def test_uvm_ioctl_next_pass_drops_uvm_lock_before_rm_lock(self):
         uvm_c = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
         body = c_body(uvm_c, "nv_rs_uvm_ioctl")
         self.assertNotRegex(
@@ -672,26 +672,38 @@ class TestNodeLockOrder(unittest.TestCase):
             r"\bnv_rs_rmapi_node_lock\s*\(",
             "nv_rs_uvm_ioctl must use nv_rs_rmapi_node_lock_interruptible()",
         )
-        esc = re.search(r"\bif\s*\(\s*rc\s*==\s*1\s*&&\s*!\s*need_rm_lock\s*\)\s*\{", body)
-        self.assertIsNotNone(esc, "Missing two-phase escalation block in nv_rs_uvm_ioctl")
-        esc_body = block_body(body, esc.end())
-        ops = re.findall(
-            r"\b(mutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)"
-            r"|nv_rs_rmapi_node_lock_interruptible\s*\(\s*\)"
-            r"|mutex_lock_interruptible\s*\(\s*&nv_rs_uvm_lock\s*\)"
-            r"|nv_rs_rmapi_node_unlock\s*\(\s*\))",
-            esc_body,
-        )
-        normalized = [re.sub(r"\s+", "", op) for op in ops]
+        esc = re.search(
+            r"\bif\s*\(\s*rc\s*==\s*2\s*\|\|\s*\(\s*rc\s*==\s*1\s*&&\s*!\s*need_rm_lock\s*\)\s*\)\s*\{", body)
+        self.assertIsNotNone(esc, "Missing next-pass block in nv_rs_uvm_ioctl")
+
+        def lock_ops(text):
+            ops = re.findall(
+                r"\b(mutex_(?:unlock|lock_interruptible)\s*\(\s*&nv_rs_uvm_lock\s*\)"
+                r"|if\s*\(\s*need_rm_lock\s*\)\s*nv_rs_rmapi_node_unlock\s*\(\s*\)"
+                r"|need_rm_lock\s*&&\s*nv_rs_rmapi_node_lock_interruptible\s*\(\s*\)"
+                r"|nv_rs_rmapi_node_(?:unlock|lock_interruptible)\s*\(\s*\)"
+                r"|need_rm_lock\s*=\s*rc\s*==\s*1|goto\s+next_pass)",
+                text,
+            )
+            return [re.sub(r"\s+", "", op) for op in ops]
+
+        # Both locks go before the next pass takes them again, in the order RM -> UVM.
         self.assertEqual(
-            normalized,
+            lock_ops(block_body(body, esc.end())),
             [
                 "mutex_unlock(&nv_rs_uvm_lock)",
-                "nv_rs_rmapi_node_lock_interruptible()",
-                "mutex_lock_interruptible(&nv_rs_uvm_lock)",
-                "nv_rs_rmapi_node_unlock()",
+                "if(need_rm_lock)nv_rs_rmapi_node_unlock()",
+                "need_rm_lock=rc==1",
+                "gotonext_pass",
             ],
-            f"Two-phase escalation must drop nv_rs_uvm_lock before taking RM lock: {normalized}",
+        )
+        self.assertEqual(
+            lock_ops(body[body.index("next_pass:"):esc.start()]),
+            [
+                "need_rm_lock&&nv_rs_rmapi_node_lock_interruptible()",
+                "mutex_lock_interruptible(&nv_rs_uvm_lock)",
+                "if(need_rm_lock)nv_rs_rmapi_node_unlock()",
+            ],
         )
         # Runtime diagnostic pr_info_ratelimited must run strictly after unlocking both locks.
         last_uvm_unlock = list(re.finditer(r"\bmutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)", body))[-1]
@@ -722,14 +734,16 @@ class TestNodeLockOrder(unittest.TestCase):
             r"(?s)\bcase\s+NV_RS_UVM_MIGRATE\s*:.*?len\s*!=\s*0\s*&&\s*nv_rs_uvm_migrate_is_cpu\(",
             "UVM_MIGRATE len!=0 to the CPU must hold RM lock",
         )
-        # To a GPU it starts without it; a pass that did not succeed must come back as 1.
+        # To a GPU it starts without it: 1 when a pass needs it, 2 when the next one goes on without it.
         funcs = dict(rust_functions(without_comments(
             (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))))
         self.assertRegex(
             funcs["managed_prefetch_gpu"],
-            r"self\.needs_rm_lock\s*=\s*st\s*!=\s*status::OK\s*&&\s*!rmapi_lock_held\(\)",
+            r"self\.next_pass\s*=\s*if\s+st\s*==\s*status::MORE_PROCESSING_REQUIRED\s*\{\s*2\s*\}\s*else\s*\{"
+            r"\s*i32::from\(st\s*!=\s*status::OK\s*&&\s*!rmapi_lock_held\(\)\)",
         )
-        self.assertRegex(funcs["nv_rs_uvm_file_ioctl"], r"if\s+backend\.needs_rm_lock\s*\{\s*1\s*\}")
+        self.assertRegex(
+            funcs["nv_rs_uvm_file_ioctl"], r"if\s+backend\.next_pass\s*!=\s*0\s*\{\s*backend\.next_pass\s*\}")
         # Two-phase opcodes in C must match KernelFile::try_ioctl_without_rm in Rust.
         va_space = (ROOT / "src/nvidia/src/uvm/va_space.rs").read_text(encoding="utf-8")
         try_fn = dict(rust_functions(without_comments(va_space))).get("try_ioctl_without_rm", "")
