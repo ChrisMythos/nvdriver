@@ -1951,6 +1951,7 @@ fn s5_map_into_new_tree(range: &ManagedRange, ti: usize) -> Result<(), NvStatus>
             let Some(chunk) = s5.residency.vram_chunk else {
                 return Err(status::INVALID_STATE);
             };
+            settle_ce_ticket_or_leak(b, s5)?;
             let vid_2m = block.is_full_window() && scratch.masks.gpu_map_vid.is_full();
             let pte_size = if vid_2m {
                 mm::PteSize::Pte2M
@@ -4203,6 +4204,29 @@ fn wait_ce_ticket(_gpu_id: u32, build: u64, payload: u64) -> Result<(u64, u64), 
     Ok((build, payload))
 }
 
+/// Waits for a copy to the block's video memory that may still run, and forgets its ticket. Whoever writes a PTE to
+/// that memory calls it first: stock's mapping push acquires the block's tracker, which holds the copy
+/// (uvm_va_block.c:8315-8322). An error means the copy may never have finished.
+fn settle_ce_ticket(b: &BlockBacking, s5: &mut S5Block) -> Result<(), S5CeErr> {
+    if s5.residency.last_ce_payload != 0 && s5.last_ce_build != 0 {
+        wait_ce_ticket(s5.last_ce_gpu_id, s5.last_ce_build, s5.residency.last_ce_payload)?;
+        if b.flags() & BLOCK_LEAKED == 0 {
+            s5.residency.last_ce_payload = 0;
+            s5.residency.last_ce_session = 0;
+            s5.last_ce_build = 0;
+        }
+    }
+    Ok(())
+}
+
+/// [`settle_ce_ticket`] for a caller that reports a status: the memory of a copy that did not finish is never freed.
+fn settle_ce_ticket_or_leak(b: &BlockBacking, s5: &mut S5Block) -> Result<(), NvStatus> {
+    settle_ce_ticket(b, s5).map_err(|_| {
+        b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
+        status::INVALID_STATE
+    })
+}
+
 /// The methods of [`ce_revoke_and_copy_to_cpu`]'s push. Its first copy is never pipelined, as in stock
 /// (`block_copy_push`, uvm_va_block.c:3765-3774): a push does not wait for earlier work of its own channel
 /// (`push_acquire_tracker_entry`, uvm_push.c:84-86), and a block whose copy to video memory still runs has no mapping
@@ -5523,19 +5547,8 @@ fn execute_make_resident_gpu_inner(
                     if let Err(outcome) = drain_pending_ce(&mut pending_ce, b, s5) {
                         return outcome;
                     }
-                    if s5.residency.last_ce_payload != 0 && s5.last_ce_build != 0 {
-                        if let Err(err) = wait_ce_ticket(
-                            s5.last_ce_gpu_id,
-                            s5.last_ce_build,
-                            s5.residency.last_ce_payload,
-                        ) {
-                            return record_ce_err(b, s5, err);
-                        }
-                        if b.flags() & BLOCK_LEAKED == 0 {
-                            s5.residency.last_ce_payload = 0;
-                            s5.residency.last_ce_session = 0;
-                            s5.last_ce_build = 0;
-                        }
+                    if let Err(err) = settle_ce_ticket(b, s5) {
+                        return record_ce_err(b, s5, err);
                     }
                     match map_vid_into_tree(
                         b,
@@ -6618,23 +6631,7 @@ fn execute_set_accessed_by(
             }
             mm::PlanStep::MapGpuVid { pte_size, prot, .. } => {
                 if let Some(chunk) = s5.residency.vram_chunk {
-                    if s5.residency.last_ce_payload != 0 && s5.last_ce_build != 0 {
-                        if wait_ce_ticket(
-                            s5.last_ce_gpu_id,
-                            s5.last_ce_build,
-                            s5.residency.last_ce_payload,
-                        )
-                        .is_err()
-                        {
-                            b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
-                            return Err(status::INVALID_STATE);
-                        }
-                        if b.flags() & BLOCK_LEAKED == 0 {
-                            s5.residency.last_ce_payload = 0;
-                            s5.residency.last_ce_session = 0;
-                            s5.last_ce_build = 0;
-                        }
-                    }
+                    settle_ce_ticket_or_leak(b, s5)?;
                     let eff_size = if merge_ok { pte_size } else { mm::PteSize::Pte4K };
                     map_vid_into_tree(
                         b,
@@ -7957,6 +7954,26 @@ mod r13_tests {
         idx
     }
 
+    /// A page tree of `owner` on `gpu_id` with an empty root; its index.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn push_tree(owner: usize, gpu_id: u32) -> usize {
+        let mut g = PtGuard::lock();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = owner;
+        tree.gpu_id = gpu_id;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        tree.root_phys = 0x1000;
+        trees(&mut g).push(tree).expect("tree slot")
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn destroy_tree(ti: usize) {
+        let mut pools = SemaphorePoolTable::new();
+        let mut g = PtGuard::lock();
+        tree_at(&mut g, ti).expect("tree").destroy(&mut pools);
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn a_close_skips_the_invalidate_only_for_blocks_the_gpu_never_had_a_pte_for() {
@@ -7966,16 +7983,7 @@ mod r13_tests {
         assert!(set_mode(4, 1));
         let mut w = ManagedWrite::lock();
         let idx = backed_lazy_range(&mut w, OWNER, BASE, 2);
-        let ti = {
-            let mut g = PtGuard::lock();
-            let mut tree = SysmemPageTree::new();
-            tree.active = true;
-            tree.owner = OWNER;
-            tree.gpu_id = 0x00e2;
-            assert_eq!(tree.alloc_page(0), Some(0));
-            tree.root_phys = 0x1000;
-            trees(&mut g).push(tree).expect("tree slot")
-        };
+        let ti = push_tree(OWNER, 0x00e2);
         let range = &ranges(&w).as_slice()[idx];
         let geo = geometry(range).expect("valid geometry");
         let whole = Some((BASE, BASE + 2 * PAGE_2M));
@@ -8006,13 +8014,50 @@ mod r13_tests {
         assert!(populate_block(b, &block));
         assert!(unmap_range_from(range, ti, whole));
 
-        {
-            let mut pools = SemaphorePoolTable::new();
-            let mut g = PtGuard::lock();
-            tree_at(&mut g, ti).expect("tree").destroy(&mut pools);
-        }
+        destroy_tree(ti);
         close_range(&mut w, OWNER, BASE, BASE + 2 * PAGE_2M);
         assert!(!ranges(&w).as_slice()[idx].active);
+        drop(w);
+        s5_module_exit();
+        let _ = set_mode(saved_mode, saved_sys2m);
+    }
+
+    /// A copy to video memory that is not known to be done: a page tree made meanwhile gets no PTE to that memory.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_new_tree_gets_no_pte_to_video_memory_before_the_copy_is_done() {
+        const OWNER: usize = 0xdead_beef_6000;
+        const BASE: u64 = 0x7fbd_6000_0000;
+        const GPU: u32 = 0x00e3;
+        let (saved_mode, saved_sys2m) = (mode(), SYS_2M.load(Ordering::Relaxed));
+        assert!(set_mode(4, 1));
+        let mut w = ManagedWrite::lock();
+        let idx = backed_lazy_range(&mut w, OWNER, BASE, 1);
+        let ti = push_tree(OWNER, GPU);
+        let range = &ranges(&w).as_slice()[idx];
+        let Some((b, Some(s5))) = slot_live_mut(range, 0) else {
+            panic!("no S5 block");
+        };
+        s5.residency.apply_vram_chunk(mm::VramChunk::new(GPU, 5, 0x4000_0000));
+        s5.residency.apply_residency_gpu(&b.live_mask, 0, 0);
+        let slot = || tree_at(&mut PtGuard::lock(), ti).expect("tree").slot(BASE);
+
+        // no channel is up that could finish payload 9 of build 3
+        s5.last_ce_gpu_id = GPU;
+        (s5.last_ce_build, s5.residency.last_ce_payload) = (3, 9);
+        assert_eq!(s5_map_into_new_tree(range, ti), Err(status::INVALID_STATE));
+        assert_eq!(slot(), mm::SlotState::Empty);
+        assert!(s5.residency.gpu_mapped_vid.is_empty());
+        assert_ne!(b.flags() & BLOCK_LEAKED, 0);
+
+        // the same block without a copy
+        b.flags.fetch_and(!BLOCK_LEAKED, Ordering::Release);
+        (s5.last_ce_build, s5.residency.last_ce_payload) = (0, 0);
+        assert_eq!(s5_map_into_new_tree(range, ti), Ok(()));
+        assert!(matches!(slot(), mm::SlotState::Pte2M(_)));
+
+        destroy_tree(ti);
+        close_range(&mut w, OWNER, BASE, BASE + PAGE_2M);
         drop(w);
         s5_module_exit();
         let _ = set_mode(saved_mode, saved_sys2m);
