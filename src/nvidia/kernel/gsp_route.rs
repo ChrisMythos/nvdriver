@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn nv_rs_current_uid() -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rmapi_reclaimable_pool_kib() -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
@@ -2399,9 +2400,11 @@ fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]
             tail_route_is_default(params, 20)
                 && g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None)
         }
-        0x2080_1303 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
-            matches!(idx, 0x09 | 0x12 | 0x16).then_some(0)
-        }),
+        0x2080_1303 => {
+            let host = fb_info_host_indices(g);
+            g.rm_ctrl_cache
+                .try_get_info(class, cmd, params, |idx| host(idx).then_some(0))
+        }
         0x2080_0810 | 0x2080_1109 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None),
         _ => false,
     }
@@ -3696,20 +3699,15 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
-        // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
-        // managed VRAM heap or dynamic BAR1 metric (`0x09`, `0x12`, `0x16`, and `0x1d`/`0x1f`
-        // when dynamic BAR1 is active), answer directly on the host without a GSP-RM RPC.
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when the host answers every requested index
+        // (`fb_info_host_indices`), answer directly without a GSP-RM RPC.
         0x2080_1303 if m.class == 0x2080 && params.len() >= 4 => {
             let count = rd(params, 0) as usize;
-            let dyn_bar1 = g.dyn_bar1.is_active();
+            let host = fb_info_host_indices(g);
             if count > 0
                 && count <= 128
                 && params.len() >= 4 + count * 8
-                && (0..count).all(|i| match rd(params, 4 + i * 8) {
-                    0x09 | 0x12 | 0x16 => true,
-                    0x1d | 0x1f => dyn_bar1,
-                    _ => false,
-                })
+                && (0..count).all(|i| host(rd(params, 4 + i * 8)))
             {
                 let st = patch_fb_info_v2_heap(g, node, m.gpu, params)
                     .err()
@@ -4964,10 +4962,26 @@ fn sync_hwmon_from_gsp_reply(
     }
 }
 
+/// The `FB_GET_INFO_V2` indices the host answers without GSP-RM; [`patch_fb_info_v2_heap`] writes their values.
+/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12 and `HEAP_FREE` 0x16 always, the BAR1 availability
+/// 0x1d/0x1f with an active dynamic BAR1 window, and `HEAP_RECLAIMABLE` 0x44 with a 615 or later GSP-RM: the RM of
+/// 615.71.09 and later answers it on the CPU (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
+fn fb_info_host_indices(g: &Ga10xGpu) -> impl Fn(u32) -> bool + use<> {
+    let (bar1, gmc) = (g.dyn_bar1.is_active(), g.gmc());
+    move |idx| match idx {
+        0x09 | 0x12 | 0x16 => true,
+        0x1d | 0x1f => bar1,
+        0x44 => gmc,
+        _ => false,
+    }
+}
+
 /// Overrides client-VRAM indices (`RAM_SIZE` 0x07 and `TOTAL_RAM_SIZE` 0x08 when capped,
 /// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
 /// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap
 /// `[client_base, client_last]`, effective `vram_limit_bytes`, and `Node`'s live video-memory accounting.
+/// `HEAP_RECLAIMABLE` 0x44 is the system memory in the shrinkable page pools, in KiB, as in stock
+/// (`nv_get_reclaimable_memory_usage`).
 #[inline(never)]
 fn patch_fb_info_v2_heap(
     g: &Ga10xGpu,
@@ -4979,7 +4993,7 @@ fn patch_fb_info_v2_heap(
     if params.len() < 4 + count * 8 {
         return Ok(());
     }
-    let bar1_stats = g.dyn_bar1.stats();
+    let host = fb_info_host_indices(g);
     let mut needs_ram = false;
     let mut needs_total = false;
     let mut needs_free = false;
@@ -4988,10 +5002,16 @@ fn patch_fb_info_v2_heap(
     for i in 0..count {
         match rd(params, 4 + i * 8) {
             0x07 | 0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
+            idx if !host(idx) => {}
             0x09 => needs_total = true,
             0x12 => needs_largest_free = true,
             0x16 => needs_free = true,
-            0x1d | 0x1f if bar1_stats.is_some() => needs_bar1 = true,
+            0x1d | 0x1f => needs_bar1 = true,
+            0x44 => {
+                // SAFETY: reads two counters
+                let kib = unsafe { nv_rs_rmapi_reclaimable_pool_kib() };
+                wr(params, 8 + i * 8, kib as u32);
+            }
             _ => {}
         }
     }
@@ -5031,7 +5051,7 @@ fn patch_fb_info_v2_heap(
         total.max(pma_total),
         free,
         largest_free,
-        bar1_stats,
+        g.dyn_bar1.stats(),
     );
     Ok(())
 }
@@ -18757,6 +18777,98 @@ mod tests {
             assert_eq!(res, Some(0), "{cmd:#x} short params on 0x2080");
             assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params on 0x2080");
         }
+    }
+
+    /// Runs one client's RM control through [`pre`]: what `pre` returned and the RM status.
+    fn control_through_pre(
+        node: &mut Node,
+        (client, owner): (u32, u64),
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        nested: &mut [u8],
+    ) -> (Option<i32>, u32) {
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, object);
+        wr(&mut top, 8, cmd);
+        wr(&mut top, 24, params.len() as u32);
+        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+        let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
+        (handled, rd(&top, 28))
+    }
+
+    /// `HEAP_RECLAIMABLE` (0x44) of `FB_GET_INFO` with a 615 or later GSP-RM is the size of the shrinkable page pools,
+    /// answered without a GSP-RM control: alone, in `cuMemGetInfo`'s request (with the cached 0x10) and through v1.
+    /// 580.178.04 has no such index and leaves it to GSP-RM. A dynamic BAR1 window brings the BAR1 indices.
+    #[test]
+    fn fb_info_heap_reclaimable_is_the_page_pools_without_gsp_rm() {
+        // `nv_rs_rmapi_reclaimable_pool_kib` of tests/kernel-unit/ffi.c
+        const POOL_KIB: u32 = 0x48c0;
+        let _guard = lock_mirror();
+        let (gpu, owner, client, subdev) = (1u32, 0x7791u64, 0xc1e0_0f02u32, 0x2080_0f02u32);
+        let list = |indices: &[u32]| {
+            let mut p = [0u8; 1028];
+            wr(&mut p, 0, indices.len() as u32);
+            for (i, &idx) in indices.iter().enumerate() {
+                wr(&mut p, 4 + i * 8, idx);
+                wr(&mut p, 8 + i * 8, 0xdead_beef);
+            }
+            p
+        };
+        // the transport fails the test when a control is sent
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            gsp.gmc = true;
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.mem.client_base = 0x0600_0000;
+                g.mem.client_last = 0x0600_0000 + (1u64 << 30) - 1;
+                g.rm_ctrl_cache.store_info(0x2080, 0x2080_1303, &list(&[0x10]));
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let mut node = Node::new();
+                let mut ask = |cmd, params: &mut [u8], nested: &mut [u8]| {
+                    control_through_pre(&mut node, (client, owner), subdev, cmd, params, nested)
+                };
+                let mut alone = list(&[0x44]);
+                assert_eq!(ask(0x2080_1303, &mut alone, &mut []), (Some(0), 0));
+                assert_eq!(rd(&alone, 8), POOL_KIB);
+                let mut cuda = list(&[0x16, 0x44, 0x09, 0x10]);
+                assert_eq!(ask(0x2080_1303, &mut cuda, &mut []), (Some(0), 0));
+                assert_eq!(
+                    [8, 16, 24, 32].map(|at| rd(&cuda, at)),
+                    [1 << 20, POOL_KIB, 1 << 20, 0xdead_beef]
+                );
+                let mut v1 = [0u8; 16];
+                wr(&mut v1, 0, 1);
+                wr(&mut v1, 8, 0x1000); // a list pointer; the list is in `nested`
+                let mut nested = [0u8; 8];
+                wr(&mut nested, 0, 0x44);
+                assert_eq!(ask(0x2080_1301, &mut v1, &mut nested), (Some(0), 0));
+                assert_eq!(rd(&nested, 4), POOL_KIB);
+                drop_client(gpu, client);
+            })
+        });
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert!(!g.gmc() && !fb_info_host_indices(g)(0x44) && !fb_info_host_indices(g)(0x1d));
+                let mut r580 = list(&[0x44]);
+                patch_fb_info_v2_heap(g, &mut Node::new(), gpu, &mut r580).unwrap();
+                assert_eq!(rd(&r580, 8), 0xdead_beef);
+                g.dyn_bar1.init_range(1, 1, 0x0980_0000, 256u64 << 20, true).unwrap();
+                assert!(fb_info_host_indices(g)(0x1d) && fb_info_host_indices(g)(0x1f));
+                g.dyn_bar1.clear_and_free();
+            })
+        });
     }
 
     #[test]

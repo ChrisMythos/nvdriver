@@ -2444,11 +2444,24 @@ static inline void nv_rs_ho_pool_mod_reclaimable(struct page *head, long delta_p
 #endif
 }
 
+/* Pages in the two shrinker-backed pools. The order-0 pool has no shrinker and is not in it. */
+static inline u64 nv_rs_rmapi_reclaimable_pool_pages(void)
+{
+    return nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) +
+           nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool);
+}
+
+/* `FB_GET_INFO` `HEAP_RECLAIMABLE`: what stock's `nv_get_reclaimable_memory_usage` (620.73.04 `nv-vm.c:1150`) counts,
+ * in KiB. */
+u64 nv_rs_rmapi_reclaimable_pool_kib(void);
+u64 nv_rs_rmapi_reclaimable_pool_kib(void)
+{
+    return nv_rs_rmapi_reclaimable_pool_pages() << (PAGE_SHIFT - 10);
+}
+
 static inline u64 nv_rs_rmapi_total_pool_pages(void)
 {
-    return nv_rs_sysmem_pool_len() +
-           nv_rs_ho_pool_total_pages(&nv_rs_pat_pool) +
-           nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool);
+    return nv_rs_sysmem_pool_len() + nv_rs_rmapi_reclaimable_pool_pages();
 }
 
 static bool nv_rs_ho_pool_enabled(const struct nv_rs_ho_pool *pool)
@@ -3200,8 +3213,7 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
 static bool nv_rs_rmapi_trim_pools_to(u64 target, u64 before_total, bool preserve_claims)
 {
     if (nv_rs_sysmem_pool_len() > 0) {
-        u64 ho_pages = nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) +
-                       nv_rs_ho_pool_total_pages(&nv_rs_pat_pool);
+        u64 ho_pages = nv_rs_rmapi_reclaimable_pool_pages();
         u64 wb_target = target > ho_pages ? target - ho_pages : 0;
         if (nv_rs_sysmem_pool_len() > wb_target)
             nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, true);
@@ -3215,8 +3227,7 @@ static bool nv_rs_rmapi_trim_pools_to(u64 target, u64 before_total, bool preserv
     if (nv_rs_rmapi_total_pool_pages() > target)
         nv_rs_ho_pool_trim_to(&nv_rs_pat_pool, target, false, false);
     if (!preserve_claims && nv_rs_rmapi_total_pool_pages() > target && nv_rs_sysmem_pool_len() > 0) {
-        u64 ho_pages = nv_rs_ho_pool_total_pages(&nv_rs_wb_ho_pool) +
-                       nv_rs_ho_pool_total_pages(&nv_rs_pat_pool);
+        u64 ho_pages = nv_rs_rmapi_reclaimable_pool_pages();
         u64 wb_target = target > ho_pages ? target - ho_pages : 0;
         if (nv_rs_sysmem_pool_len() > wb_target)
             nv_rs_rmapi_trim_page_pools_impl((unsigned long)wb_target, false);

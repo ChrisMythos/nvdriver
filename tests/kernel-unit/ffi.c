@@ -147,6 +147,7 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+u64 nv_rs_rmapi_reclaimable_pool_kib(void) { return 0x48c0; }
 
 struct nv_rs_fast_nonstall_entry {
     u32 gpu_id;
