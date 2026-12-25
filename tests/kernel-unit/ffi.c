@@ -730,11 +730,14 @@ void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len)
 void *nv_rs_uvm_chunk_alloc_ex(u32 order, bool account, bool zero)
 {
     size_t sz;
+    void *kva;
     (void)account;
     if (order > 9u)
         return NULL;
+    /* aligned to its size, as the buddy allocator's: a 64 KiB or 2 MiB PTE needs that */
     sz = (size_t)4096u << order;
-    return zero ? calloc(1, sz) : malloc(sz);
+    kva = aligned_alloc(sz, sz);
+    return kva && zero ? memset(kva, 0, sz) : kva;
 }
 void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account)
 {

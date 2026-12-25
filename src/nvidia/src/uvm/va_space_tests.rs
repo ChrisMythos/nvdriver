@@ -4026,6 +4026,17 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
             "semaphore_pool_release 20000000 0x42",
         ]
     );
+    // One that did not succeed releases no semaphore: the kernel may begin it again with RM's lock.
+    mock.fail = Some(("managed_prefetch_gpu", status::BUSY_RETRY));
+    assert_eq!(
+        run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig),
+        status::BUSY_RETRY.0
+    );
+    mock.fail = None;
+    assert_eq!(
+        mock.taken(),
+        vec!["managed_prefetch_gpu 101 40000000 40000"]
+    );
 
     // 5. Async UVM_MIGRATE to CPU unmaps GPU PTEs and releases semaphore.
     mig[16..32].copy_from_slice(&CPU_UUID);

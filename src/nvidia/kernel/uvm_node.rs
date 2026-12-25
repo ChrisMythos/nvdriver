@@ -1788,6 +1788,13 @@ impl SysmemPageTree {
         Some((p0, i0))
     }
 
+    /// Whether mapping pages of `window` makes a page table: a directory above it, or its 4 KiB table unless the whole
+    /// window gets one 2 MiB PTE (`leaf_2m`).
+    fn window_needs_table(&self, window: u64, leaf_2m: bool) -> bool {
+        self.pde0_of(window)
+            .is_none_or(|(p0, i0)| !leaf_2m && self.find_child(p0, i0).is_none())
+    }
+
     /// Returns `true` when all `16` 4 KiB PTEs starting at `base_ip` in `small_pt` are readable and zero.
     fn small_chunk_empty(&self, small_pt: usize, base_ip: u32) -> bool {
         let Some(page) = self.pages.as_slice().get(small_pt) else {
@@ -4700,6 +4707,8 @@ struct KernelUvmBackend {
     /// [`Backend::external_map_needs_l2_invalidate`]
     l2_invalidate_at_unmap: bool,
     releasing_file: bool,
+    /// A migrate that began without the RM API node's lock did not succeed: the ioctl is done again with it.
+    needs_rm_lock: bool,
 }
 
 impl KernelUvmBackend {
@@ -4873,6 +4882,12 @@ impl KernelUvmBackend {
 /// block (`uvm_managed::prefetch`; a lazy one populates on a migrate only, stage S4b), eager 4 KiB ranges page by page,
 /// then one Upgrade invalidate when anything was written. A migrate that emptied the VRAM pool fills it here and goes
 /// on with the block it stopped at, so its length is not limited by the pool.
+///
+/// Stock takes no RM lock for UVM_MIGRATE (uvm_migrate.c:881-882). A migrate may therefore come without the RM API
+/// node's lock ([`rmapi_lock_held`]), and does what the fault service does without it too. Where it needs more (RM's
+/// answer or memory, a page table, an invalidate through the runtime worker) it stops with a status other than OK. What
+/// it moved until then stays valid, and its caller begins again with the lock. It never waits for the refill work here:
+/// that needs the node's lock, whose holder may wait for `nv_rs_uvm_lock`.
 #[inline(never)]
 fn managed_map_gpu(
     gpu_va_space: u64,
@@ -4891,14 +4906,19 @@ fn managed_map_gpu(
     };
     {
         let mut g = PtGuard::lock();
-        if let Some(tree) = find_tree_mut(&mut g, gpu_va_space)
-            && let Err(st) = tree.ensure_ready()
-        {
-            return Ok(st);
+        if let Some(tree) = find_tree_mut(&mut g, gpu_va_space) {
+            if tree.tlb_rollback_pending && !rmapi_lock_held() {
+                return Ok(status::BUSY_RETRY);
+            }
+            if let Err(st) = tree.ensure_ready() {
+                return Ok(st);
+            }
         }
     }
-    if matches!(need, nv_rs_core::uvm::managed::Need::MigrateToGpu) {
-        uvm_managed::vram_pool_recheck_oom_locked(gpu_id);
+    if matches!(need, nv_rs_core::uvm::managed::Need::MigrateToGpu)
+        && !uvm_managed::vram_pool_recheck_oom(gpu_id)
+    {
+        return Ok(status::BUSY_RETRY);
     }
     let mut r = ManagedRead::lock();
     let contains = |r: &ManagedRange, va: u64| {
@@ -4908,14 +4928,19 @@ fn managed_map_gpu(
     let end = base.saturating_add(length);
     let (mut index, mut from) = (0usize, base);
     while let Some(range) = ranges(&r).as_slice().get(index) {
-        if range.active
-            && range.tracked
+        let overlaps = range.active
             && (owner == 0 || range.owner == owner)
             && range.base < end
-            && base < range.end()
-        {
+            && base < range.end();
+        if overlaps && !uvm_managed::is_s5(range) && !rmapi_lock_held() {
+            return Ok(status::BUSY_RETRY);
+        }
+        if overlaps && range.tracked {
             match uvm_managed::prefetch(&r, range, gpu_va_space, from, end - from, need) {
                 Ok(uvm_managed::Prefetched::All(c)) => changed |= c,
+                Ok(uvm_managed::Prefetched::NeedChunk(_)) if !rmapi_lock_held() => {
+                    return Ok(status::BUSY_RETRY);
+                }
                 Ok(uvm_managed::Prefetched::NeedChunk(at)) => {
                     // The grants must not run under `managed_sem` (`lock_order.rs`). The table does not change
                     // meanwhile: everything that adds, removes or splits a range holds `nv_rs_uvm_lock`.
@@ -4927,7 +4952,7 @@ fn managed_map_gpu(
                     continue;
                 }
                 Err(st) => {
-                    if uvm_managed::mode() >= 2 {
+                    if uvm_managed::mode() >= 2 && rmapi_lock_held() {
                         let _ = flush_tree_tlb_blocking(gpu_id, pdb, PteUpdate::Upgrade);
                     }
                     return Ok(st);
@@ -6311,7 +6336,9 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
-        managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::MigrateToGpu)
+        let st = managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::MigrateToGpu)?;
+        self.needs_rm_lock = st != status::OK && !rmapi_lock_held();
+        Ok(st)
     }
 
     fn managed_map_accessed_by(
@@ -7705,11 +7732,12 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
                 Ok(rc) => rc,
                 Err(_) => EOPNOTSUPP,
             };
-            if rm_lock_held {
+            let rc = if rm_lock_held {
                 with_rmapi_lock(call_ioctl)
             } else {
                 call_ioctl()
-            }
+            };
+            if backend.needs_rm_lock { 1 } else { rc }
         };
         if !diagnostic.is_null() {
             ptr::write(diagnostic, backend.diagnostic);
@@ -8575,10 +8603,10 @@ mod tests {
     }
 
     /// Forces [`tlb_invalidate_result`] until dropped: no GPU completes an invalidate in a host test.
-    struct TlbInvalidateGuard(Option<bool>);
+    pub(super) struct TlbInvalidateGuard(Option<bool>);
 
     impl TlbInvalidateGuard {
-        fn completes() -> Self {
+        pub(super) fn completes() -> Self {
             Self(TLB_INVALIDATE.with(|cell| cell.replace(Some(true))))
         }
 
@@ -12423,6 +12451,9 @@ mod tests {
 
         let _tlb = TlbInvalidateGuard::completes();
         let mut backend = KernelUvmBackend::default();
+        // only blocks that can be in video memory are migrated without the RM API node's lock
+        assert_eq!(backend.managed_prefetch_gpu(TOKEN, A, B - A), Ok(status::BUSY_RETRY));
+        assert!(core::mem::take(&mut backend.needs_rm_lock));
         let mut map = |from: u64, to: u64| {
             let pte = |va: u64| {
                 let mut pt = PtGuard::lock();
@@ -12431,7 +12462,7 @@ mod tests {
                 let sp = tree.find_child(p0, i0)?;
                 Some(tree.read64(sp, ((va >> 12) & 0x1ff) as u32 * 8).unwrap())
             };
-            let st = backend.managed_prefetch_gpu(TOKEN, from, to - from);
+            let st = unsafe { with_rmapi_lock(|| backend.managed_prefetch_gpu(TOKEN, from, to - from)) };
             let mapped = pte(B).is_some_and(|pte| pte != 0);
             for va in [A, B - PAGE_4K, C, HOLE, D] {
                 assert_eq!(pte(va).unwrap_or(0), 0, "{va:#x}");

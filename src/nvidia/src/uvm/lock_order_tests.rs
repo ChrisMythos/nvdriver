@@ -600,6 +600,22 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     );
     assert!(cpu_fault.steps.contains(&Step::Take(Lock::Pt)));
     assert!(cpu_fault.steps.contains(&Step::Push));
+
+    // 5. uvm_migrate_gpu_no_rm: under Uvm it waits for nothing that needs RmapiNode.
+    let migrate = path("uvm_migrate_gpu_no_rm");
+    assert_eq!(check(migrate), None);
+    for step in migrate.steps {
+        assert!(
+            !matches!(
+                step,
+                Step::Take(Lock::RmapiNode | Lock::ManagedWrite)
+                    | Step::Rpc
+                    | Step::WorkerFallback
+                    | Step::StopRefillWork
+            ),
+            "{step:?}"
+        );
+    }
 }
 
 /// Managed S6: verifies deadlock-freedom of LRU victim eviction & thrashing paths:

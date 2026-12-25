@@ -836,6 +836,32 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
+        name: "uvm_migrate_gpu_no_rm (managed S5: first pass of UVM_MIGRATE to GPU, Uvm -> ManagedRead -> Block -> \
+               VramPool / Pt / Producer; it never waits for RmapiNode or the refill work, whose holder may wait for Uvm)",
+        servicer: false,
+        steps: &[
+            Take(Uvm),
+            Take(VramPool),
+            Drop(VramPool),
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Take(VramPool),
+            Drop(VramPool),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Push,
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(Uvm),
+        ],
+    },
+    Path {
         name: "uvm_s5_block_teardown (managed S5: vm_ops->close / range teardown revokes all trees, waits tracker, frees CPU and releases/quarantines VRAM under leaf VramPool)",
         servicer: false,
         steps: &[

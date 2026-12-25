@@ -717,7 +717,19 @@ class TestNodeLockOrder(unittest.TestCase):
             )
         # Conditional opcodes must inspect their payload.
         self.assertRegex(fn, r"(?s)\bcase\s+0x50\s*:.*?flags\s*==\s*1", "UVM_DISCARD flags==1 must hold RM lock")
-        self.assertRegex(fn, r"(?s)\bcase\s+NV_RS_UVM_MIGRATE\s*:.*?len\s*!=\s*0", "UVM_MIGRATE len!=0 must hold RM lock")
+        self.assertRegex(
+            fn,
+            r"(?s)\bcase\s+NV_RS_UVM_MIGRATE\s*:.*?len\s*!=\s*0\s*&&\s*nv_rs_uvm_migrate_is_cpu\(",
+            "UVM_MIGRATE len!=0 to the CPU must hold RM lock",
+        )
+        # To a GPU it starts without it; a pass that did not succeed must come back as 1.
+        funcs = dict(rust_functions(without_comments(
+            (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))))
+        self.assertRegex(
+            funcs["managed_prefetch_gpu"],
+            r"self\.needs_rm_lock\s*=\s*st\s*!=\s*status::OK\s*&&\s*!rmapi_lock_held\(\)",
+        )
+        self.assertRegex(funcs["nv_rs_uvm_file_ioctl"], r"if\s+backend\.needs_rm_lock\s*\{\s*1\s*\}")
         # Two-phase opcodes in C must match KernelFile::try_ioctl_without_rm in Rust.
         va_space = (ROOT / "src/nvidia/src/uvm/va_space.rs").read_text(encoding="utf-8")
         try_fn = dict(rust_functions(without_comments(va_space))).get("try_ioctl_without_rm", "")

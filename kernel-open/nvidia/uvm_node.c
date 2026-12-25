@@ -1558,7 +1558,12 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  *     no-op/invalid UVM_UNMAP_EXTERNAL, migratable UVM_SET_RANGE_GROUP) under
  *     nv_rs_uvm_lock alone and returns 1 with zero state mutation when RM lock
  *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and re-acquires
- *     nv_rs_rmapi_node_lock -> nv_rs_uvm_lock in canonical order).
+ *     nv_rs_rmapi_node_lock -> nv_rs_uvm_lock in canonical order), or
+ * (c) are a UVM_MIGRATE to a GPU (0x33). It copies and maps under nv_rs_uvm_lock
+ *     alone, so RM calls of other processes do not wait for it, and returns 1
+ *     when it needs RM (video memory, a page table, a TLB flush by the runtime
+ *     worker). The blocks it moved until then stay moved. The semaphore is
+ *     written only by the pass that succeeds.
  *
  * [S] 580.178.04 & 620.73.04 OGKM evidence (zero uvm_rm_locked_call /
  * uvm_va_space_down_read_rm / nvUvmInterface* calls; va_space lock only):
@@ -1574,10 +1579,10 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  * - 0x4a map external sparse: uvm_map_external.c:1171 (va_space.rs: range/gpu check)
  * - 0x50 discard (flags != 1): uvm_policy.c:1059 (no GPU PTE unmap when flags != 1)
  * - 0x51 query residency: 620.73.04 uvm_va_range.c:1215 (va_space + ManagedRead only)
- * - 0x33 migrate (length == 0): uvm_migrate.c:878 (validation + host semaphore only)
+ * - 0x33 migrate: 620.73.04 uvm_migrate.c:881-882 (mmap_lock + va_space lock)
  * - 0x01..0x14, 0x23, 0x38..0x40, 0x43, 0x4c, 0x4d, 0x4f, 0x7ff: tools/MPS/legacy VA
  *
- * RM/GPU/page-table opcodes — 0x19..0x1e, 0x21, 0x25, 0x26, 0x2e, 0x33 (length > 0),
+ * RM/GPU/page-table opcodes — 0x19..0x1e, 0x21, 0x25, 0x26, 0x2e, 0x33 (to the CPU),
  * 0x35, 0x41, 0x44, 0x4e (stock uvm_va_range_device_p2p.c:515 calls RM), 0x50 (flags == 1),
  * and 0x52..0x55 (dma-buf) — always acquire nv_rs_rmapi_node_lock up front.
  */
@@ -1643,11 +1648,11 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
     case NV_RS_UVM_QUERY_RESIDENCY:
     case 0x7ff: /* UVM_IS_8_SUPPORTED */
         return false;
-    case NV_RS_UVM_MIGRATE:
+    case NV_RS_UVM_MIGRATE: /* to a GPU: two-phase, escalates if it needs RM */
         if (size >= 16) {
             u64 len;
             memcpy(&len, buf + 8, sizeof(len));
-            return len != 0;
+            return len != 0 && nv_rs_uvm_migrate_is_cpu(cmd, buf, size);
         }
         return true;
     case 0x50: /* UVM_DISCARD: only flags==1 (UVM_DISCARD_FLAGS_UNMAP) touches GPU PTEs */

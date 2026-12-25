@@ -4366,15 +4366,16 @@ impl Drop for RmapiNodeLockGuard {
 mod test_locks {
     std::thread_local! {
         pub(super) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+        pub(super) static BUSY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_lock() {}
 
-    /// The host has no contention: a try always takes the node mutex.
+    /// A try takes the node mutex, unless [`super::test_node_lock_busy`] says that someone else has it.
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
-        1
+        i32::from(!BUSY.get())
     }
 
     #[unsafe(no_mangle)]
@@ -4383,6 +4384,11 @@ mod test_locks {
             hook();
         }
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_node_lock_busy(busy: bool) {
+    test_locks::BUSY.set(busy);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]

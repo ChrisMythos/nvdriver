@@ -606,7 +606,7 @@ enum SlotView<'a> {
 }
 
 #[inline]
-fn is_s5(range: &ManagedRange) -> bool {
+pub(super) fn is_s5(range: &ManagedRange) -> bool {
     range.s5_enabled || !range.s5.is_null()
 }
 
@@ -3432,22 +3432,25 @@ pub(super) fn vram_pool_prefill_locked(gpu_id: u32, want: usize) {
 #[cfg(nv_rs_edu_guest)]
 pub(super) fn vram_pool_prefill_locked(_gpu_id: u32, _want: usize) {}
 
-/// Before a migrate, under `nv_rs_rmapi_node_lock`: RM refused the last chunk it was asked for, but its memory may have
-/// been freed since. Asks for one, so that `rm_oom` holds for this call.
+/// Before a migrate: RM refused the last chunk it was asked for, but its memory may have been freed since. Asks for one,
+/// so that `rm_oom` holds for this call. False: the caller has to come back with `nv_rs_rmapi_node_lock` for that.
 #[cfg(not(nv_rs_edu_guest))]
-pub(super) fn vram_pool_recheck_oom_locked(gpu_id: u32) {
+pub(super) fn vram_pool_recheck_oom(gpu_id: u32) -> bool {
     let oom = {
         let mut g = VramPoolGuard::lock();
         let st = vram_pool(&mut g);
         st.active && st.gpu_id == gpu_id && st.rm_oom
     };
-    if oom {
+    if oom && rmapi_lock_held() {
         let _ = try_grant_and_push_chunk(gpu_id);
     }
+    !oom || rmapi_lock_held()
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(super) fn vram_pool_recheck_oom_locked(_gpu_id: u32) {}
+pub(super) fn vram_pool_recheck_oom(_gpu_id: u32) -> bool {
+    true
+}
 
 /// Off-stack scratch for `vram_refill_run` and `vram_pool_last_release` (all callers hold
 /// `nv_rs_rmapi_node_lock()`, keeping kernel stack frames well below 1,024 bytes).
@@ -4544,7 +4547,9 @@ fn merge_prepare_2m_pushed(
     Ok(false)
 }
 
-/// Writes VID PTEs (`GENERIC_MEMORY 0x06`, `VOL=0`, `prot`) for `mask` into tree `token`.
+/// Writes VID PTEs (`GENERIC_MEMORY 0x06`, `VOL=0`, `prot`) for `mask` into tree `token`. `expected_pdb`: the fault
+/// service's, which does not keep the tree from going; None: an ioctl's, under `nv_rs_uvm_lock`. An ioctl without the RM
+/// API node's lock makes no page table here, because it could not be in video memory (`vid_pt_alloc`): ENOMEM.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn map_vid_into_tree(
@@ -4568,6 +4573,13 @@ fn map_vid_into_tree(
         && (tree.is_detached() || tree.pdb() != pdb)
     {
         return Err(-19);
+    }
+    if expected_pdb.is_none()
+        && !rmapi_lock_held()
+        && unsafe { nv_rs_uvm_pt_location_vid() }
+        && tree.window_needs_table(window, pte_2m.is_some() && mask.is_full())
+    {
+        return Err(ENOMEM);
     }
     b.note_gpu_pte_write();
     let r = match mm::map_window(tree, window, mask, pte_2m, &pte_4k) {
@@ -5288,6 +5300,8 @@ fn execute_make_resident_gpu_inner(
             &mut scratch.plan,
         );
 
+        // the first pass of a migrate: what it cannot do as well as the second one is left to that
+        let without_rm = !is_fault_service && !rmapi_lock_held();
         match scratch.plan.outcome() {
             mm::PlanOutcome::NoOp => return S5ExecOutcome::Done,
             mm::PlanOutcome::LostOnSessionStop | mm::PlanOutcome::BackingRetained => {
@@ -5297,9 +5311,20 @@ fn execute_make_resident_gpu_inner(
                 return S5ExecOutcome::ChannelErr(-5);
             }
             mm::PlanOutcome::PoolEmptySysmemFallback => {
+                if without_rm {
+                    // the block would stay there: not before the migrate had RM's lock
+                    return S5ExecOutcome::NoMemory;
+                }
                 S5_POOL_EMPTY_FALLBACKS.fetch_add(1, Ordering::Relaxed);
             }
-            mm::PlanOutcome::Planned => {}
+            mm::PlanOutcome::Planned => {
+                let revoke = &scratch.masks.gpu_revoke;
+                if without_rm && !revoke.is_empty() && !revoke.is_full() {
+                    // Part of a 64 KiB PTE may go. Its split needs an invalidate by the runtime worker ([`SplitTlb`]),
+                    // and while RM's lock is busy the whole PTE would stay: the GPU would go on using system memory.
+                    return S5ExecOutcome::NoMemory;
+                }
+            }
         }
 
         let mut did_map = false;
@@ -7959,11 +7984,12 @@ mod r13_tests {
         s5.residency.apply_vram_chunk(mm::VramChunk::new(GPU, 5, 0x4000_0000));
         s5.residency.apply_residency_gpu(&b.live_mask, 0, 0);
         let slot = || tree_at(&mut PtGuard::lock(), ti).expect("tree").slot(BASE);
+        let map = || unsafe { with_rmapi_lock(|| s5_map_into_new_tree(range, ti)) };
 
         // no channel is up that could finish payload 9 of build 3
         s5.last_ce_gpu_id = GPU;
         (s5.last_ce_build, s5.residency.last_ce_payload) = (3, 9);
-        assert_eq!(s5_map_into_new_tree(range, ti), Err(status::INVALID_STATE));
+        assert_eq!(map(), Err(status::INVALID_STATE));
         assert_eq!(slot(), mm::SlotState::Empty);
         assert!(s5.residency.gpu_mapped_vid.is_empty());
         assert_ne!(b.flags() & BLOCK_LEAKED, 0);
@@ -7971,7 +7997,7 @@ mod r13_tests {
         // the same block without a copy
         b.flags.fetch_and(!BLOCK_LEAKED, Ordering::Release);
         (s5.last_ce_build, s5.residency.last_ce_payload) = (0, 0);
-        assert_eq!(s5_map_into_new_tree(range, ti), Ok(()));
+        assert_eq!(map(), Ok(()));
         assert!(matches!(slot(), mm::SlotState::Pte2M(_)));
 
         destroy_tree(ti);
@@ -8021,7 +8047,7 @@ mod r13_tests {
     #[cfg(not(nv_rs_edu_guest))]
     static VRAM_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
-    /// RM's answer to a request for a chunk, under the locks it needs: `managed_sem` must be free.
+    /// RM's answer to a request for a chunk, under the locks it needs: the RM API node's, and `managed_sem` is free.
     #[cfg(not(nv_rs_edu_guest))]
     pub(super) fn vram_grant_override() -> Option<Result<(u32, u64), i32>> {
         unsafe extern "C" {
@@ -8031,6 +8057,7 @@ mod r13_tests {
         if left == u64::MAX {
             return None;
         }
+        assert!(rmapi_lock_held());
         assert_eq!(unsafe { nv_rs_test_uvm_managed_held() }, 0);
         if left == 0 {
             return Some(Err(-12));
@@ -8085,13 +8112,25 @@ mod r13_tests {
             }
         }
 
-        fn migrate(&self, first: u64, blocks: u64) -> Result<NvStatus, Unavailable> {
-            super::super::managed_map_gpu(
-                u64::from(Self::GPU),
-                Self::BASE + first * PAGE_2M,
-                blocks * PAGE_2M,
-                mm::Need::MigrateToGpu,
-            )
+        /// `None`: the ioctl has to be done again with the RM API node's lock.
+        fn migrate_bytes(&self, offset: u64, length: u64) -> Option<NvStatus> {
+            let mut backend = KernelUvmBackend::default();
+            let base = Self::BASE + offset;
+            let st = backend.managed_prefetch_gpu(u64::from(Self::GPU), base, length).ok()?;
+            (!backend.needs_rm_lock).then_some(st)
+        }
+
+        fn migrate_without_rm(&self, first: u64, blocks: u64) -> Option<NvStatus> {
+            self.migrate_bytes(first * PAGE_2M, blocks * PAGE_2M)
+        }
+
+        fn migrate(&self, first: u64, blocks: u64) -> Option<NvStatus> {
+            unsafe { with_rmapi_lock(|| self.migrate_without_rm(first, blocks)) }
+        }
+
+        /// The pool as the refill work leaves it.
+        fn fill_pool(&self) {
+            unsafe { with_rmapi_lock(|| vram_pool_prefill_locked(Self::GPU, usize::MAX)) }
         }
 
         /// The blocks whose PTE is to video memory.
@@ -8128,9 +8167,9 @@ mod r13_tests {
     #[test]
     fn a_migrate_puts_every_block_into_video_memory() {
         let m = Migrates::up(&[300, 40], 1000, 1000);
-        vram_pool_prefill_locked(Migrates::GPU, usize::MAX);
+        m.fill_pool();
         let fallbacks = S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed);
-        assert_eq!(m.migrate(0, 340), Ok(status::OK));
+        assert_eq!(m.migrate(0, 340), Some(status::OK));
         assert_eq!(m.local(), Vec::from_iter(0..340));
         assert_eq!(S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed), fallbacks);
         // no more than was needed
@@ -8143,9 +8182,9 @@ mod r13_tests {
     fn a_migrate_evicts_other_blocks_when_there_is_no_more_video_memory() {
         for (cap, vram) in [(8, 1000), (1000, 8)] {
             let m = Migrates::up(&[8, 5], cap, vram);
-            assert_eq!(m.migrate(0, 8), Ok(status::OK));
+            assert_eq!(m.migrate(0, 8), Some(status::OK));
             assert_eq!(m.local(), Vec::from_iter(0..8));
-            assert_eq!(m.migrate(8, 5), Ok(status::OK));
+            assert_eq!(m.migrate(8, 5), Some(status::OK));
             assert_eq!(m.local(), Vec::from_iter(5..13));
         }
     }
@@ -8155,11 +8194,126 @@ mod r13_tests {
     #[test]
     fn a_migrate_asks_rm_again_after_it_was_out_of_memory() {
         let m = Migrates::up(&[4], 1000, 0);
-        assert_eq!(m.migrate(0, 4), Ok(status::OK));
+        assert_eq!(m.migrate(0, 4), Some(status::OK));
         assert_eq!(m.local(), []);
         VRAM_LEFT.store(4, Ordering::Relaxed);
-        assert_eq!(m.migrate(0, 4), Ok(status::OK));
+        assert_eq!(m.migrate(0, 4), Some(status::OK));
         assert_eq!(m.local(), [0, 1, 2, 3]);
+    }
+
+    /// Without RM's lock a migrate moves what the pool has chunks and the tree has tables for. Then it wants the lock.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_without_rm_stops_where_it_needs_a_table_or_more_chunks() {
+        let m = Migrates::up(&[300], 1000, 1000);
+        m.fill_pool();
+        let tables = || tree_at(&mut PtGuard::lock(), m.tree).expect("tree").pages.len();
+        // no directory yet: made with the lock, so that it can be in video memory
+        assert_eq!(tables(), 1);
+        assert_eq!(m.migrate_without_rm(0, 1), None);
+        assert_eq!((tables(), m.local()), (1, vec![]));
+        assert_eq!(m.migrate(0, 1), Some(status::OK));
+        let made = tables();
+        // 128 chunks were in the pool
+        assert_eq!(m.migrate_without_rm(0, 100), Some(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(0..100));
+        let left = VRAM_LEFT.load(Ordering::Relaxed);
+        assert_eq!(m.migrate_without_rm(0, 200), None);
+        assert_eq!(m.local(), Vec::from_iter(0..128));
+        assert_eq!((tables(), VRAM_LEFT.load(Ordering::Relaxed)), (made, left));
+        assert_eq!(m.migrate(0, 200), Some(status::OK));
+        assert_eq!(m.local(), Vec::from_iter(0..200));
+
+        // the runtime worker runs an invalidate the tree owes, only with the lock
+        let _worker = tests::TlbInvalidateGuard::completes();
+        tree_at(&mut PtGuard::lock(), m.tree).expect("tree").tlb_rollback_pending = true;
+        assert_eq!(m.migrate_without_rm(0, 1), None);
+        assert_eq!(m.migrate(0, 1), Some(status::OK));
+        assert_eq!(m.migrate_without_rm(0, 1), Some(status::OK));
+    }
+
+    /// Without RM's lock a migrate evicts, but it leaves no block in system memory: RM may have memory again.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_without_rm_evicts_but_does_not_fall_back() {
+        let fallbacks = || S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed);
+        {
+            let m = Migrates::up(&[8, 5], 8, 1000);
+            assert_eq!(m.migrate(0, 8), Some(status::OK));
+            assert_eq!(m.migrate_without_rm(8, 5), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(5..13));
+        }
+        {
+            // RM was out of memory and has some again: nothing is evicted before it was asked
+            let m = Migrates::up(&[8, 5], 1000, 8);
+            assert_eq!(m.migrate(0, 9), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(1..9));
+            VRAM_LEFT.store(4, Ordering::Relaxed);
+            assert_eq!(m.migrate_without_rm(9, 1), None);
+            assert_eq!(m.migrate(9, 1), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(1..10));
+        }
+        for (cap, vram) in [(0, 1000), (1000, 0)] {
+            let m = Migrates::up(&[4], cap, vram);
+            // also for blocks that are mapped from system memory already
+            for _ in 0..2 {
+                let before = fallbacks();
+                assert_eq!(m.migrate_without_rm(0, 4), None);
+                assert_eq!(fallbacks(), before);
+                assert_eq!(m.migrate(0, 4), Some(status::OK));
+                assert_eq!(fallbacks(), before + 4);
+            }
+            assert_eq!(m.local(), []);
+        }
+    }
+
+    /// Beside a 64 KiB PTE to system memory: a 4 KiB table is made with RM's lock. So is the split of that PTE, whose
+    /// invalidate needs the lock; without a split the GPU would go on using system memory for the pages that moved.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_without_rm_does_not_split_a_big_pte() {
+        const PAGES_64K: u64 = 16 * PAGE_4K;
+        let _worker = tests::TlbInvalidateGuard::completes();
+        let m = Migrates::up(&[1], 0, 8);
+        // half a window has no 2 MiB chunk
+        close_range(
+            &mut ManagedWrite::lock(),
+            Migrates::OWNER,
+            Migrates::BASE + PAGE_2M / 2,
+            Migrates::BASE + PAGE_2M,
+        );
+        // the pages of the first 64 KiB mapped from video memory, and the window's (64 KiB table, 4 KiB table)
+        let state = || {
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, m.tree).expect("tree");
+            let local: Vec<_> = (0..16)
+                .filter(|&page| {
+                    let pte = tree.read_4k(Migrates::BASE, page);
+                    assert_ne!(pte & mmu_v2::PTE_VALID_TRUE, 0);
+                    pte & (3 << 1) == mmu_v2::PTE_APERTURE_VIDEO_MEMORY
+                })
+                .collect();
+            let (p0, i0) = tree.pde0_of(Migrates::BASE).unwrap();
+            (local, tree.find_big_child(p0, i0).is_some(), tree.find_child(p0, i0).is_some())
+        };
+        assert_eq!(unsafe { with_rmapi_lock(|| m.migrate_bytes(0, PAGES_64K)) }, Some(status::OK));
+        assert_eq!(state(), (vec![], true, false));
+
+        vram_pool(&mut VramPoolGuard::lock())
+            .pool
+            .set_vram_cap_mb(8 * mm::VRAM_CHUNK_MB);
+        m.fill_pool();
+        assert_eq!(m.migrate_bytes(PAGES_64K, PAGE_4K), None);
+        assert_eq!(state(), (vec![], true, false));
+        rmapi_node::test_node_lock_busy(true);
+        let first_pass = m.migrate_bytes(PAGE_4K, 4 * PAGE_4K);
+        rmapi_node::test_node_lock_busy(false);
+        assert_eq!((first_pass, state().0), (None, vec![]));
+        assert_eq!(
+            unsafe { with_rmapi_lock(|| m.migrate_bytes(PAGE_4K, 4 * PAGE_4K)) },
+            Some(status::OK)
+        );
+        assert_eq!(state().0, [1, 2, 3, 4]);
     }
 
     #[test]
