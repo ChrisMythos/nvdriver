@@ -3207,6 +3207,13 @@ pub(crate) fn pre(
     pre_for_file(node, engine, owner, owner, control_node, escape, top, params, nested)
 }
 
+/// Whether the native path takes a call of `escape` with a block of `size` bytes on this node; it refuses others before
+/// it looks at them.
+fn native_accepts(escape: u32, size: usize, control_node: bool) -> bool {
+    use nv_rs_core::rmapi::escape::{route, Route};
+    matches!(route(escape, size, control_node, 0), Route::Accept { .. })
+}
+
 /// [`pre`] for an ioctl of the file `file_owner` (the issuing fd, which may be registered to `owner`'s control
 /// file): the R620 reply translations follow that file's own negotiation.
 #[allow(clippy::too_many_arguments)]
@@ -3233,19 +3240,17 @@ pub(crate) fn pre_for_file(
             }
         }
         let in_mirror = object != client && find(client, object).is_some();
+        let accepted = native_accepts(escape, top.len(), control_node);
         if object != client {
             if let Some(st) = pre_free(node, owner, client, parent, object) {
                 wr(top, 12, st);
                 return Some(0);
             }
+            if accepted {
+                unbind_ctxdmas_of(node, owner, client, object);
+            }
         }
-        // only an RM_FREE the native path accepts (size, node)
-        if (object == client || in_mirror)
-            && matches!(
-                nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
-                nv_rs_core::rmapi::escape::Route::Accept { .. }
-            )
-        {
+        if (object == client || in_mirror) && accepted {
             free_channel_groups_first(
                 node,
                 engine,
@@ -3265,6 +3270,9 @@ pub(crate) fn pre_for_file(
             if let Some(st) = pre_free(node, owner, client, rd(top, 4), object) {
                 wr(top, 0x14, st);
                 return Some(0);
+            }
+            if native_accepts(escape, top.len(), control_node) {
+                unbind_ctxdmas_of(node, owner, client, object);
             }
         }
         return None;
@@ -6609,8 +6617,7 @@ fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
 }
 
 /// Before nvdriver frees `client`'s `object` (NV_ESC_RM_FREE, or VID_HEAP_CONTROL FREE / HW_FREE): free a host-only
-/// modeset ContextDma here, free the GA10x channels that use the object, unmap a sparse virtual range, and unbind the
-/// object's context DMAs from the display.
+/// modeset ContextDma here, free the GA10x channels that use the object, and unmap a sparse virtual range.
 /// `Some(status)`: the free is answered here with it.
 #[inline(never)]
 fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) -> Option<u32> {
@@ -6655,20 +6662,13 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
             }
         }
     }
-    if object == client {
+    if object == client || find(client, object).is_some() {
         return None;
     }
-    if find(client, object).is_none() {
-        if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object)
-            .or_else(|| pre_free_virtual_sparse(node, client, parent, object, owner))
-        {
-            return Some(st);
-        }
+    if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
+        return Some(st);
     }
-    if node.server.client_owner(client) == Some(owner) {
-        unbind_ctxdmas_of(node, client, object);
-    }
-    None
+    pre_free_virtual_sparse(node, client, parent, object, owner)
 }
 
 
@@ -10545,12 +10545,13 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     disp_instmem_unbind_where(g, client, |h| h == h_ctxdma);
 }
 
-/// Before the native free of `client`'s context DMA or memory `object`: unbinds the context DMA, or those that name the
-/// memory, which the free takes with it (`ctxdmaConstruct`'s `refAddDependant`). Stock's `_ctxdmaDestruct` starts with
-/// the same unbind, so the display engine lets go of the memory before the memory goes back.
+/// Before the native free of `client`'s context DMA or memory `object` for `owner`: unbinds the context DMA, or those
+/// that name the memory, which the free takes with it (`ctxdmaConstruct`'s `refAddDependant`). Stock's
+/// `_ctxdmaDestruct` starts with the same unbind, so the display engine lets go of the memory before the memory goes
+/// back. Only for a free that the native path does not refuse.
 #[inline(never)]
-fn unbind_ctxdmas_of(node: &Node, client: u32, object: u32) {
-    if !disp_bind_may_have_client(client) {
+fn unbind_ctxdmas_of(node: &Node, owner: u64, client: u32, object: u32) {
+    if !disp_bind_may_have_client(client) || node.server.client_owner(client) != Some(owner) {
         return;
     }
     let goes = |h| h == object || node.classes.context_dma_memory(client, h) == Some(object);
@@ -20685,7 +20686,8 @@ mod tests {
     }
 
     /// A free of memory, or of a context DMA, unbinds that context DMA from the display before the native free, which
-    /// gives the memory back. Only for the owner of the client, and not one of other memory.
+    /// gives the memory back. Not one of other memory, and none for a free that the native path refuses: of another
+    /// owner, on a device node, or from the heap of a guest.
     #[test]
     fn a_context_dma_is_unbound_before_its_memory_goes() {
         use nv_rs_core::rmapi::memory::{Backing, Object};
@@ -20707,19 +20709,42 @@ mod tests {
             assert_eq!(node.classes.context_dma_memory(client, names), Some(handle));
         }
         let mirror = Mirror { gpu, owner, client, parent: client, object: memory, class: 0x40, ..EMPTY };
-        for (caller, object, mirrored, left) in [
-            (owner, memory, false, [false, true]),
-            (owner, memory, true, [false, true]),
-            (owner, ctxdma, false, [false, true]),
-            (owner, other_memory, false, [true, false]),
-            (owner + 1, memory, false, [true, true]),
-        ] {
+        let rm_free = |object| {
+            let mut top = std::vec![0u8; 0x10];
+            (wr(&mut top, 0, client), wr(&mut top, 4, client), wr(&mut top, 8, object));
+            (0x29, top)
+        };
+        let vid_heap = |function, handle_at, guest_heap| {
+            let mut top = std::vec![0u8; 0xb8];
+            let words = [(0, client), (4, client), (8, function), (0x10, guest_heap), (0x30, 1), (handle_at, memory)];
+            words.into_iter().for_each(|(at, value)| wr(&mut top, at, value));
+            (0x4a, top)
+        };
+        let (gone, stays, all) = ([false, true], [true, false], [true, true]);
+        for (i, (caller, control_node, (escape, mut top), mirrored, left)) in [
+            (owner, true, rm_free(memory), false, gone),
+            (owner, true, rm_free(memory), true, gone),
+            (owner, true, rm_free(ctxdma), false, gone),
+            (owner, true, rm_free(other_memory), false, stays),
+            (owner, true, vid_heap(3, 0x2c, 0), false, gone),
+            (owner, true, vid_heap(20, 0x28, 0), false, gone),
+            (owner + 1, true, rm_free(memory), false, all),
+            (owner, false, rm_free(memory), false, all),
+            (owner, false, vid_heap(3, 0x2c, 0), false, all),
+            (owner, true, vid_heap(3, 0x2c, 1), false, all),
+            (owner, true, vid_heap(20, 0x28, 1), false, all),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(!mirrored || add(mirror));
-            let bound = with_test_disp_binds(gpu, &[(client, ctxdma), (client, other_ctxdma)], left != [true; 2], || {
-                assert_eq!(pre_free(&mut node, caller, client, client, object), None);
+            let bound = with_test_disp_binds(gpu, &[(client, ctxdma), (client, other_ctxdma)], left != all, || {
+                let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+                let answer = pre(&mut node, &mut engine, caller, control_node, escape, &mut top, &mut [], &mut []);
+                assert_eq!(answer, None, "{i}");
             });
             drop_client(gpu, client);
-            assert_eq!(bound, left, "{caller:x} {object:x} {mirrored}");
+            assert_eq!(bound, left, "{i}");
         }
     }
 
