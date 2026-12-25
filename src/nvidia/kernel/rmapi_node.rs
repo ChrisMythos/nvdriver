@@ -4367,23 +4367,62 @@ mod test_locks {
     std::thread_local! {
         pub(super) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
         pub(super) static BUSY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(super) static HELD: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(super) static WATCH: core::cell::Cell<Option<std::boxed::Box<dyn FnMut(bool)>>> =
+            const { core::cell::Cell::new(None) };
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_node_lock() {}
+    extern "C" fn nv_rs_rmapi_node_lock() {
+        HELD.set(true);
+    }
 
     /// A try takes the node mutex, unless [`super::test_node_lock_busy`] says that someone else has it.
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
-        i32::from(!BUSY.get())
+        let free = !BUSY.get();
+        HELD.set(free);
+        i32::from(free)
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_unlock() {
+        unlocked(false);
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_node_unlock_to_waiters() {
+        unsafe extern "C" {
+            fn nv_rs_test_uvm_locks_free() -> bool;
+        }
+        assert!(unsafe { nv_rs_test_uvm_locks_free() }, "a UVM lock is held during a wait for other programs");
+        unlocked(true);
+    }
+
+    fn unlocked(to_waiters: bool) {
+        HELD.set(false);
         if let Some(hook) = AFTER_UNLOCK.take() {
             hook();
         }
+        if let Some(mut watch) = WATCH.take() {
+            watch(to_waiters);
+            WATCH.set(Some(watch));
+        }
     }
+}
+
+/// Whether `nv_rs_rmapi_node_lock()` is held.
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_node_lock_held() -> bool {
+    test_locks::HELD.get()
+}
+
+/// `watch` runs after every unlock during `f`, with the lock free. It gets whether the unlock was one to waiters.
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_watch_node_unlocks(watch: impl FnMut(bool) + 'static, f: impl FnOnce()) {
+    test_locks::WATCH.set(Some(std::boxed::Box::new(watch)));
+    f();
+    test_locks::WATCH.set(None);
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -6881,10 +6920,10 @@ pub(crate) const UVM_VRAM_BATCH_CAP: usize = 64;
 static mut UVM_VRAM_SCRUB_EXTENTS: [(u64, u64); UVM_VRAM_BATCH_CAP] = [(0, 0); UVM_VRAM_BATCH_CAP];
 #[cfg(not(nv_rs_edu_guest))]
 static mut UVM_VRAM_RECYCLE_SLABS: [(u32, u64); UVM_VRAM_BATCH_CAP] = [(0, 0); UVM_VRAM_BATCH_CAP];
-/// Bytes of queued scrubs that a recycle batch may wait for: as many as a full batch zeroes itself (2.2 ms at 60 GB/s).
+/// Bytes of queued scrubs that a recycle batch may wait for: one chunk (35 us at 60 GB/s), as much as the refill work
+/// zeroes itself per hold of the RM API lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) const UVM_VRAM_RECYCLE_BACKLOG: u64 =
-    UVM_VRAM_BATCH_CAP as u64 * nv_rs_core::uvm::mmu_v2::PAGE_2M;
+pub(crate) const UVM_VRAM_RECYCLE_BACKLOG: u64 = nv_rs_core::uvm::mmu_v2::PAGE_2M;
 
 /// Releases or quarantines a 2 MiB UVM VRAM chunk granted by [`uvm_vram_grant_2m_locked`].
 /// Caller holds `nv_rs_rmapi_node_lock()`.

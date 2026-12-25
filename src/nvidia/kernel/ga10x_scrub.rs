@@ -908,9 +908,11 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use core::ffi::c_void;
+    use nv_rs_core::rmapi::memory::{Backing, Object};
+    use nv_rs_core::rmapi::server::INTERNAL_CLIENT_UVM_VRAM;
 
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
@@ -933,7 +935,7 @@ mod tests {
             }
             check_pushes(g, BURST);
             for i in BURST..3 * GPFIFO_ENTRIES {
-                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, i + 1 - BURST).expect("one scrub ends");
+                scrubs_end(g, i + 1 - BURST);
                 assert_eq!(submit_range(g, 0, BYTES), Ok(()), "free {i}");
                 assert_eq!(word(g, SEM_OFF), i + 1 - BURST, "a push over the semaphore");
             }
@@ -962,7 +964,7 @@ mod tests {
             assert_eq!((g.scrub.last_submit, noted_len(), is_active(g)), (queued, 0, true));
             // room for exactly this batch
             let ended = queued + BATCH - GPFIFO_ROOM;
-            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, ended).expect("scrubs end");
+            scrubs_end(g, ended);
             assert_eq!(submit_ranges(g, &extents), Ok(()));
             assert_eq!(inflight(g), Ok(GPFIFO_ROOM));
         });
@@ -973,8 +975,6 @@ mod tests {
     #[test]
     fn managed_chunks_are_freed_not_recycled_behind_a_backlog() {
         use crate::rmapi_node::{self, UVM_VRAM_RECYCLE_BACKLOG};
-        use nv_rs_core::rmapi::memory::{Backing, Object};
-        use nv_rs_core::rmapi::server::INTERNAL_CLIENT_UVM_VRAM;
         const GPU: u32 = 0x7777_00f8;
         const CHUNK: u64 = 2 << 20;
         const FRAME: u64 = 0x1_0000;
@@ -982,29 +982,13 @@ mod tests {
         let rm = rmapi_node::test_rmapi_node();
         with_test_ring(GPU, |g| {
             // the batches' own scrubs (the first pushes of the ring) end at once, the queue before them does not move
-            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, 100).expect("semaphore");
+            scrubs_end(g, 100);
             // SAFETY: the node lives until the end of the test, which alone uses it, never during a call below.
             let memory = || unsafe { &mut (*rm.node).classes.memory };
             assert!(memory().arm_scrub(GPU));
             let recycle = |slabs: [u32; 2]| {
                 for slab in slabs {
-                    let object = Object {
-                        client: INTERNAL_CLIENT_UVM_VRAM,
-                        handle: slab,
-                        gpu: GPU,
-                        size: CHUNK,
-                        backing: Backing::Video {
-                            offset: u64::from(slab) * CHUNK,
-                            bytes: CHUNK,
-                            page: CHUNK,
-                            pte_kind: 0,
-                            scatter_id: 0,
-                        },
-                        p2p: 0,
-                        device_read_only: false,
-                        duped: false,
-                    };
-                    memory().insert(object).expect("chunk");
+                    memory().insert(managed_chunk(GPU, slab)).expect("chunk");
                 }
                 let mut out = [(0, 0); 2];
                 // SAFETY: the node is only used in here now.
@@ -1026,6 +1010,32 @@ mod tests {
         });
     }
 
+    /// RM's object of a 2 MiB chunk of managed memory, at the address that `slab` counts.
+    pub(crate) fn managed_chunk(gpu: u32, slab: u32) -> Object {
+        const CHUNK: u64 = 2 << 20;
+        Object {
+            client: INTERNAL_CLIENT_UVM_VRAM,
+            handle: slab,
+            gpu,
+            size: CHUNK,
+            backing: Backing::Video {
+                offset: u64::from(slab) * CHUNK,
+                bytes: CHUNK,
+                page: CHUNK,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    /// The copy engine has done the scrubs up to `seq`.
+    pub(crate) fn scrubs_end(g: &mut Ga10xGpu, seq: u32) {
+        g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, seq).expect("semaphore");
+    }
+
     /// Entry `i` of the GPFIFO names slot `i` of the pushbuffer, whose push releases the semaphore with `i + 1`.
     fn check_pushes(g: &Ga10xGpu, count: u32) {
         for i in 0..count {
@@ -1044,7 +1054,7 @@ mod tests {
 
     /// Runs `test` on a GPU with an active scrubber: its ring is system memory, its USERD is reached through the BAR0
     /// window of the register fixture.
-    fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
+    pub(crate) fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
         // SAFETY: a fresh fixture PCI handle, closed at the end of the test.
         let dma_pci = unsafe { fixture_pci_create() };
         assert!(!dma_pci.is_null());

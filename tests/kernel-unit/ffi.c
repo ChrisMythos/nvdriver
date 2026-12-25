@@ -661,6 +661,25 @@ void nv_rs_uvm_vram_pool_lock_release(void)
         abort();
 }
 
+/* Whether none of the UVM locks above is held. */
+bool nv_rs_test_uvm_locks_free(void)
+{
+    pthread_mutex_t *const locks[] = { &test_uvm_pt_mutex, &test_uvm_kchan_mutex, &test_uvm_r620_fault_mutex,
+                                       &test_uvm_r620_intr_lock, &test_uvm_vram_pool_lock };
+
+    for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) {
+        if (pthread_mutex_trylock(locks[i]))
+            return false;
+        pthread_mutex_unlock(locks[i]);
+    }
+    for (u32 i = 0; i < 64; i++) {
+        if (!nv_rs_uvm_block_trylock(i))
+            return false;
+        nv_rs_uvm_block_unlock(i);
+    }
+    return nv_rs_test_uvm_managed_held() == 0;
+}
+
 void *nv_rs_uvm_dev_get(u32 gpu_id) { (void)gpu_id; return NULL; }
 void nv_rs_uvm_dev_put(void *dev_ptr)
 {

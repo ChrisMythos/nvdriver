@@ -108,6 +108,9 @@ pub enum Step {
     /// The wait for the oldest of several queued copies (`finish_fault_batch_maps`, for the fault service and for a
     /// migrate to the GPU): takes and drops [`Lock::Producer`] per poll.
     WaitQueuedCopy,
+    /// The refill work's wait, after it dropped [`Lock::RmapiNode`], until a program that waits for that lock has it
+    /// (`nv_rs_rmapi_node_unlock_to_waiters`).
+    YieldRmapiNode,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,
     /// `nv_rs_irq_quiesce` / `nv_rs_irq_close`: disables the IRQ and calls `synchronize_irq`, waiting for
@@ -708,9 +711,14 @@ pub const PATHS: &[Path] = &[
     },
     // ---- managed plan S5: VRAM residency with CE migration (`uvm_managed=3`) ----
     Path {
-        name: "vram_pool_refill_work (managed S5: dedicated refill work takes RmapiNode blocking with zero UVM locks, grants up to HIGH_WATER, pushes under leaf VramPool)",
+        name: "vram_pool_refill_work (managed S5: dedicated refill work takes RmapiNode blocking with zero UVM locks, for a few chunks at a time, grants up to HIGH_WATER, pushes under leaf VramPool)",
         servicer: false,
         steps: &[
+            Take(RmapiNode),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(RmapiNode),
+            YieldRmapiNode,
             Take(RmapiNode),
             Take(VramPool),
             Drop(VramPool),
@@ -1210,6 +1218,8 @@ pub enum Violation {
     /// Step `at` waits for a queued copy under `managed_sem` or a lock behind it. Several copies may be ahead of that
     /// one, and the finish takes `managed_sem` next: a writer waiting between the two holds would be a deadlock.
     CopyWaitUnder { at: usize, lock: Lock },
+    /// Step `at` lets other programs take the RM API node's lock first and sleeps meanwhile, with a lock held.
+    YieldUnder { at: usize, lock: Lock },
 }
 
 /// The locks no RPC may be made under (plan S4a: "No GSP-RM RPC is made under managed_sem or a block mutex"; the
@@ -1366,6 +1376,11 @@ pub fn check(p: &Path) -> Option<Violation> {
                     .find(|l| l.rank() >= ManagedRead.rank())
                 {
                     return Some(Violation::CopyWaitUnder { at, lock });
+                }
+            }
+            YieldRmapiNode => {
+                if let Some(lock) = held[..n].iter().flatten().copied().next() {
+                    return Some(Violation::YieldUnder { at, lock });
                 }
             }
             StopPoller | QuiesceFaultIrq | StopNrWork => {

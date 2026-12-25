@@ -355,8 +355,9 @@ int nv_rs_rmapi_node_trylock(void)
 {
     return mutex_trylock(&nv_rs_rmapi_lock);
 }
+/* noinline: tools/hotpath_probe_plan.py measures the holds with a probe on it. */
 void nv_rs_rmapi_node_unlock(void);
-void nv_rs_rmapi_node_unlock(void)
+noinline void nv_rs_rmapi_node_unlock(void)
 {
     mutex_unlock(&nv_rs_rmapi_lock);
 }
@@ -364,6 +365,23 @@ bool nv_rs_rmapi_lock_is_contended(void);
 bool nv_rs_rmapi_lock_is_contended(void)
 {
     return atomic_read(&nv_rs_rmapi_lock_waiters) > 0;
+}
+/* Unlock for a worker that takes the lock again at once: it would win every time against a waiter that has yet to see
+ * the lock free or to wake up. Waits until one of the waiters has the lock, at most about 0.5 ms. It does not wait for
+ * all of them: with several busy callers there is always one, and the worker has to get its turn too. The caller holds
+ * no other lock and may sleep. */
+void nv_rs_rmapi_node_unlock_to_waiters(void);
+void nv_rs_rmapi_node_unlock_to_waiters(void)
+{
+    int i;
+
+    nv_rs_rmapi_node_unlock();
+    for (i = 0; i < 20 && nv_rs_rmapi_lock_is_contended() && !mutex_is_locked(&nv_rs_rmapi_lock); i++) {
+        if (i < 10)
+            udelay(1);
+        else
+            usleep_range(20, 50);
+    }
 }
 /* Dedicated leaf spinlock guarding the lock-decoupled 0x00da SemaphoreSurface
  * fast table in gsp_route.rs. Using a real Linux spinlock disables preemption

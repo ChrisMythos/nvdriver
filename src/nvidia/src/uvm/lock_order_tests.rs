@@ -404,6 +404,13 @@ fn the_checker_catches_each_violation() {
         ),
         None
     );
+    assert_eq!(
+        bad(&[Take(VramPool), YieldRmapiNode, Drop(VramPool)], false),
+        Some(Violation::YieldUnder {
+            at: 1,
+            lock: VramPool
+        })
+    );
     assert_eq!(bad(&[Drop(Pt)], false), Some(Violation::NotHeld { at: 0 }));
     assert_eq!(bad(&[Take(Pt)], false), Some(Violation::Leaked));
     // a runtime-worker fallback under managed_sem for writing or a block is allowed (mode 3 pushes; the fallback runs

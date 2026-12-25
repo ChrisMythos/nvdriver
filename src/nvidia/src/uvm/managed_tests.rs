@@ -1490,6 +1490,7 @@ fn s5_vram_pool_watermarks_cap_and_quarantine() {
 
     // Fill to HIGH_WATER = 256.
     for i in 0..VRAM_POOL_HIGH_WATER as u32 {
+        assert_eq!(pool.nearly_empty(), i < 64, "{i}");
         assert_eq!(
             pool.push_refilled(VramChunk::new(0, i + 1, u64::from(i + 1) * VA_BLOCK_SIZE)),
             Ok(())
@@ -1587,6 +1588,7 @@ fn s5_vram_pool_watermarks_cap_and_quarantine() {
         );
     }
     assert!(!pool.needs_refill(), "cap reached: must not spin refilling");
+    assert!(!pool.nearly_empty(), "8 of the 8 chunks allowed");
     assert_eq!(
         pool.push_refilled(VramChunk::new(0, 9, 9 * VA_BLOCK_SIZE)),
         Err(PoolPushError::CapExceeded)

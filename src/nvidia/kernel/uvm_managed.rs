@@ -94,6 +94,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock_to_waiters();
 }
 
 /// The `uvm_managed` mode in effect (0, 1 or 2) and `uvm_managed_sys2m`, set once by `nv_rs_uvm_node_init`: the
@@ -3167,6 +3169,41 @@ impl VramPoolState {
         Some((item.gpu_id, slab_id, quarantine))
     }
 
+    /// Takes the chunks freed first, as many as `out` holds and all of one GPU; how many it took.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn pop_pending_into(&mut self, out: &mut [(u32, u32, bool)]) -> usize {
+        let gpu = self.peek_pending_gpu();
+        let mut n = 0usize;
+        while n < out.len()
+            && self.peek_pending_gpu() == gpu
+            && let Some(item) = self.pop_pending()
+        {
+            out[n] = item;
+            n += 1;
+        }
+        n
+    }
+
+    /// Whether the pool has room for the chunk freed first.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn pool_misses_next_pending(&self) -> bool {
+        self.active
+            && self.peek_pending_gpu() == Some(self.gpu_id)
+            && self.pool.refill_budget() > 0
+    }
+
+    /// Whether the refill work has more to do. `grants`: RM still has chunks. If not, a pool that runs low starts it
+    /// again.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn refill_work_left(&mut self, grants: bool) -> bool {
+        let left =
+            self.pending_len > 0 || (grants && self.active && self.pool.refill_budget() > 0);
+        if !left {
+            self.pool.finish_refill();
+        }
+        left
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     fn upgrade_pending_to_quarantine(&mut self, gpu_id: u32) {
         if self.pending_buf.is_null() {
@@ -3528,9 +3565,10 @@ static mut VRAM_REFILL_POPPED: [(u32, u32, bool); VRAM_REFILL_BATCH_LIMIT] =
     [(0, 0, false); VRAM_REFILL_BATCH_LIMIT];
 #[cfg(not(nv_rs_edu_guest))]
 static mut VRAM_REFILL_SLABS: [u32; VRAM_REFILL_BATCH_LIMIT] = [0; VRAM_REFILL_BATCH_LIMIT];
+/// The most chunks `vram_refill_run` frees, and the most it then takes from RM, per hold of `nv_rs_rmapi_node_lock()`.
+/// The RM calls of all programs wait for a hold; this one is about as long as zeroing one chunk.
 #[cfg(not(nv_rs_edu_guest))]
-static mut VRAM_REFILL_RECYCLED: [(u32, u64); VRAM_REFILL_BATCH_LIMIT] =
-    [(0, 0); VRAM_REFILL_BATCH_LIMIT];
+const VRAM_REFILL_HOLD: usize = 16;
 
 /// Releases or quarantines a slice of popped `(gpu_id, slab_id, quarantine)` entries under
 /// `nv_rs_rmapi_node_lock()`, batching consecutive same-GPU non-quarantined entries into a
@@ -3571,166 +3609,91 @@ unsafe fn release_popped_batch_locked(popped: &[(u32, u32, bool)], slabs: &mut [
     released_any
 }
 
+/// Zeroes a freed chunk and puts it back into the pool, under `nv_rs_rmapi_node_lock()`. Whether it was zeroed, and
+/// whether RM has it back, which is so if it was not zeroed or the pool did not take it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn recycle_chunk_locked(gpu_id: u32, slab_id: u32, slabs: &mut [u32]) -> (bool, bool) {
+    let mut zeroed = [(0u32, 0u64); 1];
+    let n = unsafe {
+        rmapi_node::uvm_vram_zero_for_recycle_2m_batch_locked(gpu_id, &[slab_id], &mut zeroed)
+    };
+    if n == 0 {
+        return (false, true);
+    }
+    let quarantine = {
+        let mut g = VramPoolGuard::lock();
+        let st = vram_pool(&mut g);
+        let ours = st.gpu_id == gpu_id;
+        let chunk = mm::VramChunk::new(gpu_id, slab_id, zeroed[0].1);
+        if ours && st.active && st.pool.push_refilled(chunk).is_ok() {
+            return (true, false);
+        }
+        // `UvmCh` became `Invalid` during the zeroing (invariant I4)
+        ours && st.pool.is_invalid()
+    };
+    if quarantine {
+        S5_QUARANTINED.fetch_add(1, Ordering::Relaxed);
+    }
+    let released = unsafe { release_popped_batch_locked(&[(gpu_id, slab_id, quarantine)], slabs) };
+    (true, released)
+}
+
 /// Stage S5 dedicated refill & release work item (`nv_rs_uvm_r620_vram_refill_work` on `NV_RS_SYSTEM_DFL_WQ`).
 /// Acquires only the RM API node lock (rank 0) and leaf `VramPool` spinlock (rank 10); holds ZERO UVM locks.
-/// Releases the RM API lock periodically between batches so user ioctls are never starved, while keeping every
-/// pop+recycle/release and grant+push+rollback atomic against `s5_session_stop` and `vram_pool_last_release`.
+/// Lets the RM calls of programs go first after every hold of the node lock and keeps each hold short: one chunk
+/// zeroed, or [`VRAM_REFILL_HOLD`] freed and granted. No chunk is outside the pool, the pending ring and RM between two
+/// holds, so `s5_session_stop` and `vram_pool_last_release` may run there.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_refill_run() {
     const MAX_ROUNDS: usize = 32;
 
     let mut grant_failed = false;
+    // The rest of this run gives the freed chunks to RM and takes others from it, because to zero them here would wait
+    // for other scrubs, or because one per hold is too few: beside programs that call RM all the time the pool would run
+    // empty.
+    let mut swap = false;
     for _round in 0..MAX_ROUNDS {
         unsafe { nv_rs_rmapi_node_lock() };
 
-        // Phase 1: pop up to VRAM_REFILL_BATCH_LIMIT pending releases/quarantines for one GPU,
-        // CE-zero and recycle up to `refill_budget()` chunks straight back into `UvmPmmPool`
-        // (preserving CWE-226 and I4 quarantine), and release the remainder in one coalesced CE batch.
         let popped = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_POPPED) };
         let slabs = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_SLABS) };
-        let recycled = unsafe { &mut *core::ptr::addr_of_mut!(VRAM_REFILL_RECYCLED) };
-
-        let (batch_n, batch_gpu, need) = {
+        let (n, recycle) = {
             let mut g = VramPoolGuard::lock();
             let st = vram_pool(&mut g);
-            let mut n = 0usize;
-            let mut first_gpu = 0u32;
-            while n < VRAM_REFILL_BATCH_LIMIT {
-                if n > 0 && st.peek_pending_gpu() != Some(first_gpu) {
-                    break;
-                }
-                let Some((gid, slab_id, quarantine)) = st.pop_pending() else {
-                    break;
-                };
-                if n == 0 {
-                    first_gpu = gid;
-                }
-                popped[n] = (gid, slab_id, quarantine);
-                n += 1;
-            }
-            let budget = if n > 0 && st.active && st.gpu_id == first_gpu && !st.pool.is_invalid() {
-                st.pool.refill_budget()
-            } else {
-                0
-            };
-            (n, first_gpu, budget)
+            swap |= st.pool.nearly_empty();
+            let recycle = !swap && st.pool_misses_next_pending();
+            let most = if recycle { 1 } else { VRAM_REFILL_HOLD };
+            (st.pop_pending_into(&mut popped[..most]), recycle)
         };
 
-        if batch_n > 0 {
-            let mut non_q = 0usize;
-            let mut i = 0usize;
-            while i < batch_n {
-                let (gid, slab_id, quarantine) = popped[i];
-                i += 1;
-                if quarantine {
-                    let _ = unsafe { rmapi_node::uvm_vram_release_2m_locked(gid, slab_id, true) };
-                } else {
-                    slabs[non_q] = slab_id;
-                    non_q += 1;
-                }
-            }
-
-            let mut released_to_rm = false;
-            if non_q > 0 {
-                let recycle_n = non_q.min(need);
-                if recycle_n > 0 {
-                    let zeroed_n = unsafe {
-                        rmapi_node::uvm_vram_zero_for_recycle_2m_batch_locked(
-                            batch_gpu,
-                            &slabs[..recycle_n],
-                            &mut recycled[..recycle_n],
-                        )
-                    };
-                    if zeroed_n < recycle_n {
-                        released_to_rm = true;
-                    }
-                    if zeroed_n > 0 {
-                        let mut reject_n = 0usize;
-                        let mut newly_quarantined = 0u64;
-                        {
-                            let mut g = VramPoolGuard::lock();
-                            let st = vram_pool(&mut g);
-                            let mut k = 0usize;
-                            while k < zeroed_n {
-                                let (slab_id, phys_base) = recycled[k];
-                                let chunk = mm::VramChunk::new(batch_gpu, slab_id, phys_base);
-                                if st.active && st.gpu_id == batch_gpu {
-                                    match st.pool.push_refilled(chunk) {
-                                        Ok(()) => {}
-                                        Err(mm::PoolPushError::Invalid) => {
-                                            popped[reject_n] = (batch_gpu, slab_id, true);
-                                            reject_n += 1;
-                                            newly_quarantined += 1;
-                                        }
-                                        Err(
-                                            mm::PoolPushError::Full
-                                            | mm::PoolPushError::CapExceeded,
-                                        ) => {
-                                            popped[reject_n] = (batch_gpu, slab_id, false);
-                                            reject_n += 1;
-                                        }
-                                    }
-                                } else {
-                                    let quarantine =
-                                        st.gpu_id == batch_gpu && st.pool.is_invalid();
-                                    popped[reject_n] = (batch_gpu, slab_id, quarantine);
-                                    reject_n += 1;
-                                    if quarantine {
-                                        newly_quarantined += 1;
-                                    }
-                                }
-                                k += 1;
-                            }
-                        }
-                        if newly_quarantined > 0 {
-                            S5_QUARANTINED.fetch_add(newly_quarantined, Ordering::Relaxed);
-                        }
-                        if reject_n > 0 {
-                            // `slabs[..recycle_n]` is no longer needed; keep `slabs[recycle_n..non_q]` intact.
-                            if unsafe {
-                                release_popped_batch_locked(
-                                    &popped[..reject_n],
-                                    &mut slabs[..recycle_n],
-                                )
-                            } {
-                                released_to_rm = true;
-                            }
-                        }
-                    }
-                }
-                if recycle_n < non_q {
-                    unsafe {
-                        rmapi_node::uvm_vram_release_2m_batch_locked(
-                            batch_gpu,
-                            &slabs[recycle_n..non_q],
-                        );
-                    }
-                    released_to_rm = true;
-                }
-                if released_to_rm {
-                    let mut g = VramPoolGuard::lock();
-                    vram_pool(&mut g).rm_oom = false;
-                }
-            }
+        let released = if recycle && !popped[0].2 {
+            let (zeroed, released) =
+                unsafe { recycle_chunk_locked(popped[0].0, popped[0].1, slabs) };
+            swap = !zeroed;
+            released
+        } else {
+            unsafe { release_popped_batch_locked(&popped[..n], slabs) }
+        };
+        if released {
+            vram_pool(&mut VramPoolGuard::lock()).rm_oom = false;
         }
 
-        // Phase 2: grant up to VRAM_REFILL_BATCH_LIMIT 2 MiB VRAM chunks from RM only when
-        // no pending chunks remain to recycle into the pool.
+        // RM is asked for chunks when no freed one is left, or when the run swaps them and the pool is low. In that case
+        // this hold has just freed as many: a grant that finds no memory would free all the others in one go
+        // (`grant_client_video`).
         let mut granted = 0usize;
-        while !grant_failed && granted < VRAM_REFILL_BATCH_LIMIT {
+        while !recycle && !grant_failed && granted < VRAM_REFILL_HOLD {
             let target_gpu = {
                 let mut g = VramPoolGuard::lock();
                 let st = vram_pool(&mut g);
-                if st.pending_len == 0
-                    && st.active
-                    && !st.pool.is_invalid()
-                    && st.pool.refill_budget() > 0
-                {
-                    Some(st.gpu_id)
+                let wanted = if st.pending_len == 0 {
+                    st.pool.refill_budget() > 0
                 } else {
-                    None
-                }
+                    swap && st.pool.needs_refill()
+                };
+                (st.active && wanted).then_some(st.gpu_id)
             };
             let Some(gpu_id) = target_gpu else {
                 break;
@@ -3745,31 +3708,16 @@ pub(super) fn vram_refill_run() {
             }
         }
 
-        let more_work = {
-            let mut g = VramPoolGuard::lock();
-            let st = vram_pool(&mut g);
-            let pending_left = st.pending_len > 0;
-            let refill_left = !grant_failed && st.active && st.pool.refill_budget() > 0;
-            if !pending_left && !refill_left {
-                st.pool.finish_refill();
-                false
-            } else {
-                true
-            }
-        };
-
-        unsafe { nv_rs_rmapi_node_unlock() };
-
-        if !more_work {
+        if !vram_pool(&mut VramPoolGuard::lock()).refill_work_left(!grant_failed) {
+            unsafe { nv_rs_rmapi_node_unlock() };
             return;
         }
+        unsafe { nv_rs_rmapi_node_unlock_to_waiters() };
     }
 
-    // Re-queue if more pending work remains after MAX_ROUNDS.
+    // The rest is for another run, so that whoever stops the work does not wait long.
     let mut g = VramPoolGuard::lock();
-    let st = vram_pool(&mut g);
-    st.pool.finish_refill();
-    if st.pending_len > 0 || (!grant_failed && st.active && st.pool.try_arm_refill()) {
+    if vram_pool(&mut g).refill_work_left(!grant_failed) {
         unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
     }
 }
@@ -3869,13 +3817,7 @@ pub(super) fn vram_pool_last_release(gpu_id: u32) {
                     st.active = false;
                 }
             }
-            while n < popped.len() {
-                let Some(item) = st.pop_pending() else {
-                    break;
-                };
-                popped[n] = item;
-                n += 1;
-            }
+            n += st.pop_pending_into(&mut popped[n..]);
         }
         if n == 0 {
             break;
@@ -8173,7 +8115,7 @@ mod r13_tests {
         if left == u64::MAX {
             return None;
         }
-        assert!(rmapi_lock_held());
+        assert!(rmapi_lock_held() || rmapi_node::test_node_lock_held());
         assert_eq!(managed_held(), 0);
         if left == 0 {
             return Some(Err(-12));
@@ -9481,14 +9423,310 @@ mod r13_tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    unsafe extern "C" {
+        fn nv_rs_test_vram_refill_kicks_reset();
+        fn nv_rs_test_vram_refill_kicks_now() -> u32;
+        fn nv_rs_test_vram_refill_kicks_deferred() -> u32;
+    }
+
+    /// What [`vram_refill_run`] did in one hold of the RM API node's lock.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Hold {
+        /// Chunks it zeroed and put back into the pool, gave to RM, and got from RM.
+        recycled: usize,
+        freed: usize,
+        granted: usize,
+        /// The chunks in the pool afterwards.
+        pool: usize,
+        /// Waiting programs go first, because the work goes on.
+        to_waiters: bool,
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const REFILL_GPU: u32 = 0x00e5;
+
+    /// The refill work, as often as it queues itself, for a pool of `pool` chunks and the `freed` ones (GPU, number,
+    /// quarantine). RM has more, from 1000 down, and `others` bytes that other programs freed are still to be zeroed.
+    /// `between` runs after each hold, with the holds so far. Returns the holds and the chunks that are in the pool at
+    /// the end, in the order it gives them out.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn refill(
+        pool: u32,
+        freed: &[(u32, u32, bool)],
+        others: u64,
+        mut between: impl FnMut(&[Hold]) + 'static,
+    ) -> (Vec<Hold>, Vec<u32>) {
+        use crate::ga10x_scrub::tests::{managed_chunk, scrubs_end, with_test_ring};
+        use nv_rs_core::rmapi::server::INTERNAL_CLIENT_UVM_VRAM;
+        use std::rc::Rc;
+        const POOL: u32 = 2000;
+
+        let saved = (mode(), SYS_2M.load(Ordering::Relaxed));
+        assert!(set_mode(4, 1));
+        s5_module_exit();
+        VRAM_LEFT.store(1000, Ordering::Relaxed);
+        let holds = Rc::new(core::cell::RefCell::new(Vec::<Hold>::new()));
+        // the holds after which a chunk was in no list; a panic in the unlock itself would end the process
+        let lost = Rc::new(core::cell::Cell::new(0));
+        // the others go first after every hold but the one that finds nothing more to do, and whoever stops the work does
+        // not wait for more than 32 holds
+        let mut polite = true;
+        let engines = rmapi_node::lock_test_engine_pool();
+        let rm = rmapi_node::test_rmapi_node();
+        let node = rm.node;
+        // SAFETY: the node lives until the end of this function, and nothing else uses it during a call.
+        let memory = move || unsafe { &mut (*node).classes.memory };
+        with_test_ring(REFILL_GPU, |g| {
+            // the work's own scrubs end at once, those of the others never
+            scrubs_end(g, 1 << 20);
+            assert!(memory().arm_scrub(REFILL_GPU));
+            assert!(others == 0 || memory().mark_scrubbing(REFILL_GPU, 1 << 40, others, 1 << 30));
+            vram_pool_activate(REFILL_GPU);
+            for &(gpu, slab, quarantine) in freed {
+                memory().insert(managed_chunk(gpu, slab)).expect("chunk");
+                assert!(vram_pool(&mut VramPoolGuard::lock()).push_pending(gpu, slab, quarantine));
+            }
+            for slab in POOL..POOL + pool {
+                memory().insert(managed_chunk(REFILL_GPU, slab)).expect("chunk");
+                let chunk = mm::VramChunk::new(REFILL_GPU, slab, u64::from(slab) * PAGE_2M);
+                vram_pool(&mut VramPoolGuard::lock()).pool.push_refilled(chunk).expect("room");
+            }
+            // the chunks RM has given to UVM and no block uses, the free ones of the pool, and what RM has left
+            let counts = move || {
+                let has = |slab: &u32| memory().find(INTERNAL_CLIENT_UVM_VRAM, *slab).is_some();
+                let owned = (1..POOL + pool).filter(has).count();
+                let left = VRAM_LEFT.load(Ordering::Relaxed) as u32;
+                let mut g = VramPoolGuard::lock();
+                let pool = &vram_pool(&mut g).pool;
+                (owned - pool.in_use_count() as usize, pool.free_count(), left)
+            };
+            let (log, missed, mut before) = (holds.clone(), lost.clone(), counts());
+            let watch = move |to_waiters| {
+                for slab in VRAM_LEFT.load(Ordering::Relaxed) as u32..before.2 {
+                    memory().insert(managed_chunk(REFILL_GPU, slab + 1)).expect("chunk");
+                }
+                let after = counts();
+                let pending = vram_pool(&mut VramPoolGuard::lock()).pending_len as usize;
+                missed.set(missed.get() + u32::from(after.0 != after.1 + pending));
+                let granted = (before.2 - after.2) as usize;
+                log.borrow_mut().push(Hold {
+                    recycled: after.1 - before.1 - granted,
+                    freed: before.0 + granted - after.0,
+                    granted,
+                    pool: after.1,
+                    to_waiters,
+                });
+                between(&log.borrow());
+                before = counts();
+            };
+            rmapi_node::test_watch_node_unlocks(watch, || loop {
+                unsafe { nv_rs_test_vram_refill_kicks_reset() };
+                let run = holds.borrow().len();
+                vram_refill_run();
+                let holds = holds.borrow();
+                let (last, before) = holds[run..].split_last().expect("a hold");
+                let done = vram_pool(&mut VramPoolGuard::lock()).pending_len == 0;
+                polite &= before.len() < 32;
+                polite &= before.iter().all(|hold| hold.to_waiters) && (last.to_waiters || done);
+                if unsafe { nv_rs_test_vram_refill_kicks_now() } == 0 || holds.len() > 1000 {
+                    break;
+                }
+            });
+        });
+        drop((rm, engines));
+        let mut order = Vec::new();
+        while let Some(chunk) = vram_pool(&mut VramPoolGuard::lock()).pool.pop_chunk() {
+            order.push(chunk.slab_id);
+        }
+        s5_module_exit();
+        VRAM_LEFT.store(u64::MAX, Ordering::Relaxed);
+        let _ = set_mode(saved.0, saved.1);
+        let holds = holds.borrow().clone();
+        assert_eq!((lost.get(), polite), (0, true), "{holds:?}");
+        (holds, order)
+    }
+
+    /// The chunks `1..=n`, freed in this order.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn freed(n: u32) -> Vec<(u32, u32, bool)> {
+        (1..=n).map(|slab| (REFILL_GPU, slab, false)).collect()
+    }
+
+    /// Freed chunks come back into the pool one per hold, in the order they were freed, so no program waits for more
+    /// than one. When the pool is full, RM gets the rest.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_zeroes_one_chunk_per_hold() {
+        let (holds, order) = refill(64, &freed(236), 0, |_| ());
+        let done: Vec<_> = holds.iter().map(|hold| (hold.recycled, hold.freed)).collect();
+        assert_eq!(done[..192], [(1, 0); 192]);
+        assert_eq!(done[192..], [(0, 16), (0, 16), (0, 12)]);
+        assert!(holds.iter().all(|hold| hold.granted == 0));
+        assert_eq!(order[..192], Vec::from_iter(1..=192));
+    }
+
+    /// More chunks than one run gets through: the work goes on until the pool is full, not only until it is no longer
+    /// low.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_fills_the_pool_in_more_than_one_run() {
+        let (holds, _) = refill(100, &freed(31), 0, |_| ());
+        let (recycled, granted) = holds.split_at(31);
+        assert!(recycled.iter().all(|hold| (hold.recycled, hold.granted) == (1, 0)));
+        let granted: Vec<_> = granted.iter().map(|hold| (hold.recycled, hold.granted)).collect();
+        assert_eq!(granted, [[(0, 16); 7].as_slice(), &[(0, 13)]].concat());
+        assert_eq!(holds.last().map(|hold| hold.pool), Some(256));
+    }
+
+    /// Behind the scrubs of other programs nothing is zeroed, because that would wait for them. After the first chunk
+    /// the run knows that.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_only_frees_behind_other_scrubs() {
+        let (holds, order) = refill(200, &freed(100), 2 * PAGE_2M, |_| ());
+        let freed: Vec<_> = holds.iter().map(|hold| hold.freed).collect();
+        assert_eq!(freed[..8], [1, 16, 16, 16, 16, 16, 16, 3]);
+        assert!(freed[8..].iter().all(|n| *n == 0));
+        assert!(holds.iter().all(|hold| hold.recycled == 0 && hold.granted <= 16), "{holds:?}");
+        // no chunk from RM while others are left to free: the pool is not low
+        assert!(holds[..7].iter().all(|hold| hold.granted == 0));
+        assert_eq!((order.len(), order[0]), (256, 1000 - 55));
+    }
+
+    /// A pool that is low does not wait until everything is freed: programs that call RM all the time make that long.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_feeds_a_low_pool_while_it_frees() {
+        let (holds, _) = refill(100, &freed(400), 2 * PAGE_2M, |_| ());
+        let first: Vec<_> = holds[..5].iter().map(|hold| (hold.freed, hold.granted)).collect();
+        assert_eq!(first, [(1, 0), (16, 16), (16, 12), (16, 0), (16, 0)]);
+        assert_eq!(holds.last().map(|hold| hold.pool), Some(256));
+    }
+
+    /// Programs that call RM all the time leave the work one hold per 0.8 ms, and GPU faults take 7 chunks meanwhile. One
+    /// chunk per hold is not enough then, so a pool that runs empty gets chunks from RM.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_keeps_up_with_faults_beside_busy_programs() {
+        let missed = std::rc::Rc::new(core::cell::Cell::new(0));
+        let faults = missed.clone();
+        let (holds, _) = refill(127, &freed(500), 0, move |_| {
+            let mut g = VramPoolGuard::lock();
+            let st = vram_pool(&mut g);
+            let served = (0..7).map_while(|_| st.pool.pop_chunk()).count();
+            faults.set(faults.get() + 7 - served);
+        });
+        assert_eq!(missed.get(), 0, "{holds:?}");
+        // nobody waits longer for that, and the freed chunks come back while they are enough
+        assert!(holds.iter().all(|hold| hold.recycled * 16 + hold.freed <= 16 && hold.granted <= 16));
+        assert_eq!(holds.iter().position(|hold| hold.recycled == 0), Some(11));
+        assert!(holds.iter().all(|hold| hold.recycled == 0 || hold.granted == 0));
+    }
+
+    /// RM has no memory left: the work ends without a full pool, and a pool that is low starts it again.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_ends_when_rm_has_no_memory() {
+        let seen = std::rc::Rc::new(core::cell::RefCell::new(vec![]));
+        let after = seen.clone();
+        let (holds, _) = refill(100, &freed(1), 0, move |_| {
+            VRAM_LEFT.store(0, Ordering::Relaxed);
+            let mut g = VramPoolGuard::lock();
+            let st = vram_pool(&mut g);
+            after.borrow_mut().push((st.rm_oom, st.pool.try_arm_refill()));
+        });
+        // not a second time while it runs
+        assert_eq!(*seen.borrow(), [(false, false), (true, true)], "{holds:?}");
+    }
+
+    /// RM had no memory left. That is over once it gets a freed chunk back, but not when the pool keeps the chunk.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_notes_that_rm_has_memory_again() {
+        let mut foreign_first = freed(2);
+        foreign_first[0].0 = REFILL_GPU + 1;
+        for (chunks, others, expected) in [
+            (freed(20), 0, [[true; 5].as_slice(), &[false]].concat()),
+            // a chunk that cannot be zeroed
+            (foreign_first, 2 * PAGE_2M, vec![false]),
+        ] {
+            let seen = std::rc::Rc::new(core::cell::RefCell::new(vec![]));
+            let after = seen.clone();
+            let _ = refill(250, &chunks, others, move |holds| {
+                let mut g = VramPoolGuard::lock();
+                let st = vram_pool(&mut g);
+                match holds.len() {
+                    1 => st.rm_oom = true,
+                    _ if holds.iter().all(|hold| hold.granted == 0) => after.borrow_mut().push(st.rm_oom),
+                    _ => {}
+                }
+            });
+            assert_eq!(*seen.borrow(), expected);
+        }
+    }
+
+    /// The last release of the GPU and the end of its session run while the refill work lets others go first. They find
+    /// every chunk, and nothing is left for the work to do.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_ends_when_the_pool_goes_between_two_holds() {
+        for (others, end) in [
+            (0, vram_pool_last_release as fn(u32)),
+            (0, |gpu| s5_session_stop(gpu, true)),
+            (2 * PAGE_2M, vram_pool_last_release),
+            (2 * PAGE_2M, |gpu| s5_session_stop(gpu, true)),
+        ] {
+            let (holds, order) = refill(100, &freed(300), others, move |holds| {
+                if holds.len() == 5 {
+                    let _rm = unsafe { rmapi_node::RmapiNodeLockGuard::acquire() };
+                    end(REFILL_GPU);
+                }
+            });
+            let after = Hold { recycled: 0, freed: 0, granted: 0, pool: 0, to_waiters: false };
+            assert_eq!((holds.len(), holds[5]), (6, after));
+            assert_eq!(order, []);
+        }
+    }
+
+    /// A chunk the GPU may still write to never comes back, and one of another GPU does not go into this pool. Neither
+    /// takes chunks along that the pool could use.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_refill_work_recycles_no_quarantined_or_foreign_chunk() {
+        let mut chunks = freed(20);
+        (chunks[1].2, chunks[2].0) = (true, REFILL_GPU + 1);
+        let (holds, order) = refill(64, &chunks, 0, |_| ());
+        let done: Vec<_> = holds[..4].iter().map(|hold| (hold.recycled, hold.freed)).collect();
+        assert_eq!(done, [(1, 0), (0, 1), (0, 1), (1, 0)]);
+        assert_eq!(order[..18], [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        assert_eq!(order.len(), 256);
+    }
+
+    /// The copy channel dies while a chunk is zeroed: the GPU may still write to that chunk, so it goes neither into the
+    /// pool nor back to RM.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_chunk_zeroed_for_an_invalid_pool_is_quarantined() {
+        let quarantined = S5_QUARANTINED.load(Ordering::Relaxed);
+        let result = std::rc::Rc::new(core::cell::Cell::new(None));
+        let seen = result.clone();
+        let (_, order) = refill(64, &freed(5), 0, move |holds| {
+            if holds.len() == 1 {
+                let _rm = unsafe { rmapi_node::RmapiNodeLockGuard::acquire() };
+                let next = vram_pool(&mut VramPoolGuard::lock()).pop_pending();
+                vram_pool_quarantine_all(REFILL_GPU);
+                seen.set(next.map(|(gpu, slab, _)| unsafe { recycle_chunk_locked(gpu, slab, &mut [0]) }));
+            }
+        });
+        assert_eq!((result.get(), order), (Some((true, false)), vec![]));
+        // the 65 that were in the pool, and this one
+        assert_eq!(S5_QUARANTINED.load(Ordering::Relaxed) - quarantined, 66);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn vram_free_drain_defers_normal_releases_expedites_quarantine_and_pressure_and_drains_on_oom() {
-        unsafe extern "C" {
-            fn nv_rs_test_vram_refill_kicks_reset();
-            fn nv_rs_test_vram_refill_kicks_now() -> u32;
-            fn nv_rs_test_vram_refill_kicks_deferred() -> u32;
-        }
-
         s5_module_exit();
         assert!(ensure_pending_buf());
         {

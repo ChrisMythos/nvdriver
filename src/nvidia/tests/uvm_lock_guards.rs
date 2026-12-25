@@ -263,6 +263,13 @@ fn the_fault_servicer_takes_no_global_lock() {
             "`vram_refill_run` names `{forbidden}`"
         );
     }
+    // It lets waiting programs go first after every hold but the last (`Step::YieldRmapiNode`).
+    for unlock in [
+        "nv_rs_rmapi_node_unlock()",
+        "nv_rs_rmapi_node_unlock_to_waiters()",
+    ] {
+        assert_eq!(refill_body.matches(unlock).count(), 1, "{unlock}");
+    }
     // Stage S5: RM VRAM OOM drain hooks run under caller's RmapiNode lock and take ONLY leaf
     // VramPool spinlock — NEVER re-locking RmapiNode or taking any UVM lock.
     for oom_fn in ["drain_pending_for_oom", "note_pending_released_for_oom"] {

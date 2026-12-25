@@ -1996,6 +1996,12 @@ impl UvmPmmPool {
             && (self.len as usize) < VRAM_POOL_LOW_WATER
     }
 
+    /// Whether the refill does not keep up: less than half of [`VRAM_POOL_LOW_WATER`] is left, although a refill starts
+    /// there. A GPU fault that finds the pool empty maps system memory.
+    pub const fn nearly_empty(&self) -> bool {
+        self.needs_refill() && (self.len as usize) < VRAM_POOL_LOW_WATER / 2
+    }
+
     /// How many chunks the refill work item should grant to reach [`VRAM_POOL_HIGH_WATER`] without exceeding
     /// `vram_cap_mb`.
     pub const fn refill_budget(&self) -> usize {
