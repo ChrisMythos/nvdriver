@@ -1318,9 +1318,11 @@ a new entry starts at SD-26.
   from `.prepare`, before any device is suspended) while the GPU has a session to lose. Hibernation is not refused.
   For the sleep nvdriver takes the clock boosts of the programs back (`NV2080_CTRL_CMD_PERF_BOOST`: libcuda asks for one
   without an end and clears it about 15 s after the last work, which a frozen program cannot do) and asks for them again
-  at resume. A boost with an end returns for about two seconds only, so the sleep can end it early. GSP-RM counts the
-  CUDA boosts of all programs together: if it did not return at all, its program's own CLEAR would end another one's
-  boost. At most 1,024 are taken back, and what GSP-RM refuses is left out.
+  at resume. The sleep can end a boost with an end early: one for CUDA returns for about two seconds only, also if it
+  had run out before, any other not at all. GSP-RM counts the CUDA boosts of all programs together: if one did not
+  return, its program's own CLEAR would end another one's boost. At most 1,024 are taken back, and what GSP-RM refuses
+  is left out. Not taken back: a boost without the CUDA flag of a subdevice that asked for both kinds, which no CLEAR
+  reaches.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
 - **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power, or a program runs at
