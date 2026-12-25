@@ -4203,6 +4203,69 @@ fn wait_ce_ticket(_gpu_id: u32, build: u64, payload: u64) -> Result<(u64, u64), 
     Ok((build, payload))
 }
 
+/// The methods of [`ce_revoke_and_copy_to_cpu`]'s push. Its first copy is never pipelined, as in stock
+/// (`block_copy_push`, uvm_va_block.c:3765-3774): a push does not wait for earlier work of its own channel
+/// (`push_acquire_tracker_entry`, uvm_push.c:84-86), and a block whose copy to video memory still runs has no mapping
+/// to revoke yet, so no WFI holds a pipelined copy back behind it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn encode_revoke_and_copy_to_cpu<S: uvm_push::Sink>(
+    p: &mut uvm_push::Push<S>,
+    revoke_pdbs: &[uvm_push::Phys],
+    vram_phys: u64,
+    copy_pages: &PageMask,
+    chunk2m: bool,
+    first_dma: u64,
+    dma_addrs: &[u64; PAGES_PER_BLOCK],
+) -> uvm_push::Result<()> {
+    use nv_rs_core::gpu::uvm_push::{flag, Address, Aperture, Membar, PushError};
+    if !revoke_pdbs.is_empty() {
+        for &pdb in revoke_pdbs {
+            let phys = uvm_channel::invalidate_pdb(pdb.address, pdb.aperture).ok_or(PushError::Invalid)?;
+            p.tlb_invalidate_all(phys, uvm_channel::INVALIDATE_DEPTH, Membar::Sys)?;
+        }
+        p.wait_for_idle()?;
+    }
+    let mut first_copy = true;
+    let mut copy = |dst: u64, src: u64, bytes: u64| {
+        if !first_copy {
+            p.set_flag(flag::CE_NEXT_PIPELINED);
+        }
+        first_copy = false;
+        p.set_membar(Membar::None);
+        p.memcopy(
+            Address::Physical(Aperture::Sys, dst),
+            Address::Physical(Aperture::Vid, src),
+            bytes,
+        )
+    };
+    let mut pos = 0usize;
+    while let Some(run) = copy_pages.next_contiguous_run(pos) {
+        if chunk2m {
+            let offset = u64::from(run.first) * PAGE_4K;
+            copy(first_dma + offset, vram_phys + offset, (run.num_pages() as u64) * PAGE_4K)?;
+        } else {
+            let mut cur = usize::from(run.first);
+            let end = usize::from(run.outer);
+            while cur < end {
+                let start_dma = dma_addrs[cur];
+                let mut next = cur + 1;
+                while next < end && dma_addrs[next] == start_dma + (next - cur) as u64 * PAGE_4K {
+                    next += 1;
+                }
+                copy(
+                    start_dma,
+                    vram_phys + cur as u64 * PAGE_4K,
+                    (next - cur) as u64 * PAGE_4K,
+                )?;
+                cur = next;
+            }
+        }
+        pos = usize::from(run.outer);
+    }
+    Ok(())
+}
+
 /// Single `UvmCh` push (O8a): optional Downgrade `tlb_invalidate_all(ACK_GLOBALLY | SYSMEMBAR)`
 /// for `revoke_pdbs` + `WFI` + `LOCAL_FB -> COHERENT_SYSMEM` `memcopy` for `copy_pages` (coalesced
 /// across contiguous runs) + tracking SYS membar semaphore release + wait. Halves sync round-trips
@@ -4219,68 +4282,13 @@ fn ce_revoke_and_copy_to_cpu(
     first_dma: u64,
     dma_addrs: &[u64; PAGES_PER_BLOCK],
 ) -> Result<(u64, u64), S5CeErr> {
-    use nv_rs_core::gpu::uvm_channel as uc;
-    use nv_rs_core::gpu::uvm_push::{flag, Address, Aperture, Membar, PushError};
     let start = if revoke_pdbs.is_empty() {
         0
     } else {
         crate::ga10x_gsp::precise_ns()
     };
     let res = crate::ga10x_uvmch::push_live_tracked_for_inval(gpu_id, revoke_pdbs, |p| {
-        let mut first_after_revoke = false;
-        if !revoke_pdbs.is_empty() {
-            for &pdb in revoke_pdbs {
-                let phys = uc::invalidate_pdb(pdb.address, pdb.aperture).ok_or(PushError::Invalid)?;
-                p.tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, Membar::Sys)?;
-            }
-            p.wait_for_idle()?;
-            first_after_revoke = true;
-        }
-        let mut pos = 0usize;
-        while let Some(run) = copy_pages.next_contiguous_run(pos) {
-            if chunk2m {
-                let dst = first_dma + u64::from(run.first) * PAGE_4K;
-                let src = vram_phys + u64::from(run.first) * PAGE_4K;
-                let bytes = (run.num_pages() as u64) * PAGE_4K;
-                if !first_after_revoke {
-                    p.set_flag(flag::CE_NEXT_PIPELINED);
-                }
-                first_after_revoke = false;
-                p.set_membar(Membar::None);
-                p.memcopy(
-                    Address::Physical(Aperture::Sys, dst),
-                    Address::Physical(Aperture::Vid, src),
-                    bytes,
-                )?;
-            } else {
-                let mut cur = usize::from(run.first);
-                let end = usize::from(run.outer);
-                while cur < end {
-                    let start_dma = dma_addrs[cur];
-                    let mut next = cur + 1;
-                    while next < end
-                        && dma_addrs[next] == start_dma + (next - cur) as u64 * PAGE_4K
-                    {
-                        next += 1;
-                    }
-                    let src = vram_phys + cur as u64 * PAGE_4K;
-                    let bytes = (next - cur) as u64 * PAGE_4K;
-                    if !first_after_revoke {
-                        p.set_flag(flag::CE_NEXT_PIPELINED);
-                    }
-                    first_after_revoke = false;
-                    p.set_membar(Membar::None);
-                    p.memcopy(
-                        Address::Physical(Aperture::Sys, start_dma),
-                        Address::Physical(Aperture::Vid, src),
-                        bytes,
-                    )?;
-                    cur = next;
-                }
-            }
-            pos = usize::from(run.outer);
-        }
-        Ok(())
+        encode_revoke_and_copy_to_cpu(p, revoke_pdbs, vram_phys, copy_pages, chunk2m, first_dma, dma_addrs)
     })
     .map_err(|e| S5CeErr {
         errno: e.errno,
@@ -7432,6 +7440,58 @@ mod r13_tests {
         // Lost on session stop: tracker can clear if matched, but must NOT map.
         s5.residency.lost_on_session_stop = true;
         assert_eq!(stage2_block_map_valid(BLOCK_POPULATED, &s5, &m), (true, false));
+    }
+
+    /// A block whose copy to video memory still runs has no mapping to revoke, so nothing but a first copy that is not
+    /// pipelined keeps its copy back from reading video memory too early.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_first_copy_to_the_cpu_is_never_pipelined() {
+        use crate::ga10x_uvmch::test_gpu::{decode, Op};
+        const VID: u64 = 0x4000_0000;
+        const SYS: u64 = 0x20_0000_0000;
+        let mut pages = PageMask::empty();
+        for page in [0, 1, 2, 7] {
+            pages.set(page);
+        }
+        // pages 0 and 1 are one run in system memory, 2 is apart from them
+        let mut dma = [0u64; PAGES_PER_BLOCK];
+        (dma[0], dma[1], dma[2], dma[7]) = (SYS, SYS + PAGE_4K, SYS + 0x10_0000, SYS + 0x20_0000);
+        let copy = |page: u64, src: u64, pages: u64, pipelined: bool| Op::Copy {
+            dst: src,
+            src: VID + page * PAGE_4K,
+            bytes: (pages * PAGE_4K) as u32,
+            pipelined,
+        };
+        let pdb = uvm_push::Phys {
+            address: 0x2000_0000,
+            aperture: uvm_push::Aperture::Vid,
+        };
+        for revoke in [&[][..], &[pdb][..]] {
+            let encode = |chunk2m: bool| {
+                let mut words = vec![0u32; 256];
+                let mut p = uvm_push::Push::new(words.as_mut_slice(), 256);
+                encode_revoke_and_copy_to_cpu(&mut p, revoke, VID, &pages, chunk2m, SYS, &dma).unwrap();
+                let used = p.dwords() as usize;
+                let ops = decode(&words[..used]);
+                let first_copy = ops.iter().position(|op| matches!(op, Op::Copy { .. })).unwrap();
+                let before: &[Op] = if revoke.is_empty() { &[] } else { &[Op::Invalidate, Op::WaitForIdle] };
+                assert_eq!(&ops[..first_copy], before);
+                ops[first_copy..].to_vec()
+            };
+            assert_eq!(
+                encode(false),
+                [
+                    copy(0, dma[0], 2, false),
+                    copy(2, dma[2], 1, true),
+                    copy(7, dma[7], 1, true)
+                ]
+            );
+            assert_eq!(
+                encode(true),
+                [copy(0, SYS, 3, false), copy(7, SYS + 7 * PAGE_4K, 1, true)]
+            );
+        }
     }
 
     #[test]

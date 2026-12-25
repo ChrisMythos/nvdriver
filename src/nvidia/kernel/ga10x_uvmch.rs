@@ -2418,3 +2418,58 @@ pub(crate) fn rc_triggered(g: &mut Ga10xGpu, rc: &RcTriggered) -> bool {
     );
     true
 }
+
+/// The GPU's side of the channel, for host tests.
+#[cfg(test)]
+pub(crate) mod test_gpu {
+    use nv_rs_core::gpu::uvm_push::{ce, host};
+
+    /// What one method group of a push makes the GPU do.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Op {
+        Copy { dst: u64, src: u64, bytes: u32, pipelined: bool },
+        Fill { dst: u64, elements: u32 },
+        WaitForIdle,
+        Invalidate,
+        /// The tracking semaphore's payload.
+        Release(u32),
+    }
+
+    /// The operations of a push's `words`, in order.
+    pub(crate) fn decode(words: &[u32]) -> Vec<Op> {
+        let mut ops = Vec::new();
+        let mut regs = vec![0u32; 0x1000];
+        let mut at = 0usize;
+        while at < words.len() {
+            let (header, count) = (words[at], (words[at] >> 16 & 0x1fff) as usize);
+            for (i, &word) in words[at + 1..][..count].iter().enumerate() {
+                let method = ((header & 0xfff) + i as u32) << 2;
+                regs[method as usize >> 2] = word;
+                let reg = |m: u32| regs[m as usize >> 2];
+                let pair = |m: u32| u64::from(reg(m)) << 32 | u64::from(reg(m + 4));
+                match method {
+                    host::WFI => ops.push(Op::WaitForIdle),
+                    host::MEM_OP_D if word >> 27 == host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE >> 27 => {
+                        ops.push(Op::Invalidate);
+                    }
+                    ce::LAUNCH_DMA if word & ce::LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD != 0 => {
+                        ops.push(Op::Release(reg(ce::SET_SEMAPHORE_PAYLOAD)));
+                    }
+                    ce::LAUNCH_DMA if word & ce::LAUNCH_DMA_REMAP_ENABLE != 0 => ops.push(Op::Fill {
+                        dst: pair(ce::OFFSET_OUT_UPPER),
+                        elements: reg(ce::LINE_LENGTH_IN),
+                    }),
+                    ce::LAUNCH_DMA => ops.push(Op::Copy {
+                        dst: pair(ce::OFFSET_OUT_UPPER),
+                        src: pair(ce::OFFSET_IN_UPPER),
+                        bytes: reg(ce::LINE_LENGTH_IN),
+                        pipelined: word & 3 == ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED,
+                    }),
+                    _ => {}
+                }
+            }
+            at += 1 + count;
+        }
+        ops
+    }
+}
