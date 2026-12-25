@@ -17,7 +17,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use crate::ga10x_objects::{self as objs, SysPool};
 use nv_rs_core::gpu::ga10x_gsp as fw;
-use nv_rs_core::gpu::gv100_ce_scrub::{self as ce, MAX_PUSH_DWORDS};
+use nv_rs_core::gpu::gv100_ce_scrub as ce;
 
 const STATE_UNINIT: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
@@ -37,9 +37,13 @@ const SCRUB_CE: u32 = 0xbaba_0146;
 /// before writing the single page again; async submission must not do that.
 const SCRUB_GPFIFO_VA: u64 = 0x0000_0002_0000_0000;
 const GPFIFO_OFF: u64 = 0x0000;
-const PB_OFF: u64 = 0x1000;
-const GPFIFO_ENTRIES: u32 = 512;
-const PB_SLOT_BYTES: u64 = (ce::MAX_PUSH_DWORDS * 4) as u64;
+/// Stock's ring: `NUM_COPY_BLOCKS` (580.178.04 `ce_utils_sizes.h:27`), as many as its scrub list holds
+/// (`MAX_SCRUB_ITEMS`, `mem_scrub.h:56`).
+const GPFIFO_ENTRIES: u32 = 4096;
+const PB_OFF: u64 = GPFIFO_OFF + (GPFIFO_ENTRIES as u64) * 8;
+/// A slot holds the longest push this file encodes. The scratch has the same size, so an encoder cannot write more.
+const PB_SLOT_DWORDS: usize = ce::LONGEST_PIPELINED_PUSH_DWORDS;
+const PB_SLOT_BYTES: u64 = (PB_SLOT_DWORDS * 4) as u64;
 const PB_BYTES: u64 = PB_SLOT_BYTES * (GPFIFO_ENTRIES as u64);
 const SEM_OFF: u64 = PB_OFF + PB_BYTES;
 const RING_BYTES: u64 = SEM_OFF + 0x1000;
@@ -53,24 +57,28 @@ const VF_DOORBELL: u32 = 0x00bb_0090;
 const USERD_GPPUT_OFF: u64 = 0x8c;
 
 const INIT_TIMEOUT_US: u64 = 500_000;
+/// For a wait on the queue, up to all of it. The length of the ring does not add to that: a queued frame is SCRUBBING
+/// (or a managed memory chunk whose recycling waits here), so it is not granted and freed again before its push has
+/// ended, and a full ring is at most one zero of the video memory, which every load queues. Stock's waits end after
+/// `GPU_TIMEOUT_DEFAULT` (`_scrubWaitAndSave`, `scrubberDestruct`): 4 s, or 30 s in compute mode (`osGetTimeoutParams`,
+/// `os.c:2005`; 1.8 s on a vGPU host).
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 
 /// Off-stack pushbuffer scratch (all callers hold `nv_rs_rmapi_node_lock`).
-static mut SCRUB_PB_WORDS: [u32; MAX_PUSH_DWORDS] = [0; MAX_PUSH_DWORDS];
-static mut SCRUB_PB_BYTES: [u8; MAX_PUSH_DWORDS * 4] = [0; MAX_PUSH_DWORDS * 4];
+static mut SCRUB_PB_WORDS: [u32; PB_SLOT_DWORDS] = [0; PB_SLOT_DWORDS];
+static mut SCRUB_PB_BYTES: [u8; PB_SLOT_DWORDS * 4] = [0; PB_SLOT_DWORDS * 4];
 
 /// Chunks of the last successful [`submit_range`]. Consumed by the caller before the next
 /// submit. 128 entries is 128 GiB at [`ce::MAX_PUSH_BYTES`]. Heaps above that fail the submit
 /// before any push. The PMA spec does not mention this channel limit.
 const NOTED_MAX: usize = 128;
-/// Leave GPFIFO entries free. 512 slots; drain before a submit would pass 480 in flight.
-/// A slot is reused only after a full 512-entry lap, which is already complete when fewer
+/// Leave GPFIFO entries free: drain before a submit would pass this many in flight.
+/// A slot is reused only after a full lap, which is already complete when fewer
 /// than `GPFIFO_ENTRIES` pushes are outstanding. Not a PMA rule.
-const GPFIFO_ROOM: u32 = 480;
+const GPFIFO_ROOM: u32 = GPFIFO_ENTRIES - 32;
 
-const _: () = assert!(RING_BYTES % 0x1000 == 0);
-const _: () = assert!(GPFIFO_ENTRIES > GPFIFO_ROOM);
-const _: () = assert!(PB_SLOT_BYTES == (ce::MAX_PUSH_DWORDS * 4) as u64);
+const _: () = assert!(PB_OFF % 0x1000 == 0 && RING_BYTES % 0x1000 == 0);
+const _: () = assert!(GPFIFO_ENTRIES.is_power_of_two() && NOTED_MAX < GPFIFO_ROOM as usize);
 
 #[derive(Clone, Copy)]
 struct NotedChunk {
@@ -194,7 +202,7 @@ fn retire(g: &mut Ga10xGpu) -> bool {
 /// `VF_DOORBELL`, `g.scrub.gp_put`, or `g.scrub.last_submit`.
 #[inline(never)]
 fn stage_push(g: &mut Ga10xGpu, dwords: usize, slot_gp_put: u32) -> Result<(), i32> {
-    if dwords == 0 || dwords > MAX_PUSH_DWORDS || !g.scrub.ring.live {
+    if dwords == 0 || dwords > PB_SLOT_DWORDS || !g.scrub.ring.live {
         return Err(EINVAL);
     }
     let pb_bytes = dwords * 4;
@@ -394,7 +402,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(EIO);
     }
 
-    // GPFIFO page, one pushbuffer slot per GPFIFO entry, and the semaphore page.
+    // The GPFIFO, one pushbuffer slot per GPFIFO entry, and the semaphore page.
     let pages = RING_BYTES / 0x1000;
     for page in 0..pages {
         g.mem.map4k(
@@ -896,5 +904,113 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
         client_stopped,
         waited,
         reached,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::c_void;
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs_of(pci: *mut c_void);
+    }
+
+    /// Frees queue without a wait for as many scrubs as stock's list holds (`MAX_SCRUB_ITEMS`, less the entries that
+    /// stay free), each push in a slot of its own, and later ones go round the ring as scrubs end.
+    #[test]
+    fn a_burst_of_frees_fills_the_ring_before_one_waits() {
+        const BURST: u32 = 4096 - 32;
+        const BYTES: u64 = 0x1_0000;
+        with_test_ring(0x7777_00f6, |g| {
+            // no scrub ends: the semaphore stays 0
+            for i in 0..BURST {
+                let base = u64::from(i) * BYTES;
+                assert_eq!(submit_range(g, base, BYTES), Ok(()), "free {i}");
+                assert_eq!((noted_len(), noted_chunk(0)), (1, (base, BYTES, i + 1)));
+            }
+            check_pushes(g, BURST);
+            for i in BURST..3 * GPFIFO_ENTRIES {
+                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, i + 1 - BURST).expect("one scrub ends");
+                assert_eq!(submit_range(g, 0, BYTES), Ok(()), "free {i}");
+                assert_eq!(word(g, SEM_OFF), i + 1 - BURST, "a push over the semaphore");
+            }
+            assert_eq!((g.scrub.gp_put, g.scrub.last_submit), (0, 3 * GPFIFO_ENTRIES));
+        });
+    }
+
+    /// The batches of managed memory (64 chunks of 2 MiB) go into the same ring: they fill it to the same limit, and
+    /// one that does not fit any more leaves the channel and the pushes in flight alone.
+    #[test]
+    fn batches_of_managed_chunks_fill_the_ring_to_the_same_limit() {
+        const CHUNK: u64 = 2 << 20;
+        const BATCH: u32 = crate::rmapi_node::UVM_VRAM_BATCH_CAP as u32;
+        with_test_ring(0x7777_00f7, |g| {
+            let mut extents = [(0u64, CHUNK); BATCH as usize];
+            for batch in 0..GPFIFO_ROOM / BATCH {
+                for (i, extent) in extents.iter_mut().enumerate() {
+                    extent.0 = (u64::from(batch * BATCH) + i as u64) * 2 * CHUNK;
+                }
+                assert_eq!(submit_ranges(g, &extents), Ok(()), "batch {batch}");
+                assert_eq!(noted_len(), extents.len());
+            }
+            let queued = GPFIFO_ROOM / BATCH * BATCH;
+            check_pushes(g, queued);
+            assert_eq!(submit_ranges(g, &extents), Err(ETIMEDOUT));
+            assert_eq!((g.scrub.last_submit, noted_len(), is_active(g)), (queued, 0, true));
+            // room for exactly this batch
+            let ended = queued + BATCH - GPFIFO_ROOM;
+            g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, ended).expect("scrubs end");
+            assert_eq!(submit_ranges(g, &extents), Ok(()));
+            assert_eq!(inflight(g), Ok(GPFIFO_ROOM));
+        });
+    }
+
+    /// Entry `i` of the GPFIFO names slot `i` of the pushbuffer, whose push releases the semaphore with `i + 1`.
+    fn check_pushes(g: &Ga10xGpu, count: u32) {
+        for i in 0..count {
+            let entry = GPFIFO_OFF + u64::from(i) * 8;
+            let (low, high) = (word(g, entry), word(g, entry + 4));
+            let push = (u64::from(high & 0xff) << 32 | u64::from(low)) - SCRUB_GPFIFO_VA;
+            assert_eq!(push, PB_OFF + u64::from(i) * PB_SLOT_BYTES);
+            // the payload is the third word from the end
+            assert_eq!(word(g, push + u64::from((high >> 10) - 3) * 4), i + 1, "push {i}");
+        }
+    }
+
+    fn word(g: &Ga10xGpu, at: u64) -> u32 {
+        g.scrub.ring.try_rd32(g.sys.dma(), at).expect("ring word")
+    }
+
+    /// Runs `test` on a GPU with an active scrubber: its ring is system memory, its USERD is reached through the BAR0
+    /// window of the register fixture.
+    fn with_test_ring(gpu: u32, test: impl FnOnce(&mut Ga10xGpu)) {
+        // SAFETY: a fresh fixture PCI handle, closed at the end of the test.
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+        let _regs = ga10x_gsp::RegsFixture::on();
+        // SAFETY: a fixture switch; `dma_pci` stays open until after the test.
+        unsafe { fixture_gsp_regs_of(dma_pci) };
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).expect("test gpu");
+                g.sys.open(dma_pci).expect("open test syspool");
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, RING_BYTES)
+                    .expect("alloc test scrub ring");
+                g.scrub.userd_pa = 0x0100_3000;
+                g.scrub.work_token = 0x0002_0005;
+                g.scrub.state = STATE_ACTIVE;
+                g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+                g.mem.regs = ga10x_gsp::Regs(dma_pci);
+                test(g);
+                g.sys.free_dma_buf(&mut g.scrub.ring);
+                assert!(g.sys.close());
+            });
+        });
+        // SAFETY: `dma_pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
     }
 }

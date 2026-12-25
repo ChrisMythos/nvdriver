@@ -123,6 +123,13 @@ pub const MAX_PUSH_BYTES: u64 = 4 * MAX_CHUNK_BYTES;
 /// Maximum dwords needed for any single push encoded by this module (<= 256 dwords = 1 KiB).
 pub const MAX_PUSH_DWORDS: usize = 256;
 
+/// Launches of [`MAX_CHUNK_BYTES`] in one push.
+const PUSH_CHUNKS: usize = (MAX_PUSH_BYTES / MAX_CHUNK_BYTES) as usize;
+
+/// Dwords of the longest push of [`encode_phys_memset_zero_push_pipelined`]: `SET_DST_PHYS_MODE`, the remap constants, a
+/// push of 8-byte elements in [`PUSH_CHUNKS`] launches, the 1-byte tail (its constants and one launch) and the semaphore.
+pub const LONGEST_PIPELINED_PUSH_DWORDS: usize = 2 + 4 + 7 * PUSH_CHUNKS + (3 + 7) + 4;
+
 /// Encodes a Type-1 incrementing method header (`UVM_METHOD_INC`, `uvm_push_macros.h:129-133`, `clb06f.h:193-208`).
 #[inline]
 pub const fn method_inc(subch: u32, method_byte_addr: u32, count: u32) -> u32 {
@@ -1639,6 +1646,34 @@ mod tests {
         assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
         assert_eq!(buf[15], 42);
         assert_eq!(buf[17], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+    }
+
+    /// `ga10x_scrub` cuts its pushbuffer into slots of this size.
+    #[test]
+    fn the_longest_push_has_the_stated_length() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+        let lengths = [
+            1,
+            8,
+            16,
+            0x20_0000,
+            MAX_CHUNK_BYTES + 1,
+            MAX_PUSH_BYTES - 1,
+            MAX_PUSH_BYTES,
+            u64::MAX >> 16,
+        ];
+        let mut longest = encode_init_push(0x2000, 1, &mut buf).unwrap();
+        for bytes in lengths {
+            for at in [0u64, 1, 8] {
+                let dst = 0x2_0000_0000 + at;
+                let (zero, _) = encode_phys_memset_zero_push_pipelined(
+                    dst, bytes, 0x2000, 1, true, true, &mut buf,
+                )
+                .unwrap();
+                longest = longest.max(zero);
+            }
+        }
+        assert_eq!(longest, LONGEST_PIPELINED_PUSH_DWORDS);
     }
 
     #[test]

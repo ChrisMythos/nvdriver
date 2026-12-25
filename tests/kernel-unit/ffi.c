@@ -453,11 +453,16 @@ static bool gsp_regs_on;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
+/* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
+static void *gsp_regs_pci;
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     gsp_reg_count = 0;
+    gsp_regs_pci = NULL;
 }
+void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
+static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 static u32 *gsp_reg(u64 offset)
 {
     for (unsigned i = 0; i < gsp_reg_count; i++)
@@ -471,7 +476,7 @@ static u32 *gsp_reg(u64 offset)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
-    if (pci || !gsp_regs_on) {
+    if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
     }
@@ -480,10 +485,11 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
-    if (pci)
+    if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_on) {
-        *gsp_reg(offset) = value;
+        /* The fixture's FB flush finishes at once. */
+        *gsp_reg(offset) = offset == 0x00070000u ? 0 : value;
         return 0;
     }
     if (offset != 0x110c00 || value)
