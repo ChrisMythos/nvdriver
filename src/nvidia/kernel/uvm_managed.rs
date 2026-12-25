@@ -2501,28 +2501,18 @@ pub(crate) fn finish_fault_batch_maps(
                         s5.last_ce_build = 0;
                     }
                     if still_valid {
-                        let map_res = match map_vid_into_tree(
-                            b,
-                            m.token,
-                            Some(m.pdb),
-                            m.window,
-                            &full_mask,
-                            m.vram_phys,
-                            mm::PteSize::Pte2M,
-                            m.prot,
-                        ) {
-                            Err(ENOMEM) => map_vid_into_tree(
+                        let map_res = map_2m_or_4k(mm::PteSize::Pte2M, |size| {
+                            map_vid_into_tree(
                                 b,
                                 m.token,
                                 Some(m.pdb),
                                 m.window,
                                 &full_mask,
                                 m.vram_phys,
-                                mm::PteSize::Pte4K,
+                                size,
                                 m.prot,
-                            ),
-                            other => other,
-                        };
+                            )
+                        });
                         match map_res {
                             Ok(()) => {
                                 s5.residency.apply_map_gpu_vid(&full_mask);
@@ -4674,6 +4664,20 @@ fn map_sys_into_tree(
     Ok(())
 }
 
+/// Has `map` write PTEs of `size`, or 4 KiB PTEs where a 2 MiB PTE does not go in (ENOMEM). That is so while the slot
+/// has a detached 4 KiB table and the invalidate of any such table, also of another block, is not confirmed. A fault
+/// that is refused ends its channel, and a migrate with the RM API node's lock has no later try. A migrate without that
+/// lock still gets ENOMEM and comes back with it, because it makes no table ([`map_vid_into_tree`]).
+fn map_2m_or_4k(
+    size: mm::PteSize,
+    mut map: impl FnMut(mm::PteSize) -> Result<(), i32>,
+) -> Result<(), i32> {
+    match map(size) {
+        Err(ENOMEM) if size == mm::PteSize::Pte2M => map(mm::PteSize::Pte4K),
+        other => other,
+    }
+}
+
 /// Outcome of an S5/S6 GPU migration or fault service execution.
 enum S5ExecOutcome {
     Done,
@@ -5581,16 +5585,18 @@ fn execute_make_resident_gpu_inner(
                     if let Err(err) = settle_ce_ticket(b, s5) {
                         return record_ce_err(b, s5, err);
                     }
-                    match map_vid_into_tree(
-                        b,
-                        token,
-                        expected_pdb,
-                        block.window(),
-                        &scratch.masks.gpu_map_vid,
-                        chunk.phys_base,
-                        pte_size,
-                        prot,
-                    ) {
+                    match map_2m_or_4k(pte_size, |size| {
+                        map_vid_into_tree(
+                            b,
+                            token,
+                            expected_pdb,
+                            block.window(),
+                            &scratch.masks.gpu_map_vid,
+                            chunk.phys_base,
+                            size,
+                            prot,
+                        )
+                    }) {
                         Ok(()) => {
                             s5.residency.apply_map_gpu_vid(&scratch.masks.gpu_map_vid);
                             did_map = true;
@@ -5600,17 +5606,19 @@ fn execute_make_resident_gpu_inner(
                     }
                 }
                 mm::PlanStep::MapGpuSysRemote { pte_size, prot, .. } => {
-                    match map_sys_into_tree(
-                        b,
-                        token,
-                        gpu_id,
-                        expected_pdb,
-                        block.window(),
-                        &scratch.masks.gpu_map_sys,
-                        pte_size,
-                        prot,
-                        &mut scratch.dma_addrs,
-                    ) {
+                    match map_2m_or_4k(pte_size, |size| {
+                        map_sys_into_tree(
+                            b,
+                            token,
+                            gpu_id,
+                            expected_pdb,
+                            block.window(),
+                            &scratch.masks.gpu_map_sys,
+                            size,
+                            prot,
+                            &mut scratch.dma_addrs,
+                        )
+                    }) {
                         Ok(()) => {
                             s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
                             did_map = true;
@@ -6124,17 +6132,19 @@ fn execute_policy_sysmem_fault(
     } else {
         mm::PteSize::Pte4K
     };
-    match map_sys_into_tree(
-        b,
-        token,
-        gpu_id,
-        Some(pdb),
-        block.window(),
-        &scratch.masks.gpu_map_sys,
-        pte_size,
-        Protection::ReadWriteAtomic,
-        &mut scratch.dma_addrs,
-    ) {
+    match map_2m_or_4k(pte_size, |size| {
+        map_sys_into_tree(
+            b,
+            token,
+            gpu_id,
+            Some(pdb),
+            block.window(),
+            &scratch.masks.gpu_map_sys,
+            size,
+            Protection::ReadWriteAtomic,
+            &mut scratch.dma_addrs,
+        )
+    }) {
         Ok(()) => s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys),
         Err(-19) => return S5ExecOutcome::Gone,
         Err(_) => return S5ExecOutcome::NoMemory,
@@ -8072,6 +8082,14 @@ mod r13_tests {
         Some(Ok((left as u32, left * PAGE_2M)))
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    use nv_rs_core::uvm::r620_service::BlockServiced;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const FULL: PageMask = PageMask {
+        words: [u64::MAX; 8],
+    };
+
     /// Adjacent lazy ranges nothing has touched, a page tree and a running copy channel, for migrates to the GPU.
     #[cfg(not(nv_rs_edu_guest))]
     struct Migrates {
@@ -8122,6 +8140,29 @@ mod r13_tests {
                 refill: core::cell::Cell::default(),
                 _gpu: gpu,
             }
+        }
+
+        const fn at(block: u64) -> u64 {
+            Self::BASE + block * PAGE_2M
+        }
+
+        fn slot(&self, block: u64) -> mm::SlotState {
+            tree_at(&mut PtGuard::lock(), self.tree).expect("tree").slot(Self::at(block))
+        }
+
+        fn with_block<T>(&self, block: u64, f: impl FnOnce(&BlockBacking, &mut S5Block) -> T) -> T {
+            let r = ManagedRead::lock();
+            let (ri, i, _, b) = find_live(ranges(&r), Self::OWNER, Self::at(block)).expect("live block");
+            let range = &ranges(&r).as_slice()[ri];
+            let _guard = BlockGuard::lock(Self::OWNER, b.window());
+            let (b, s5) = ensure_slot(range, i, &b).expect("slot");
+            f(b, s5.expect("S5 block"))
+        }
+
+        /// The CPU touches a page of `block`.
+        fn cpu_fault(&self, block: u64) {
+            let rc = cpu_fault(Self::OWNER, ptr::dangling_mut(), Self::at(block), false);
+            assert!(rc >= 0, "{rc}");
         }
 
         /// The passes `nv_rs_uvm_ioctl` makes for one UVM_MIGRATE. `None`: one needs the RM API node's lock and may
@@ -8440,6 +8481,150 @@ mod r13_tests {
         assert_eq!((first_pass, state().0), (None, vec![]));
         assert_eq!(m.migrate_bytes(PAGE_4K, 4 * PAGE_4K, true), Some(status::OK));
         assert_eq!(state().0, [1, 2, 3, 4]);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Migrates {
+        /// `blocks` blocks the CPU has touched, with their page directory and a full pool.
+        fn touched(blocks: u64, cap: u32) -> Self {
+            let m = Self::up(&[blocks], cap, 1000);
+            for block in 0..blocks {
+                m.cpu_fault(block);
+            }
+            unsafe {
+                with_rmapi_lock(|| {
+                    let mut g = PtGuard::lock();
+                    tree_at(&mut g, m.tree).unwrap().pde0_alloc(Self::BASE).unwrap();
+                });
+            }
+            m.fill_pool();
+            m
+        }
+
+        fn to_cpu(&self, block: u64) {
+            let r = ManagedRead::lock();
+            let range = ranges(&r).iter().find(|m| m.active && m.owner == Self::OWNER).unwrap();
+            assert_eq!(migrate_to_cpu(range, Self::at(block), PAGE_2M, false), Ok(()));
+        }
+
+        /// `blocks` go to the GPU and back, one page before the others: their 4 KiB tables stay, with no PTE in them.
+        fn leave_tables(&self, blocks: core::ops::Range<u64>) {
+            assert_eq!(self.migrate(blocks.start, blocks.end - blocks.start), Some(status::OK));
+            for block in blocks {
+                self.cpu_fault(block);
+                self.to_cpu(block);
+                assert_eq!(self.slot(block), mm::SlotState::Table);
+            }
+            self.passes.borrow_mut().clear();
+        }
+
+        /// Takes chunks out of the pool until it has only `left`.
+        fn leave_chunks(left: usize) {
+            let mut g = VramPoolGuard::lock();
+            let pool = &mut vram_pool(&mut g).pool;
+            while pool.free_count() > left {
+                let _unused = pool.pop_chunk();
+            }
+        }
+
+        /// A GPU fault on page 7 of `block` in `tree`, served for a batch or, without one, by itself.
+        fn gpu_fault(tree: usize, block: u64, batch: Option<&mut FaultBatchState>) -> BlockServiced {
+            let mut page = PageMask::empty();
+            page.set(7);
+            Self::gpu_faults(tree, block, &page, batch)
+        }
+
+        fn gpu_faults(tree: usize, block: u64, pages: &PageMask, batch: Option<&mut FaultBatchState>) -> BlockServiced {
+            let pdb = tree_at(&mut PtGuard::lock(), tree).unwrap().pdb();
+            service_fault_block(
+                Self::GPU,
+                pdb.address,
+                pdb.aperture == uvm_push::Aperture::Vid,
+                Self::at(block),
+                pages,
+                1,
+                mm::ServiceOperation::ReplayableFaults,
+                batch,
+            )
+        }
+
+        /// The invalidate of an old 4 KiB table, of any block, is on its way until the returned function is called.
+        fn table_flush(&self) -> impl FnOnce() + use<> {
+            let tree = self.tree;
+            let epoch = tree_at(&mut PtGuard::lock(), tree).unwrap().begin_detached_downgrade_flush();
+            move || tree_at(&mut PtGuard::lock(), tree).unwrap().end_detached_downgrade_flush(epoch, true)
+        }
+
+        /// Every page of `block` has a PTE in `tree`.
+        fn mapped(tree: usize, block: u64) -> bool {
+            let mut g = PtGuard::lock();
+            mm::window_mask_mapped(tree_at(&mut g, tree).unwrap(), Self::at(block), &FULL)
+        }
+
+        /// As [`Self::leave_tables`], and once more: the tables are detached, the slots empty.
+        fn leave_detached_tables(&self, blocks: core::ops::Range<u64>) {
+            self.leave_tables(blocks.clone());
+            assert_eq!(self.migrate(blocks.start, blocks.end - blocks.start), Some(status::OK));
+            for block in blocks {
+                self.to_cpu(block);
+                assert_eq!(self.slot(block), mm::SlotState::Empty);
+            }
+            self.passes.borrow_mut().clear();
+        }
+    }
+
+    /// A slot that had a 4 KiB table takes no 2 MiB PTE while the invalidate of such a table, here of another block, is
+    /// not confirmed. A GPU fault gets 4 KiB PTEs then, whether its block is in system memory, was just copied by a
+    /// migrate or stays in system memory. Refused, it would end the program's channel.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_gpu_fault_is_served_while_the_table_of_another_block_is_flushed() {
+        for state in ["on the CPU", "copied", "no video memory", "preferred on the CPU"] {
+            let m = Migrates::touched(2, 1000);
+            m.leave_detached_tables(0..2);
+            let flushed = m.table_flush();
+            match state {
+                "copied" => {
+                    assert_eq!(m.migrate_without_rm(0, 1), None);
+                    assert!(m.with_block(0, |_, s5| s5.residency.gpu_resident.is_full()));
+                }
+                "no video memory" => {
+                    vram_pool(&mut VramPoolGuard::lock()).pool.set_vram_cap_mb(0);
+                    Migrates::leave_chunks(0);
+                }
+                "preferred on the CPU" => m.with_block(0, |_, s5| {
+                    s5.policy.preferred_location = Some(ProcessorId::Cpu);
+                }),
+                _ => {}
+            }
+            assert_eq!(m.slot(0), mm::SlotState::Empty, "{state}");
+            assert_eq!(Migrates::gpu_fault(m.tree, 0, None), BlockServiced::AllMapped, "{state}");
+            assert_eq!(m.slot(0), mm::SlotState::Table, "{state}");
+            assert!(Migrates::mapped(m.tree, 0), "{state}");
+            flushed();
+        }
+    }
+
+    /// The pass with RM's lock is the last try of a migrate: it writes 4 KiB PTEs there too and does not fail for want
+    /// of memory. The next migrate makes them one 2 MiB PTE.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_does_not_fail_while_the_table_of_another_block_is_flushed() {
+        for cap in [1000, 0] {
+            let m = Migrates::touched(2, 1000);
+            m.leave_detached_tables(0..2);
+            if cap == 0 {
+                vram_pool(&mut VramPoolGuard::lock()).pool.set_vram_cap_mb(0);
+                Migrates::leave_chunks(0);
+            }
+            let flushed = m.table_flush();
+            assert_eq!(m.migrate(0, 2), Some(status::OK));
+            assert_eq!([0, 1].map(|block| m.slot(block)), [mm::SlotState::Table; 2]);
+            assert!([0, 1].iter().all(|&block| Migrates::mapped(m.tree, block)));
+            flushed();
+            assert_eq!(m.migrate(0, 2), Some(status::OK));
+            assert_eq!(m.local(), if cap == 0 { vec![] } else { vec![0, 1] });
+        }
     }
 
     #[test]
