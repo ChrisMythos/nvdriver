@@ -7028,6 +7028,8 @@ pub const SEMSURF_MAX_SUBMITTED_OFF: u64 = 0x18;
 #[derive(Clone, Copy, Debug)]
 pub struct SemSurfEntry {
     pub id: u32,
+    /// The same in all surfaces over one semaphore memory: the id of the first of them.
+    memory_id: u32,
     pub refcount: u32,
     pub gpu: u32,
     pub sem_pin: u32,
@@ -7505,7 +7507,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     /// `gpu` goes away, and nothing raises a semaphore on it any more. Performs the advances (`new_val`) of its waiters
     /// whose value was reached, also of those that only another advance reaches. Takes the waiters with a kernel callback
-    /// off the table, each if `room` is true, and gives them to `queue` with whether their value was reached.
+    /// off the table, each if `room` is true, and gives them to `queue` with whether their value was reached. If a slot
+    /// cannot be read or written now (`BUSY_RETRY`), its waiters stay for the normal poll.
     ///
     /// An advance raises the value of its own slot only. So one walk over the waiters in the order of the values finds
     /// all that a chain reaches, however many waiters and surfaces there are and in whatever order they came.
@@ -7517,64 +7520,79 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         queue: &mut dyn FnMut(FiredSemWaiter, bool),
         os: &mut dyn OsMemory,
     ) {
+        fn id(surface: &Option<SemSurfEntry>) -> u32 {
+            surface.map_or(u32::MAX, |s| s.id)
+        }
+        fn surface_of(sorted: &[Option<SemSurfEntry>], w: &SemSurfWaiter) -> Option<SemSurfEntry> {
+            let at = sorted.binary_search_by_key(&w.semsurf_id, id).ok()?;
+            sorted[at]
+        }
+        fn slot_of(sorted: &[Option<SemSurfEntry>], w: &SemSurfWaiter) -> (u32, u64) {
+            let memory = surface_of(sorted, w).map_or(w.semsurf_id, |s| s.memory_id);
+            (memory, w.index)
+        }
+        memory::heapsort_by_key(self.semsurfs.as_mut_slice(), id);
+        let surfaces = self.semsurfs.as_slice();
         let slot_and_value = |w: &Option<SemSurfWaiter>| match w {
-            Some(w) => (w.semsurf_id, w.index, w.wait_val),
-            None => (u32::MAX, u64::MAX, u64::MAX),
+            Some(w) => (slot_of(surfaces, w), w.wait_val),
+            None => ((u32::MAX, u64::MAX), u64::MAX),
         };
         memory::heapsort_large_by_key(self.semsurf_waiters.as_mut_slice(), slot_and_value);
-        let id = |s: &Option<SemSurfEntry>| s.map_or(u32::MAX, |s| s.id);
-        memory::heapsort_by_key(self.semsurfs.as_mut_slice(), id);
-        let (mut at, mut surface) = (0, 0);
+        let mut at = 0;
         while let Some(first) = self.semsurf_waiters.get(at) {
-            while self
-                .semsurfs
-                .get(surface)
-                .is_some_and(|s| s.id < first.semsurf_id)
-            {
-                surface += 1;
-            }
-            let rec = self
-                .semsurfs
-                .get(surface)
-                .filter(|s| s.id == first.semsurf_id);
-            // the waiters of one slot: whether one was taken, and the lowest value of those that stay
-            let (mut taken, mut lowest) = (false, u64::MAX);
-            let of_slot =
-                |w: &SemSurfWaiter| (w.semsurf_id, w.index) == (first.semsurf_id, first.index);
-            while let Some(w) = self.semsurf_waiters.get(at).filter(of_slot) {
+            let slot = slot_of(self.semsurfs.as_slice(), &first);
+            // the surface with thresholds, the lowest value of its waiters that stay, and whether one was taken
+            let (mut monitored, mut lowest, mut taken) = (None, u64::MAX, false);
+            let mut busy = false;
+            while let Some(w) = self.semsurf_waiters.get(at) {
+                if slot_of(self.semsurfs.as_slice(), &w) != slot {
+                    break;
+                }
+                let rec = surface_of(self.semsurfs.as_slice(), &w);
                 let ended = w.gpu == gpu;
-                let reached =
-                    ended && rec.is_some_and(|rec| self.advance_semsurf_waiter(&rec, &w, os));
-                if ended && w.callback_fn != 0 && room() {
+                let reached = match rec {
+                    Some(rec) if ended && !busy => self.advance_semsurf_waiter(&rec, &w, os),
+                    _ => Ok(false),
+                };
+                busy |= reached.is_err();
+                let thresholds = rec.filter(|rec| rec.monitored_fence);
+                monitored = monitored.or(thresholds);
+                if ended && !busy && w.callback_fn != 0 && room() {
                     self.semsurf_waiters[at] = None;
                     taken = true;
-                    queue(w.fired(0), reached);
-                } else {
+                    queue(w.fired(0), reached == Ok(true));
+                } else if thresholds.is_some() {
                     lowest = lowest.min(w.wait_val);
                 }
                 at += 1;
             }
-            if let Some(rec) = rec.filter(|rec| taken && rec.monitored_fence) {
+            if let Some(rec) = monitored.filter(|_| taken) {
                 self.set_semsurf_threshold(&rec, first.index, lowest, os);
             }
         }
     }
 
-    /// Whether the value of `w`, a waiter on `rec`, was reached. Then performs its advance.
+    /// Whether the value of `w`, a waiter on `rec`, was reached. Then performs its advance. `BUSY_RETRY` if the slot
+    /// cannot be read or written now.
     fn advance_semsurf_waiter(
         &self,
         rec: &SemSurfEntry,
         w: &SemSurfWaiter,
         os: &mut dyn OsMemory,
-    ) -> bool {
-        let value = self.read_semsurf_value(rec, w.index, os).ok();
-        let Some(value) = value.filter(|&value| value >= w.wait_val) else {
-            return false;
+    ) -> Result<bool, NvStatus> {
+        let busy = |st: &NvStatus| *st == status::BUSY_RETRY;
+        let value = match self.read_semsurf_value(rec, w.index, os) {
+            Ok(value) if value >= w.wait_val => value,
+            Err(st) if busy(&st) => return Err(st),
+            _ => return Ok(false),
         };
         if w.new_val > value {
-            let _ = self.write_semsurf_value(rec, w.index, w.new_val, os);
+            let written = self.write_semsurf_value(rec, w.index, w.new_val, os);
+            if let Some(st) = written.err().filter(busy) {
+                return Err(st);
+            }
         }
-        true
+        Ok(true)
     }
 
     /// Drops the waiters with a kernel callback that `client` registered through its surface `handle`, or through any
@@ -12710,27 +12728,23 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     }
                 }
             }
-            if monitored_fence {
-                if let memory::Backing::System { pages, .. } = sem_mem.backing {
-                    let shared = self.classes.semsurfs.iter().flatten().any(|existing| {
-                        existing.monitored_fence
-                            && self
-                                .classes
-                                .memory
-                                .find(0, existing.sem_pin)
-                                .is_some_and(|m| {
-                                    matches!(
-                                        m.backing,
-                                        memory::Backing::System { pages: p, .. } if p == pages
-                                    )
-                                })
-                    });
-                    if shared {
+            let id = self.classes.next_semsurf_id;
+            let mut memory_id = id;
+            if let memory::Backing::System { pages, .. } = sem_mem.backing {
+                let shares = |existing: &&SemSurfEntry| {
+                    let pin = self.classes.memory.find(0, existing.sem_pin);
+                    pin.is_some_and(|m| {
+                        matches!(m.backing, memory::Backing::System { pages: p, .. } if p == pages)
+                    })
+                };
+                let surfaces = self.classes.semsurfs.iter().flatten();
+                for existing in surfaces.filter(shares) {
+                    if monitored_fence && existing.monitored_fence {
                         return status::IN_USE;
                     }
+                    memory_id = existing.memory_id;
                 }
             }
-            let id = self.classes.next_semsurf_id;
             self.classes.next_semsurf_id = id.wrapping_add(1).max(1);
             let sem_pin_h = 0x8000_0000 | id;
             let mut sem_pin = sem_mem;
@@ -12755,6 +12769,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             };
             let rec = SemSurfEntry {
                 id,
+                memory_id,
                 refcount: 1,
                 gpu: gpu_id,
                 sem_pin: sem_pin_h,

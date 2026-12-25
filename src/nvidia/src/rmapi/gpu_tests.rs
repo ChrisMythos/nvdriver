@@ -13080,7 +13080,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
     );
     assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
 
-    // A 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted), with memory of its own.
+    // A 32-bit semaphore surface (hMaxSubmitted = same backing so write reads maxSubmitted), over new memory unless
+    // `memory` is there.
     let surface = |node: &mut Node, os: &mut BusyOs, memory: u32, handle: u32| {
         let mut mem_p = [0u8; crate::rmapi::memory::PARAMS];
         mem_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
@@ -13098,7 +13099,8 @@ fn check_semsurf_busy_retry(monitored: bool) {
             ),
             (0x102, handle, CLASS_SEMAPHORE_SURFACE, &mut ss_p[..]),
         ];
-        for (parent, object, class, params) in objects {
+        let known = usize::from(node.classes.memory.find(client, memory).is_some());
+        for (parent, object, class, params) in objects.into_iter().skip(known) {
             let mut top = top;
             top[4..8].copy_from_slice(&parent.to_le_bytes());
             top[8..12].copy_from_slice(&object.to_le_bytes());
@@ -13144,6 +13146,13 @@ fn check_semsurf_busy_retry(monitored: bool) {
         let third = surface(node, os, 0x109, 0x10a);
         assert!(first.id < rec.id && rec.id < second.id && second.id < third.id);
 
+        // Two surfaces over one memory: only without thresholds.
+        let same = if monitored {
+            rec
+        } else {
+            surface(node, os, 0x103, 0x10c)
+        };
+
         let ended = rec.gpu;
         for (surface, index, value) in [(rec, 0, 6u64), (rec, 1, 5), (second, 2, 3), (third, 3, 2)]
         {
@@ -13153,19 +13162,9 @@ fn check_semsurf_busy_retry(monitored: bool) {
             );
         }
         // surface, slot, GPU, value, advance, whether it has a callback
-        for (semsurf_id, index, gpu, wait_val, new_val, callback) in [
-            (third.id, 3, ended, 2, 0, true),
-            (second.id, 2, ended, 4, 0, true),
-            (rec.id, 1, ended + 1, 5, 50, true),
-            (rec.id, 1, ended, 8, 0, true),
-            (rec.id, 1, ended, 5, 7, true),
-            (rec.id, 0, ended, 10, 0, true),
-            (rec.id, 0, ended, 9, 0, true),
-            (rec.id, 0, ended, 8, 9, false),
-            (rec.id, 0, ended, 7, 8, true),
-            (rec.id, 0, ended, 6, 7, false),
-            (first.id, 0, ended, 1, 0, true),
-        ] {
+        type Waiter = (u32, u64, u32, u64, u64, bool);
+        let register = |node: &mut Node, os: &mut BusyOs, waiter: Waiter| {
+            let (semsurf_id, index, gpu, wait_val, new_val, callback) = waiter;
             let waiter = super::gpu::SemSurfWaiter {
                 semsurf_id,
                 gpu,
@@ -13183,6 +13182,30 @@ fn check_semsurf_busy_retry(monitored: bool) {
             };
             let registered = node.classes.register_semsurf_waiter(&rec, waiter, os);
             assert_eq!(registered, status::OK);
+        };
+        let end = |node: &mut Node, os: &mut BusyOs, room: usize| {
+            let used = core::cell::Cell::new(0);
+            let has_room = || used.replace(used.get() + 1) < room;
+            let mut calls = std::vec::Vec::new();
+            let mut queue = |w: FiredSemWaiter, reached| calls.push((w.callback_arg, reached));
+            let classes = &mut node.classes;
+            classes.end_semsurf_callbacks(ended, &has_room, &mut queue, os);
+            calls
+        };
+        for waiter in [
+            (third.id, 3, ended, 2, 0, true),
+            (second.id, 2, ended, 4, 0, true),
+            (rec.id, 1, ended + 1, 5, 50, true),
+            (rec.id, 1, ended, 8, 0, true),
+            (rec.id, 1, ended, 5, 7, true),
+            (same.id, 0, ended, 10, 0, true),
+            (rec.id, 0, ended, 9, 0, true),
+            (rec.id, 0, ended, 8, 9, false),
+            (same.id, 0, ended, 7, 8, true),
+            (rec.id, 0, ended, 6, 7, false),
+            (first.id, 0, ended, 1, 0, true),
+        ] {
+            register(node, os, waiter);
         }
         let slots = [(rec, 0), (rec, 1), (second, 2), (third, 3)];
         // room for four, then for all: what is taken, and the thresholds that are left
@@ -13199,16 +13222,10 @@ fn check_semsurf_busy_retry(monitored: bool) {
                 [6, 5, left, left],
             ),
         ] {
-            let used = core::cell::Cell::new(0);
-            let has_room = || used.replace(used.get() + 1) < room;
-            let mut calls = std::vec::Vec::new();
-            let mut queue = |w: FiredSemWaiter, reached| calls.push((w.callback_arg, reached));
             for (surface, index) in slots {
                 node.classes.update_semsurf_threshold(&surface, index, os);
             }
-            node.classes
-                .end_semsurf_callbacks(ended, &has_room, &mut queue, os);
-            assert_eq!(calls, taken);
+            assert_eq!(end(node, os, room), taken);
             for ((surface, index), value) in slots.into_iter().zip([9, 7, 3, 2]) {
                 assert_eq!(
                     node.classes.read_semsurf_value(&surface, index, os),
@@ -13221,6 +13238,19 @@ fn check_semsurf_busy_retry(monitored: bool) {
             };
             let now = slots.map(threshold);
             assert!(!monitored || now == thresholds, "{now:?}");
+        }
+
+        // A slot that cannot be read, or not written for an advance: what depends on it stays for the normal poll.
+        for (wait_val, new_val) in [(20, 0), (7, 20), (6, 0)] {
+            register(node, os, (rec.id, 1, ended, wait_val, new_val, true));
+        }
+        for (busy_read, busy_write, taken) in [
+            (true, false, &[][..]),
+            (false, true, &[(0x106, true)]),
+            (false, false, &[(0x107, true), (0x114, true)]),
+        ] {
+            (os.busy_read, os.busy_write) = (busy_read, busy_write);
+            assert_eq!(end(node, os, 9), taken);
         }
     };
 

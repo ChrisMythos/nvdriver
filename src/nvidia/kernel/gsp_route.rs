@@ -11770,7 +11770,8 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
     };
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
-    if queued {
+    // the callbacks, and the normal poll for those that stay
+    if queued || node.classes.has_semsurf_waiters() {
         schedule_engine_events_now();
     }
 }
