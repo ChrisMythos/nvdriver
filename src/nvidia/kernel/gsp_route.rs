@@ -11782,6 +11782,11 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
 /// that whatever RM answers, also when the surface went before, with its GPU. So their callbacks must not run any more.
 #[inline(never)]
 pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) {
+    // most frees: RM still has the object, and it is no surface, so no callback came through it
+    let object = node.server.object(client, handle);
+    if handle != client && object.is_some_and(|o| o.class != nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE) {
+        return;
+    }
     crate::ga10x_events::SEMSURF_KCB.cancel(client, if handle == client { 0 } else { handle });
     node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
 }
@@ -20667,8 +20672,10 @@ mod tests {
             assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), calls, "room {room}");
             assert_eq!(left(&node, 6_000..=6_011), kept, "room {room}");
             assert_eq!(left(&node, 7_000..=7_001), 2);
-            drop_semsurf_callbacks(&mut node, client, 0x105);
-            assert_eq!(left(&node, 6_000..=6_011), kept, "another surface");
+            for other in [0x105, 0x102] {
+                drop_semsurf_callbacks(&mut node, client, other);
+                assert_eq!(left(&node, 6_000..=6_011), kept, "another surface, or the subdevice");
+            }
             drop_semsurf_callbacks(&mut node, client, if room == 3 { client } else { 0x104 });
             assert_eq!(left(&node, 6_000..=6_011), 0);
             assert_eq!(left(&node, 7_000..=7_001), 1, "only the one without a callback");

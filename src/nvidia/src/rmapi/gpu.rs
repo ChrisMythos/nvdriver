@@ -7529,16 +7529,49 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         handle: u32,
         os: &mut dyn OsMemory,
     ) {
-        let of_handle =
-            |w: &SemSurfWaiter| w.client == client && (w.handle == handle || handle == client);
-        for at in 0..self.semsurf_waiters.len() {
-            let waiter = self.semsurf_waiters[at].filter(|w| w.callback_fn != 0 && of_handle(w));
-            let Some(w) = waiter else {
-                continue;
-            };
-            self.semsurf_waiters[at] = None;
-            if let Some(rec) = self.find_semsurf(w.semsurf_id) {
-                self.update_semsurf_threshold(&rec, w.index, os);
+        let of_handle = |w: &SemSurfWaiter| {
+            w.callback_fn != 0 && w.client == client && (w.handle == handle || handle == client)
+        };
+        self.remove_semsurf_waiters(&of_handle, os);
+    }
+
+    /// Takes every waiter that `gone` names off the table and cancels its callback. Then sets the threshold of each
+    /// slot that lost one, once.
+    #[inline(never)]
+    fn remove_semsurf_waiters(
+        &mut self,
+        gone: &dyn Fn(&SemSurfWaiter) -> bool,
+        os: &mut dyn OsMemory,
+    ) {
+        loop {
+            let mut dirty = [(0u32, 0u64); 16];
+            let mut dirty_count = 0usize;
+            let mut more = false;
+            for wslot in self.semsurf_waiters.iter_mut() {
+                let Some(w) = wslot.filter(gone) else {
+                    continue;
+                };
+                let key = (w.semsurf_id, w.index);
+                if !dirty[..dirty_count].contains(&key) {
+                    if dirty_count == dirty.len() {
+                        more = true;
+                        break;
+                    }
+                    dirty[dirty_count] = key;
+                    dirty_count += 1;
+                }
+                *wslot = None;
+                if w.callback_fn != 0 && w.handle != 0 {
+                    os.cancel_kernel_event(w.gpu, w.client, w.handle);
+                }
+            }
+            for &(id, index) in &dirty[..dirty_count] {
+                if let Some(rec) = self.find_semsurf(id) {
+                    self.update_semsurf_threshold(&rec, index, os);
+                }
+            }
+            if !more {
+                break;
             }
         }
     }
@@ -7549,7 +7582,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn semsurf_chain_passes(&self, gpu: u32) -> u32 {
         let on_gpu = self.semsurf_waiters.iter().flatten();
         let waiters = on_gpu.filter(|w| w.gpu == gpu).count().max(1);
-        waiters.min((1 << 20) / waiters) as u32
+        waiters.min((1 << 20) / waiters).max(1) as u32
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
@@ -7575,41 +7608,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if semsurf_id == 0 {
             return;
         }
-        let rec = self.find_semsurf(semsurf_id);
-        let monitored = rec.is_some_and(|r| r.monitored_fence);
-        loop {
-            let mut dirty = [0u64; 16];
-            let mut dirty_count = 0usize;
-            let mut more = false;
-            for wslot in self.semsurf_waiters.iter_mut() {
-                let Some(w) = *wslot else {
-                    continue;
-                };
-                if w.client != client || w.semsurf_id != semsurf_id {
-                    continue;
-                }
-                if monitored && !dirty[..dirty_count].contains(&w.index) {
-                    if dirty_count == dirty.len() {
-                        more = true;
-                        break;
-                    }
-                    dirty[dirty_count] = w.index;
-                    dirty_count += 1;
-                }
-                *wslot = None;
-                if w.callback_fn != 0 && w.handle != 0 {
-                    os.cancel_kernel_event(w.gpu, w.client, w.handle);
-                }
-            }
-            if let Some(rec) = rec {
-                for &idx in &dirty[..dirty_count] {
-                    self.update_semsurf_threshold(&rec, idx, os);
-                }
-            }
-            if !more {
-                break;
-            }
-        }
+        let of_client = |w: &SemSurfWaiter| w.client == client && w.semsurf_id == semsurf_id;
+        self.remove_semsurf_waiters(&of_client, os);
     }
 
     fn space_slot(&self, client: u32, handle: u32) -> Option<usize> {

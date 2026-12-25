@@ -12067,11 +12067,36 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert!(node.classes.has_semsurf_waiters());
     assert_eq!(os.kernel_read_u64(1, 0x10), Some(30));
-    // The kernel free drops the waiter before RM looks for the surface, and sets the threshold the same way.
+    // The kernel free drops the waiter before RM looks for the surface, and sets the threshold the same way: to the
+    // wait of the other client, which stays.
+    let surface = node.classes.find(kclient, 0x204).unwrap().instance;
+    let rec = node.classes.find_semsurf(surface).unwrap();
+    let waiter = super::gpu::SemSurfWaiter {
+        semsurf_id: rec.id,
+        gpu: rec.gpu,
+        client: uclient,
+        handle: 0,
+        index: 0,
+        wait_val: 35,
+        new_val: 0,
+        notify_handle: 0,
+        callback_fn: 0,
+        callback_arg: 0,
+        os_record: 0,
+        order: 0,
+        threshold_pending: false,
+    };
+    assert_eq!(
+        node.classes.register_semsurf_waiter(&rec, waiter, &mut os),
+        status::OK
+    );
     node.classes
         .drop_semsurf_callback_waiters(kclient, 0x204, &mut os);
+    assert_eq!(os.kernel_read_u64(1, 0x10), Some(35));
+    assert!(node
+        .classes
+        .remove_semsurf_waiter(uclient, rec.id, 0, 35, 0));
     assert!(!node.classes.has_semsurf_waiters());
-    assert_eq!(os.kernel_read_u64(1, 0x10), Some(u64::MAX));
     exec(
         &mut node,
         &mut os,
