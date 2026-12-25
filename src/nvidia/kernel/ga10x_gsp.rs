@@ -398,13 +398,14 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 /// Uncontended busy-spin ceiling for GSP-RM RPC polling (1 ms). Many controls answer 200 us to 1 ms after the
-/// request, and a `sleep_us(20)` takes about 30 us: sleeping earlier rounds them up to such steps. Stock spins for
-/// 2 s before it first yields (`kgspRecvPoll_IMPL`, `threadStateYieldCpuIfNecessary`). The lock is held until the
-/// reply either way, GSP-RM writes the reply to memory without this CPU, and interrupts and preemption stay on.
+/// request, and a `sleep_us(20)` takes about 30 us: sleeping earlier rounds them up to such steps. The lock is held
+/// until the reply either way, GSP-RM writes the reply to memory without this CPU, and interrupts and preemption stay
+/// on. Stock spins on and only yields the CPU now and then (stock divergence SD-202).
 const RPC_SPIN_NS: u64 = 1_000_000;
 /// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
 /// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
-/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU. Threads that wait
+/// for a lock taken before that one are not counted.
 const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
 
 #[inline]
