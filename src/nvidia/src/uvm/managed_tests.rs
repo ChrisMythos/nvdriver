@@ -4069,7 +4069,7 @@ fn s6_thrashing_detection_mitigation_pin_expiry_and_prefetch_exclusion() {
     assert!(!ping.is_pinned());
     assert_eq!(ping.reset_count, 1);
 
-    // 5. Explicit reset clears everything (UVM_MIGRATE / policy update).
+    // 5. Explicit reset clears everything (UVM_MIGRATE).
     ping.reset();
     assert_eq!(ping, BlockThrashingState::empty());
 }
@@ -5372,6 +5372,68 @@ fn s6_thrashing_pin_expiry_resets_count_and_disjoint_pages_do_not_thrash() {
     );
     assert!(!st.is_pinned());
     assert_eq!(st.thrashing_pages_opt(), None);
+}
+
+/// `BlockThrashingState::reset` skips a block whose `last_event_ns` is 0. That is safe because every recorded fault
+/// leaves its time there, through pins, expired pins and epoch resets alike.
+#[test]
+fn s6_thrashing_history_always_has_a_last_event_time() {
+    let cfg = ThrashingConfig::S6_DEFAULT;
+    let mut st = BlockThrashingState::empty();
+    let mut now = 1u64;
+    let (mut pins, mut expired, mut epochs) = (0, 0, 0);
+    for step in 0..2_000usize {
+        now += [1_000_000, 2_000_000, 60_000_000, 200_000_000, 1_300_000_000]
+            [if step % 9 < 6 { 0 } else { step % 5 }];
+        let mut pages = PageMask::empty();
+        pages.set(step % 7 / 5);
+        let requester = [ProcessorId::Cpu, ProcessorId::Gpu(0)][step % 2];
+        let (was_pinned, resets) = (st.is_pinned(), st.reset_count);
+        let (_, detected) = st.record_fault_and_get_hint(&cfg, now, requester, &pages, None);
+        assert_eq!(st.last_event_ns, now, "step {step}");
+        pins += usize::from(detected);
+        expired += usize::from(was_pinned && !st.is_pinned());
+        epochs += usize::from(st.reset_count > resets);
+        if step % 50 == 49 {
+            st.reset();
+            assert!(st == BlockThrashingState::empty(), "step {step}");
+        }
+    }
+    assert!(pins > 0 && expired > 0 && epochs > 0);
+
+    // What records no fault leaves no history either.
+    let mut off = cfg;
+    off.enabled = false;
+    let mut p0 = PageMask::empty();
+    p0.set(0);
+    let mut st = BlockThrashingState::empty();
+    let _ = st.record_fault_and_get_hint(&off, now, ProcessorId::Cpu, &p0, None);
+    let _ = st.record_fault_and_get_hint(&cfg, now, ProcessorId::Cpu, &PageMask::empty(), None);
+    assert!(st == BlockThrashingState::empty());
+}
+
+/// Advice keeps the fault history, as in stock (`uvm_policy.c` never resets it). A pinned block starts over, because
+/// the pin holds the residency chosen under the old policy.
+#[test]
+fn s6_thrashing_policy_change_resets_pinned_blocks_only() {
+    let cfg = ThrashingConfig::S6_DEFAULT;
+    let (cpu, gpu0) = (ProcessorId::Cpu, ProcessorId::Gpu(0));
+    let mut p0 = PageMask::empty();
+    p0.set(0);
+    let mut st = BlockThrashingState::empty();
+    for (at, requester) in [(1, cpu), (2, gpu0), (3, cpu)] {
+        let (_, detected) =
+            st.record_fault_and_get_hint(&cfg, at * 1_000_000, requester, &p0, None);
+        assert!(!detected);
+    }
+    let before = st.clone();
+    st.policy_changed();
+    assert!(st == before);
+
+    let (_, detected) = st.record_fault_and_get_hint(&cfg, 4_000_000, gpu0, &p0, None);
+    assert!(detected && st.is_pinned());
+    st.policy_changed();
+    assert!(st == BlockThrashingState::empty());
 }
 
 #[test]

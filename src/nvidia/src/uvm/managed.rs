@@ -4634,10 +4634,23 @@ impl BlockThrashingState {
         self.clear_page_history();
     }
 
-    /// Clears thrashing history (called on explicit user `UVM_MIGRATE` or policy updates, matching stock
-    /// `thrashing_reset_pages_in_region`, `uvm_perf_thrashing.c:1303-1310`).
+    /// Clears thrashing history on an explicit user `UVM_MIGRATE`, as stock's `thrashing_reset_pages_in_region` does
+    /// (`uvm_perf_thrashing.c:1303-1310`). Like there, a block without history costs nothing: every recorded fault
+    /// leaves its time in `last_event_ns`, so 0 means that all fields are clear.
     pub fn reset(&mut self) {
-        self.init_in_place();
+        if self.last_event_ns != 0 {
+            self.init_in_place();
+        }
+    }
+
+    /// `UVM_SET_PREFERRED_LOCATION` and the other advice calls changed the block's policy. Stock does not reset the
+    /// history for that (`uvm_policy.c` does not touch it; open TODO at `uvm_perf_thrashing.c:1523`), only when a change
+    /// of read duplication moves pages, which it never does here. It looks at the preferred location again on each fault
+    /// of a pinned page (`:1516`). `pinned_residency` is kept from when the pin was set, so a pinned block starts over.
+    pub fn policy_changed(&mut self) {
+        if self.pinned {
+            self.reset();
+        }
     }
 
     pub const fn is_pinned(&self) -> bool {

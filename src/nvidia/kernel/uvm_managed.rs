@@ -7007,7 +7007,7 @@ pub(super) fn update_policy(
                 s5
             };
             s5.policy = *policy;
-            s5.thrashing.reset();
+            s5.thrashing.policy_changed();
         }
     }
 }
