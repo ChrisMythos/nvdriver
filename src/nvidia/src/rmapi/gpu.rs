@@ -8433,20 +8433,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
     /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
     /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
-    /// to `out`. Repeats up to `passes` times when a `new_val` write may satisfy chained waiters on
-    /// the same slot; each pass reads the semaphore of every waiter, and a program can have any
-    /// number of them. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
-    /// subsequent retry pass.
+    /// to `out`. Repeats when a `new_val` write may satisfy chained waiters on the same slot, until
+    /// `passes`, which each pass lowers, is 0; each pass reads the semaphore of every waiter, and a
+    /// program can have any number of them. Waiters that hit transient `BUSY_RETRY` on read/write
+    /// remain pending for a subsequent retry pass.
     #[inline(never)]
     pub fn poll_semsurf_waiters(
         &mut self,
         gpu_filter: Option<u32>,
-        passes: u32,
+        passes: &mut u32,
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
     ) -> usize {
         let mut emitted = 0usize;
-        let mut chain_passes = 0u32;
         loop {
             let mut wrote_new = false;
             let mut dirty_overflow = false;
@@ -8528,14 +8527,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     self.update_semsurf_threshold(&rec, idx, os);
                 }
             }
-            if emitted >= out.len() {
-                break;
-            }
-            if dirty_overflow {
+            if dirty_overflow && emitted < out.len() {
                 continue;
             }
-            chain_passes += 1;
-            if !wrote_new || chain_passes >= passes {
+            *passes = passes.saturating_sub(1);
+            if emitted >= out.len() || !wrote_new || *passes == 0 {
                 break;
             }
         }

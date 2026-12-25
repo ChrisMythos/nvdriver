@@ -11930,7 +11930,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let mut fired = [super::gpu::FiredSemWaiter::default(); 4];
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+            .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired),
         0
     );
 
@@ -11984,7 +11984,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     assert_eq!(u32::from_le_bytes(ctrl_top[28..32].try_into().unwrap()), 0);
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+            .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired),
         1
     );
     assert_eq!(fired[0].client, kclient);
@@ -13157,7 +13157,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
         );
         assert_eq!(
             node.classes
-                .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+                .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired),
             0
         );
         assert_eq!(threshold(&mut os), u64::MAX);
@@ -13165,7 +13165,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
         os.busy_write = false;
         assert_eq!(
             node.classes
-                .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+                .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired),
             0
         );
         assert_eq!(threshold(&mut os), 5);
@@ -13205,7 +13205,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     let mut fired = [FiredSemWaiter::default(); 4];
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+            .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired),
         0
     );
     assert!(node.classes.has_semsurf_waiters());
@@ -13238,7 +13238,7 @@ fn check_semsurf_busy_retry(monitored: bool) {
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
     let _ = node
         .classes
-        .poll_semsurf_waiters(None, 4, &mut os, &mut fired);
+        .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired);
     assert!(!node.classes.has_semsurf_waiters());
 
     // A chain of advances, each registered before the one that leads to it: every pass completes
@@ -13266,19 +13266,50 @@ fn check_semsurf_busy_retry(monitored: bool) {
     );
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(None, 4, &mut os, &mut fired),
+            .poll_semsurf_waiters(None, &mut 4, &mut os, &mut fired),
         0
     );
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(10));
-    let passes = node.classes.semsurf_chain_passes(rec.gpu);
+    let mut passes = node.classes.semsurf_chain_passes(rec.gpu);
     assert_eq!(passes, 3);
     assert_eq!(
         node.classes
-            .poll_semsurf_waiters(None, passes, &mut os, &mut fired),
+            .poll_semsurf_waiters(None, &mut passes, &mut os, &mut fired),
         0
     );
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(13));
     assert!(!node.classes.has_semsurf_waiters());
+
+    // The passes are for all calls together, also those that end because `out` is full.
+    for wait_val in (13..=30u64).rev() {
+        let waiter = super::gpu::SemSurfWaiter {
+            semsurf_id: rec.id,
+            gpu: rec.gpu,
+            client: 1,
+            handle: 0,
+            index: 0,
+            wait_val,
+            new_val: wait_val + 1,
+            notify_handle: 0,
+            callback_fn: 1,
+            callback_arg: 0,
+            os_record: 0,
+            order: 0,
+            threshold_pending: false,
+        };
+        assert_eq!(
+            node.classes.register_semsurf_waiter(&rec, waiter, &mut os),
+            status::OK
+        );
+    }
+    passes = 10;
+    let polls = [(); 4].map(|()| {
+        let n = node
+            .classes
+            .poll_semsurf_waiters(None, &mut passes, &mut os, &mut fired);
+        (n, passes)
+    });
+    assert_eq!(polls, [(4, 6), (4, 2), (2, 0), (1, 0)]);
 }
 
 #[test]

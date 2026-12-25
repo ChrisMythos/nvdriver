@@ -11643,9 +11643,10 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         w += 1;
     }
     // All pumps on `mask` have drained (`firing == false` for every remaining waiter).
-    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue an error
-    // completion into `SEMSURF_KCB` for every armed `callback_fn != 0` waiter so DRM/KMS
-    // fence waiters still release their refcounts even if the GPU disappears before cancel.
+    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue a completion into
+    // `SEMSURF_KCB` for every armed `callback_fn != 0` waiter, without an error if its value was
+    // reached and else with one, so DRM/KMS fence waiters still release their refcounts even if
+    // the GPU disappears before cancel.
     let mut queued_teardown_kcb = false;
     {
         let _guard = FastSemSurfLockGuard::acquire();
@@ -11762,10 +11763,10 @@ fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
 #[inline(never)]
 pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
     let ring = &crate::ga10x_events::SEMSURF_KCB;
-    let passes = node.classes.semsurf_chain_passes(gpu);
+    let mut passes = node.classes.semsurf_chain_passes(gpu);
     let mut queued = false;
     let looked_at_all = loop {
-        let (fired, all) = queue_reached_semsurf_waiters(node, Some(gpu), passes, os);
+        let (fired, all) = queue_reached_semsurf_waiters(node, Some(gpu), &mut passes, os);
         queued |= fired;
         // the dispatch can make room at any time
         if all || ring.free_slots() == 0 {
@@ -11800,13 +11801,13 @@ pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) 
     node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
 }
 
-/// Completes RM's waiters whose value was reached, following a chain of advances for up to `passes` passes: a kernel
-/// callback goes into the ring while it has room, an OS event is posted. Returns whether there was one, and whether the
-/// ring had room for all.
+/// Completes RM's waiters whose value was reached, following a chain of advances for up to `passes` passes in all, or 4
+/// for each batch of waiters: a kernel callback goes into the ring while it has room, an OS event is posted. Returns
+/// whether there was one, and whether the ring had room for all.
 fn queue_reached_semsurf_waiters(
     node: &mut Node,
     gpu_filter: Option<u32>,
-    passes: u32,
+    passes: &mut u32,
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
 ) -> (bool, bool) {
     let mut fired = false;
@@ -11816,6 +11817,7 @@ fn queue_reached_semsurf_waiters(
         if cap == 0 {
             return (fired, false);
         }
+        *passes = (*passes).max(4);
         let n = node.classes.poll_semsurf_waiters(gpu_filter, passes, os, &mut batch[..cap]);
         fired |= n != 0;
         for f in &batch[..n] {
@@ -13253,7 +13255,8 @@ fn poll_semsurf_waiters_and_queue(
             fired_any = true;
             pass_fired = true;
         }
-        if queue_reached_semsurf_waiters(node, gpu_filter, 4, &mut crate::rmapi_node::memory_os::KernelOs).0 {
+        let mut os = crate::rmapi_node::memory_os::KernelOs;
+        if queue_reached_semsurf_waiters(node, gpu_filter, &mut 4, &mut os).0 {
             fired_any = true;
             pass_fired = true;
         }
@@ -20678,7 +20681,7 @@ mod tests {
             if room == 0 {
                 // no look at the waiters, so there must be no error either, should the dispatch make room now
                 let mut os = nv_rs_core::rmapi::memory::NoOs;
-                let looked = queue_reached_semsurf_waiters(&mut node, Some(rec.gpu), 1, &mut os);
+                let looked = queue_reached_semsurf_waiters(&mut node, Some(rec.gpu), &mut 1, &mut os);
                 assert_eq!(looked, (false, false));
             }
             // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
