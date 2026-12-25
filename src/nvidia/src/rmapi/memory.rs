@@ -3112,6 +3112,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_aliases: DynVec<Extent, A>,
     video_aliases_len: usize,
     video_aliases_overflow: bool,
+    /// A rebuild found a scatter chain with several holders. It walks each chain once, so `video_aliases` lacks the
+    /// extents of the other holders, and giving back a chain drops the cache. Other extents are not affected.
+    video_scatter_shared: bool,
     /// 4-slot LRU cache of sorted, disjoint, maximally-merged occupied virtual extents per
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
@@ -3282,6 +3285,7 @@ impl<A: RmAlloc> Table<A> {
             video_aliases: DynVec::new(),
             video_aliases_len: 0,
             video_aliases_overflow: false,
+            video_scatter_shared: false,
             virt_caches: [
                 VirtCacheSlot::new(),
                 VirtCacheSlot::new(),
@@ -3743,7 +3747,7 @@ impl<A: RmAlloc> Table<A> {
             });
             return;
         }
-        if self.video_aliases_overflow {
+        if self.video_aliases_overflow || self.video_scatter_shared {
             self.video_cache_valid = false;
             return;
         }
@@ -3904,7 +3908,8 @@ impl<A: RmAlloc> Table<A> {
         let shared_scatter = self.collect_video_extents(gpu)?;
         sort_extents_by_base(self.scratch.as_mut_slice());
         self.video_aliases_len = 0;
-        self.video_aliases_overflow = shared_scatter;
+        self.video_aliases_overflow = false;
+        self.video_scatter_shared = shared_scatter;
         let mut max_last = 0u64;
         for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
             if i > 0 && ext.base <= max_last {
@@ -9333,6 +9338,58 @@ mod tests {
             assert_eq!(table.video_aliases_len, OBJECTS as usize);
             assert_eq!(checked_video_cache(&mut table).len(), OBJECTS as usize);
         }
+    }
+
+    /// A scattered allocation that a duplicate also holds costs a rebuild when one of the two gives it back, not on
+    /// every other free.
+    #[test]
+    fn a_rebuilt_video_cache_survives_frees_beside_a_shared_scatter_chain() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        table
+            .insert(video_object(7, 1, 0x40_0000, 0x40_0000, 0))
+            .unwrap();
+        let mut block = make_video_block(0x00a0_0000, 3, 0, 0);
+        let granted = table.video_alloc(7, &mut block, &region).unwrap();
+        assert_ne!(granted.scatter_id, 0);
+        for handle in [2, 3] {
+            table
+                .insert(video_object(
+                    7,
+                    handle,
+                    granted.offset,
+                    granted.size,
+                    granted.scatter_id,
+                ))
+                .unwrap();
+        }
+        // what a rebuild finds, not what the inserts recorded
+        table.video_cache_valid = false;
+        let shared = checked_video_cache(&mut table);
+        for handle in [4, 5] {
+            table
+                .insert(video_object(7, handle, 0x00e0_0000, 0x10_0000, 0))
+                .unwrap();
+        }
+        table.remove(1, 4).unwrap();
+        table.remove(1, 5).unwrap();
+        assert!(table.video_cache_valid);
+        assert_eq!(checked_video_cache(&mut table), shared);
+        table.remove(1, 1).unwrap();
+        assert!(table.video_cache_valid);
+        let chain = checked_video_cache(&mut table);
+        assert_eq!(chain.len(), 2);
+
+        // One holder gives the chain back: the other still holds all of it.
+        table.remove(1, 2).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(checked_video_cache(&mut table), chain);
+        table.remove(1, 3).unwrap();
+        assert!(table.video_cache_valid);
+        assert!(checked_video_cache(&mut table).is_empty());
     }
 
     #[test]
