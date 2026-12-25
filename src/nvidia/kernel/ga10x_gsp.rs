@@ -2775,7 +2775,8 @@ impl Ga10xGsp {
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
             // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
-            let left = end.saturating_sub(now_ns()) / 1000;
+            // rounded up: zero only once the deadline has passed
+            let left = end.saturating_sub(now_ns()).div_ceil(1000);
             if left == 0 && refused && !self.gpu_gone() {
                 // marked fatal, but still there: it may go on sending, so its queue is not read past the deadline
                 self.mark_stale(function, seq);
