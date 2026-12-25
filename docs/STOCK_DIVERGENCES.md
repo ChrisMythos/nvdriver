@@ -370,15 +370,17 @@ a new entry starts at SD-26.
   Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
   Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
   map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
-  2 MiB, and the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has had such a mapping, a
-  freed range with a 4 KiB page table and a freed VA space evict even without one.
+  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
+  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
+  one.
 - **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
 - **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
 - **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
   through a new mapping of system memory on Turing, Hopper and later.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
-  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/src/gpu/ga10x_gsp.rs`
-  (`pre_hopper_evict_sysmem`).
+  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
 - **Status:** open (Turing maps, Hopper and later).
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it

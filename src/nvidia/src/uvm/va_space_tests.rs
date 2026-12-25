@@ -5922,9 +5922,22 @@ fn cached_sysmem_mappings_invalidate_the_l2_before_their_memory_goes() {
     );
     assert!(mock.pins.is_empty());
 
-    // A map that fails may have written some PTEs first.
+    // The head of a cached mapping: the rest of it is still cached.
     assert_eq!(range(&mut file, &mut mock, create, base, size), 0);
     mock.cached_sysmem = true;
+    assert_eq!(map(&mut file, &mut mock, base, 2 * PAGE_SIZE, &one, 1), 0);
+    mock.taken();
+    for at in [base, page(1)] {
+        assert_eq!(
+            unmap_external(&mut file, &mut mock, at, PAGE_SIZE, &UUID_A),
+            0
+        );
+        let unmapped = format!("unmap_external 101 {at:x} 1000");
+        assert_eq!(mock.taken(), [&unmapped, "invalidate_l2 101 pins 1"]);
+    }
+    assert!(mock.pins.is_empty());
+
+    // A map that fails may have written some PTEs first.
     mock.fail = Some(("map_external", status::NO_MEMORY));
     assert_eq!(
         map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1),

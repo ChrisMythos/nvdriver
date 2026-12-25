@@ -7340,11 +7340,13 @@ pub(crate) mod tests {
             let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
             for owed in [false, true] {
                 g.mem.map4k_range_vram(root, VA, 0x2000_0000, 2, 0).unwrap();
-                g.mem.l2_stale = owed;
+                if owed {
+                    g.mem.set_l2_stale(root);
+                }
                 assert!(unmap_ctx_bufs(g, root, &[VA], &[0x2000], root));
                 let evict = if owed { &L2_EVICT[..] } else { &[] };
                 assert_eq!(take_cache_ops(), [&[FB_FLUSH, TLB_INVALIDATE], evict].concat());
-                assert!(!g.mem.l2_stale);
+                assert!(!g.mem.test_l2_stale(root));
             }
         });
     }

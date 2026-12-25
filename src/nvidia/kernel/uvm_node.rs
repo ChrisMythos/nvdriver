@@ -9491,6 +9491,7 @@ mod tests {
     }
 
     unsafe extern "C" {
+        fn nv_rs_test_page_dma_batch(on: bool);
         fn nv_rs_test_fail_next_uvm_procfs_add();
         fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
         fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
@@ -15336,9 +15337,6 @@ mod tests {
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn external_maps_write_the_kind_for_the_mapping_gpu() {
-        unsafe extern "C" {
-            fn nv_rs_test_page_dma_batch(on: bool);
-        }
         const GPU: u32 = 0x4200;
         let _tlb = TlbInvalidateGuard::completes();
         let _rm_lock = rmapi_node::lock_test_engine_pool();
@@ -24133,11 +24131,35 @@ mod tests {
         let tree = find_tree_mut(TOKEN).unwrap();
         assert!(tree.pde0_of(base).is_none());
 
-        // `UVM_UNMAP_EXTERNAL` asks for an L2 invalidate only after a map through the L2.
+        // `UVM_UNMAP_EXTERNAL` asks for an L2 invalidate only after a map through the L2, which video memory is not.
         assert!(backend.last_map_cached_sysmem());
-        unsafe extern "C" {
-            fn nv_rs_test_page_dma_batch(on: bool);
+        let mut video = 0x2100u32;
+        {
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            let node = unsafe { &mut *rm_node.node };
+            let class = nv_rs_core::rmapi::memory::CLASS_VIDEO;
+            node.server
+                .import_resource(&caller, client, device, &mut video, class, 0xed948f, false)
+                .unwrap();
+            let backing = nv_rs_core::rmapi::memory::Backing::Video {
+                offset: 0x40_0000, bytes: PAGE_4K, page: PAGE_4K, pte_kind: 0, scatter_id: 0,
+            };
+            let object = nv_rs_core::rmapi::memory::Object {
+                client, handle: video, gpu: GPU, size: PAGE_4K, backing, p2p: 0, device_read_only: false, duped: false,
+            };
+            node.classes.memory.insert(object).unwrap();
         }
+        let mem_video = RmUserObject { control_fd: -1, client, object: video };
+        assert_eq!(
+            backend.map_external(TOKEN, &mem_video, base + PAGE_4K, PAGE_4K, 0, &attrs),
+            Ok(status::OK)
+        );
+        assert!(!backend.last_map_cached_sysmem());
+        assert_eq!(
+            backend.map_external(TOKEN, &mem, base, PAGE_4K, 0, &attrs),
+            Ok(nv_rs_core::rmapi::status::TIMEOUT)
+        );
+        assert!(backend.last_map_cached_sysmem());
         let uncached = MappingAttributes {
             caching_type: 1, // ForceUncached
             ..attrs
@@ -24161,6 +24183,7 @@ mod tests {
         use nv_rs_core::rmapi::memory::{Backing, Object};
         const GPU: u32 = 43;
         const TOKEN: u64 = 0x4301;
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
         let page_trees = PageTreesTestGuard::lock();
         let mut tree = tree_with_root(GPU);
         tree.token = TOKEN;

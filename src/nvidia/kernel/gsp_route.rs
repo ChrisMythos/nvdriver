@@ -7315,6 +7315,10 @@ fn exec_mm_op(
             )
             .map_err(|st| st.0)?;
             let result = unmap_dma_ga10x_no_flush(g, &unmap);
+            // The range may hold several binds, and holes: what the unmap saw of it says nothing about the rest.
+            if g.mem.cached_sysmem {
+                g.mem.set_l2_stale(unmap.root);
+            }
             sync_dma_vas(g, unmap.root)?;
             result.map_err(|_| ST_NO_MEMORY)?;
             Ok(true)
@@ -15265,6 +15269,7 @@ mod tests {
     }
 
     unsafe extern "C" {
+        fn fixture_gsp_reg_touched(offset: u64) -> bool;
         /// The kernel-unit fixture's register window on or off (`tests/kernel-unit`).
         fn fixture_gsp_regs(on: bool);
     }
@@ -23684,7 +23689,7 @@ mod tests {
     }
 
     /// An unmap of system memory that was mapped through the L2 owes one L2 eviction, paid right after the first TLB
-    /// invalidate that completes. Other unmaps owe none.
+    /// invalidate of its VA space that completes. Other unmaps owe none.
     #[test]
     fn an_unmap_of_cached_sysmem_evicts_the_l2_after_the_tlb_invalidate() {
         use nv_rs_core::gpu::ga10x_gsp::SysmembarFlush;
@@ -23700,31 +23705,46 @@ mod tests {
             let root = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
             objs::seed_test_vas(g(), 0, client, 0, vas, root, space_id);
             let sync_and_evict = [&SYNC[..], &L2_EVICT].concat();
-            let map_sys = |va, volatile| {
+            let map_sys_in = |root, va, volatile| {
                 let dmas = [0x3000_0000u64, 0x3000_1000];
                 g().mem.map4k_range_sysmem_flags_tracked(root, va, &dmas, 6, false, volatile).unwrap();
             };
-            let unmap = || {
+            let map_sys = |va, volatile| map_sys_in(root, va, volatile);
+            let unmap_in = |root| {
                 let range = Ga10xDmaUnmap { root, space_id, va: VA, end: VA + 0x2000, sparse: false };
                 unmap_dma_ga10x_no_flush(g(), &range).unwrap();
             };
+            let unmap = || unmap_in(root);
+            let owed = |root| g().mem.test_l2_stale(root);
 
             // Without a cached mapping on this GPU, no unmap looks for one.
             map_sys(VA, true);
             unmap();
-            assert!(!g().mem.cached_sysmem && !g().mem.l2_stale);
+            assert!(!g().mem.cached_sysmem && !owed(root));
 
             // GSP-RM does not answer the flush: owed until a later TLB invalidate completes.
             map_sys(VA, false);
-            assert!(!g().mem.l2_stale);
+            assert!(!owed(root));
             unmap();
             g().mem.flush_mode = SysmembarFlush::GspControl;
             assert_eq!(sync_dma_vas(g(), root), Err(ST_TIMEOUT));
-            assert!(g().mem.l2_stale);
+            assert!(owed(root));
             assert!(take_cache_ops().is_empty());
             g().mem.flush_mode = SysmembarFlush::LegacyUflush;
+
+            // Until then the GPU can bring lines back, so what other VA spaces and UVM evict does not count. The unmap
+            // that is tried again finds no PTE.
+            let other = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            map_sys_in(other, VA, false);
+            unmap_in(other);
+            assert_eq!(sync_dma_vas(g(), other), Ok(()));
+            assert_eq!(take_cache_ops(), sync_and_evict);
+            g().invalidate_l2_after_unmap();
+            assert_eq!(take_cache_ops(), L2_EVICT);
+            assert!(owed(root) && !owed(other));
+            unmap();
             assert_eq!(sync_dma_vas(g(), root), Ok(()));
-            assert!(!g().mem.l2_stale);
+            assert!(!owed(root));
             assert_eq!(take_cache_ops(), sync_and_evict);
 
             // The unmaps of a free go through `ga10x_unmap_root`: of the mapping, or of a range it lies in, up to a whole
@@ -23756,6 +23776,16 @@ mod tests {
             unmap();
             assert_eq!(sync_dma_vas(g(), root), Ok(()));
             assert_eq!(take_cache_ops(), SYNC);
+
+            // A free without room for the table that splits a 2 MiB page fails, and settles what was owed before it.
+            let large = VA + 0x100_0000;
+            g().mem.map4k_range_vram(root, large, 0x2000_0000, 512, 0).unwrap();
+            while g().mem.alloc(0x1000, 0x1000).is_some() {}
+            g().mem.set_l2_stale(root);
+            let st = ga10x_unmap_root(gpu, root, space_id, large, 0x1000, true);
+            assert_eq!(st, Some(nv_rs_core::rmapi::status::NO_MEMORY));
+            assert_eq!(take_cache_ops(), sync_and_evict);
+            assert!(!owed(root));
         });
     }
 
@@ -24339,7 +24369,6 @@ mod tests {
     fn page_table_sync_flushes_with_reads_and_no_fb_flush_on_ampere() {
         unsafe extern "C" {
             fn fixture_gsp_regs(on: bool);
-            fn fixture_gsp_reg_touched(offset: u64) -> bool;
             fn fixture_pci_create() -> *mut core::ffi::c_void;
             fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
         }
@@ -24423,7 +24452,6 @@ mod tests {
         use objs::tests::{take_cache_ops, FB_FLUSH, L2_EVICT, TLB_INVALIDATE};
         unsafe extern "C" {
             fn fixture_tlb_invalidate_stuck(stuck: bool);
-            fn fixture_gsp_reg_touched(offset: u64) -> bool;
             fn fixture_pci_create() -> *mut core::ffi::c_void;
             fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
         }
@@ -24626,7 +24654,7 @@ mod tests {
                     pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
                     Some(ST_TIMEOUT)
                 );
-                assert!(g.mem.l2_stale);
+                assert!(g.mem.test_l2_stale(root_pa));
                 // SAFETY: Test-only read of the register fixture, and a restart, which ends the stuck state.
                 unsafe {
                     assert!(!fixture_gsp_reg_touched(u64::from(L2_EVICT[1])));
@@ -24640,10 +24668,34 @@ mod tests {
                     take_cache_ops(),
                     [&[FB_FLUSH, TLB_INVALIDATE][..], &L2_EVICT].concat()
                 );
-                assert!(!g.mem.l2_stale);
+                assert!(!g.mem.test_l2_stale(root_pa));
                 assert!(take_pre_unmapped_dma(
                     gpu, root_pa, space_id, base_va, len
                 ));
+
+                // 4. So does the mapper's own unmap, which may begin with a hole.
+                g.mem
+                    .sparsify_range(root_pa, base_va, len)
+                    .expect("sparsify for the mapper");
+                g.mem
+                    .map4k_range_sysmem_flags_tracked(
+                        root_pa,
+                        base_va + 0x5000,
+                        &[0x3000_0000, 0x3000_1000],
+                        6,
+                        false,
+                        false,
+                    )
+                    .expect("bind cached system memory");
+                let mm = MemMapper { gpu, owner, client, h_device: dev_h, ..EMPTY_MEM_MAPPER };
+                let mut op = MemMapperNode { op_type: 2, h_virt: mem_h, size: len, ..MemMapperNode::EMPTY };
+                node.classes.stamp_mem_mapper_op(client, 0, &mut op);
+                let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+                assert_eq!(exec_mm_op(&mut node, &mut engine, mm, &op, &mut false), Ok(true));
+                assert_eq!(
+                    take_cache_ops(),
+                    [&[FB_FLUSH, TLB_INVALIDATE][..], &L2_EVICT].concat()
+                );
 
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);

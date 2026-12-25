@@ -2828,7 +2828,6 @@ impl Ga10xGpu {
     /// families: stock divergence SD-25.
     pub fn invalidate_l2_after_unmap(&mut self) {
         use nv_rs_core::gpu::chip_arch::ArchFamily;
-        self.mem.l2_stale = false;
         if matches!(
             self.boot_id().arch_family(),
             Some(ArchFamily::Ampere | ArchFamily::Ada)
@@ -2844,8 +2843,7 @@ impl Ga10xGpu {
     /// ends here.
     #[inline(never)]
     pub(crate) fn settle_unmaps(&mut self, root: u64, invalidated: bool) {
-        self.mem.retire_detached_tables(root, invalidated);
-        if invalidated && self.mem.l2_stale {
+        if self.mem.retire_detached_tables(root, invalidated) {
             self.invalidate_l2_after_unmap();
         }
     }
