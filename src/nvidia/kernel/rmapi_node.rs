@@ -12112,13 +12112,13 @@ fn test_block(len: usize, words: &[(usize, u32)]) -> std::vec::Vec<u8> {
     block
 }
 
-/// Opens the GPU with device instance `gpu` and gives file `owner` a client with a device (handle `client ^ 0x80_0000`)
-/// and the subdevice `sub` on it. Returns the client.
+/// Opens the GPU with device instance `gpu` and gives file `owner` the client `root` (0: the driver picks its handle)
+/// with a device (handle `client ^ 0x80_0000`) and the subdevice `sub` on it. Returns the client.
 ///
 /// # Safety
 /// The test owns `node`, and no reference into it lives.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, sub: u32) -> u32 {
+unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32) -> u32 {
     use nv_rs_core::le::idx::{put_u32, u32 as rd};
     use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
     // SAFETY: as the caller promises.
@@ -12134,7 +12134,7 @@ unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, sub: u32) -> u32 {
         assert_eq!(rd(&top, 40), 0, "{words:x?}");
         rd(&top, 8)
     };
-    let client = alloc(&[(12, 0x41)], &mut []);
+    let client = alloc(&[(0, root), (12, 0x41)], &mut []);
     let device = client ^ 0x80_0000;
     let mut params = test_block(56, &[(0, gpu), (4, client), (48, 2)]);
     alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
@@ -12183,7 +12183,7 @@ fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
     let gpus = [0x5b, 0x5c].map(|bus| add_test_gpu(test.node, bus, 0x1db5, 0x1400_00a1));
     let block = test_block;
     // SAFETY: the test owns the node, and no other reference into it lives here.
-    let client_on = |gpu: u32| unsafe { test_client(test.node, gpu, PROGRAM, SUB) };
+    let client_on = |gpu: u32| unsafe { test_client(test.node, gpu, PROGRAM, 0, SUB) };
     let status_of = |owner: u64, escape: u32, mut top: std::vec::Vec<u8>, status_at: usize| {
         put_u32(&mut top, status_at, 0xeeee_eeee);
         // SAFETY: as in `client_on`.
@@ -12243,6 +12243,7 @@ mod scrub_wait_tests {
 
     const GPU: u32 = 0x5d00;
     const FRAME: u64 = 0x1_0000;
+    const SUB: u32 = 0x2080_0271;
     const LIMIT_NS: u64 = crate::ga10x_scrub::SCRUB_TIMEOUT_US * 1000;
 
     std::thread_local! {
@@ -12390,7 +12391,7 @@ mod scrub_wait_tests {
                 let program = |owner| Program {
                     node: rm.node,
                     owner,
-                    client: test_client(rm.node, 0, owner, 0x2080_0271),
+                    client: test_client(rm.node, 0, owner, 0, SUB),
                 };
                 test(program(0xdead_0001), program(0xdead_0002));
                 assert_eq!((*rm.node).classes.scrub_wait, ScrubWait::Inside);
@@ -12458,6 +12459,30 @@ mod scrub_wait_tests {
             })]);
             let reply = program.alloc(0);
             assert_eq!((reply.status, reply.handle), (0, failed.handle + 4));
+        });
+    }
+
+    /// The program frees its client while its request waits, and another program gets a client with the same handle.
+    /// The request is refused, and the new client does not give out a number again.
+    #[test]
+    fn a_client_handle_that_another_program_got_during_the_wait() {
+        with_one_frame(|program, other| {
+            const MINE: u32 = 0x5000_0001;
+            assert_eq!(program.alloc(MINE).status, 0);
+            program.free(MINE);
+            let taker = Program { client: program.client, ..other };
+            let picked = Rc::new(Cell::new(0));
+            let first = picked.clone();
+            while_it_waits(std::vec![Box::new(move || {
+                program.free(program.client);
+                // SAFETY: the test owns the node.
+                unsafe { test_client(taker.node, 0, taker.owner, taker.client, SUB) };
+                first.set(taker.address_space());
+                taker.free(first.get());
+                end_scrubs(1);
+            })]);
+            assert_eq!(program.alloc(0).status, status::INVALID_CLIENT.0);
+            assert_eq!(taker.address_space(), picked.get() + 1);
         });
     }
 
@@ -12624,7 +12649,7 @@ mod scrub_wait_tests {
         };
         with_lock(|| {
             // SAFETY: the lock is held once, and no reference into the node lives.
-            assert_eq!(unsafe { with_unlocked_scrub_wait(node, (at, len), run, waiter) }, 7);
+            assert_eq!(unsafe { with_unlocked_scrub_wait(node, 0, (at, len), run, waiter) }, 7);
         });
         assert_eq!(top[len - 1], 0x1a, "the reply of the last run");
         // SAFETY: the test owns the node.
@@ -15291,7 +15316,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         if escape == nv_rs_core::rmapi::escape::RM_ALLOC && !nv_rs_rmapi_gtt_evict_enabled() {
-            return with_unlocked_scrub_wait(node, (top, top_length), run, crate::gsp_route::scrub_wait_over);
+            return with_unlocked_scrub_wait(node, owner, (top, top_length), run, crate::gsp_route::scrub_wait_over);
         }
         run()
     }
@@ -15309,6 +15334,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
 #[inline(never)]
 unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
     node: *mut Node,
+    owner: u64,
     top: (*mut u8, usize),
     run: impl Fn() -> i32,
     waiter: impl Fn(u32, u32) -> Over,
@@ -15351,7 +15377,7 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
             }
             let reply = block(top.0, top.1);
             if word(&saved, 8) == 0 {
-                (*node).server.take_back_handle(word(&saved, 0), word(reply, 8));
+                (*node).server.take_back_handle(owner, word(&saved, 0), word(reply, 8));
             }
             copy(reply, &saved[..top.1]);
         }

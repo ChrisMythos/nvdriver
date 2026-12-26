@@ -2282,11 +2282,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// Gives `handle`, which [`Self::alloc`] picked for a failed request of `client`, to the client's next request.
-    /// Not when a number was used since then: that one may name a live object.
-    pub fn take_back_handle(&mut self, client: u32, handle: u32) {
+    /// Not when a number was used since then: that one may name a live object. Not when the client is not `owner`'s any
+    /// more: another program may have got its handle.
+    pub fn take_back_handle(&mut self, owner: u64, client: u32, handle: u32) {
         if let Some(entry) = self
             .client_slot(client)
             .and_then(|slot| self.clients[slot].as_mut())
+            .filter(|entry| entry.owned_by(owner))
         {
             let last = entry.generator.wrapping_sub(1);
             if picked_handle(last) == handle {
