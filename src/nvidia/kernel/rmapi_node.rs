@@ -15301,7 +15301,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
 /// what `waiter` returns for the GPU and the scrub says when that is over. Then it runs again with its original
 /// arguments: until it has its memory, the constructor of class 0x40 changes neither its parameters nor an object. Not
 /// with `gtt_evict`: each run may move one more object of another program away. Stock holds its API lock for writing
-/// during this wait (stock divergence SD-274).
+/// during this wait (stock divergence SD-278).
 ///
 /// # Safety
 /// As [`nv_rs_rmapi_execute`]. The caller holds the node's lock once, no other lock and no reference into the node.

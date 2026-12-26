@@ -514,7 +514,7 @@ a new entry starts at SD-26.
   that waits for a frame, or a free that waits for room in the ring, fails its wait and leaves the channel up, as stock.
   A zero or a copy that is itself waited for stops the channel. The CPU then zeroes what was pending, and the channel is
   made anew.
-- **Why:** the waits hold the RM API node's lock, all but the one of SD-274. The queue is at most one zero of the video
+- **Why:** the waits hold the RM API node's lock, all but the one of SD-278. The queue is at most one zero of the video
   memory, 0.4 s on an RTX 4090.
 - **Stock's likely reason:** Guess: one limit for all waits on a GPU, without a scrubber in mind.
 - **Suspect it when:** klog has "CE scrubber timeout/error, retiring" or "CE copy timeout/error, retiring", and
@@ -522,7 +522,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/ga10x_scrub.rs` (`SCRUB_TIMEOUT_US`, comment `stock divergence SD-255`).
 - **Status:** open.
 
-### SD-274: an allocation of video memory waits for scrubs without the RM API node's lock
+### SD-278: an allocation of video memory waits for scrubs without the RM API node's lock
 
 - **Stock:** `vidmemConstruct_IMPL` gets the frames before it takes the GPU lock (620.73.04 `video_mem.c:712-721`), and
   PMA waits there for the scrubber (`scrubCheckAndWaitForSize`, `phys_mem_allocator.c:1065`). The API lock is held for
@@ -542,7 +542,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: the read lock that the class asks for was meant for this, but it is off by default.
 - **Suspect it when:** two programs ask for the last free memory, and the one that asked first gets `NV_ERR_NO_MEMORY`,
   or with `gtt=1` system memory, which is slower and comes without an error; or an allocation takes more than 2 s.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`with_unlocked_scrub_wait`, comment `stock divergence SD-274`),
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`with_unlocked_scrub_wait`, comment `stock divergence SD-278`),
   `src/nvidia/src/rmapi/gpu.rs` (`ScrubWait`, `grant_video`).
 - **Status:** open. Measured on an RTX 4090, 6 driver loads per build: beside a program that allocates and frees 4 GiB in
   a loop, `GPU_GET_ID` waits 0.08 ms at most (96 ms before, stock 131 ms).
