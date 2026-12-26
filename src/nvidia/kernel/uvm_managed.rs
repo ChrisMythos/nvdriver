@@ -5304,11 +5304,8 @@ fn execute_make_resident_gpu_inner(
                 let mapped = mm::window_mask_mapped(t, block.window(), &target_live);
                 // A migrate maps at once what the end of its window might leave without a PTE. One that needs RM ends
                 // the pass. A slot that loses its 4 KiB table takes no PTE while any such table is being invalidated.
-                // And a block with PTEs to video memory would look as if a fault had been served meanwhile.
                 let can_queue = is_fault_service
-                    || slot != mm::SlotState::Table
-                        && s5.residency.gpu_mapped_vid.is_empty()
-                        && !table_needs_rm(t, block.window(), true);
+                    || slot != mm::SlotState::Table && !table_needs_rm(t, block.window(), true);
                 Some((slot, mapped, t.pdb(), can_queue, t.migrate_inval_held))
             })
         }) else {
@@ -5394,9 +5391,12 @@ fn execute_make_resident_gpu_inner(
         for si in 0..n_steps {
             let step = scratch.plan.steps()[si];
             match step {
-                mm::PlanStep::UpdateResidencyGpu
-                | mm::PlanStep::MergePrepare2M
-                | mm::PlanStep::MapGpuVid { .. } => {}
+                mm::PlanStep::UpdateResidencyGpu | mm::PlanStep::MapGpuVid { .. } => {}
+                // A merge takes the PTEs of the whole block. For a GPU fault it waits for the copy first, and for all
+                // copies before it: the program goes on using the pages that have a PTE. A migrate saves that wait, its
+                // invalidate goes behind the copy.
+                mm::PlanStep::MergePrepare2M
+                    if !is_fault_service || s5.residency.gpu_mapped_vid.is_empty() => {}
                 _ => {
                     if let Err(outcome) = drain_pending_ce(&mut pending_ce, b, s5) {
                         return outcome;
@@ -5579,8 +5579,11 @@ fn execute_make_resident_gpu_inner(
                         }
                         return S5ExecOutcome::ChannelErr(-5);
                     };
+                    // `finish_fault_batch_maps` takes a block with PTEs to video memory for one that a fault was served
+                    // for meanwhile, and the fault service then leaves it without a PTE
                     let can_defer = can_queue
                         && pending_ce.is_some()
+                        && s5.residency.gpu_mapped_vid.is_empty()
                         && pte_size == mm::PteSize::Pte2M
                         && scratch.masks.gpu_map_vid.is_full()
                         && (chunk.phys_base & (PAGE_2M - 1)) == 0
@@ -8617,14 +8620,18 @@ mod r13_tests {
             }
         }
 
-        /// Until the newest push is `payload` and its thread has let go of `managed_sem`.
-        fn wait_queued(payload: u64) {
+        fn wait_until(done: impl Fn() -> bool) {
             for _ in 0..2000 {
-                if test_gpu::queued(Self::GPU) >= payload && managed_held() == 0 {
+                if done() {
                     return;
                 }
                 std::thread::sleep(core::time::Duration::from_millis(1));
             }
+        }
+
+        /// Until the newest push is `payload` and its thread has let go of `managed_sem`.
+        fn wait_queued(payload: u64) {
+            Self::wait_until(|| test_gpu::queued(Self::GPU) >= payload && managed_held() == 0);
         }
 
         /// A GPU fault on page 7 of `block` in `tree`, served for a batch or, without one, by itself.
@@ -8657,8 +8664,21 @@ mod r13_tests {
 
         /// Every page of `block` has a PTE in `tree`.
         fn mapped(tree: usize, block: u64) -> bool {
+            Self::mapped_pages(tree, block, &FULL)
+        }
+
+        fn mapped_pages(tree: usize, block: u64, pages: &PageMask) -> bool {
             let mut g = PtGuard::lock();
-            mm::window_mask_mapped(tree_at(&mut g, tree).unwrap(), Self::at(block), &FULL)
+            mm::window_mask_mapped(tree_at(&mut g, tree).unwrap(), Self::at(block), pages)
+        }
+
+        /// A second GPU VA space of the process, with the token 1.
+        fn other_tree() -> usize {
+            let other = push_tree(Self::OWNER, Self::GPU);
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, other).unwrap();
+            (tree.token, tree.root_phys) = (1, 0x2000);
+            other
         }
 
         /// As [`Self::leave_tables`], and once more: the tables are detached, the slots empty.
@@ -8939,8 +8959,7 @@ mod r13_tests {
 
         // the PTEs are in another tree of the same process, and this one has nothing at all
         fault();
-        let other = push_tree(Migrates::OWNER, Migrates::GPU);
-        tree_at(&mut PtGuard::lock(), other).unwrap().token = 1;
+        let other = Migrates::other_tree();
         let mut backend = KernelUvmBackend::default();
         let migrate = || backend.managed_prefetch_gpu(1, Migrates::BASE, 4 * PAGE_2M);
         assert_eq!(unsafe { with_rmapi_lock(migrate) }.unwrap(), status::OK);
@@ -9003,12 +9022,7 @@ mod r13_tests {
     fn a_block_with_a_gpu_fault_before_the_finish_is_mapped_whole() {
         let m = Migrates::touched(8, 1000);
         m.leave_detached_tables(5..6);
-        let other = push_tree(Migrates::OWNER, Migrates::GPU);
-        {
-            let mut g = PtGuard::lock();
-            let tree = tree_at(&mut g, other).unwrap();
-            (tree.token, tree.root_phys) = (1, 0x2000);
-        }
+        let other = Migrates::other_tree();
         let mut memory = migrate_window().unwrap();
         let window = memory.get();
         m.fill_window(window, 0);
@@ -9316,6 +9330,75 @@ mod r13_tests {
             assert_eq!((batch.n_maps, batch.n_inval_pdbs), (0, 1));
             assert!(!m.gpu.take_ops().contains(&Op::Invalidate));
         }
+    }
+
+    /// The CPU has taken pages of a block. The next GPU fault maps the block whole at once: queued, it would look at the
+    /// end of the batch as if a fault had been served meanwhile, stay without a PTE, and the GPU would fault again.
+    /// The pages that stayed in video memory keep their PTEs while the others are copied.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_gpu_fault_on_a_block_the_cpu_took_pages_from_is_served_once() {
+        let m = Migrates::touched(2, 1000);
+        assert_eq!(m.migrate(0, 2), Some(status::OK));
+        m.cpu_fault(0);
+        let stayed = m.with_block(0, |_, s5| s5.residency.gpu_mapped_vid);
+        let tree = m.tree;
+        assert!(!stayed.is_empty() && Migrates::mapped_pages(tree, 0, &stayed) && !Migrates::mapped(tree, 0));
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        m.gpu.take_ops();
+        let (limit, before) = (m.gpu.limit(), test_gpu::queued(Migrates::GPU));
+        limit.store(before, Ordering::SeqCst);
+        let seen = std::thread::scope(|s| {
+            let seen = s.spawn(|| {
+                let queued = || test_gpu::queued(Migrates::GPU) - before;
+                Migrates::wait_until(|| queued() != 0);
+                std::thread::sleep(core::time::Duration::from_millis(20));
+                let seen = (queued(), Migrates::mapped_pages(tree, 0, &stayed));
+                limit.store(u64::MAX, Ordering::SeqCst);
+                seen
+            });
+            assert_eq!(Migrates::gpu_fault(tree, 0, Some(&mut *batch)), BlockServiced::AllMapped);
+            seen.join().unwrap()
+        });
+        assert_eq!(seen, (1, true));
+        assert_eq!((batch.n_maps, batch.n_inval_pdbs, m.local()), (0, 1, vec![0, 1]));
+        // the merge has an invalidate, the PTE is left to that of the replay
+        assert_eq!(m.gpu.take_ops().iter().filter(|op| **op == Op::Invalidate).count(), 1);
+
+        // the pages that stayed have their PTEs in another tree of the process
+        m.to_cpu(0);
+        let other = Migrates::other_tree();
+        assert_eq!(Migrates::gpu_faults(other, 0, &FULL, None), BlockServiced::AllMapped);
+        m.cpu_fault(0);
+        assert_eq!(m.slot(0), mm::SlotState::Empty);
+        batch.reset();
+        assert_eq!(Migrates::gpu_fault(tree, 0, Some(&mut *batch)), BlockServiced::AllMapped);
+        assert_eq!((batch.n_maps, batch.n_inval_pdbs, m.local()), (0, 1, vec![0, 1]));
+        destroy_tree(other);
+    }
+
+    /// A migrate waits only once for such a block: it pushes the invalidate of the merge behind the copy.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_does_not_wait_between_a_copy_and_its_merge() {
+        let m = Migrates::touched(2, 1000);
+        assert_eq!(m.migrate(0, 2), Some(status::OK));
+        m.cpu_fault(0);
+        let (limit, before) = (m.gpu.limit(), test_gpu::queued(Migrates::GPU));
+        limit.store(before, Ordering::SeqCst);
+        let queued = std::thread::scope(|s| {
+            let queued = s.spawn(|| {
+                let queued = || test_gpu::queued(Migrates::GPU) - before;
+                Migrates::wait_until(|| queued() >= 2);
+                let queued = queued();
+                limit.store(u64::MAX, Ordering::SeqCst);
+                queued
+            });
+            assert_eq!(m.migrate(0, 1), Some(status::OK));
+            queued.join().unwrap()
+        });
+        assert_eq!((queued, m.local()), (2, vec![0, 1]));
     }
 
     /// SET_ACCESSED_BY maps what is there and moves nothing.
