@@ -1316,6 +1316,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
+    /// The semaphore pool `address` is in: the one GPU that may cache it, if any.
+    fn semaphore_pool(&self, address: u64) -> Option<Option<u8>> {
+        match self.find(address).and_then(|i| self.ranges[i])?.kind {
+            RangeKind::SemaphorePool { owner, .. } => Some(owner),
+            _ => None,
+        }
+    }
+
     /// `uvm_va_space_iter_first`: the lowest range intersecting [start, end].
     fn first_in(&self, start: u64, end: u64) -> Option<Range> {
         match self.ranges[..self.range_count].get(self.range_lower(start)) {
@@ -4167,11 +4175,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if !synchronous
             && sema_addr != 0
-            && (!sema_addr.is_multiple_of(4)
-                || !self
-                    .find(sema_addr)
-                    .and_then(|i| self.ranges[i])
-                    .is_some_and(|r| matches!(r.kind, RangeKind::SemaphorePool { .. })))
+            && (!sema_addr.is_multiple_of(4) || self.semaphore_pool(sema_addr).is_none())
         {
             return Ok(status::INVALID_ADDRESS);
         }
@@ -4812,6 +4816,12 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             return None;
         }
         self.va_space.external_object(va, len)
+    }
+
+    /// nvidia_rs: whether `address` is in a semaphore pool of this file that no GPU may cache, so that a stream which
+    /// waits there sees the CPU write the payload.
+    pub fn is_semaphore(&self, address: u64) -> bool {
+        self.is_va_space() && self.va_space.semaphore_pool(address) == Some(None)
     }
 
     /// Transitions an uninitialized file to a VA space with `flags` (`UVM_INITIALIZE`),

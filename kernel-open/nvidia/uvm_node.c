@@ -7,6 +7,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/list.h>
+#include <linux/memcontrol.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -14,6 +16,8 @@
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/swiotlb.h>
@@ -40,8 +44,13 @@ struct nv_rs_external_map_diagnostic {
     u64 mapped_bytes;
 };
 
+#define NV_RS_UVM_UNREGISTER_GPU_VASPACE 0x1a
+#define NV_RS_UVM_UNREGISTER_CHANNEL 0x1c
+#define NV_RS_UVM_FREE 0x22
+#define NV_RS_UVM_UNREGISTER_GPU 0x26
 #define NV_RS_UVM_MIGRATE 0x33
-#define NV_RS_UVM_MIGRATE_RANGE_GROUP 0x35
+#define NV_RS_UVM_MIGRATE_RANGE_GROUP 0x35 /* 580 only: destination at 8, status at 24 */
+#define NV_RS_UVM_MIGRATE_RANGE_GROUP_SIZE 0x20
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 /* 620.73.04 only (uvm_ioctl.h:939-956): sizeof(UVM_QUERY_RESIDENCY_PARAMS) 0x50, numSamples at 0x20,
  * pageAddresses at 0x28, pageStatus at 0x30. */
@@ -65,7 +74,22 @@ struct nv_rs_uvm_residency_samples {
 struct nv_rs_uvm_migrate_pass {
     u64 at;
     bool only_chunks;
+    bool hand_over;
+    bool mapped;
 };
+/* UVM_MIGRATE_PARAMS (nvidia-uvm/uvm_ioctl.h). */
+struct nv_rs_uvm_migrate_params {
+    u64 base;
+    u64 length;
+    u8 destination[16];
+    u32 flags; /* bit 0: asynchronous */
+    u64 semaphore;
+    u32 payload;
+    s32 cpu_node;
+    u64 user_space[2];
+    u32 status;
+};
+_Static_assert(sizeof(struct nv_rs_uvm_migrate_params) == 0x50, "UVM_MIGRATE_PARAMS");
 
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
@@ -91,6 +115,7 @@ extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool tracked);
 extern int nv_rs_uvm_file_teardown_stop(void *file, u64 start, bool rm_held);
 extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
+extern bool nv_rs_uvm_file_is_semaphore(const void *file, u64 addr);
 extern int nv_rs_uvm_file_cpu_fault(void *file, void *vma, u64 addr, bool write, bool mkwrite);
 extern bool nv_rs_uvm_cpu_fault_lock_free(void);
 extern void nv_rs_uvm_r620_resolve_mode(void);
@@ -1111,6 +1136,9 @@ struct nv_rs_uvm_handle {
      * restoring vma->vm_page_prot = vm_get_page_prot(vma->vm_flags) against concurrent
      * faults/inserts after Linux vma_wants_writenotify() strips _PAGE_RW on .page_mkwrite VMAs. */
     struct rw_semaphore vma_prot_lock;
+    /* struct nv_rs_uvm_migrate_job in the order of their calls, under nv_rs_uvm_lock. */
+    struct list_head migrate_jobs;
+    struct work_struct migrate_work;
 };
 
 /* Synchronize vma->vm_page_prot with pure vm_get_page_prot(vma->vm_flags) (never _PAGE_DIRTY,
@@ -1443,6 +1471,9 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
     return rc;
 }
 
+static void nv_rs_uvm_migrate_work_fn(struct work_struct *work);
+static void nv_rs_uvm_migrate_cancel(struct nv_rs_uvm_handle *handle, u64 start, u64 end, const u8 *destination);
+
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
@@ -1454,6 +1485,8 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     if (!handle)
         return -ENOMEM;
     init_rwsem(&handle->vma_prot_lock);
+    INIT_LIST_HEAD(&handle->migrate_jobs);
+    INIT_WORK(&handle->migrate_work, nv_rs_uvm_migrate_work_fn);
     handle->state = kvmalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);
     if (!handle->state) {
         kfree(handle);
@@ -1489,6 +1522,14 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     (void)inode;
     if (!handle)
         return 0;
+    /* No call can add a job anymore. The worker writes the semaphores of those that are left. It takes both locks, and
+     * goes on with this handle after its last job, so it is waited for in any case, and without a lock. */
+    if (!list_empty(&handle->migrate_jobs)) {
+        nv_rs_uvm_lock_acquire();
+        nv_rs_uvm_migrate_cancel(handle, 0, U64_MAX, NULL);
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+    flush_work(&handle->migrate_work);
     nv_rs_uvm_lock_with_rm(TASK_UNINTERRUPTIBLE, false);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
@@ -1655,7 +1696,9 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  *     next one then has RM's lock, gets that and returns 2. So RM calls of other
  *     processes do not wait for the copies. The blocks moved until then stay moved.
  *     The semaphore is written only by the last pass. To the CPU this needs an R620
- *     GPU and uvm_managed >= 3; otherwise one pass with RM's lock does it all.
+ *     GPU and uvm_managed >= 3; otherwise one pass with RM's lock does it all. The
+ *     call of an asynchronous one to a GPU makes only the first pass with copies
+ *     (struct nv_rs_uvm_migrate_job).
  *
  * [S] 580.178.04 & 620.73.04 OGKM evidence (zero uvm_rm_locked_call /
  * uvm_va_space_down_read_rm / nvUvmInterface* calls; va_space lock only):
@@ -1758,11 +1801,10 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
  * reading. The holder of nv_rs_uvm_lock may be a long call of another program, so the wait for it is without mmap_lock:
  * every mmap and munmap of this program would wait too, and its page faults behind them. Only if a thread writes
  * mmap_lock or waits for that, perhaps in a munmap that needs nv_rs_uvm_lock, are both taken in the order of munmap.
- * RM's lock comes before both, so it stays held then. A signal ends the wait for nv_rs_uvm_lock, with killable only
- * SIGKILL; after that no lock is held. migrate: a pass of a UVM_MIGRATE (nv_rs_uvm_lock_wait). */
-static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool rm, bool killable, bool migrate)
+ * RM's lock comes before both, so it stays held then. A signal ends the wait for nv_rs_uvm_lock as state allows; after
+ * that no lock is held. migrate: a pass of a UVM_MIGRATE (nv_rs_uvm_lock_wait). */
+static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool rm, unsigned int state, bool migrate)
 {
-    const unsigned int state = killable ? TASK_KILLABLE : TASK_INTERRUPTIBLE;
     int err = rm ? nv_rs_uvm_lock_with_rm(state, migrate) : nv_rs_uvm_lock_wait(state, migrate);
 
     if (err || !mm || mmap_read_trylock(mm))
@@ -1776,6 +1818,202 @@ static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool rm, bool killable, bo
             nv_rs_rmapi_node_unlock();
     }
     return err;
+}
+
+static bool uvm_migrate_async;
+module_param(uvm_migrate_async, bool, 0644);
+MODULE_PARM_DESC(uvm_migrate_async, "Return from an asynchronous UVM_MIGRATE to a GPU after its first copies (default 0: when it is done)");
+
+/* Freezable: a suspend waits until a running worker is done before it stops the GPU, as it does for a call. Unbound,
+ * because a pass spins while it waits for a copy and must not do that on the CPU of the program that goes on. */
+static struct workqueue_struct *nv_rs_uvm_migrate_wq;
+
+/* The rest of an asynchronous UVM_MIGRATE to a GPU whose call has returned. The worker makes the passes that the call
+ * would have made. Each one checks everything again, and none leaves a copy or an invalidate behind, so between two of
+ * them there is only this struct. The API promises the semaphore whatever happens to the pages, and not how many of
+ * them move (UvmMigrateAsync in uvm.h). So a job can end early (nv_rs_uvm_migrate_only_semaphore). */
+struct nv_rs_uvm_migrate_job {
+    struct list_head entry;
+    struct nv_rs_uvm_migrate_params params;
+    struct nv_rs_uvm_migrate_pass pass;
+    struct mem_cgroup *memcg; /* the caller's: what the passes allocate is charged to it */
+};
+
+/* A job for what the call may leave to the worker, or NULL: the call does all of it. Up to 8 MiB it always does. */
+static struct nv_rs_uvm_migrate_job *nv_rs_uvm_migrate_prepare(unsigned int cmd, const u8 *buf, size_t size)
+{
+    struct nv_rs_uvm_migrate_params params;
+    struct nv_rs_uvm_migrate_job *job;
+
+    if (cmd != NV_RS_UVM_MIGRATE || size != sizeof(params) || !READ_ONCE(uvm_migrate_async) || !nv_rs_uvm_migrate_wq)
+        return NULL;
+    memcpy(&params, buf, sizeof(params));
+    if (!(params.flags & 1) || params.length <= SZ_8M || nv_rs_uvm_migrate_is_cpu(cmd, buf, size))
+        return NULL;
+    job = kzalloc(sizeof(*job), GFP_KERNEL_ACCOUNT);
+    if (!job)
+        return NULL;
+    job->params = params;
+    job->memcg = get_mem_cgroup_from_mm(current->mm);
+    return job;
+}
+
+static void nv_rs_uvm_migrate_job_free(struct nv_rs_uvm_migrate_job *job)
+{
+    if (!job)
+        return;
+    mem_cgroup_put(job->memcg);
+    kfree(job);
+}
+
+/* After a pass that has made copies and left blocks, under nv_rs_uvm_lock: the worker gets the rest, and the call returns
+ * NV_OK. Until now no stream could begin to wait for a payload that was not there yet. One that waits on a GPU which may
+ * cache the pool might never see the CPU write it (stock lets that GPU write it, uvm_migrate.c:779-781), so such a call
+ * goes on itself. In the recorded trace of libcuda 580 the pool is mapped uncached. */
+static bool nv_rs_uvm_migrate_hand_over(struct nv_rs_uvm_handle *handle, struct nv_rs_uvm_migrate_job *job,
+                                        const struct nv_rs_uvm_migrate_pass *pass, u8 *buf)
+{
+    if (job->params.semaphore && !nv_rs_uvm_file_is_semaphore(handle->state, job->params.semaphore))
+        return false;
+    job->pass = *pass;
+    job->pass.hand_over = false;
+    list_add_tail(&job->entry, &handle->migrate_jobs);
+    memset(buf + offsetof(struct nv_rs_uvm_migrate_params, status), 0, sizeof(job->params.status));
+    /* it may have looked before the job was there */
+    queue_work(nv_rs_uvm_migrate_wq, &handle->migrate_work);
+    return true;
+}
+
+/* Nothing of the job moves anymore: its next pass only writes the semaphore. That needs a destination which is there,
+ * and the GPU may be unregistered. */
+static void nv_rs_uvm_migrate_only_semaphore(struct nv_rs_uvm_migrate_job *job)
+{
+    job->params.length = 0;
+    job->params.cpu_node = -1;
+    memcpy(job->params.destination, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid));
+}
+
+/* One pass of the job, as the call would make it. Under nv_rs_uvm_lock, with rm_lock also RM's lock. */
+static int nv_rs_uvm_migrate_job_pass(struct nv_rs_uvm_handle *handle, struct nv_rs_uvm_migrate_job *job, bool rm_lock)
+{
+    struct mem_cgroup *outer = set_active_memcg(job->memcg);
+    int rc = nv_rs_uvm_file_ioctl(handle->state, NV_RS_UVM_MIGRATE, (u8 *)&job->params, sizeof(job->params),
+                                  false, NULL, NULL, NULL, false, rm_lock, &job->pass);
+
+    set_active_memcg(outer);
+    return rc;
+}
+
+/* Ends all jobs and writes their semaphores. For a caller with both locks that stops a channel next: GSP-RM waits
+ * until the channel is idle (NVA06F_CTRL_CMD_STOP_CHANNEL without bImmediate), a channel whose stream waits for one of
+ * these payloads is not, and the worker cannot write it while the caller has nv_rs_uvm_lock. On stock the GPU writes
+ * it. */
+static void nv_rs_uvm_migrate_settle(struct nv_rs_uvm_handle *handle)
+{
+    struct nv_rs_uvm_migrate_job *job, *next;
+
+    list_for_each_entry_safe(job, next, &handle->migrate_jobs, entry) {
+        nv_rs_uvm_migrate_only_semaphore(job);
+        nv_rs_uvm_migrate_job_pass(handle, job, true);
+        list_del(&job->entry);
+        nv_rs_uvm_migrate_job_free(job);
+    }
+}
+
+/* Whether cmd stops channels. All of these have RM's lock (nv_rs_uvm_cmd_needs_rm_lock). */
+static bool nv_rs_uvm_cmd_stops_channels(unsigned int cmd)
+{
+    return cmd == NV_RS_UVM_UNREGISTER_GPU_VASPACE || cmd == NV_RS_UVM_UNREGISTER_CHANNEL ||
+           cmd == NV_RS_UVM_UNREGISTER_GPU;
+}
+
+/* The pages in [start, end) are unmapped (destination NULL), or a later call moves them to destination. A job that has
+ * some of them left does not touch them anymore: it ends before the first one, or at once if a page is unmapped, because
+ * a pass is refused for a range with a hole. A job with the same destination goes on. The caller holds nv_rs_uvm_lock. */
+static void nv_rs_uvm_migrate_cancel(struct nv_rs_uvm_handle *handle, u64 start, u64 end, const u8 *destination)
+{
+    struct nv_rs_uvm_migrate_job *job;
+
+    list_for_each_entry(job, &handle->migrate_jobs, entry) {
+        u64 from = job->params.base;
+
+        if (destination && job->pass.at > from)
+            from = job->pass.at;
+        if (start >= job->params.base + job->params.length || from >= end ||
+            (destination && !memcmp(destination, job->params.destination, sizeof(job->params.destination))))
+            continue;
+        if (destination && start > from)
+            job->params.length = start - job->params.base;
+        else
+            nv_rs_uvm_migrate_only_semaphore(job);
+    }
+}
+
+/* What a call, or a pass of it that returned rc, changes for the jobs of its file. Under nv_rs_uvm_lock. One that was
+ * refused changes nothing. */
+static void nv_rs_uvm_migrate_after(struct nv_rs_uvm_handle *handle, unsigned int cmd, const u8 *buf, size_t size,
+                                    int rc, const struct nv_rs_uvm_migrate_pass *pass)
+{
+    struct nv_rs_uvm_migrate_params params;
+    struct nv_rs_uvm_migrate_job *job;
+
+    if (list_empty(&handle->migrate_jobs))
+        return;
+    if (cmd == NV_RS_UVM_FREE) {
+        /* The next semaphore pool may get the address of one that is gone. */
+        list_for_each_entry(job, &handle->migrate_jobs, entry) {
+            if (!nv_rs_uvm_file_is_semaphore(handle->state, job->params.semaphore)) {
+                job->params.semaphore = 0;
+                job->params.payload = 0;
+            }
+        }
+    } else if (cmd == NV_RS_UVM_MIGRATE && size == sizeof(params)) {
+        memcpy(&params, buf, sizeof(params));
+        /* It goes on (1 or 2), and its arguments were checked if a pass has begun; or it is done. */
+        if (params.length && (rc > 0 ? pass->at != 0 : rc == 0 && params.status == 0))
+            nv_rs_uvm_migrate_cancel(handle, params.base, params.base + params.length, params.destination);
+    } else if (cmd == NV_RS_UVM_MIGRATE_RANGE_GROUP && size == NV_RS_UVM_MIGRATE_RANGE_GROUP_SIZE && rc == 0) {
+        u32 status;
+
+        /* Which ranges are in the group only Rust knows. A job for others may end early too. */
+        memcpy(&status, buf + 24, sizeof(status));
+        if (status == 0)
+            nv_rs_uvm_migrate_cancel(handle, 0, U64_MAX, buf + 8);
+    }
+}
+
+static void nv_rs_uvm_migrate_work_fn(struct work_struct *work)
+{
+    struct nv_rs_uvm_handle *handle = container_of(work, struct nv_rs_uvm_handle, migrate_work);
+    bool rm_lock = false, more;
+
+    do {
+        struct nv_rs_uvm_migrate_job *job, *ended = NULL;
+        int rc = 0;
+
+        nv_rs_uvm_ioctl_lock(NULL, rm_lock, TASK_UNINTERRUPTIBLE, true);
+        job = list_first_entry_or_null(&handle->migrate_jobs, struct nv_rs_uvm_migrate_job, entry);
+        if (job) {
+            rc = nv_rs_uvm_migrate_job_pass(handle, job, rm_lock);
+            if (rc != 2 && (rc != 1 || rm_lock)) {
+                if (!job->params.length || (!rc && !job->params.status)) {
+                    list_del(&job->entry);
+                    ended = job;
+                } else {
+                    nv_rs_uvm_migrate_only_semaphore(job); /* owed after an error too */
+                }
+                rc = 0;
+            }
+        }
+        more = job != NULL;
+        mutex_unlock(&nv_rs_uvm_lock);
+        if (rm_lock)
+            nv_rs_rmapi_node_unlock();
+        rm_lock = rc == 1;
+        nv_rs_uvm_migrate_job_free(ended);
+        if (more)
+            nv_rs_lock_yield(&nv_rs_uvm_lock, &nv_rs_uvm_lock_waiters);
+    } while (more);
 }
 
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -1795,6 +2033,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     int route, rc, interrupted = -ERESTARTSYS;
     struct nv_rs_external_map_diagnostic diagnostic = { 0 };
     struct nv_rs_uvm_migrate_pass migrate = { 0 };
+    struct nv_rs_uvm_migrate_job *job = NULL;
 
     if (!handle)
         return -EBADFD;
@@ -1830,17 +2069,31 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd, buf, size);
     if (uvm_managed >= 3 && current->mm && nv_rs_uvm_migrate_is_cpu(cmd, buf, size))
         locked_mm = current->mm;
+    job = nv_rs_uvm_migrate_prepare(cmd, buf, size);
+    migrate.hand_over = job != NULL;
 next_pass:
     /* A signal does not end a later pass: the restarted call would begin with the first block. */
-    if (nv_rs_uvm_ioctl_lock(locked_mm, need_rm_lock, interrupted != -ERESTARTSYS, cmd == NV_RS_UVM_MIGRATE)) {
+    if (nv_rs_uvm_ioctl_lock(locked_mm, need_rm_lock, interrupted == -ERESTARTSYS ? TASK_INTERRUPTIBLE : TASK_KILLABLE,
+                             cmd == NV_RS_UVM_MIGRATE)) {
         rc = interrupted;
         goto out_cleanup;
     }
+    /* This may be the only pass of the call. The worker wakes up meanwhile and then waits for the lock, so the copy
+     * engine has no pause at the change. In vain if there is nothing to move. */
+    if (job && migrate.at <= job->params.base)
+        queue_work(nv_rs_uvm_migrate_wq, &handle->migrate_work);
+    if (nv_rs_uvm_cmd_stops_channels(cmd))
+        nv_rs_uvm_migrate_settle(handle);
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
                               &diagnostic,
                               cmd == NV_RS_UVM_QUERY_RESIDENCY ? &residency : NULL,
                               locked_mm != NULL, need_rm_lock,
                               cmd == NV_RS_UVM_MIGRATE ? &migrate : NULL);
+    nv_rs_uvm_migrate_after(handle, cmd, buf, size, rc, &migrate);
+    if (rc == 2 && job && migrate.mapped && nv_rs_uvm_migrate_hand_over(handle, job, &migrate, buf)) {
+        job = NULL;
+        rc = 0;
+    }
     if (rc == 2 || (rc == 1 && !need_rm_lock)) {
         /* Two-phase escalation (1) or the next pass of a migrate (1 or 2): drop
          * nv_rs_uvm_lock and mmap_lock before waiting for nv_rs_rmapi_node_lock to preserve
@@ -1894,6 +2147,7 @@ next_pass:
         }
     }
 out_cleanup:
+    nv_rs_uvm_migrate_job_free(job);
     if (target_file)
         fput(target_file);
     if (unlikely(cmd == NV_RS_UVM_QUERY_RESIDENCY)) {
@@ -1914,6 +2168,13 @@ static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned
 }
 #endif
 
+/* The managed mapping [start, end) is gone: another one can get the addresses as soon as nv_rs_uvm_lock is free. */
+static void nv_rs_uvm_managed_closed(struct nv_rs_uvm_handle *handle, u64 start, u64 end, bool tracked)
+{
+    nv_rs_uvm_migrate_cancel(handle, start, end, NULL);
+    nv_rs_uvm_file_vma_closed(handle->state, start, end, tracked);
+}
+
 static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct vm_area_struct *vma)
 {
     int again;
@@ -1926,6 +2187,7 @@ static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct 
     if (again <= 0)
         return;
     nv_rs_uvm_lock_with_rm(TASK_UNINTERRUPTIBLE, false);
+    nv_rs_uvm_migrate_settle(handle);
     nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, true);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -1970,8 +2232,7 @@ static void nv_rs_uvm_vma_open_managed_common(struct vm_area_struct *vma, bool t
     nv_rs_uvm_lock_acquire();
     rc = nv_rs_uvm_file_vma_split(handle->state, boundary);
     if (rc)
-        nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start, (u64)original->vm_end,
-                                  tracked);
+        nv_rs_uvm_managed_closed(handle, (u64)original->vm_start, (u64)original->vm_end, tracked);
     mutex_unlock(&nv_rs_uvm_lock);
     if (rc) {
         nv_rs_uvm_disable_vma(original);
@@ -1995,7 +2256,7 @@ static void nv_rs_uvm_vma_close_common(struct vm_area_struct *vma, bool tracked)
                             vma->vm_end - vma->vm_start, 1);
     nv_rs_uvm_vma_teardown_stop(handle, vma);
     nv_rs_uvm_lock_acquire();
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, tracked);
+    nv_rs_uvm_managed_closed(handle, (u64)vma->vm_start, (u64)vma->vm_end, tracked);
     mutex_unlock(&nv_rs_uvm_lock);
     vma->vm_private_data = NULL;
 }
@@ -2230,10 +2491,17 @@ int nv_rs_uvm_node_init(void)
     for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)
         mutex_init(&nv_rs_uvm_block_mutex[i]);
     nv_rs_uvm_r620_resolve_mode();
+    nv_rs_uvm_migrate_wq = alloc_workqueue("nv_rs_uvm_migrate", WQ_UNBOUND | WQ_FREEZABLE, 0);
+    if (!nv_rs_uvm_migrate_wq)
+        pr_warn("nvidia_rs: no workqueue: every UVM_MIGRATE returns when it is done\n");
     if (!as_stock || nv_rs_uvm_chardev_create())
         status = misc_register(&nv_rs_uvm_device);
-    if (status)
+    if (status) {
+        if (nv_rs_uvm_migrate_wq)
+            destroy_workqueue(nv_rs_uvm_migrate_wq);
+        nv_rs_uvm_migrate_wq = NULL;
         return status;
+    }
 
     /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
     if (as_stock && module->parent)
@@ -2282,6 +2550,9 @@ void nv_rs_uvm_node_exit(void)
         nv_rs_uvm_chardev_destroy();
     else
         misc_deregister(&nv_rs_uvm_device);
+    /* every file is released, and with it its jobs */
+    if (nv_rs_uvm_migrate_wq)
+        destroy_workqueue(nv_rs_uvm_migrate_wq);
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();

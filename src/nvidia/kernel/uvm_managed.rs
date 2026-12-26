@@ -9520,6 +9520,31 @@ mod r13_tests {
         }
     }
 
+    /// A call that leaves the rest to the worker makes one short pass. The passes of the worker, and the later ones of a
+    /// call that found nothing to move, are as long as without it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_call_that_hands_over_makes_a_short_pass() {
+        let m = Migrates::touched(40, 1000);
+        let left = status::MORE_PROCESSING_REQUIRED;
+        // whether the call makes the pass; then its status, the block the next one begins at, and `mapped`
+        let moves = [(true, left, 4), (false, left, 20), (false, left, 36), (false, status::OK, 40)];
+        let resident = [(true, left, 4), (true, left, 20), (true, left, 36), (true, status::OK, 40)];
+        for (passes, mapped) in [(&moves[..], true), (&resident[..], false)] {
+            let mut backend = KernelUvmBackend {
+                migrate: Some(MigratePass::default()),
+                ..KernelUvmBackend::default()
+            };
+            for &(hand_over, st, next) in passes {
+                backend.migrate.as_mut().unwrap().hand_over = hand_over;
+                assert_eq!(m.pass(&mut backend, Migrates::BASE, 40 * PAGE_2M, false), st);
+                let pass = backend.migrate.unwrap();
+                assert_eq!((pass.at, pass.mapped), (Migrates::at(next), mapped));
+            }
+        }
+        assert_eq!(m.local(), Vec::from_iter(0..40));
+    }
+
     /// Eight blocks per pass and never with RM's lock, by address, whatever the order of the ranges. Every chunk goes
     /// back once. What is on the CPU already is not copied again.
     #[cfg(not(nv_rs_edu_guest))]

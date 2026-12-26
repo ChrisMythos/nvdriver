@@ -132,6 +132,10 @@ pub enum Step {
     /// `cancel_delayed_work_sync` of `vram_pool_refill_work`: waits for an in-flight refill pass,
     /// which takes `RmapiNode` and `VramPool` (managed plan S5).
     StopRefillWork,
+    /// `flush_work` of the worker that goes on with the asynchronous migrates of a file (`nv_rs_uvm_release`). It makes
+    /// the passes of a `UVM_MIGRATE` to a GPU, so it takes [`Lock::Uvm`], [`Lock::RmapiNode`] and what comes after them:
+    /// no lock may be held here.
+    StopMigrateWork,
 }
 
 /// A path of the kernel side and its steps.
@@ -567,6 +571,10 @@ pub const PATHS: &[Path] = &[
         name: "UVM file release (free the owner's ranges, then the poller stop and UNREGISTERs at the GPU's last release)",
         servicer: false,
         steps: &[
+            // the jobs that are left are ended first; the worker then writes their semaphores
+            Take(Uvm),
+            Drop(Uvm),
+            StopMigrateWork,
             Take(RmapiNode),
             Take(Uvm),
             Take(ManagedWrite),
@@ -946,8 +954,9 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "uvm_migrate_gpu_no_rm (managed S5: a copying pass of UVM_MIGRATE to GPU, Uvm -> ManagedRead -> Block -> \
-               VramPool / Pt / Producer; it never waits for RmapiNode or the refill work, whose holder may wait for Uvm)",
+        name: "uvm_migrate_gpu_no_rm (managed S5: a copying pass of UVM_MIGRATE to GPU, in the call or by its worker, \
+               Uvm -> ManagedRead -> Block -> VramPool / Pt / Producer; it never waits for RmapiNode or the refill \
+               work, whose holder may wait for Uvm)",
         servicer: false,
         steps: &[
             Take(Uvm),
@@ -1511,7 +1520,7 @@ pub fn check(p: &Path) -> Option<Violation> {
                     return Some(Violation::StopUnder { at, lock });
                 }
             }
-            StopRefillWork => {
+            StopRefillWork | StopMigrateWork => {
                 if p.servicer {
                     return Some(Violation::ServicerTakes { at });
                 }
@@ -1519,7 +1528,7 @@ pub fn check(p: &Path) -> Option<Violation> {
                     .iter()
                     .flatten()
                     .copied()
-                    .find(|l| refill_takes(*l))
+                    .find(|l| matches!(*s, StopMigrateWork) || refill_takes(*l))
                 {
                     return Some(Violation::StopUnder { at, lock });
                 }

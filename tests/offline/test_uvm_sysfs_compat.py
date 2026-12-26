@@ -54,6 +54,13 @@ static unsigned int uvm_managed, uvm_managed_sys2m;
 static int nv_rs_uvm_set_client_abi(u32 rm_api) { (void)rm_api; return 0; }
 static int nv_rs_uvm_set_managed_mode(u32 mode, u32 sys2m) { (void)mode; (void)sys2m; return 0; }
 static void nv_rs_uvm_r620_resolve_mode(void) {}
+static void *nv_rs_uvm_migrate_wq;
+static int fixture_queues;
+enum { WQ_UNBOUND = 2, WQ_FREEZABLE = 4 };
+/* a suspend has to wait for a worker that still copies */
+#define alloc_workqueue(name, flags, max_active) \
+    (assert((flags) == (WQ_UNBOUND | WQ_FREEZABLE)), fixture_queues++, (void *)&fixture_queues)
+#define destroy_workqueue(queue) (fixture_queues--)
 #define NV_RS_UVM_BLOCK_LOCKS 1
 static int nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];
 static void mutex_init(int *lock) { (void)lock; }
@@ -167,6 +174,7 @@ int main(int argc, char **argv)
     fixture_fail = atoi(argv[5]);
     fixture_module.mkobj.kobj.parent = &fixture_parent;
     int rc = nv_rs_uvm_node_init();
+    assert(fixture_queues == (rc == 0) && (nv_rs_uvm_migrate_wq != NULL) == (rc == 0));
     printf("rc=%%d linked=%%d calls=%%d\n", rc, (int)nv_rs_sysfs_nvidia_uvm_linked, fixture_link_calls);
     /* One device or the other, and a failed step leaves nothing behind. */
     assert(live == (nv_rs_uvm_chardev ? REGION | CDEV | DEVICE : 0));

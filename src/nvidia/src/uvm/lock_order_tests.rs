@@ -83,7 +83,8 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
                 | Step::StopPoller
                 | Step::QuiesceFaultIrq
                 | Step::StopNrWork
-                | Step::StopRefillWork => panic!("{}: {s:?}", p.name),
+                | Step::StopRefillWork
+                | Step::StopMigrateWork => panic!("{}: {s:?}", p.name),
                 _ => {}
             }
         }
@@ -345,6 +346,17 @@ fn the_checker_catches_each_violation() {
     assert_eq!(
         bad(&[StopRefillWork], true),
         Some(Violation::ServicerTakes { at: 0 })
+    );
+    assert_eq!(
+        bad(&[Take(RmapiNode), StopMigrateWork, Drop(RmapiNode)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: RmapiNode
+        })
+    );
+    assert_eq!(
+        bad(&[Take(Uvm), StopMigrateWork, Drop(Uvm)], false),
+        Some(Violation::StopUnder { at: 1, lock: Uvm })
     );
     assert_eq!(
         bad(&[Take(FaultService), Take(RmapiNode)], true),

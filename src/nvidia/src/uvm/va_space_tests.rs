@@ -4075,6 +4075,11 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
             "semaphore_pool_release 20000000 0x43",
         ]
     );
+    // Without a length it only releases the semaphore (nv_rs_uvm_migrate_only_semaphore in uvm_node.c).
+    put64(&mut mig, 8, 0);
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig), 0);
+    assert_eq!(mock.taken(), ["semaphore_pool_release 20000000 0x43"]);
+    put64(&mut mig, 8, 0x4_0000);
 
     // 6. UVM_SET_RANGE_GROUP + UVM_MIGRATE_RANGE_GROUP migrates member ranges.
     let mut rg = vec![0u8; 0x10];
@@ -8803,4 +8808,57 @@ fn eager_managed_vma_split_and_partial_close_preserves_surviving_range() {
     );
     // Re-mmap of semaphore pool succeeds because range stayed alive until UVM_FREE.
     assert_eq!(kfile.mmap(&ENV, &mut mock, &sem_vma), Ok(0));
+}
+
+/// A UVM_MIGRATE may leave its semaphore to a worker only where a stream that already waits sees the CPU write it.
+#[test]
+fn a_semaphore_that_a_gpu_may_cache_is_told_apart() {
+    let (mut file, mut mock) = (KernelFile::<16, 4>::new(), Mock::default());
+    assert!(!file.is_semaphore(0x20_0000));
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), 0);
+    let mut run = |file: &mut KernelFile<16, 4>, command: u32, fill: &[(usize, &[u8])]| {
+        let route = ioctl::route_of(command).unwrap();
+        let mut block = vec![0u8; route.size];
+        for (offset, bytes) in fill {
+            block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        }
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, command, &mut block, false, None),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, route.status), 0);
+    };
+    let (none, one, page) = (
+        (-1i32).to_le_bytes(),
+        1u64.to_le_bytes(),
+        0x1000u64.to_le_bytes(),
+    );
+    run(
+        &mut file,
+        ioctl::UVM_REGISTER_GPU,
+        &[(0, &UUID_A[..]), (0x18, &none[..])],
+    );
+    // the first as libcuda asks for it
+    for (base, caching) in [(0x20_0000u64, 1), (0x30_0000, 2)] {
+        let (base, entry) = (
+            base.to_le_bytes(),
+            attributes(&UUID_A, [1, caching, 0, 0, 0]),
+        );
+        let fill = [
+            (0, &base[..]),
+            (8, &page[..]),
+            (0x10, &entry[..]),
+            (0x2410, &one[..]),
+        ];
+        run(&mut file, ioctl::UVM_ALLOC_SEMAPHORE_POOL, &fill);
+    }
+    let found = [0x1f_fffc, 0x20_0000, 0x20_0ffc, 0x20_1000, 0x30_0000]
+        .map(|address| file.is_semaphore(address));
+    assert_eq!(found, [false, true, true, false, false]);
+    run(
+        &mut file,
+        ioctl::UVM_FREE,
+        &[(0, &0x20_0000u64.to_le_bytes()[..]), (8, &page[..])],
+    );
+    assert!(!file.is_semaphore(0x20_0000));
 }

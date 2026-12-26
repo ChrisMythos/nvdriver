@@ -4782,6 +4782,10 @@ pub struct MigratePass {
     /// nothing. After any other stop it also does the block at `at`, unless that needs a chunk first. So the passes
     /// always end.
     only_chunks: bool,
+    /// The call returns after its first copies and a worker goes on (uvm_node.c). So its first pass is short.
+    hand_over: bool,
+    /// A pass wrote PTEs: this migrate has something to move.
+    mapped: bool,
 }
 
 impl MigratePass {
@@ -4789,6 +4793,10 @@ impl MigratePass {
     /// programs wait that long. One that needs the node's lock too holds it meanwhile only if that was busy when its
     /// turn came (uvm_node.c, `nv_rs_uvm_lock_with_rm`): then all RM calls wait too.
     const BLOCKS: u64 = 16;
+    /// The first pass of a call that leaves the rest to the worker, about 0.33 ms, in which the worker wakes up. One pass
+    /// and not two shorter ones, because the copy engine is idle from the last copy of a pass to the first one of the
+    /// next.
+    const BLOCKS_IN_CALL: u64 = 4;
     /// The most chunks one pass with the node's lock asks RM for.
     const CHUNKS: u64 = 128;
     /// To the CPU, about 1 ms. Every block waits for its own copy, so more passes cost next to nothing.
@@ -5046,6 +5054,7 @@ fn managed_map_gpu(
         st = st.and_then(|st| rest.map(|()| st));
         mapped = window.n_inval_pdbs > 0;
     }
+    pass.mapped |= mapped || owed;
     let st = st.unwrap_or_else(|failed| {
         (pass.at, pass.only_chunks) = (failed.window, false);
         if failed.errno == uvm_managed::ENOMEM {
@@ -5124,7 +5133,13 @@ fn managed_map_gpu_blocks(
         in_passes = false;
     }
     let limit = if in_passes {
-        let blocks = if locked { u64::from(!only_chunks) } else { MigratePass::BLOCKS };
+        let blocks = if locked {
+            u64::from(!only_chunks)
+        } else if pass.hand_over && pass.at == base {
+            MigratePass::BLOCKS_IN_CALL
+        } else {
+            MigratePass::BLOCKS // also in a call whose first blocks were there already
+        };
         MigratePass::stop(pass.at, end, blocks)
     } else {
         end
@@ -8087,6 +8102,15 @@ pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
             None => -2, // ENOENT
         }
     }
+}
+
+/// Whether `addr` is in a semaphore pool of `file` that no GPU may cache.
+///
+/// # Safety
+/// `file` was initialized; the caller holds `nv_rs_uvm_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_is_semaphore(file: *const UvmFile, addr: u64) -> bool {
+    unsafe { valid(file.cast_mut()) && (&*file).is_semaphore(addr) }
 }
 
 /// # Safety
