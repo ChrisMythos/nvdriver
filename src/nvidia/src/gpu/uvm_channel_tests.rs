@@ -1101,3 +1101,30 @@ fn self_test_chunk_fallback_complete_oom_and_fatal_errors_clean_up_src() {
     assert_eq!(tried, [(9, 0x20_0000), (9, 0x20_0000), (4, 0x1_0000)]);
     assert_eq!(freed, [99]);
 }
+
+#[test]
+fn a_wait_looks_often_first_and_sleeps_last() {
+    let us = 1000;
+    assert_eq!(wait_pause(0, WAIT_SPIN_US), WaitPause::Relax);
+    assert_eq!(
+        wait_pause(WAIT_RELAX_US * us - 1, WAIT_SPIN_US),
+        WaitPause::Relax
+    );
+    assert_eq!(
+        wait_pause(WAIT_RELAX_US * us, WAIT_SPIN_US),
+        WaitPause::Step
+    );
+    assert_eq!(
+        wait_pause(WAIT_SPIN_US * us - 1, WAIT_SPIN_US),
+        WaitPause::Step
+    );
+    assert_eq!(
+        wait_pause(WAIT_SPIN_US * us, WAIT_SPIN_US),
+        WaitPause::Sleep
+    );
+    // a wait that may not spin sleeps at once, and one that may spin less than the first stage sleeps after that
+    assert_eq!(wait_pause(0, 0), WaitPause::Sleep);
+    assert_eq!(wait_pause(10 * us - 1, 10), WaitPause::Relax);
+    assert_eq!(wait_pause(10 * us, 10), WaitPause::Sleep);
+    assert_eq!(wait_pause(u64::MAX, u64::MAX), WaitPause::Sleep);
+}

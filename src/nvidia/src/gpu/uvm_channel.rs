@@ -750,6 +750,34 @@ pub const WAIT_TIMEOUT_US: u64 = 4_000_000;
 /// How long a wait polls without sleeping first (stock UVM spins with `cpu_relax`, scheduling only after 10 us,
 /// uvm_common.c:25, 249-275), so the self-test's round trips are not rounded up to a sleep.
 pub const WAIT_SPIN_US: u64 = 2_000;
+/// How long a wait polls with only [`WAIT_RELAX_HINTS`] between two looks. A copy of one page or an invalidate is done
+/// within a few microseconds, and a fault waits for it, so a pause of a microsecond would show in every fault.
+pub const WAIT_RELAX_US: u64 = 50;
+/// The spin hints between two such looks, about 0.2 us. Stock has one `cpu_relax` there, but its look takes no lock,
+/// while ours holds the producer mutex, which other threads need for their pushes.
+pub const WAIT_RELAX_HINTS: u32 = 16;
+
+/// What a wait for a push does between two looks at the tracking semaphore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitPause {
+    /// [`WAIT_RELAX_HINTS`] spin hints.
+    Relax,
+    /// One microsecond without sleeping.
+    Step,
+    /// A sleep.
+    Sleep,
+}
+
+/// The pause of a wait that has taken `waited_ns` and may poll for `spin_us` microseconds before it sleeps.
+pub const fn wait_pause(waited_ns: u64, spin_us: u64) -> WaitPause {
+    if waited_ns >= spin_us.saturating_mul(1000) {
+        WaitPause::Sleep
+    } else if waited_ns < WAIT_RELAX_US * 1000 {
+        WaitPause::Relax
+    } else {
+        WaitPause::Step
+    }
+}
 
 /// The self-test's pattern word `index` of buffer `seed`: distinct per seed and index, so a copy that moved nothing,
 /// or moved another buffer's words, does not pass.

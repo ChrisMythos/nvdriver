@@ -745,7 +745,6 @@ fn write_gpu_put(g: &mut Ga10xGpu, put: u32, which: Token) -> Result<(), i32> {
 /// (ETIMEDOUT); an Invalid channel is EIO at once (no 4 s stall per caller once it failed).
 pub(crate) fn wait(g: &mut Ga10xGpu, payload: u64, spin_us: u64) -> Result<u64, i32> {
     let (start, pstart) = (ga10x_gsp::now_ns(), ga10x_gsp::precise_ns());
-    let mut spins = 0u32;
     loop {
         let (done, state) = {
             let _p = Producer::lock();
@@ -762,13 +761,9 @@ pub(crate) fn wait(g: &mut Ga10xGpu, payload: u64, spin_us: u64) -> Result<u64, 
         if state != ChState::Ready {
             return Err(EIO);
         }
-        if ga10x_gsp::precise_ns().saturating_sub(pstart) < spin_us.saturating_mul(1000) {
-            if spins < 32 {
-                spins += 1;
-                core::hint::spin_loop();
-            } else {
-                ga10x_gsp::busy_us(1);
-            }
+        let pause = uc::wait_pause(ga10x_gsp::precise_ns().saturating_sub(pstart), spin_us);
+        if pause != uc::WaitPause::Sleep {
+            pause_wait(pause);
             continue;
         }
         if ga10x_gsp::now_ns().saturating_sub(start) > uc::WAIT_TIMEOUT_US * 1000 {
@@ -784,7 +779,16 @@ pub(crate) fn wait(g: &mut Ga10xGpu, payload: u64, spin_us: u64) -> Result<u64, 
             invalid(g);
             return Err(ETIMEDOUT);
         }
-        ga10x_gsp::sleep_us(20);
+        pause_wait(pause);
+    }
+}
+
+/// The pause between two looks of [`wait`] and [`wait_live`], which hold no lock of the channel meanwhile.
+fn pause_wait(pause: uc::WaitPause) {
+    match pause {
+        uc::WaitPause::Relax => (0..uc::WAIT_RELAX_HINTS).for_each(|_| core::hint::spin_loop()),
+        uc::WaitPause::Step => ga10x_gsp::busy_us(1),
+        uc::WaitPause::Sleep => ga10x_gsp::sleep_us(20),
     }
 }
 
@@ -2189,7 +2193,7 @@ pub(crate) fn takes_pushes(gpu_id: u32) -> bool {
 
 /// [`wait`] for the push `payload` of build `build` of the channel, for a caller without the RM API node's lock: each
 /// poll takes the producer and finds the channel again ([`live`]), so nothing of the layer is touched once it may have
-/// gone; between polls it spins (`uvm_channel::WAIT_SPIN_US`), then sleeps 20 us, holding no lock of its own. EIO: the
+/// gone; between polls it spins (`uvm_channel::wait_pause`), then sleeps 20 us, holding no lock of its own. EIO: the
 /// channel left Ready meanwhile (an RC, another caller's failed push, the session's end), so this push's completion
 /// is unknown; ETIMEDOUT: not complete within `uvm_channel::WAIT_TIMEOUT_US` (4 s), the channel made Invalid.
 fn wait_live(gpu_id: u32, build: u64, payload: u64) -> Result<(), i32> {
@@ -2219,11 +2223,8 @@ fn wait_live(gpu_id: u32, build: u64, payload: u64) -> Result<(), i32> {
                 return Err(ETIMEDOUT);
             }
         }
-        if ga10x_gsp::precise_ns().saturating_sub(pstart) < uc::WAIT_SPIN_US * 1000 {
-            ga10x_gsp::busy_us(1);
-        } else {
-            ga10x_gsp::sleep_us(20);
-        }
+        let waited = ga10x_gsp::precise_ns().saturating_sub(pstart);
+        pause_wait(uc::wait_pause(waited, uc::WAIT_SPIN_US));
     }
 }
 
