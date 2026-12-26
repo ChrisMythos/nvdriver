@@ -4659,7 +4659,7 @@ fn revoke_gpu_trees_for_fuse(
                 PDE0_SPLIT_FAILURES.fetch_add(1, Ordering::Relaxed);
                 over_unmapped = true;
             }
-            if !t.is_detached() {
+            if t.may_be_walked() {
                 let pdb = t.pdb();
                 if fuse_gpu_id == Some(t.gpu_id) && n_deferred < deferred_pdbs.len() {
                     deferred_pdbs[n_deferred] = pdb;
@@ -5078,6 +5078,9 @@ fn map_vid_into_tree(
 /// Writes remote SYS PTEs (`SYS_COH`, `VOL=1`, `GENERIC_MEMORY 0x06`, `prot`) for `mask` into tree `token`.
 /// Resolves CPU DMA addresses strictly BEFORE taking `PtGuard`. Uses 2 MiB leaf PTEs for order-9 chunks,
 /// 64 KiB dual-PDE big PTEs for order-4 chunks (O8b), and batched 4 KiB PTEs otherwise.
+///
+/// The caller marks the pages as mapped before: an error may leave some of them with a PTE, and a PTE without a mark would
+/// stay when its page moves. A mark without a PTE only costs an invalidate.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn map_sys_into_tree(
@@ -6125,6 +6128,7 @@ fn execute_make_resident_gpu_inner(
                     }
                 }
                 mm::PlanStep::MapGpuSysRemote { pte_size, prot, .. } => {
+                    s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
                     match map_2m_or_4k(pte_size, |size| {
                         map_sys_into_tree(
                             b,
@@ -6138,10 +6142,7 @@ fn execute_make_resident_gpu_inner(
                             &mut scratch.dma_addrs,
                         )
                     }) {
-                        Ok(()) => {
-                            s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
-                            did_map = true;
-                        }
+                        Ok(()) => did_map = true,
                         Err(-19) => {
                             if let Err(outcome) = drain_pending_ce(&mut pending_ce, b, s5) {
                                 return outcome;
@@ -6644,6 +6645,7 @@ fn execute_policy_sysmem_fault(
     } else {
         mm::PteSize::Pte4K
     };
+    s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
     match map_2m_or_4k(pte_size, |size| {
         map_sys_into_tree(
             b,
@@ -6657,7 +6659,7 @@ fn execute_policy_sysmem_fault(
             &mut scratch.dma_addrs,
         )
     }) {
-        Ok(()) => s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys),
+        Ok(()) => {}
         Err(-19) => return S5ExecOutcome::Gone,
         Err(_) => return S5ExecOutcome::NoMemory,
     }
@@ -7213,6 +7215,7 @@ fn execute_set_accessed_by(
             }
             mm::PlanStep::MapGpuSysRemote { pte_size, prot, .. } => {
                 let eff_size = if merge_ok { pte_size } else { mm::PteSize::Pte4K };
+                s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
                 map_sys_into_tree(
                     b,
                     token,
@@ -7231,7 +7234,6 @@ fn execute_set_accessed_by(
                         status::INVALID_STATE
                     }
                 })?;
-                s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
             }
             mm::PlanStep::InvalidateAndReplay { membar, .. } => {
                 let update = match membar {
@@ -9873,6 +9875,53 @@ mod r13_tests {
         assert_eq!(m.local(), [6, 7]);
         for block in [0, 8, 11, 14, 19] {
             assert!(m.with_block(block, |_, s5| s5.residency.cpu_resident.is_full()), "{block}");
+        }
+    }
+
+    /// A block with 64 KiB chunks and single pages: there is no memory for the 4 KiB table when the 64 KiB PTEs are written
+    /// already. Each page with a PTE has its mark, or the PTE would stay when the page moves to video memory.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_mapping_of_system_memory_that_fails_halfway_leaves_no_pte_without_a_mark() {
+        let m = Migrates::up(&[1], 1000, 1000);
+        let last = Migrates::at(1) - PAGE_4K;
+        close_range(&mut ManagedWrite::lock(), Migrates::OWNER, last, Migrates::at(1));
+        m.cpu_fault(0);
+        m.with_block(0, |b, s5| {
+            assert_eq!(b.chunk_64k_mask(), u32::MAX >> 1);
+            s5.policy.preferred_location = Some(ProcessorId::Cpu);
+        });
+        unsafe {
+            with_rmapi_lock(|| {
+                tree_at(&mut PtGuard::lock(), m.tree).unwrap().pde0_alloc(Migrates::BASE).unwrap();
+            });
+        }
+        {
+            let _the_64k_table_only = tests::PtAllocOomGuard::after(1);
+            assert_ne!(Migrates::gpu_fault(m.tree, 0, None), BlockServiced::AllMapped);
+        }
+        let marks = m.with_block(0, |_, s5| s5.residency.gpu_mapped_sys);
+        let mut g = PtGuard::lock();
+        let tree = tree_at(&mut g, m.tree).unwrap();
+        let mapped = |page: usize| mm::translation(tree, Migrates::at(0), page).is_some();
+        assert!(mapped(16) && !mapped(510), "64 KiB PTEs and no table for the others");
+        assert!((0..PAGES_PER_BLOCK).all(|page| !mapped(page) || marks.test(page)));
+    }
+
+    /// A channel did not confirm its stop, so its GPU VA space was kept and may still be walked. A page that leaves video
+    /// memory takes its PTE there too, with an invalidate before the copy as in any other tree.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_kept_tree_is_invalidated_before_its_pages_move() {
+        for hold in [TreeHold::Normal, TreeHold::Kept] {
+            let m = Migrates::on_the_gpu(&[1]);
+            tree_at(&mut PtGuard::lock(), m.tree).unwrap().hold = hold;
+            m.gpu.take_ops();
+            m.cpu_fault(0);
+            let ops = m.gpu.take_ops();
+            let copy = ops.iter().position(|op| matches!(op, Op::Copy { .. })).expect("a copy");
+            assert!(ops[..copy].contains(&Op::Invalidate), "{hold:?}: {ops:?}");
+            tree_at(&mut PtGuard::lock(), m.tree).unwrap().hold = TreeHold::Normal;
         }
     }
 

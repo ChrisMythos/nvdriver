@@ -1134,6 +1134,12 @@ impl SysmemPageTree {
         !self.active || !self.hold.takes_new_mappings() || self.vid_lost
     }
 
+    /// Whether the GPU may still use translations of this tree, so that a PTE that goes needs an invalidate. Also where the
+    /// tree takes no new mappings because a channel in it did not confirm its stop ([`TreeHold::Kept`]).
+    fn may_be_walked(&self) -> bool {
+        !self.is_detached() || self.active && self.hold == TreeHold::Kept && !self.vid_lost
+    }
+
     fn split_tlb(&self) -> SplitTlb {
         if rmapi_lock_held() {
             SplitTlb::Locked
@@ -8831,12 +8837,15 @@ mod tests {
     use super::*;
 
     std::thread_local! {
-        static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        /// So many page tables can still be allocated. None: any number.
+        static PT_ALLOC_OOM: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
         static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     pub(super) fn pt_alloc_oom() -> bool {
-        PT_ALLOC_OOM.with(|cell| cell.get())
+        let left = PT_ALLOC_OOM.get();
+        PT_ALLOC_OOM.set(left.map(|n| n.saturating_sub(1)));
+        left == Some(0)
     }
 
     pub(super) fn pages_vec_grow_oom() -> bool {
@@ -9015,17 +9024,21 @@ mod tests {
         }
     }
 
-    pub(super) struct PtAllocOomGuard(bool);
+    pub(super) struct PtAllocOomGuard(Option<u32>);
 
     impl PtAllocOomGuard {
         pub(super) fn enable() -> Self {
-            Self(PT_ALLOC_OOM.with(|cell| cell.replace(true)))
+            Self::after(0)
+        }
+
+        pub(super) fn after(tables: u32) -> Self {
+            Self(PT_ALLOC_OOM.replace(Some(tables)))
         }
     }
 
     impl Drop for PtAllocOomGuard {
         fn drop(&mut self) {
-            PT_ALLOC_OOM.with(|cell| cell.set(self.0));
+            PT_ALLOC_OOM.set(self.0);
         }
     }
 
