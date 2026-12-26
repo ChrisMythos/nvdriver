@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "linux/types.h"
+#include "../../kernel-open/nvidia/thread_adapter.h"
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
@@ -33,6 +34,21 @@ u64 nv_rs_clock_monotonic_ns(void)
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+}
+
+static _Thread_local bool test_in_interrupt;
+void nv_rs_test_in_interrupt(bool on) { test_in_interrupt = on; }
+
+/* Each thread is a task. */
+int nv_rs_thread_current(struct nv_rs_thread_context *out)
+{
+    static _Atomic u64 tasks;
+    static _Thread_local u64 task;
+
+    if (!task)
+        task = ++tasks;
+    *out = (struct nv_rs_thread_context){ .thread_id = test_in_interrupt ? 0 : task, .in_interrupt = test_in_interrupt };
+    return 0;
 }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)

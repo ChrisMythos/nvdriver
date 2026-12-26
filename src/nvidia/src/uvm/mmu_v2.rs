@@ -948,7 +948,7 @@ mod tests {
         ] {
             assert!(entry.contains("with_rmapi_lock("), "{name}");
         }
-        assert!(!mmap.contains("RMAPI_LOCK_HELD") && !mmap.contains("with_rmapi_lock"));
+        assert!(!mmap.contains("RMAPI_LOCK_TASK") && !mmap.contains("with_rmapi_lock"));
         // `.mmap` reaches the leaf writes without the RM API lock: no GA10x state read there
         for (f, lost, convert) in [
             (

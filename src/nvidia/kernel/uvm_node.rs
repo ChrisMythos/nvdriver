@@ -6,7 +6,7 @@ use crate::rmapi_node;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gsp_client::PteUpdate;
@@ -345,27 +345,36 @@ enum SplitPrepErr {
     TlbTimeout,
 }
 
-/// True while an entry that holds the RM API node's lock runs ([`with_rmapi_lock`]: ioctl, fault service, file
-/// release, the deferred drain, module cleanup), under `nv_rs_uvm_lock`. Only then is GA10x state read: a table comes
-/// from or goes back to the kernel-side video memory, whose allocator that lock guards, and a write checks the
+/// The task whose entry holds the RM API node's lock ([`with_rmapi_lock`]: ioctl, fault service, file release, the
+/// deferred drain, module cleanup), under `nv_rs_uvm_lock`; 0 for none. Only in that task is GA10x state read: a table
+/// comes from or goes back to the kernel-side video memory, whose allocator that lock guards, and a write checks the
 /// allocator's generation. `.mmap` and `vm_ops->close` hold only `nv_rs_uvm_lock` (mmap_lock -> uvm order): their new
-/// tables are in system memory and they write video memory tables through the tree's [`VidArea::window`] alone. PCI
-/// retirement holds only `nv_rs_uvm_lock` and leaves video memory tables.
-static mut RMAPI_LOCK_HELD: bool = false;
+/// tables are in system memory and they write video memory tables through the tree's [`VidArea::window`] alone. So do
+/// a CPU fault and the R620 fault service, which hold neither lock and may run beside such an entry. PCI retirement
+/// holds only `nv_rs_uvm_lock` and leaves video memory tables.
+static RMAPI_LOCK_TASK: AtomicU64 = AtomicU64::new(0);
 
-/// `f` as an entry that holds the RM API node's lock ([`RMAPI_LOCK_HELD`]).
+/// `f` as an entry that holds the RM API node's lock ([`RMAPI_LOCK_TASK`]).
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
 unsafe fn with_rmapi_lock<T>(f: impl FnOnce() -> T) -> T {
-    let held = unsafe { ptr::replace(ptr::addr_of_mut!(RMAPI_LOCK_HELD), true) };
+    let outer = RMAPI_LOCK_TASK.swap(current_task(), Ordering::Relaxed);
     let result = f();
-    unsafe { *ptr::addr_of_mut!(RMAPI_LOCK_HELD) = held };
+    RMAPI_LOCK_TASK.store(outer, Ordering::Relaxed);
     result
 }
 
+/// Whether the current task runs in [`with_rmapi_lock`]. Another task can store anything but this one's id, so the
+/// answer needs no lock and no order.
 fn rmapi_lock_held() -> bool {
-    unsafe { *ptr::addr_of!(RMAPI_LOCK_HELD) }
+    let task = RMAPI_LOCK_TASK.load(Ordering::Relaxed);
+    task != 0 && task == current_task()
+}
+
+/// The id of the current task, 0 in an interrupt: that has no locks of the task it stopped.
+fn current_task() -> u64 {
+    crate::thread::current().map_or(0, |context| context.thread_id)
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
@@ -9697,6 +9706,45 @@ mod tests {
         } else {
             unsafe { *page.cpu.cast::<u64>().add(offset / 8) }
         }
+    }
+
+    /// While an entry of one task holds the RM API node's lock, a task without it (a CPU fault, the R620 fault service)
+    /// gets no table from video memory: the allocator has no lock of its own and could give a page to both.
+    #[test]
+    fn the_rm_lock_of_one_task_does_not_count_for_another() {
+        const GPU: u32 = 7;
+        let table = || {
+            let _vid = fake_vid_mem::install(GPU, 1, 8);
+            let mut tree = SysmemPageTree::new();
+            tree.gpu_id = GPU;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            let allocated = fake_vid_mem::with(|fake| fake.used.contains(&true));
+            assert_eq!((tree.root_vid(), tree.split_tlb() == SplitTlb::Locked), (allocated, allocated));
+            tree.destroy(&mut SemaphorePoolTable::new());
+            allocated
+        };
+        let elsewhere = || std::thread::scope(|s| s.spawn(table).join().unwrap());
+        let held_in_interrupt = || unsafe {
+            nv_rs_test_in_interrupt(true);
+            let held = rmapi_lock_held();
+            nv_rs_test_in_interrupt(false);
+            held
+        };
+        unsafe {
+            with_rmapi_lock(|| {
+                assert_eq!((elsewhere(), table()), (false, true));
+                with_rmapi_lock(|| assert_eq!((elsewhere(), table()), (false, true)));
+                assert_eq!((elsewhere(), table()), (false, true));
+                assert!(!held_in_interrupt());
+            });
+        }
+        assert_eq!((elsewhere(), table()), (false, false));
+        assert!(!held_in_interrupt());
+    }
+
+    unsafe extern "C" {
+        /// Whether the calling thread is in an interrupt from now on.
+        fn nv_rs_test_in_interrupt(on: bool);
     }
 
     #[test]
