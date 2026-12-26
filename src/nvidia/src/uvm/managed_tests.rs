@@ -3697,6 +3697,115 @@ fn s5_table_slot_target_mapped_skips_redundant_4k_remap_and_maps_missing_tree_b(
     assert_eq!(masks.gpu_map_sys, fault_mask);
 }
 
+/// The plan is the same as if the PTEs were always read, but they are read only where every page has a mark. That holds
+/// also for a table that has a PTE for a page without a mark, where a read would find the block mapped.
+#[test]
+fn target_mapped_reads_ptes_only_where_the_plan_depends_on_them() {
+    /// A tree that counts the PTEs read from it.
+    struct Counted<'a>(&'a FakeTree, std::cell::Cell<usize>);
+    impl WindowTables for Counted<'_> {
+        fn slot(&self, window: u64) -> SlotState {
+            self.0.slot(window)
+        }
+        fn read_4k(&self, window: u64, page: usize) -> u64 {
+            self.1.set(self.1.get() + 1);
+            self.0.read_4k(window, page)
+        }
+        fn set_2m(&mut self, _: u64, _: u64) -> Result<(), NoMemory> {
+            unreachable!()
+        }
+        fn clear_slot(&mut self, _: u64) {
+            unreachable!()
+        }
+        fn attach_table(&mut self, _: u64, _: &dyn Fn(usize) -> u64) -> Result<(), NoMemory> {
+            unreachable!()
+        }
+        fn write_4k(&mut self, _: u64, _: usize, _: u64) {
+            unreachable!()
+        }
+    }
+
+    let block = geometry(0x7f00_0020_0000, 2 * MIB).block(0).unwrap();
+    let (live, win) = (block.window_mask(), block.window());
+    let region = |first, outer| PageMask::of_region(BlockRegion::new(first, outer));
+    // the CPU has the last 64 KiB
+    let (there, taken) = (region(0, 496), region(496, 512));
+    let tree_with = |mask: &PageMask| {
+        let mut tree = FakeTree::default();
+        map_window(&mut tree, win, mask, None, &|p| {
+            make_vid_pte(
+                0x2_0000_0000 + p as u64 * PAGE_SIZE,
+                Protection::ReadWriteAtomic,
+            )
+        })
+        .unwrap();
+        assert_eq!(tree.slot(win), SlotState::Table);
+        tree
+    };
+    let trees = [
+        tree_with(&there),
+        tree_with(&region(300, 301)),
+        tree_with(&full()),
+    ];
+
+    let mut vid = BlockResidency::empty();
+    vid.vram_chunk = Some(VramChunk::new(0, 11, 0x2_0000_0000));
+    vid.gpu_resident = there;
+    vid.gpu_mapped_vid = there;
+    vid.cpu_resident = taken;
+    let mut sys = BlockResidency::empty();
+    sys.has_cpu_chunk = true;
+    sys.cpu_resident = full();
+    sys.gpu_mapped_sys = there;
+
+    let mut differed = 0;
+    for state in [&vid, &sys] {
+        // the whole block, a part with and without a missing page, only missing pages: the reads in each tree
+        for (target, reads) in [
+            (full(), [0, 0, 0]),
+            (region(480, 512), [0, 0, 0]),
+            (region(0, 32), [32, 1, 32]),
+            (region(496, 512), [0, 0, 0]),
+        ] {
+            for (tree, reads) in trees.iter().zip(reads) {
+                let counted = Counted(tree, std::cell::Cell::new(0));
+                let slot = tree.slot(win);
+                let mapped = target_mapped(&counted, win, slot, &target, state);
+                assert_eq!(counted.1.get(), reads);
+                let read = window_mask_mapped(tree, win, &target);
+                differed += usize::from(mapped != read);
+                for is_fault_service in [false, true] {
+                    let plan = |target_mapped| {
+                        let ctx = GpuMigrateContext {
+                            uvm_ch_valid: true,
+                            pool_has_chunk: false,
+                            target_slot: slot,
+                            target_mapped,
+                            is_fault_service,
+                            can_sys_2m: true,
+                        };
+                        let mut masks = PlanMasks::empty();
+                        let plan =
+                            plan_make_resident_gpu(&block, &live, &target, state, &ctx, &mut masks);
+                        (plan.outcome(), plan.steps().to_vec(), masks)
+                    };
+                    assert_eq!(plan(mapped), plan(read));
+                }
+            }
+        }
+    }
+    // the third tree, for each state and each target with a page that has no mark
+    assert_eq!(differed, 2 * 3);
+
+    // no table, or one 2 MiB PTE: nothing to read, as before
+    let counted = Counted(&trees[0], std::cell::Cell::new(0));
+    let pte = make_vid_pte(0x2_0000_0000, Protection::ReadWriteAtomic);
+    for slot in [SlotState::Empty, SlotState::Pte2M(pte)] {
+        assert!(!target_mapped(&counted, win, slot, &region(0, 32), &vid));
+    }
+    assert_eq!(counted.1.get(), 0);
+}
+
 // ===============================================================================================================
 // Stage S6 (`uvm_managed=4`): LRU VRAM eviction state, pure victim eviction planner (I1–I4 + cross-owner scrub),
 // stock-faithful thrashing detection & mitigation, and multi-seed oversubscription + isolation fuzzing.

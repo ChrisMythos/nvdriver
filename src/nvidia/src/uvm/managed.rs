@@ -825,6 +825,22 @@ pub fn window_mask_mapped(t: &impl WindowTables, window: u64, mask: &PageMask) -
     }
 }
 
+/// [`GpuMigrateContext::target_mapped`] for a slot that is `slot`. The plan depends on it only where `state` has a mark
+/// for a PTE to each page of `target`: a page without one is mapped in any case. Elsewhere this is false and no PTE is
+/// read. That would be up to 512 reads per block, each about 0.6 us where the table is in video memory (PCIe).
+pub fn target_mapped(
+    t: &impl WindowTables,
+    window: u64,
+    slot: SlotState,
+    target: &PageMask,
+    state: &BlockResidency,
+) -> bool {
+    slot == SlotState::Table
+        && (target.is_subset_of(&state.gpu_mapped_vid)
+            || target.is_subset_of(&state.gpu_mapped_sys))
+        && window_mask_mapped(t, window, target)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Managed range bookkeeping (S1): which pages of a range are still mapped by a VMA, and when a block's backing may
 // go. A range is the extent of one mmap; VMA closes clip it (stock destroys the va_ranges of the closed VMA,
@@ -2699,8 +2715,8 @@ pub struct GpuMigrateContext {
     /// Current PDE0 slot state of this block's window in the target GPU's page tree.
     pub target_slot: SlotState,
     /// When `target_slot == SlotState::Table`, whether every page in `target & live` already has a valid 4 KiB PTE in
-    /// the target GPU's page tree (checked via [`window_mask_mapped`] under `PtGuard`, avoiding redundant 4 KiB
-    /// re-maps and TLB invalidates while still mapping a second VA-space tree whose table lacks those entries).
+    /// the target GPU's page tree (checked via [`target_mapped`] under `PtGuard`, avoiding redundant 4 KiB re-maps and
+    /// TLB invalidates while still mapping a second VA-space tree whose table lacks those entries).
     pub target_mapped: bool,
     /// `true` for fault servicing (emits replay in step 7); `false` for `UVM_MIGRATE`.
     pub is_fault_service: bool,

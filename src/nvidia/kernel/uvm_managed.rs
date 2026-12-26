@@ -5530,8 +5530,7 @@ fn execute_make_resident_gpu_inner(
                     return None;
                 }
                 let slot = t.slot(block.window());
-                let mapped = slot == mm::SlotState::Table
-                    && mm::window_mask_mapped(t, block.window(), &target_live);
+                let mapped = mm::target_mapped(t, block.window(), slot, &target_live, &s5.residency);
                 // The marks stayed until here, so that a CPU fault or an eviction has an invalidate of its own while that
                 // of the merge may still run. It is done, and the empty slot says that nothing was mapped since.
                 if slot == mm::SlotState::Empty
