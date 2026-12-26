@@ -2129,6 +2129,49 @@ fn s5_residency_policy_cpu_fallback_and_set_accessed_by() {
     );
 }
 
+/// Two faults on a block make the hint grow when their 64 KiB pages are the halves of one 128 KiB, whether they come
+/// together or one after the other. No single fault does.
+#[test]
+fn the_hint_grows_beyond_one_big_page_for_the_two_halves_of_128k() {
+    let blk = geometry(0x7f00_0000_0000, 2 * MIB).block(0).unwrap();
+    let grows = |state: &BlockResidency, pages: &[usize]| {
+        let (mut faulted, mut hint) = (PageMask::empty(), PageMask::empty());
+        pages.iter().for_each(|&page| faulted.set(page));
+        let (cfg, pol, mut info) = (
+            PrefetchConfig::DEFAULT,
+            ManagedPolicy::default_policy(),
+            Default::default(),
+        );
+        prefetch_get_hint_va_block(
+            &cfg, &blk, &pol, state, &mut info, GPU0, &faulted, None, &mut hint,
+        );
+        beyond_one_big_page(&hint.or(&faulted))
+    };
+    let nowhere = BlockResidency::empty();
+    for page in 0..PAGES_PER_BLOCK {
+        assert!(!grows(&nowhere, &[page]), "{page}");
+    }
+    for a in 0..PAGES_PER_BLOCK / PAGES_PER_BIG_PAGE {
+        let first = a * PAGES_PER_BIG_PAGE;
+        let mut state = BlockResidency::empty();
+        state.gpu_resident =
+            PageMask::of_region(BlockRegion::new(first, first + PAGES_PER_BIG_PAGE));
+        for b in 0..PAGES_PER_BLOCK / PAGES_PER_BIG_PAGE {
+            let second = b * PAGES_PER_BIG_PAGE + 3;
+            let halves = a != b && a / 2 == b / 2;
+            assert_eq!(grows(&nowhere, &[first, second]), halves, "{a} {b}");
+            assert_eq!(grows(&state, &[second]), halves, "{a} then {b}");
+        }
+    }
+    // 128 KiB that are not aligned are two single pages
+    assert!(!beyond_one_big_page(&PageMask::of_region(
+        BlockRegion::new(16, 48)
+    )));
+    assert!(beyond_one_big_page(&PageMask::of_region(BlockRegion::new(
+        480, 512
+    ))));
+}
+
 #[test]
 fn s5_block_prefetch_policy_64k_growth_preferred_and_min_faults() {
     let g = geometry(0x7f00_0000_0000, 2 * MIB);

@@ -1420,6 +1420,14 @@ pub const fn should_apply_prefetch_logic(
     }
 }
 
+/// Whether `target` holds an aligned 128 KiB: the hint for a fault grew beyond the fault's own 64 KiB page.
+pub fn beyond_one_big_page(target: &PageMask) -> bool {
+    target
+        .words
+        .iter()
+        .any(|&w| w as u32 == u32::MAX || (w >> 32) as u32 == u32::MAX)
+}
+
 fn grow_granularity_if_no_thrashing(
     tree: &mut BitmapTree,
     blk_region: BlockRegion,

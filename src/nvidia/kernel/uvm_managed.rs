@@ -6465,6 +6465,7 @@ fn s5_service_fault_mask(
     let mut thrash_recorded = false;
     let mut thrash_hint = mm::ThrashingHint::None;
     let mut pre_pinned = false;
+    let mut gpu_was_last = false;
 
     for attempt in 0..2 {
         let Some(scratch) = scratch_for_block(&block_guard) else {
@@ -6537,6 +6538,11 @@ fn s5_service_fault_mask(
                 let was_pre_pinned = pre_pinned;
                 pre_pinned = false;
                 scratch.faulted = *faulted;
+                let gpu = ProcessorId::Gpu(gpu_minor);
+                // the hint below notes the GPU, also for the second attempt
+                if attempt == 0 {
+                    gpu_was_last = s5.prefetch.last_migration_proc == Some(gpu);
+                }
                 let thrashing_pages = if evict_mode {
                     s5.thrashing.thrashing_pages_opt()
                 } else {
@@ -6548,7 +6554,7 @@ fn s5_service_fault_mask(
                     &s5.policy,
                     &s5.residency,
                     &mut s5.prefetch,
-                    ProcessorId::Gpu(gpu_minor),
+                    gpu,
                     &scratch.faulted,
                     thrashing_pages,
                     &mut scratch.prefetch,
@@ -6557,20 +6563,27 @@ fn s5_service_fault_mask(
                     scratch.target.words[w] =
                         (scratch.faulted.words[w] | scratch.prefetch.words[w]) & b.live_mask.words[w];
                 }
-                // Promote first-touch faults on uniform, non-thrashing full 2 MiB blocks
-                // (all pages CPU-resident or untouched) to one 2 MiB migration + VID 2M PTE
-                // so sequential GPU sweeps avoid partial 4K table splits and MergePrepare2M churn.
+                // Not as in stock. Its rule moves 64 KiB for a lone fault, and for a kernel that reads whole blocks up to
+                // six growing parts of each: a round of faults per part, and a merge at the end. Here a block moves whole
+                // as soon as the rule goes beyond one 64 KiB page, if no part of it moved yet or the GPU was the last to
+                // move one. A lone fault still moves 64 KiB.
+                //
+                // Faults of a copy engine come one at a time and through GSP-RM, milliseconds apart, and it reads its
+                // source to the end: there a block always moves whole.
                 let no_thrashing = !evict_mode
                     || (matches!(thrash_hint, mm::ThrashingHint::None)
                         && thrashing_pages.is_none_or(|t| t.is_empty()));
+                let r = &s5.residency;
+                let first = r.gpu_resident.is_empty()
+                    && r.gpu_mapped_vid.is_empty()
+                    && (r.cpu_resident.is_empty() || r.cpu_resident.is_full());
+                let dense = mm::beyond_one_big_page(&scratch.target) && (first || gpu_was_last);
                 if no_thrashing
                     && block.is_full_window()
                     && b.live_mask.is_full()
-                    && s5.residency.gpu_resident.is_empty()
-                    && s5.residency.gpu_mapped_vid.is_empty()
-                    && s5.residency.gpu_mapped_sys.is_empty()
-                    && (s5.residency.cpu_resident.is_empty() || s5.residency.cpu_resident.is_full())
-                    && mm::should_apply_prefetch_logic(&s5.policy, ProcessorId::Gpu(gpu_minor))
+                    && r.gpu_mapped_sys.is_empty()
+                    && (dense || op == mm::ServiceOperation::NonReplayableFaults)
+                    && mm::should_apply_prefetch_logic(&s5.policy, gpu)
                 {
                     scratch.target = b.live_mask;
                 }
@@ -8897,6 +8910,52 @@ mod r13_tests {
             Self::gpu_faults(tree, block, &page, batch)
         }
 
+        /// The pages of the 64 KiB pages `big` of a block.
+        fn big_pages(big: &[usize]) -> PageMask {
+            let mut pages = PageMask::empty();
+            for first in big.iter().map(|page| page * 16) {
+                pages.region_fill(BlockRegion::new(first, first + 16));
+            }
+            pages
+        }
+
+        /// A fault on the first page of the 64 KiB page `big` of `block`, reported by a copy engine.
+        fn copy_engine_fault(&self, block: u64, big: u64) {
+            let pdb = tree_at(&mut PtGuard::lock(), self.tree).unwrap().pdb();
+            let served = service_fault(
+                Self::GPU,
+                pdb.address,
+                pdb.aperture == uvm_push::Aperture::Vid,
+                Self::at(block) + big * PAGE_64K,
+                1,
+                mm::ServiceOperation::NonReplayableFaults,
+            );
+            assert_eq!(served, nv_rs_core::uvm::r620_service::Serviced::Mapped);
+        }
+
+        fn copy_sizes(ops: &[Op]) -> Vec<u64> {
+            let bytes = |op: &Op| match *op {
+                Op::Copy { bytes, .. } => Some(u64::from(bytes)),
+                _ => None,
+            };
+            ops.iter().filter_map(bytes).collect()
+        }
+
+        /// The bytes of each copy since the operations were last taken, and the pages of `block` in video memory. They all
+        /// have a PTE, and no others.
+        fn moved(&self, block: u64) -> (Vec<u64>, PageMask) {
+            let bytes = Self::copy_sizes(&self.gpu.take_ops());
+            let local = self.with_block(block, |_, s5| {
+                assert_eq!(s5.residency.gpu_mapped_vid, s5.residency.gpu_resident);
+                s5.residency.gpu_resident
+            });
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, self.tree).unwrap();
+            let mapped = |page: usize| mm::translation(tree, Self::at(block), page).is_some();
+            assert!((0..PAGES_PER_BLOCK).all(|page| mapped(page) == local.test(page)));
+            (bytes, local)
+        }
+
         fn gpu_faults(tree: usize, block: u64, pages: &PageMask, batch: Option<&mut FaultBatchState>) -> BlockServiced {
             let pdb = tree_at(&mut PtGuard::lock(), tree).unwrap().pdb();
             service_fault_block(
@@ -9038,7 +9097,7 @@ mod r13_tests {
                 _ => {}
             }
             assert_eq!(m.slot(0), mm::SlotState::Empty, "{state}");
-            assert_eq!(Migrates::gpu_fault(m.tree, 0, None), BlockServiced::AllMapped, "{state}");
+            assert_eq!(Migrates::gpu_faults(m.tree, 0, &FULL, None), BlockServiced::AllMapped, "{state}");
             assert_eq!(m.slot(0), mm::SlotState::Table, "{state}");
             assert!(Migrates::mapped(m.tree, 0), "{state}");
             flushed();
@@ -9332,7 +9391,7 @@ mod r13_tests {
         // the fault service leaves such a block to the next fault
         m.to_cpu(6);
         window.reset();
-        assert_eq!(Migrates::gpu_fault(m.tree, 6, Some(&mut *window)), BlockServiced::AllMapped);
+        assert_eq!(Migrates::gpu_faults(m.tree, 6, &FULL, Some(&mut *window)), BlockServiced::AllMapped);
         assert_eq!(Migrates::gpu_fault(other, 6, None), BlockServiced::AllMapped);
         assert_eq!((window.n_maps, finish_fault_batch_maps(Migrates::GPU, window, 0)), (1, Ok(())));
         assert_eq!((m.slot(6), Migrates::mapped(other, 6)), (mm::SlotState::Empty, true));
@@ -9759,11 +9818,7 @@ mod r13_tests {
             let [pass] = &passes[..] else {
                 panic!("{} passes", passes.len());
             };
-            let bytes = pass.ops.iter().filter_map(|op| match *op {
-                Op::Copy { bytes, .. } => Some(u64::from(bytes)),
-                _ => None,
-            });
-            assert_eq!(bytes.collect::<Vec<_>>(), [if whole { PAGE_2M } else { PAGE_64K }; 16]);
+            assert_eq!(Migrates::copy_sizes(&pass.ops), [if whole { PAGE_2M } else { PAGE_64K }; 16]);
             assert_eq!((pass.ops[0], pass.invalidates()), (Op::Invalidate, 2));
             assert_eq!(pass.ops.len(), 2 * (1 + 16 + 1));
         }
@@ -10242,6 +10297,111 @@ mod r13_tests {
         assert_eq!(m.local(), Vec::from_iter(0..16));
         // the tables go back to their allocator
         unsafe { with_rmapi_lock(|| drop(m)) };
+    }
+
+    /// A shader that touches single pages of a block moves 64 KiB each. Two faults on the halves of one 128 KiB are a
+    /// sweep: the block moves whole, at once or as soon as the second one comes. Where the CPU used a part of the block
+    /// last, stock's growth stays.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_shader_fault_moves_the_whole_block_only_for_dense_use() {
+        const REST: u64 = PAGE_2M - PAGE_64K;
+        let m = Migrates::touched(3, 1000);
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        m.gpu.take_ops();
+        let mut faults = |block: u64, big: &[usize]| {
+            batch.reset();
+            let served = Migrates::gpu_faults(m.tree, block, &Migrates::big_pages(big), Some(&mut *batch));
+            assert_eq!(served, BlockServiced::AllMapped);
+            let queued = batch.n_maps;
+            assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+            (queued, m.moved(block))
+        };
+        // one, and then its neighbour
+        assert_eq!(faults(0, &[2]), (0, (vec![PAGE_64K], Migrates::big_pages(&[2]))));
+        assert_eq!(faults(0, &[3]), (0, (vec![2 * PAGE_64K, REST - 2 * PAGE_64K], FULL)));
+        // two neighbours that are not one 128 KiB, then one that makes them so
+        assert_eq!(faults(1, &[3, 4]), (0, (vec![2 * PAGE_64K], Migrates::big_pages(&[3, 4]))));
+        assert_eq!(faults(1, &[5]).1.1, FULL);
+        // both at once
+        assert_eq!(faults(2, &[2, 3]), (1, (vec![PAGE_2M], FULL)));
+        assert_eq!(m.local(), [0, 1, 2]);
+
+        // the CPU used the block in between: a part of it is nowhere, one page came back from the GPU
+        drop(faults);
+        drop(m);
+        let m = Migrates::up(&[1], 1000, 1000);
+        m.fill_pool();
+        for big in [2, 8] {
+            let served = Migrates::gpu_faults(m.tree, 0, &Migrates::big_pages(&[big]), None);
+            assert_eq!(served, BlockServiced::AllMapped);
+        }
+        let rc = cpu_fault(Migrates::OWNER, ptr::dangling_mut(), Migrates::at(0) + 2 * PAGE_64K, false);
+        assert_eq!((rc, m.moved(0).1), (1, Migrates::big_pages(&[8])));
+        for (big, there) in [(&[2, 3], Migrates::big_pages(&[2, 3, 8])), (&[4, 5], FULL)] {
+            let served = Migrates::gpu_faults(m.tree, 0, &Migrates::big_pages(big), None);
+            assert_eq!((served, m.moved(0).1), (BlockServiced::AllMapped, there));
+        }
+    }
+
+    /// The CPU used a block last and has a part of it, the rest is nowhere: stock's growth. That is so too when the fault
+    /// service has to evict another block for a chunk and looks a second time.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_fault_that_evicts_first_moves_what_it_would_have_moved() {
+        let m = Migrates::up(&[2], 1000, 1000);
+        assert_eq!(m.migrate(1, 1), Some(status::OK));
+        m.fill_pool();
+        assert_eq!(Migrates::gpu_faults(m.tree, 0, &Migrates::big_pages(&[0, 8]), None), BlockServiced::AllMapped);
+        m.cpu_fault(0);
+        Migrates::to_cpu_bytes(0, 9 * PAGE_64K);
+        let on_cpu = m.with_block(0, |_, s5| s5.residency.cpu_resident.weight());
+        assert_eq!((on_cpu, m.chunk(0)), (9 * 16, None));
+        vram_pool(&mut VramPoolGuard::lock()).pool.set_vram_cap_mb(mm::VRAM_CHUNK_MB);
+        Migrates::leave_chunks(0);
+        m.gpu.take_ops();
+        let evictions = || S6_EVICTIONS.load(Ordering::Relaxed);
+        let before = evictions();
+        assert_eq!(Migrates::gpu_faults(m.tree, 0, &Migrates::big_pages(&[2, 3]), None), BlockServiced::AllMapped);
+        assert_eq!((evictions() - before, m.moved(0).1), (1, Migrates::big_pages(&[2, 3])));
+    }
+
+    /// A copy engine reads what it was given to the end and faults page after page: its block always moves whole, also
+    /// when a shader was there first.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_copy_engine_fault_moves_the_whole_block() {
+        let m = Migrates::touched(3, 1000);
+        m.gpu.take_ops();
+        m.copy_engine_fault(0, 5);
+        assert_eq!(m.moved(0), (vec![PAGE_2M], FULL));
+        assert_eq!(Migrates::gpu_fault(m.tree, 1, None), BlockServiced::AllMapped);
+        assert_eq!(m.moved(1).1, Migrates::big_pages(&[0]));
+        m.copy_engine_fault(1, 9);
+        assert_eq!(m.moved(1), (vec![PAGE_2M - PAGE_64K], FULL));
+        assert_eq!(m.local(), [0, 1]);
+
+        // a page that goes back and forth keeps the rest of its block where it is, for a shader too
+        m.with_block(2, |_, s5| s5.thrashing.thrashing_pages.set(300));
+        m.copy_engine_fault(2, 9);
+        assert_eq!(m.moved(2), (vec![PAGE_64K], Migrates::big_pages(&[9])));
+        assert_eq!(Migrates::gpu_faults(m.tree, 2, &Migrates::big_pages(&[2, 3]), None), BlockServiced::AllMapped);
+        assert_eq!(m.moved(2), (vec![2 * PAGE_64K], Migrates::big_pages(&[2, 3, 9])));
+    }
+
+    /// Memory that is nowhere yet and shall be on the GPU is there whole after the first fault, as in stock
+    /// (uvm_perf_prefetch.c:399-406). Without that advice 64 KiB are cleared.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_first_fault_on_untouched_memory_clears_what_the_advice_says() {
+        let m = Migrates::up(&[2], 1000, 1000);
+        m.fill_pool();
+        m.with_block(1, |_, s5| s5.policy.preferred_location = Some(ProcessorId::Gpu(0)));
+        for (block, pages) in [(0, Migrates::big_pages(&[0])), (1, FULL)] {
+            assert_eq!(Migrates::gpu_fault(m.tree, block, None), BlockServiced::AllMapped);
+            assert_eq!(m.moved(block), (vec![], pages));
+        }
     }
 
     /// SET_ACCESSED_BY maps what is there and moves nothing.
