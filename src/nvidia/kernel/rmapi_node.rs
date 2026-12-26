@@ -12462,28 +12462,37 @@ mod scrub_wait_tests {
         });
     }
 
-    /// The program frees its client while its request waits, and another program gets a client with the same handle.
-    /// The request is refused, and the new client does not give out a number again.
+    /// The program frees its client while its request waits. Another program, or another thread of this one, makes a
+    /// new client with the same handle. The new client does not give out a number again.
     #[test]
-    fn a_client_handle_that_another_program_got_during_the_wait() {
-        with_one_frame(|program, other| {
-            const MINE: u32 = 0x5000_0001;
-            assert_eq!(program.alloc(MINE).status, 0);
-            program.free(MINE);
-            let taker = Program { client: program.client, ..other };
-            let picked = Rc::new(Cell::new(0));
-            let first = picked.clone();
-            while_it_waits(std::vec![Box::new(move || {
-                program.free(program.client);
-                // SAFETY: the test owns the node.
-                unsafe { test_client(taker.node, 0, taker.owner, taker.client, SUB) };
-                first.set(taker.address_space());
-                taker.free(first.get());
-                end_scrubs(1);
-            })]);
-            assert_eq!(program.alloc(0).status, status::INVALID_CLIENT.0);
-            assert_eq!(taker.address_space(), picked.get() + 1);
-        });
+    fn a_client_made_anew_during_the_wait() {
+        for same_program in [false, true] {
+            with_one_frame(|program, other| {
+                const MINE: u32 = 0x5000_0001;
+                assert_eq!(program.alloc(MINE).status, 0);
+                program.free(MINE);
+                let taker = if same_program { program } else { Program { client: program.client, ..other } };
+                let picked = Rc::new(Cell::new(0));
+                let first = picked.clone();
+                while_it_waits(std::vec![Box::new(move || {
+                    program.free(program.client);
+                    // SAFETY: the test owns the node.
+                    unsafe { test_client(taker.node, 0, taker.owner, taker.client, SUB) };
+                    first.set(taker.address_space());
+                    taker.free(first.get());
+                    end_scrubs(1);
+                })]);
+                let reply = program.alloc(0);
+                let next = if same_program {
+                    assert_eq!(reply.status, 0, "in the new client");
+                    reply.handle
+                } else {
+                    assert_eq!(reply.status, status::INVALID_CLIENT.0);
+                    taker.address_space()
+                };
+                assert_eq!(next, picked.get() + 1);
+            });
+        }
     }
 
     /// Another program takes the frame before the waiting one runs again. If it keeps it, the waiting request finds no
@@ -12649,7 +12658,7 @@ mod scrub_wait_tests {
         };
         with_lock(|| {
             // SAFETY: the lock is held once, and no reference into the node lives.
-            assert_eq!(unsafe { with_unlocked_scrub_wait(node, 0, (at, len), run, waiter) }, 7);
+            assert_eq!(unsafe { with_unlocked_scrub_wait(node, (at, len), run, waiter) }, 7);
         });
         assert_eq!(top[len - 1], 0x1a, "the reply of the last run");
         // SAFETY: the test owns the node.
@@ -15316,7 +15325,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         if escape == nv_rs_core::rmapi::escape::RM_ALLOC && !nv_rs_rmapi_gtt_evict_enabled() {
-            return with_unlocked_scrub_wait(node, owner, (top, top_length), run, crate::gsp_route::scrub_wait_over);
+            return with_unlocked_scrub_wait(node, (top, top_length), run, crate::gsp_route::scrub_wait_over);
         }
         run()
     }
@@ -15334,7 +15343,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
 #[inline(never)]
 unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
     node: *mut Node,
-    owner: u64,
     top: (*mut u8, usize),
     run: impl Fn() -> i32,
     waiter: impl Fn(u32, u32) -> Over,
@@ -15352,6 +15360,7 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
         if word(&saved, 12) != CLASS_VIDEO {
             return run();
         }
+        let parent = |node: *mut Node| (*node).server.resource_instance_id(word(&saved, 0), word(&saved, 4));
         let mut first_wait = None;
         loop {
             // Others may take the memory between two runs. A run that starts this long after the first wait began
@@ -15364,6 +15373,7 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
                 return result;
             };
             first_wait.get_or_insert_with(now_ns);
+            let checked = parent(node);
             // The lock is retaken without a look at signals: this call never failed with EINTR here. A short wait
             // keeps it, as `poll_sleep` does.
             let ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || {
@@ -15376,8 +15386,9 @@ unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
                 return result;
             }
             let reply = block(top.0, top.1);
-            if word(&saved, 8) == 0 {
-                (*node).server.take_back_handle(owner, word(&saved, 0), word(reply, 8));
+            // A client that was freed took the parent with it: a new one with its handle keeps its own numbers.
+            if word(&saved, 8) == 0 && parent(node) == checked {
+                (*node).server.take_back_handle(word(&saved, 0), word(reply, 8));
             }
             copy(reply, &saved[..top.1]);
         }
