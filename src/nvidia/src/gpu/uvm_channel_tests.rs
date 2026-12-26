@@ -798,6 +798,27 @@ fn vidmem_pdb_flushes_bar1_wc_to_fb_strictly_before_pushed_invalidate() {
     assert_eq!(Phys::ZERO.aperture, Aperture::Vid);
 }
 
+#[test]
+fn the_fb_flush_runs_only_after_a_store_and_again_after_it_failed() {
+    let mut flushed = 0;
+    let mut flush = |stores: u64, res: Result<(), i32>| {
+        let mut ran = false;
+        let got = flush_new_stores(&mut flushed, stores, || {
+            ran = true;
+            res
+        });
+        (ran, got)
+    };
+    // nothing was ever stored
+    assert_eq!(flush(0, Err(-110)), (false, Ok(())));
+    assert_eq!(flush(3, Ok(())), (true, Ok(())));
+    assert_eq!(flush(3, Err(-110)), (false, Ok(())));
+    // a failed flush is made up for by the next one, also without a store in between
+    assert_eq!(flush(4, Err(-110)), (true, Err(-110)));
+    assert_eq!(flush(4, Ok(())), (true, Ok(())));
+    assert_eq!(flush(4, Ok(())), (false, Ok(())));
+}
+
 /// The injected hang's acquire: stock's encoding (the encoder is checked against the HAL's vectors in
 /// `uvm_push_tests`), on a word of the tracking semaphore's page that is not the tracking semaphore and is never
 /// released, for a payload a 0 word never reaches in circular order.

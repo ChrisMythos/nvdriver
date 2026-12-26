@@ -406,12 +406,32 @@ struct VidArea {
     window: PtWindow,
 }
 
+/// How often the CPU has stored into page tables in video memory, on all GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+static VID_PT_STORES: AtomicU64 = AtomicU64::new(0);
+
+/// A number that changes with every store into a page table in video memory, one that failed and the zeroes of a new
+/// table included. The stores go through the BAR1 write-combined window, and the GPU may walk the tables only once
+/// they are flushed (`ga10x_uvmch::flush_new_vid_pt`). It is counted behind the store, under [`PtGuard`]: who made a
+/// store or saw it in the tree also sees the number it led to.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn vid_pt_stores() -> u64 {
+    VID_PT_STORES.load(Ordering::Acquire)
+}
+
+/// Counts the store that came to `result` ([`vid_pt_stores`]).
+#[cfg(not(nv_rs_edu_guest))]
+fn vid_pt_stored<T>(result: T) -> T {
+    VID_PT_STORES.fetch_add(1, Ordering::Release);
+    result
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn vid_pt_alloc(gpu_id: u32) -> Option<(u64, u32, PtWindow)> {
     if !rmapi_lock_held() {
         return None;
     }
-    vid_mem::uvm_pt_alloc(gpu_id, unsafe { !nv_rs_uvm_pt_location_vid() })
+    vid_pt_stored(vid_mem::uvm_pt_alloc(gpu_id, unsafe { !nv_rs_uvm_pt_location_vid() }))
 }
 #[cfg(nv_rs_edu_guest)]
 fn vid_pt_alloc(_gpu_id: u32) -> Option<(u64, u32, PtWindow)> {
@@ -455,7 +475,7 @@ fn vid_pt_free(_gpu_id: u32, _pa: u64, _generation: u32) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 fn vid_pt_wr64(window: &PtWindow, pa: u64, v: u64) -> bool {
-    vid_mem::uvm_pt_wr64(window, pa, v)
+    vid_pt_stored(vid_mem::uvm_pt_wr64(window, pa, v))
 }
 #[cfg(nv_rs_edu_guest)]
 fn vid_pt_wr64(_window: &PtWindow, _pa: u64, _v: u64) -> bool {
@@ -464,7 +484,7 @@ fn vid_pt_wr64(_window: &PtWindow, _pa: u64, _v: u64) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn vid_pt_wr64_batch(window: &PtWindow, pa: u64, vals: &[u64]) -> bool {
-    vid_mem::uvm_pt_wr64_batch(window, pa, vals)
+    vid_pt_stored(vid_mem::uvm_pt_wr64_batch(window, pa, vals))
 }
 #[cfg(nv_rs_edu_guest)]
 fn vid_pt_wr64_batch(_window: &PtWindow, _pa: u64, _vals: &[u64]) -> bool {
@@ -473,7 +493,7 @@ fn vid_pt_wr64_batch(_window: &PtWindow, _pa: u64, _vals: &[u64]) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn vid_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> bool {
-    vid_mem::uvm_pt_zero64_batch(window, pa, count)
+    vid_pt_stored(vid_mem::uvm_pt_zero64_batch(window, pa, count))
 }
 #[cfg(nv_rs_edu_guest)]
 fn vid_pt_zero64_batch(_window: &PtWindow, _pa: u64, _count: u32) -> bool {
@@ -9980,6 +10000,28 @@ mod tests {
             assert_eq!((f.scalar_writes, f.batch_writes, f.batch_zeros), (0, 2, 2));
         });
 
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// Whatever the CPU stores into a table in video memory, also in vain, makes the next invalidate flush it.
+    #[test]
+    fn every_store_into_a_video_memory_table_is_counted() {
+        const GPU: u32 = 18;
+        let _fake = fake_vid_mem::install(GPU, 1, 4);
+        let mut pools = SemaphorePoolTable::new();
+        let counted = |what: &str, store: &mut dyn FnMut()| {
+            let before = vid_pt_stores();
+            store();
+            assert_ne!(vid_pt_stores(), before, "{what}");
+        };
+        let mut tree = SysmemPageTree::new();
+        counted("a new table", &mut || tree = tree_with_root(GPU));
+        for fail in [false, true] {
+            fake_vid_mem::with(|fake| fake.fail_writes = fail);
+            counted("one entry", &mut || assert_eq!(tree.write64(0, 8, 1), !fail));
+            counted("some entries", &mut || assert_eq!(tree.write64_batch(0, 8, &[1, 2]), !fail));
+            counted("a clear", &mut || assert_eq!(tree.zero64_batch(0, 8, 2), !fail));
+        }
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 

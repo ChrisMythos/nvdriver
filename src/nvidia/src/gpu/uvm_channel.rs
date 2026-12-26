@@ -956,6 +956,21 @@ pub fn push_after_vid_fb_flush<C, T, E>(
     push(ctx)
 }
 
+/// Runs the flush of [`push_after_vid_fb_flush`] unless there was no store into a page table in video memory since the
+/// last one. `stores`: their number, read by the caller before the flush, so that a store beside it makes the next one
+/// run. `flushed`: that number at the last flush that was completed.
+pub fn flush_new_stores<E>(
+    flushed: &mut u64,
+    stores: u64,
+    fb_flush: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    if *flushed != stores {
+        fb_flush()?;
+        *flushed = stores;
+    }
+    Ok(())
+}
+
 /// What a pushed invalidate came to (`ga10x_uvmch::tlb_invalidate`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pushed {

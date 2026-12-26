@@ -190,6 +190,8 @@ pub(crate) struct UvmCh {
     pub kick_max_ns: u64,
     /// The TLB invalidate probe of a UVM page tree's PDB ran (once per build; unknown U7).
     pub inval_probed: bool,
+    /// `uvm_node::vid_pt_stores` at the last [`flush_new_vid_pt`] that was completed, under the producer.
+    pub pt_flushed: u64,
 }
 
 fn uvm_slot(g: &mut Ga10xGpu) -> &mut KernelCeChannel {
@@ -1772,6 +1774,22 @@ fn flush_vid_pt(g: &Ga10xGpu) -> Result<(), i32> {
     g.mem.fb_flush_until(None)
 }
 
+/// [`flush_vid_pt`] for a push that invalidates, if a page table in video memory was stored to since the last one. The
+/// caller holds the producer, so no push goes past a flush that still runs.
+///
+/// Its reads over PCIe take about 0.6 us each, and a GPU fault waits for them. Most faults store only into a 4 KiB
+/// table in system memory, which needs no flush.
+fn flush_new_vid_pt(g: &mut Ga10xGpu) -> Result<(), i32> {
+    // also without a flush no push goes to a GPU that is gone or may do no DMA now
+    if !g.mem.bar1_hw_live() {
+        return Err(EIO);
+    }
+    let mut flushed = g.uvmch.pt_flushed;
+    let res = uc::flush_new_stores(&mut flushed, crate::uvm_node::vid_pt_stores(), || flush_vid_pt(g));
+    g.uvmch.pt_flushed = flushed;
+    res
+}
+
 /// A GPU VA space of the R620 GPU got its page directory (`KernelUvmBackend::set_page_directory`, UVM_REGISTER_GPU_VASPACE;
 /// the RM API node's lock and the UVM lock held): the first one after a build gets one pushed MEM_OP TLB invalidate of
 /// its PDB (`uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:209-267: all levels, depth 0, SYS membar,
@@ -1900,7 +1918,7 @@ fn push_invalidate(gpu_id: u32, pdb: Phys, update: PteUpdate) -> uc::Pushed {
             g,
             &[phys],
             force_fb,
-            |gpu| flush_vid_pt(gpu),
+            flush_new_vid_pt,
             |gpu| {
                 let mut pushing = begin_push_held(gpu, producer).map_err(|_| EINVAL)?;
                 pushing
@@ -1971,7 +1989,8 @@ pub(crate) fn record_fused_invalidates(count: u64, ns: u64) {
 }
 
 /// Pushes the TLB invalidates of `inval` (no membar) and an optional `replay_faults(replay)` in ONE `UvmCh`
-/// push, flushing any posted BAR1 WC VIDMEM page-table writes to FB first and waiting once for completion (O8a).
+/// push, flushing any new BAR1 WC VIDMEM page-table writes to FB first ([`flush_new_vid_pt`]) and waiting once for
+/// completion (O8a).
 #[inline(never)]
 pub(crate) fn push_inval_and_replay(
     gpu_id: u32,
@@ -2042,7 +2061,7 @@ fn push_live_async_inner(
         g,
         inval_pdbs,
         force_fb,
-        |gpu| flush_vid_pt(gpu).map_err(not_submitted),
+        |gpu| flush_new_vid_pt(gpu).map_err(not_submitted),
         |gpu| {
             let build = LIVE_BUILD.load(Ordering::Acquire);
             let mut pushing = begin_push_held(gpu, producer).map_err(not_submitted)?;
