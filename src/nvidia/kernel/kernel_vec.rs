@@ -56,8 +56,9 @@ unsafe impl Heap for UvmHeap {
 /// Copies `count` elements with their padding, in words of the alignment of `T` (at most 8 bytes).
 ///
 /// The stores are volatile, because LLVM turns a loop of plain ones into a call of `memcpy`, which
-/// the kernel object must not contain. The words are `MaybeUninit`: padding is not initialized,
-/// and a pointer keeps its provenance.
+/// the kernel object must not contain. The words are `MaybeUninit`, because padding is not
+/// initialized. A copy of such a word preserves each of its bytes, initialized or not, and the
+/// provenance of a pointer, since the integers have no padding (`MaybeUninit`, "Validity").
 ///
 /// # Safety
 /// `src` must be valid for reads and `dst` for writes of `count` elements. Both must be aligned
