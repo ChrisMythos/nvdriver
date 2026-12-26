@@ -7189,18 +7189,19 @@ fn s5_prefetch(
 /// Stage S5/S6 `UVM_MIGRATE(CPU)` (`uvm_migrate.c:268, 881`): revokes VID PTEs, CE copies VRAM->CPU, updates
 /// residency, resets thrashing heuristics, and when `mmap_locked` (caller holds `mmap_read_lock(current->mm)`)
 /// inserts CPU pages via `nv_rs_uvm_insert_pages_mm`. Releases an idle `vram_chunk` (unregistering its S6 LRU slot)
-/// once the block's `gpu_resident` mask becomes empty.
+/// once the block's `gpu_resident` mask becomes empty. Returns whether a page was not in system memory before.
 #[inline(never)]
 pub(super) fn migrate_to_cpu(
     range: &ManagedRange,
     base: u64,
     length: u64,
     mmap_locked: bool,
-) -> Result<(), NvStatus> {
+) -> Result<bool, NvStatus> {
     let Some(geo) = geometry(range) else {
-        return Ok(());
+        return Ok(false);
     };
     let end = base.saturating_add(length);
+    let mut moved = false;
     for i in geo.block_index(base).unwrap_or(0)..(range.nblocks as usize) {
         let Some(block) = geo.block(i) else {
             continue;
@@ -7226,6 +7227,7 @@ pub(super) fn migrate_to_cpu(
         if scratch.target.is_empty() {
             continue;
         }
+        moved |= !scratch.target.is_subset_of(&s5.residency.cpu_resident);
         let map_cpu = mmap_locked && !range.mapping.is_null();
         if let Err(e) = execute_make_resident_cpu(
             range,
@@ -7258,7 +7260,7 @@ pub(super) fn migrate_to_cpu(
             release_or_quarantine_vram_chunk_with_lru(chunk, Some(&mut s5.lru_slot), flush);
         }
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// Stage S5 `UVM_QUERY_RESIDENCY` backend query (`uvm_va_range.c:941-985`): returns `Some(res)` when `address` falls
@@ -8355,6 +8357,21 @@ mod r13_tests {
     #[cfg(not(nv_rs_edu_guest))]
     static VRAM_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
+    #[cfg(not(nv_rs_edu_guest))]
+    std::thread_local! {
+        /// How often a migrate asks until another UVM call waits, from then on always. None: no call does.
+        static CALL_WAITS_AFTER: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+    }
+
+    /// The answer of uvm_node.c.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_short_call_waits() -> bool {
+        let left = CALL_WAITS_AFTER.get();
+        CALL_WAITS_AFTER.set(left.map(|n| n.saturating_sub(1)));
+        left == Some(0)
+    }
+
     /// How many holders `managed_sem` has now.
     #[cfg(not(nv_rs_edu_guest))]
     fn managed_held() -> u32 {
@@ -8597,6 +8614,7 @@ mod r13_tests {
             );
             s5_module_exit();
             VRAM_LEFT.store(u64::MAX, Ordering::Relaxed);
+            CALL_WAITS_AFTER.set(None);
             let _ = set_mode(self.saved.0, self.saved.1);
         }
     }
@@ -8929,7 +8947,7 @@ mod r13_tests {
 
         fn to_cpu_bytes(block: u64, length: u64) {
             let moved = Self::with_range(|_, range| migrate_to_cpu(range, Self::at(block), length, false));
-            assert_eq!(moved, Ok(()));
+            assert!(moved.is_ok());
         }
 
         /// `blocks` go to the GPU and back, one page before the others: their 4 KiB tables stay, with no PTE in them.
@@ -9145,6 +9163,21 @@ mod r13_tests {
             m
         }
 
+        /// Blocks 12 to 19 and 20 to 31 in two ranges, the second one first in the table, all of them in video memory.
+        fn on_the_gpu_out_of_order() -> Self {
+            let mut m = Self::up(&[12, 8], 1000, 1000);
+            {
+                let mut w = ManagedWrite::lock();
+                close_range(&mut w, Self::OWNER, Self::at(0), Self::at(12));
+                let (base, bytes) = (Self::at(20), 12 * PAGE_2M);
+                assert_eq!(map_range(&mut w, Self::OWNER, ptr::null_mut(), base, bytes, true), status::OK);
+                assert_eq!(ranges(&w).as_slice()[0].base, base);
+                m.blocks = 32;
+            }
+            assert_eq!(m.migrate(12, 20), Some(status::OK));
+            m
+        }
+
         /// One pass of a UVM_MIGRATE to the CPU over `(offset, length)`: the backend calls of `KernelFile::migrate` for
         /// the GPU VA spaces `tokens`. Returns the blocks it copied too.
         fn pass_back(
@@ -9228,22 +9261,37 @@ mod r13_tests {
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn a_migrate_to_the_cpu_goes_in_short_passes_without_rm() {
-        let mut m = Migrates::up(&[12, 8], 1000, 1000);
-        {
-            let mut w = ManagedWrite::lock();
-            close_range(&mut w, Migrates::OWNER, Migrates::at(0), Migrates::at(12));
-            let (base, bytes) = (Migrates::at(20), 12 * PAGE_2M);
-            assert_eq!(map_range(&mut w, Migrates::OWNER, ptr::null_mut(), base, bytes, true), status::OK);
-            assert_eq!(ranges(&w).as_slice()[0].base, base);
-            m.blocks = 32;
-        }
-        assert_eq!(m.migrate(12, 20), Some(status::OK));
+        let m = Migrates::on_the_gpu_out_of_order();
         let seen = core::cell::RefCell::new(Vec::new());
         let back = m.blocks_back(12..32, |_| seen.borrow_mut().push(m.local()[0]));
         assert_eq!(back, (status::OK, vec![(false, 8), (false, 8), (false, 4)]));
         assert_eq!(seen.take(), [12, 20, 28]);
         assert_eq!((m.local(), Migrates::released()), (vec![], 20));
         assert_eq!(m.blocks_back(12..32, |_| ()), (status::OK, vec![(false, 0); 3]));
+    }
+
+    /// Another UVM call that waits gets its turn after the block at hand, also where the pass reaches into a second
+    /// range. Blocks that are on the CPU already cut no pass short, and a call without passes always does everything.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_pass_to_the_cpu_ends_after_a_block_when_another_call_waits() {
+        {
+            let m = Migrates::on_the_gpu(&[20]);
+            // a call that waits all the time, none, one that comes while the third block is copied, none
+            let back = m.blocks_back(0..20, |pass| CALL_WAITS_AFTER.set([Some(0), None, Some(2), None][pass]));
+            assert_eq!(back, (status::OK, vec![(false, 1), (false, 8), (false, 3), (false, 8)]));
+            assert_eq!((m.on_cpu(), Migrates::released()), (Vec::from_iter(0..20), 20));
+            CALL_WAITS_AFTER.set(Some(0));
+            assert_eq!(m.blocks_back(0..20, |_| ()), (status::OK, vec![(false, 0); 3]));
+            assert_eq!(m.migrate(0, 20), Some(status::OK));
+            let mut backend = KernelUvmBackend::default();
+            let whole = Migrates::pass_back(&mut backend, (0, 20 * PAGE_2M), &[], true);
+            assert_eq!((whole, backend.next_pass), ((status::OK, 20), 0));
+        }
+        let m = Migrates::on_the_gpu_out_of_order();
+        CALL_WAITS_AFTER.set(Some(0));
+        assert_eq!(m.blocks_back(16..24, |_| ()), (status::OK, vec![(false, 1); 8]));
+        assert_eq!(m.local(), Vec::from_iter((12..16).chain(24..32)));
     }
 
     /// The first and the last page of the range's blocks stay in video memory, and so do the two chunks.

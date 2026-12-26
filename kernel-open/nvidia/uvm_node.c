@@ -119,6 +119,8 @@ int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
 static atomic_t nv_rs_uvm_lock_waiters = ATOMIC_INIT(0);
+/* How many of them are passes of a migrate that do not hold RM's lock. */
+static atomic_t nv_rs_uvm_migrate_waiters = ATOMIC_INIT(0);
 
 static int nv_rs_uvm_lock_acquire_state(unsigned int state)
 {
@@ -128,6 +130,16 @@ static int nv_rs_uvm_lock_acquire_state(unsigned int state)
 static void nv_rs_uvm_lock_acquire(void)
 {
     nv_rs_uvm_lock_acquire_state(TASK_UNINTERRUPTIBLE);
+}
+
+/* Whether a call waits for nv_rs_uvm_lock that should not wait for a whole pass of a migrate. A pass to the CPU,
+ * which holds that lock, asks between two blocks and may end early. Another migrate does not count: two that cut
+ * each other short would both pay for more passes, and gain nothing. Its pass with RM's lock does count, because
+ * all RM calls wait with it. Only a hint, so it needs no order. */
+bool nv_rs_uvm_short_call_waits(void);
+bool nv_rs_uvm_short_call_waits(void)
+{
+    return atomic_read(&nv_rs_uvm_lock_waiters) > atomic_read(&nv_rs_uvm_migrate_waiters);
 }
 
 bool nv_rs_uvm_drain_deferred_work(void);
@@ -1588,7 +1600,8 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  *     nv_rs_rmapi_node_lock -> nv_rs_uvm_lock in canonical order), or
  * (c) are a UVM_MIGRATE (0x33). It runs in passes. One without RM's lock copies and
  *     maps up to 16 blocks of 2 MiB to a GPU, or 8 to the CPU, under nv_rs_uvm_lock
- *     (to the CPU also mmap_lock), and returns 2 if blocks are left, or 1 where it
+ *     (to the CPU also mmap_lock, and fewer blocks if another call waits for the UVM
+ *     lock: nv_rs_uvm_short_call_waits). It returns 2 if blocks are left, or 1 where it
  *     needs RM (video memory, a page table, a TLB flush by the runtime worker). The
  *     next one then has RM's lock, gets that and returns 2. So RM calls of other
  *     processes do not wait for the copies. The blocks moved until then stay moved.
@@ -1696,14 +1709,20 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
  * holder of nv_rs_uvm_lock may be a long call of another program, so the wait for it is without mmap_lock:
  * every mmap and munmap of this program would wait too, and its page faults behind them. Only if a thread
  * writes mmap_lock or waits for that, perhaps in a munmap that needs nv_rs_uvm_lock, are both taken in the
- * order of munmap. A signal ends the wait for nv_rs_uvm_lock, with killable only SIGKILL. */
-static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool killable)
+ * order of munmap. A signal ends the wait for nv_rs_uvm_lock, with killable only SIGKILL. migrate: a pass of a
+ * UVM_MIGRATE without RM's lock (nv_rs_uvm_short_call_waits). */
+static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool killable, bool migrate)
 {
     bool mmap_locked = false;
 
     for (;;) {
-        int err = nv_rs_uvm_lock_acquire_state(killable ? TASK_KILLABLE : TASK_INTERRUPTIBLE);
+        int err;
 
+        if (migrate)
+            atomic_inc(&nv_rs_uvm_migrate_waiters);
+        err = nv_rs_uvm_lock_acquire_state(killable ? TASK_KILLABLE : TASK_INTERRUPTIBLE);
+        if (migrate)
+            atomic_dec(&nv_rs_uvm_migrate_waiters);
         if (err && mmap_locked)
             mmap_read_unlock(mm);
         if (err || !mm || mmap_locked || mmap_read_trylock(mm))
@@ -1772,7 +1791,8 @@ next_pass:
         goto out_cleanup;
     }
     /* A signal does not end a later pass: the restarted call would begin with the first block. */
-    if (nv_rs_uvm_ioctl_lock(locked_mm, interrupted != -ERESTARTSYS)) {
+    if (nv_rs_uvm_ioctl_lock(locked_mm, interrupted != -ERESTARTSYS,
+                             cmd == NV_RS_UVM_MIGRATE && !need_rm_lock)) {
         if (need_rm_lock)
             nv_rs_rmapi_node_unlock();
         rc = interrupted;

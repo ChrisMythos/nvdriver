@@ -87,9 +87,13 @@ static void mmap_read_unlock(struct mm_struct *m)
     assert(m == &mm && m->readers == 1 && !nv_rs_uvm_lock.held);
     m->readers--;
 }
+bool nv_rs_uvm_short_call_waits(void);
+/* Whether a pass of a migrate that has the lock would end early for the last call that waited for it. */
+static bool call_waits;
 static int take(struct mutex *lock, int ended_by)
 {
     assert(!lock->held);
+    call_waits = nv_rs_uvm_short_call_waits();
     /* with mmap_lock held every mmap of the program waits for the holder of this lock too */
     assert(passes < busy || !mm.readers || writer);
     if (wait_for(ended_by))
@@ -266,6 +270,17 @@ int main(void)
         assert(migrate(what, RC(2, 1, 0)) == 0 && waited_us >= 2 * 200 && waited_us <= 2 * 510);
         nv_rs_uvm_lock_waiters = 0;
     }
+
+    /* a pass ends early for any call that waits, but not for another migrate, unless that has RM's lock */
+    busy = 0;
+    writer = false;
+    assert(migrate(TO_CPU, RC(2, 0)) == 0 && !call_waits);
+    assert(migrate(TO_GPU, RC(2, 0)) == 0 && !call_waits);
+    assert(migrate(TO_GPU, RC(1, 0)) == 0 && call_waits);
+    assert(migrate(TO_GPU, RC(1, 2, 0)) == 0 && !call_waits);
+    assert(migrate(GROUP_TO_CPU, RC(0)) == 0 && call_waits);
+    /* also after every signal above */
+    assert(!nv_rs_uvm_lock_waiters && !nv_rs_uvm_migrate_waiters);
     return 0;
 }
 """
@@ -285,7 +300,12 @@ class UvmMigratePasses(unittest.TestCase):
             *(cut(rf"^struct {name} \{{.*?^\}};\n") for name in (
                 "nv_rs_external_map_diagnostic", "nv_rs_uvm_residency_samples", "nv_rs_uvm_migrate_pass")),
         ]
-        functions = [HELPERS, cut(r"^static atomic_t nv_rs_uvm_lock_waiters .*?;\n")] + [
+        functions = [
+            HELPERS,
+            cut(r"^static atomic_t nv_rs_uvm_lock_waiters .*?;\n"),
+            cut(r"^static atomic_t nv_rs_uvm_migrate_waiters .*?;\n"),
+            cut(r"^bool nv_rs_uvm_short_call_waits\(void\)\n\{.*?^\}\n"),
+        ] + [
             cut(rf"^static \w+ {name}\([^;{{]*\)\n{{.*?^}}\n")
             for name in ("nv_rs_uvm_lock_acquire_state", "nv_rs_uvm_migrate_is_cpu", "nv_rs_uvm_cmd_needs_rm_lock",
                          "nv_rs_uvm_ioctl_lock", "nv_rs_uvm_ioctl")

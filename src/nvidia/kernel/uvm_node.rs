@@ -115,6 +115,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_vram_pool_lock_acquire();
     fn nv_rs_uvm_vram_pool_lock_release();
     fn nv_rs_uvm_r620_vram_refill_stop();
+    fn nv_rs_uvm_short_call_waits() -> bool;
 }
 
 /// `uvm_managed` 1..=4 (managed plan S1, S4b, S5, S6): block-backed managed ranges, eager, lazy, or VRAM-resident.
@@ -4752,6 +4753,12 @@ impl MigratePass {
     /// To the CPU, about 1 ms. Every block waits for its own copy, so more passes cost next to nothing.
     const BLOCKS_TO_CPU: u64 = 8;
 
+    /// Whether a pass may end here, with blocks left: a call waits for `nv_rs_uvm_lock`, other than a pass of a migrate
+    /// without RM's lock (uvm_node.c).
+    fn call_waits() -> bool {
+        unsafe { nv_rs_uvm_short_call_waits() }
+    }
+
     /// Where a pass over `blocks` blocks from `at` on stops.
     fn stop(at: u64, end: u64, blocks: u64) -> u64 {
         end.min((at & !(mmu_v2::PAGE_2M - 1)).saturating_add(blocks * mmu_v2::PAGE_2M))
@@ -5211,6 +5218,35 @@ fn managed_map_gpu_blocks(
     }
     *owed = changed;
     Ok(status::OK)
+}
+
+/// A UVM_MIGRATE to the CPU of what `owner` has in `[at, stop)`, in every range. `false`: all of it was in system
+/// memory already, which takes less time than another pass.
+fn managed_to_cpu(
+    r: &ManagedRead,
+    owner: usize,
+    at: u64,
+    stop: u64,
+    mmap_locked: bool,
+) -> Result<bool, NvStatus> {
+    let mut moved = false;
+    for range in ranges(r).iter() {
+        if range.active
+            && range.tracked
+            && range.lazy
+            && range.owner == owner
+            && range.base < stop
+            && at < range.end()
+        {
+            moved |= if uvm_managed::is_s5(range) {
+                uvm_managed::migrate_to_cpu(range, at, stop - at, mmap_locked)?
+            } else {
+                uvm_managed::populate_cpu(range, at, stop - at)?;
+                true
+            };
+        }
+    }
+    Ok(moved)
 }
 
 /// Whether `gpu_id` services replayable MMU faults for legacy (non-tracked) eager `ManagedRange`s
@@ -6548,8 +6584,9 @@ impl Backend for KernelUvmBackend {
         managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::AccessedBy, None)
     }
 
-    /// In passes it does the blocks from `MigratePass::at` on. MORE_PROCESSING_REQUIRED: the next pass goes on without
-    /// the RM API node's lock. An error ends the call, as the lock would not help.
+    /// In passes it does the blocks from `MigratePass::at` on, and the pass ends after the block at hand when another
+    /// call waits: that one then waits for one copy, not for up to eight. MORE_PROCESSING_REQUIRED: the next pass goes
+    /// on without the RM API node's lock. An error ends the call, as the lock would not help.
     fn managed_populate_cpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
         let m = uvm_managed::mode();
         if !(2..=nv_rs_core::uvm::managed::MANAGED_MODE_MAX).contains(&m) || length == 0 {
@@ -6558,36 +6595,30 @@ impl Backend for KernelUvmBackend {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let mmap_locked = unsafe { *ptr::addr_of!(CURRENT_MMAP_LOCKED) };
         let end = base.saturating_add(length);
-        let (at, stop) = match &self.migrate {
-            Some(pass) if nv_rs_core::uvm::managed::is_vram_mode(m) => {
-                let at = pass.at.max(base);
-                let blocks = if rmapi_lock_held() { 1 } else { MigratePass::BLOCKS_TO_CPU };
-                (at, MigratePass::stop(at, end, blocks))
-            }
-            _ => (base, end),
-        };
         let r = ManagedRead::lock();
-        for range in ranges(&r).iter() {
-            let r_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
-            if range.active
-                && range.tracked
-                && range.lazy
-                && range.owner == owner
-                && range.base < stop
-                && at < r_end
-            {
-                let res = if range.s5_enabled || !range.s5.is_null() {
-                    uvm_managed::migrate_to_cpu(range, at, stop - at, mmap_locked)
-                } else {
-                    uvm_managed::populate_cpu(range, at, stop - at)
-                };
-                if let Err(st) = res {
-                    return Ok(st);
+        let in_passes = nv_rs_core::uvm::managed::is_vram_mode(m);
+        let Some(pass) = self.migrate.as_mut().filter(|_| in_passes) else {
+            return Ok(match managed_to_cpu(&r, owner, base, end, mmap_locked) {
+                Ok(_) => status::OK,
+                Err(st) => st,
+            });
+        };
+        let blocks = if rmapi_lock_held() { 1 } else { MigratePass::BLOCKS_TO_CPU };
+        pass.at = pass.at.max(base);
+        let limit = MigratePass::stop(pass.at, end, blocks);
+        while pass.at < limit {
+            let stop = MigratePass::stop(pass.at, limit, 1);
+            match managed_to_cpu(&r, owner, pass.at, stop, mmap_locked) {
+                Ok(moved) => {
+                    pass.at = stop;
+                    if moved && MigratePass::call_waits() {
+                        break;
+                    }
                 }
+                Err(st) => return Ok(st),
             }
         }
-        if stop < end && let Some(pass) = &mut self.migrate {
-            pass.at = stop;
+        if pass.at < end {
             self.next_pass = 2;
             return Ok(status::MORE_PROCESSING_REQUIRED);
         }
