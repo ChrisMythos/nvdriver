@@ -2339,12 +2339,9 @@ pub(crate) fn service_fault(
     let complete = {
         let mut g = PtGuard::lock();
         // checked again under the page-tree lock: detached (or re-rooted) since the lookup, the VA space is going
-        let Some(tree) = find_tree_mut(&mut g, token) else {
+        let Some(tree) = live_tree_mut(&mut g, token, Some(exp_pdb)) else {
             return Serviced::Gone;
         };
-        if tree.is_detached() || tree.pdb() != exp_pdb {
-            return Serviced::Gone;
-        }
         populated && block_complete(b, tree, &block)
     };
     let Some(steps) = mm::steps(mm::Need::GpuFault, range.lazy, populated, complete) else {
@@ -2360,12 +2357,9 @@ pub(crate) fn service_fault(
     }
     {
         let mut g = PtGuard::lock();
-        let Some(tree) = find_tree_mut(&mut g, token) else {
+        let Some(tree) = live_tree_mut(&mut g, token, Some(exp_pdb)) else {
             return Serviced::Gone;
         };
-        if tree.is_detached() || tree.pdb() != exp_pdb {
-            return Serviced::Gone;
-        }
         match map_block(b, tree, &block, true) {
             Ok(MapResult::NeedsMerge) => {
                 if map_block(b, tree, &block, false).is_err() {
@@ -2819,12 +2813,9 @@ pub(crate) fn service_fault_block(
     let populated = b.populated();
     let complete = {
         let mut g = PtGuard::lock();
-        let Some(tree) = find_tree_mut(&mut g, token) else {
+        let Some(tree) = live_tree_mut(&mut g, token, Some(exp_pdb)) else {
             return BlockServiced::Gone;
         };
-        if tree.is_detached() || tree.pdb() != exp_pdb {
-            return BlockServiced::Gone;
-        }
         populated && block_complete(b, tree, &block)
     };
     let Some(steps) = mm::steps(mm::Need::GpuFault, range.lazy, populated, complete) else {
@@ -2840,12 +2831,9 @@ pub(crate) fn service_fault_block(
     }
     {
         let mut g = PtGuard::lock();
-        let Some(tree) = find_tree_mut(&mut g, token) else {
+        let Some(tree) = live_tree_mut(&mut g, token, Some(exp_pdb)) else {
             return BlockServiced::Gone;
         };
-        if tree.is_detached() || tree.pdb() != exp_pdb {
-            return BlockServiced::Gone;
-        }
         match map_block(b, tree, &block, true) {
             Ok(MapResult::NeedsMerge) => {
                 if map_block(b, tree, &block, false).is_err() {
@@ -4651,14 +4639,9 @@ fn merge_prepare_2m_pushed(
     let mut flush = None;
     {
         let mut g = PtGuard::lock();
-        let Some(tree) = find_tree_mut(&mut g, token) else {
+        let Some(tree) = live_tree_mut(&mut g, token, expected_pdb) else {
             return Err(-19);
         };
-        if let Some(pdb) = expected_pdb
-            && (tree.is_detached() || tree.pdb() != pdb)
-        {
-            return Err(-19);
-        }
         if tree.slot(window) == mm::SlotState::Table {
             detach_table(tree, window, &mut flush);
         }
@@ -4888,14 +4871,9 @@ fn map_vid_into_tree(
         .then(|| mm::make_vid_pte(vram_phys, prot));
     let pte_4k = |page: usize| mm::make_vid_pte(vram_phys + page as u64 * PAGE_4K, prot);
     let mut g = PtGuard::lock();
-    let Some(tree) = find_tree_mut(&mut g, token) else {
+    let Some(tree) = live_tree_mut(&mut g, token, expected_pdb) else {
         return Err(-19);
     };
-    if let Some(pdb) = expected_pdb
-        && (tree.is_detached() || tree.pdb() != pdb)
-    {
-        return Err(-19);
-    }
     if expected_pdb.is_none() && table_needs_rm(tree, window, pte_2m.is_some() && mask.is_full()) {
         return Err(ENOMEM);
     }
@@ -4951,14 +4929,9 @@ fn map_sys_into_tree(
         mm::make_sys_pte(dma, prot)
     };
     let mut g = PtGuard::lock();
-    let Some(tree) = find_tree_mut(&mut g, token) else {
+    let Some(tree) = live_tree_mut(&mut g, token, expected_pdb) else {
         return Err(-19);
     };
-    if let Some(pdb) = expected_pdb
-        && (tree.is_detached() || tree.pdb() != pdb)
-    {
-        return Err(-19);
-    }
     b.note_gpu_pte_write();
     let r = if pte_2m.is_none() && mask_64k != 0 {
         let pte_64k = |sub: usize| -> Option<u64> {
@@ -5599,12 +5572,7 @@ fn execute_make_resident_gpu_inner(
         let target_live = scratch.target.and(&b.live_mask);
         let Some((target_slot, target_mapped, pdb, can_queue, inval_owed, scope)) = ({
             let mut g = PtGuard::lock();
-            find_tree_mut(&mut g, token).and_then(|t| {
-                if let Some(exp) = expected_pdb
-                    && (t.is_detached() || t.pdb() != exp)
-                {
-                    return None;
-                }
+            live_tree_mut(&mut g, token, expected_pdb).and_then(|t| {
                 let slot = t.slot(block.window());
                 let mapped = mm::target_mapped(t, block.window(), slot, &target_live, &s5.residency);
                 // The marks stayed until here, so that a CPU fault or an eviction has an invalidate of its own while that
@@ -6449,12 +6417,9 @@ fn execute_policy_sysmem_fault(
         && SYS_2M.load(Ordering::Relaxed) != 0;
     let (target_slot, scope) = {
         let mut g = PtGuard::lock();
-        let Some(tree) = find_tree_mut(&mut g, token) else {
+        let Some(tree) = live_tree_mut(&mut g, token, Some(pdb)) else {
             return S5ExecOutcome::Gone;
         };
-        if tree.is_detached() || tree.pdb() != pdb {
-            return S5ExecOutcome::Gone;
-        }
         (tree.slot(block.window()), tree.upgrade_scope(block.window()))
     };
     if full_sys && target_slot == mm::SlotState::Table {

@@ -3802,6 +3802,16 @@ fn find_tree_mut(g: &mut PtGuard, token: u64) -> Option<&mut SysmemPageTree> {
         .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
+/// [`find_tree_mut`], and with `pdb` only while it is still the tree that a GPU fault was looked up for: detached or
+/// with another root since, its VA space is going.
+fn live_tree_mut(
+    g: &mut PtGuard,
+    token: u64,
+    pdb: Option<uvm_push::Phys>,
+) -> Option<&mut SysmemPageTree> {
+    find_tree_mut(g, token).filter(|t| pdb.is_none_or(|pdb| !t.is_detached() && t.pdb() == pdb))
+}
+
 fn find_tree(g: &mut PtGuard, token: u64) -> Option<&SysmemPageTree> {
     trees(g)
         .iter()
@@ -8963,10 +8973,10 @@ mod tests {
         }
     }
 
-    struct PtAllocOomGuard(bool);
+    pub(super) struct PtAllocOomGuard(bool);
 
     impl PtAllocOomGuard {
-        fn enable() -> Self {
+        pub(super) fn enable() -> Self {
             Self(PT_ALLOC_OOM.with(|cell| cell.replace(true)))
         }
     }
