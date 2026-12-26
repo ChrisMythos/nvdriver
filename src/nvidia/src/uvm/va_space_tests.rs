@@ -621,6 +621,13 @@ impl Backend for Mock {
         }
         Ok(status::OK)
     }
+    /// Not in the log.
+    fn managed_populate_cpu(&mut self, _base: u64, _length: u64) -> Result<NvStatus, Unavailable> {
+        let failed = self
+            .fail
+            .filter(|(step, _)| *step == "managed_populate_cpu");
+        Ok(failed.map_or(status::OK, |(_, st)| st))
+    }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
             "semaphore_pool_release",
@@ -4042,6 +4049,24 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
     mig[16..32].copy_from_slice(&CPU_UUID);
     put32(&mut mig, 48, 0x43);
     put32(&mut mig, 52, (-1i32) as u32);
+    // Not before its last pass, and not after an error.
+    for (step, st) in [
+        ("managed_unmap_gpu", status::BUSY_RETRY),
+        ("managed_populate_cpu", status::MORE_PROCESSING_REQUIRED),
+        ("managed_populate_cpu", status::NO_MEMORY),
+    ] {
+        mock.fail = Some((step, st));
+        assert_eq!(
+            run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig),
+            st.0
+        );
+        assert_eq!(
+            mock.taken(),
+            vec!["managed_unmap_gpu 101 40000000 40000"],
+            "{step}"
+        );
+    }
+    mock.fail = None;
     assert_eq!(run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig), 0);
     assert_eq!(
         mock.taken(),

@@ -3998,12 +3998,12 @@ pub(super) fn evict_owner_gpu_to_cpu(owner: usize, gpu_id: u32, gpu_minor: u8) {
 // ---- UvmCh / CE helpers (production + QEMU guest stubs) ----
 
 #[cfg(not(nv_rs_edu_guest))]
-fn uvm_ch_valid(gpu_id: u32) -> bool {
+pub(super) fn uvm_ch_valid(gpu_id: u32) -> bool {
     crate::ga10x_uvmch::takes_pushes(gpu_id)
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn uvm_ch_valid(_gpu_id: u32) -> bool {
+pub(super) fn uvm_ch_valid(_gpu_id: u32) -> bool {
     false
 }
 
@@ -7201,11 +7201,14 @@ pub(super) fn migrate_to_cpu(
         return Ok(());
     };
     let end = base.saturating_add(length);
-    for i in 0..(range.nblocks as usize) {
+    for i in geo.block_index(base).unwrap_or(0)..(range.nblocks as usize) {
         let Some(block) = geo.block(i) else {
             continue;
         };
-        if block.end < base || block.start >= end || is_slot_dead(range, i) {
+        if block.start >= end {
+            break;
+        }
+        if block.end < base || is_slot_dead(range, i) {
             continue;
         }
         let block_guard = BlockGuard::lock(range.owner, block.window());
@@ -9129,6 +9132,272 @@ mod r13_tests {
 
         fn chunk(&self, block: u64) -> Option<u64> {
             self.with_block(block, |_, s5| s5.residency.vram_chunk.map(|chunk| chunk.phys_base))
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Migrates {
+        /// `ranges` of blocks, all of them in video memory.
+        fn on_the_gpu(ranges: &[u64]) -> Self {
+            let m = Self::up(ranges, 1000, 1000);
+            assert_eq!(m.migrate(0, m.blocks), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(0..m.blocks));
+            m
+        }
+
+        /// One pass of a UVM_MIGRATE to the CPU over `(offset, length)`: the backend calls of `KernelFile::migrate` for
+        /// the GPU VA spaces `tokens`. Returns the blocks it copied too.
+        fn pass_back(
+            backend: &mut KernelUvmBackend,
+            (offset, length): (u64, u64),
+            tokens: &[u32],
+            locked: bool,
+        ) -> (NvStatus, u64) {
+            let owner = unsafe { ptr::replace(ptr::addr_of_mut!(CURRENT_UVM_FILE), Self::OWNER) };
+            let copies = || S5_CPU_MIGRATIONS.load(Ordering::Relaxed);
+            let (base, before) = (Self::BASE + offset, copies());
+            let mut pass = || {
+                let gpus = tokens.iter().map(|&t| backend.managed_unmap_gpu(u64::from(t), base, length).unwrap());
+                match gpus.fold(status::OK, |first, st| if first == status::OK { st } else { first }) {
+                    status::OK => backend.managed_populate_cpu(base, length).unwrap(),
+                    st => st,
+                }
+            };
+            let st = if locked { unsafe { with_rmapi_lock(pass) } } else { pass() };
+            unsafe { *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner };
+            (st, copies() - before)
+        }
+
+        /// One UVM_MIGRATE to the CPU in the passes `nv_rs_uvm_ioctl` makes. `before` runs before every pass.
+        /// `flush`: a deferred TLB flush needs the RM API node's lock before every pass. Returns whether each pass had
+        /// that lock, and the blocks it copied.
+        fn migrate_back(
+            &self,
+            bytes: (u64, u64),
+            tokens: &[u32],
+            flush: bool,
+            mut before: impl FnMut(usize),
+        ) -> (NvStatus, Vec<(bool, u64)>) {
+            let (mut passes, mut migrate, mut locked) = (Vec::new(), MigratePass::default(), flush);
+            loop {
+                before(passes.len());
+                let mut backend = KernelUvmBackend {
+                    migrate: Some(migrate),
+                    ..KernelUvmBackend::default()
+                };
+                let (st, copied) = Self::pass_back(&mut backend, bytes, tokens, locked);
+                passes.push((locked, copied));
+                assert!(passes.len() < 1000, "the passes do not come to an end");
+                migrate = backend.migrate.unwrap_or(migrate);
+                match backend.next_pass {
+                    0 => return (st, passes),
+                    next => locked = flush || next == 1,
+                }
+            }
+        }
+
+        /// [`Self::migrate_back`] of whole blocks for the only GPU.
+        fn blocks_back(
+            &self,
+            blocks: core::ops::Range<u64>,
+            before: impl FnMut(usize),
+        ) -> (NvStatus, Vec<(bool, u64)>) {
+            let bytes = (blocks.start * PAGE_2M, (blocks.end - blocks.start) * PAGE_2M);
+            self.migrate_back(bytes, &[Self::GPU], false, before)
+        }
+
+        /// The blocks that are on the CPU as a whole and keep no chunk.
+        fn on_cpu(&self) -> Vec<u64> {
+            let on_cpu = |block: &u64| {
+                self.with_block(*block, |_, s5| {
+                    let r = &s5.residency;
+                    r.cpu_resident.is_full() && r.gpu_resident.is_empty() && r.vram_chunk.is_none()
+                })
+            };
+            (0..self.blocks).filter(on_cpu).collect()
+        }
+
+        /// The chunks on their way back to RM.
+        fn released() -> u32 {
+            vram_pool(&mut VramPoolGuard::lock()).pending_len
+        }
+    }
+
+    /// Eight blocks per pass and never with RM's lock, by address, whatever the order of the ranges. Every chunk goes
+    /// back once. What is on the CPU already is not copied again.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_to_the_cpu_goes_in_short_passes_without_rm() {
+        let mut m = Migrates::up(&[12, 8], 1000, 1000);
+        {
+            let mut w = ManagedWrite::lock();
+            close_range(&mut w, Migrates::OWNER, Migrates::at(0), Migrates::at(12));
+            let (base, bytes) = (Migrates::at(20), 12 * PAGE_2M);
+            assert_eq!(map_range(&mut w, Migrates::OWNER, ptr::null_mut(), base, bytes, true), status::OK);
+            assert_eq!(ranges(&w).as_slice()[0].base, base);
+            m.blocks = 32;
+        }
+        assert_eq!(m.migrate(12, 20), Some(status::OK));
+        let seen = core::cell::RefCell::new(Vec::new());
+        let back = m.blocks_back(12..32, |_| seen.borrow_mut().push(m.local()[0]));
+        assert_eq!(back, (status::OK, vec![(false, 8), (false, 8), (false, 4)]));
+        assert_eq!(seen.take(), [12, 20, 28]);
+        assert_eq!((m.local(), Migrates::released()), (vec![], 20));
+        assert_eq!(m.blocks_back(12..32, |_| ()), (status::OK, vec![(false, 0); 3]));
+    }
+
+    /// The first and the last page of the range's blocks stay in video memory, and so do the two chunks.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_to_the_cpu_may_begin_and_end_inside_a_block() {
+        let m = Migrates::on_the_gpu(&[20]);
+        let bytes = (PAGE_4K, 18 * PAGE_2M - 2 * PAGE_4K);
+        let back = m.migrate_back(bytes, &[Migrates::GPU], false, |_| ());
+        assert_eq!(back, (status::OK, vec![(false, 8), (false, 8), (false, 2)]));
+        assert_eq!((m.on_cpu(), m.local()), (Vec::from_iter(1..17), vec![18, 19]));
+        for (block, page) in [(0, 0), (17, 511)] {
+            m.with_block(block, |_, s5| {
+                let mut only = PageMask::empty();
+                only.set(page);
+                assert_eq!((s5.residency.gpu_resident, s5.residency.gpu_mapped_vid), (only, only));
+            });
+        }
+        assert_eq!(Migrates::released(), 16);
+    }
+
+    /// The CPU's PTEs are written in the same pass, and only when the ioctl holds `mmap_lock`.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_to_the_cpu_maps_pages_only_under_the_mmap_lock() {
+        unsafe extern "C" {
+            fn nv_rs_test_take_inserted_pages() -> u64;
+        }
+        for mmap_locked in [false, true] {
+            let m = Migrates::on_the_gpu(&[10]);
+            for range in ranges_mut(&mut ManagedWrite::lock()).iter_mut() {
+                range.mapping = ptr::dangling_mut();
+            }
+            unsafe {
+                *ptr::addr_of_mut!(CURRENT_MMAP_LOCKED) = mmap_locked;
+                nv_rs_test_take_inserted_pages();
+            }
+            let mut inserted = Vec::new();
+            let back = m.blocks_back(0..10, |_| inserted.push(unsafe { nv_rs_test_take_inserted_pages() }));
+            inserted.push(unsafe { nv_rs_test_take_inserted_pages() });
+            unsafe { *ptr::addr_of_mut!(CURRENT_MMAP_LOCKED) = false };
+            assert_eq!(back, (status::OK, vec![(false, 8), (false, 2)]));
+            let blocks = [0, 8, 2].map(|blocks| if mmap_locked { blocks * 512 } else { 0 });
+            assert_eq!(inserted, blocks);
+        }
+    }
+
+    /// A deferred TLB flush may ask for RM's lock before every pass. Such a pass moves one block, so the passes end.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_to_the_cpu_ends_when_every_pass_has_the_lock() {
+        let m = Migrates::on_the_gpu(&[4]);
+        let back = m.migrate_back((0, 4 * PAGE_2M), &[Migrates::GPU], true, |_| ());
+        assert_eq!((back, m.on_cpu()), ((status::OK, vec![(true, 1); 4]), vec![0, 1, 2, 3]));
+    }
+
+    /// Where a GPU needs RM's lock, or `uvm_managed` is below 3 (also without a GPU), one pass with that lock does what
+    /// a call without passes does. One without it before that changes nothing, also when the GPU that needs the lock
+    /// comes second.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_migrate_to_the_cpu_is_one_pass_with_rm_where_it_is_needed() {
+        const OTHER: u32 = 0x00e5;
+        const BYTES: (u64, u64) = (0, 12 * PAGE_2M);
+        let _worker = tests::TlbInvalidateGuard::completes();
+        // no push can invalidate the other GPU's TLB, so with that one no block leaves video memory
+        for (gpus, managed, blocks, expected) in [
+            (&[Migrates::GPU, OTHER][..], 4, 12, (status::INVALID_STATE, 0)),
+            (&[OTHER, Migrates::GPU], 4, 12, (status::INVALID_STATE, 0)),
+            (&[Migrates::GPU, OTHER], 4, 0, (status::OK, 0)),
+            (&[Migrates::GPU], 2, 12, (status::OK, 12)),
+            (&[], 2, 0, (status::OK, 0)),
+        ] {
+            // no passes, or whether the first one has the lock: with `uvm_managed` below 3 the ioctl begins with it
+            for first in [None, Some(true), Some(false)] {
+                if gpus.is_empty() && first == Some(false) {
+                    continue;
+                }
+                let m = Migrates::touched(12, 1000);
+                assert_eq!(m.migrate(0, blocks), Some(status::OK));
+                let other = (gpus.len() > 1).then(|| push_tree(Migrates::OWNER, OTHER));
+                assert!(set_mode(managed, 1));
+                if let Some(locked) = first {
+                    let back = m.migrate_back(BYTES, gpus, locked, |_| assert_eq!(m.local().len() as u64, blocks));
+                    let passes = [(false, 0), (true, expected.1)];
+                    assert_eq!(back, (expected.0, passes[usize::from(locked)..].to_vec()));
+                } else {
+                    let mut backend = KernelUvmBackend::default();
+                    assert_eq!(Migrates::pass_back(&mut backend, BYTES, gpus, true), expected);
+                }
+                other.map(destroy_tree);
+            }
+        }
+    }
+
+    /// An error ends the call at once: without memory for a block, and when the channel fails under a copy. Blocks that
+    /// are done stay on the CPU. A channel that is gone before a pass is a GPU that needs RM's lock.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn an_error_ends_a_migrate_to_the_cpu() {
+        {
+            // the CPU and the GPU have touched the first 18 blocks only
+            let m = Migrates::up(&[20], 1000, 1000);
+            assert_eq!(m.migrate(0, 18), Some(status::OK));
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            let back = m.blocks_back(0..20, |_| ());
+            assert_eq!(back, (status::NO_MEMORY, vec![(false, 8), (false, 8), (false, 2)]));
+            assert_eq!(m.local(), []);
+        }
+        {
+            let m = Migrates::on_the_gpu(&[20]);
+            let (limit, tenth) = (m.gpu.limit(), test_gpu::queued(Migrates::GPU) + 10);
+            limit.store(tenth, Ordering::SeqCst);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while test_gpu::queued(Migrates::GPU) <= tenth {
+                        std::thread::yield_now();
+                    }
+                    test_gpu::lose(Migrates::GPU);
+                });
+                let back = m.blocks_back(0..20, |_| ());
+                assert_eq!(back, (status::INVALID_STATE, vec![(false, 8), (false, 2)]));
+            });
+            assert_eq!(m.on_cpu(), Vec::from_iter(0..10));
+        }
+        {
+            let _worker = tests::TlbInvalidateGuard::completes();
+            let m = Migrates::on_the_gpu(&[20]);
+            let back = m.blocks_back(0..20, |pass| {
+                if pass == 1 {
+                    test_gpu::lose(Migrates::GPU);
+                }
+            });
+            assert_eq!(back, (status::INVALID_STATE, vec![(false, 8), (false, 0), (true, 0)]));
+        }
+    }
+
+    /// Between two passes a GPU fault or a migrate to the GPU may take blocks back, and a VMA may go.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn others_may_run_between_two_passes_to_the_cpu() {
+        let m = Migrates::on_the_gpu(&[20]);
+        let back = m.blocks_back(0..20, |pass| {
+            if pass == 1 {
+                assert_eq!(Migrates::gpu_fault(m.tree, 2, None), BlockServiced::AllMapped);
+                assert_eq!(m.migrate(6, 4), Some(status::OK));
+                let mut w = ManagedWrite::lock();
+                close_range(&mut w, Migrates::OWNER, Migrates::at(12), Migrates::at(14));
+            }
+        });
+        assert_eq!(back, (status::OK, vec![(false, 8), (false, 6), (false, 4)]));
+        assert_eq!(m.local(), [6, 7]);
+        for block in [0, 8, 11, 14, 19] {
+            assert!(m.with_block(block, |_, s5| s5.residency.cpu_resident.is_full()), "{block}");
         }
     }
 

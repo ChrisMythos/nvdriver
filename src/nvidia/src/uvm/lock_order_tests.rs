@@ -361,6 +361,30 @@ fn the_checker_catches_each_violation() {
         ),
         Some(Violation::OutOfOrder { at: 1 })
     );
+    // a try of `MmapLock` does not wait, but it is in order only under `Uvm`
+    assert_eq!(
+        bad(
+            &[Take(Uvm), TryTake(MmapLock), Drop(MmapLock), Drop(Uvm)],
+            false
+        ),
+        None
+    );
+    const TRIED_UNDER_MANAGED: [&[Step]; 2] = [
+        &[
+            Take(ManagedRead),
+            TryTake(MmapLock),
+            Drop(MmapLock),
+            Drop(ManagedRead),
+        ],
+        &[
+            Take(ManagedRead),
+            TryTakeContended(MmapLock),
+            Drop(ManagedRead),
+        ],
+    ];
+    for steps in TRIED_UNDER_MANAGED {
+        assert_eq!(bad(steps, false), Some(Violation::OutOfOrder { at: 1 }));
+    }
     assert_eq!(
         bad(
             &[
@@ -536,7 +560,7 @@ fn lazy_readiness_is_asked_before_managed_sem_and_population_runs_without_pt_loc
 
 /// Managed S5: verifies the exact lock discipline of the four new S5 paths:
 /// - `vram_pool_refill_work` takes RM API lock + `VramPool` with zero UVM locks (no self-deadlock with servicer);
-/// - `uvm_migrate_cpu` takes `MmapLock` strictly between `RmapiNode` and `Uvm` (uvm_migrate.c:881);
+/// - `uvm_migrate_cpu` waits for `MmapLock` strictly between `RmapiNode` and `Uvm` (uvm_migrate.c:881);
 /// - `servicer_s5_gpu_fault` runs as a servicer (`FaultService -> ManagedRead -> Block -> VramPool / Pt / Producer`),
 ///   never taking `RmapiNode`, `MmapLock`, `Uvm`, `ManagedWrite`, or `Rpc`;
 /// - `cpu_fault_s5_migrate` takes `MmapLock -> ManagedRead -> Block -> Pt / Producer` with zero global UVM/RM locks.
@@ -572,7 +596,8 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     let pos = |p: &Path, step: Step| p.steps.iter().position(|s| *s == step).unwrap();
     let rm = pos(mig_cpu, Step::Take(Lock::RmapiNode));
     let mmap = pos(mig_cpu, Step::Take(Lock::MmapLock));
-    let uvm = pos(mig_cpu, Step::Take(Lock::Uvm));
+    let last = |step: Step| mig_cpu.steps.iter().rposition(|s| *s == step).unwrap();
+    let uvm = last(Step::Take(Lock::Uvm));
     let mread = pos(mig_cpu, Step::Take(Lock::ManagedRead));
     let blk = pos(mig_cpu, Step::Take(Lock::Block));
     let pt_drop = pos(mig_cpu, Step::Drop(Lock::Pt));
@@ -590,7 +615,7 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
         .map(|o| cpu_dma_drop + 1 + o)
         .expect("uvm_migrate_cpu must push CE copy+wait after CpuDma setup and before Drop(Block)");
     let mread_drop = pos(mig_cpu, Step::Drop(Lock::ManagedRead));
-    let uvm_drop = pos(mig_cpu, Step::Drop(Lock::Uvm));
+    let uvm_drop = last(Step::Drop(Lock::Uvm));
     let mmap_drop = pos(mig_cpu, Step::Drop(Lock::MmapLock));
     assert!(rm < mmap && mmap < uvm && uvm < mread && mread < blk);
     assert!(
@@ -639,10 +664,22 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     assert!(cpu_fault.steps.contains(&Step::Take(Lock::Pt)));
     assert!(cpu_fault.steps.contains(&Step::Push));
 
-    // 5. uvm_migrate_gpu_no_rm: under Uvm it waits for nothing that needs RmapiNode.
-    let migrate = path("uvm_migrate_gpu_no_rm");
-    assert_eq!(check(migrate), None);
-    for step in migrate.steps {
+    // 5. The passes without RmapiNode: under Uvm they wait for nothing that needs it. To the CPU the block moves with
+    //    MmapLock held all the time, because its pages are inserted, but the wait for Uvm is without it.
+    let no_rm = ["uvm_migrate_gpu_no_rm", "uvm_migrate_cpu_no_rm"].map(path);
+    assert_eq!(no_rm.map(check), [None; 2]);
+    let to_cpu = no_rm[1].steps;
+    assert_eq!(
+        to_cpu[..2],
+        [Step::Take(Lock::Uvm), Step::TryTake(Lock::MmapLock)]
+    );
+    assert_eq!(
+        to_cpu[to_cpu.len() - 2..],
+        [Step::Drop(Lock::Uvm), Step::Drop(Lock::MmapLock)]
+    );
+    let in_block = pos(no_rm[1], Step::Take(Lock::Block))..pos(no_rm[1], Step::Drop(Lock::Block));
+    assert!(to_cpu[in_block].contains(&Step::Push));
+    for step in no_rm.iter().flat_map(|p| p.steps) {
         assert!(
             !matches!(
                 step,

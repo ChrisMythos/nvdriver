@@ -60,7 +60,7 @@ struct nv_rs_uvm_residency_samples {
     u64 count;
     u32 result; /* 0 copied, 1 an allocation failed, 2 a copy faulted */
 };
-/* How far the passes of a UVM_MIGRATE to a GPU came (MigratePass in src/nvidia/kernel/uvm_node.rs). */
+/* How far the passes of a UVM_MIGRATE came (MigratePass in src/nvidia/kernel/uvm_node.rs). */
 struct nv_rs_uvm_migrate_pass {
     u64 at;
     bool only_chunks;
@@ -1543,10 +1543,15 @@ static void nv_rs_uvm_residency_copy_in(const u8 *params, struct nv_rs_uvm_resid
         samples->result = 2;
 }
 
+/* Whether cmd moves managed memory to the CPU. A UVM_MIGRATE without a length only writes its semaphore. */
 static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t size)
 {
-    if (cmd == NV_RS_UVM_MIGRATE && size >= 32)
-        return memcmp(buf + 16, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
+    if (cmd == NV_RS_UVM_MIGRATE && size >= 32) {
+        u64 length;
+
+        memcpy(&length, buf + 8, sizeof(length));
+        return length != 0 && memcmp(buf + 16, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
+    }
     if (cmd == NV_RS_UVM_MIGRATE_RANGE_GROUP && size >= 24)
         return memcmp(buf + 8, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
     return false;
@@ -1568,13 +1573,14 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  *     nv_rs_uvm_lock alone and returns 1 with zero state mutation when RM lock
  *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and re-acquires
  *     nv_rs_rmapi_node_lock -> nv_rs_uvm_lock in canonical order), or
- * (c) are a UVM_MIGRATE to a GPU (0x33). It runs in passes. One without RM's lock
- *     copies and maps up to 16 blocks of 2 MiB under nv_rs_uvm_lock alone, and
- *     returns 2 if blocks are left, or 1 where it needs RM (video memory, a page
- *     table, a TLB flush by the runtime worker). The next one then has RM's lock,
- *     gets that and returns 2. So RM calls of other processes do not wait for the
- *     copies. The blocks moved until then stay moved. The semaphore is written
- *     only by the last pass.
+ * (c) are a UVM_MIGRATE (0x33). It runs in passes. One without RM's lock copies and
+ *     maps up to 16 blocks of 2 MiB to a GPU, or 8 to the CPU, under nv_rs_uvm_lock
+ *     (to the CPU also mmap_lock), and returns 2 if blocks are left, or 1 where it
+ *     needs RM (video memory, a page table, a TLB flush by the runtime worker). The
+ *     next one then has RM's lock, gets that and returns 2. So RM calls of other
+ *     processes do not wait for the copies. The blocks moved until then stay moved.
+ *     The semaphore is written only by the last pass. To the CPU this needs an R620
+ *     GPU and uvm_managed >= 3; otherwise one pass with RM's lock does it all.
  *
  * [S] 580.178.04 & 620.73.04 OGKM evidence (zero uvm_rm_locked_call /
  * uvm_va_space_down_read_rm / nvUvmInterface* calls; va_space lock only):
@@ -1593,9 +1599,9 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  * - 0x33 migrate: 620.73.04 uvm_migrate.c:881-882 (mmap_lock + va_space lock)
  * - 0x01..0x14, 0x23, 0x38..0x40, 0x43, 0x4c, 0x4d, 0x4f, 0x7ff: tools/MPS/legacy VA
  *
- * RM/GPU/page-table opcodes — 0x19..0x1e, 0x21, 0x25, 0x26, 0x2e, 0x33 (to the CPU),
- * 0x35, 0x41, 0x44, 0x4e (stock uvm_va_range_device_p2p.c:515 calls RM), 0x50 (flags == 1),
- * and 0x52..0x55 (dma-buf) — always acquire nv_rs_rmapi_node_lock up front.
+ * RM/GPU/page-table opcodes — 0x19..0x1e, 0x21, 0x25, 0x26, 0x2e, 0x33 (to the CPU with
+ * uvm_managed < 3), 0x35, 0x41, 0x44, 0x4e (stock uvm_va_range_device_p2p.c:515 calls RM),
+ * 0x50 (flags == 1), and 0x52..0x55 (dma-buf) — always acquire nv_rs_rmapi_node_lock up front.
  */
 static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
 {
@@ -1659,13 +1665,8 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
     case NV_RS_UVM_QUERY_RESIDENCY:
     case 0x7ff: /* UVM_IS_8_SUPPORTED */
         return false;
-    case NV_RS_UVM_MIGRATE: /* to a GPU: two-phase, escalates if it needs RM */
-        if (size >= 16) {
-            u64 len;
-            memcpy(&len, buf + 8, sizeof(len));
-            return len != 0 && nv_rs_uvm_migrate_is_cpu(cmd, buf, size);
-        }
-        return true;
+    case NV_RS_UVM_MIGRATE: /* two-phase, escalates if it needs RM */
+        return size < 32 || (uvm_managed < 3 && nv_rs_uvm_migrate_is_cpu(cmd, buf, size));
     case 0x50: /* UVM_DISCARD: only flags==1 (UVM_DISCARD_FLAGS_UNMAP) touches GPU PTEs */
         if (size >= 24) {
             u64 flags;
@@ -1675,6 +1676,29 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
         return true;
     default:
         return true;
+    }
+}
+
+/* Takes nv_rs_uvm_lock for one pass of an ioctl, and mmap_lock of mm (may be NULL) for reading. The
+ * holder of nv_rs_uvm_lock may be a long call of another program, so the wait for it is without mmap_lock:
+ * every mmap and munmap of this program would wait too, and its page faults behind them. Only if a thread
+ * writes mmap_lock or waits for that, perhaps in a munmap that needs nv_rs_uvm_lock, are both taken in the
+ * order of munmap. A signal ends the wait for nv_rs_uvm_lock, with killable only SIGKILL. */
+static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool killable)
+{
+    bool mmap_locked = false;
+
+    for (;;) {
+        int err = killable ? mutex_lock_killable(&nv_rs_uvm_lock)
+                           : mutex_lock_interruptible(&nv_rs_uvm_lock);
+
+        if (err && mmap_locked)
+            mmap_read_unlock(mm);
+        if (err || !mm || mmap_locked || mmap_read_trylock(mm))
+            return err;
+        mutex_unlock(&nv_rs_uvm_lock);
+        mmap_read_lock(mm);
+        mmap_locked = true;
     }
 }
 
@@ -1728,22 +1752,15 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (unlikely(cmd == NV_RS_UVM_QUERY_RESIDENCY && size == NV_RS_UVM_QUERY_RESIDENCY_SIZE))
         nv_rs_uvm_residency_copy_in(buf, &residency);
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd, buf, size);
+    if (uvm_managed >= 3 && current->mm && nv_rs_uvm_migrate_is_cpu(cmd, buf, size))
+        locked_mm = current->mm;
 next_pass:
     if (need_rm_lock && nv_rs_rmapi_node_lock_interruptible()) {
         rc = interrupted;
         goto out_cleanup;
     }
-    if (need_rm_lock
-        && uvm_managed >= 3
-        && (cmd == NV_RS_UVM_MIGRATE || cmd == NV_RS_UVM_MIGRATE_RANGE_GROUP)
-        && current->mm
-        && nv_rs_uvm_migrate_is_cpu(cmd, buf, size)) {
-        locked_mm = current->mm;
-        mmap_read_lock(locked_mm);
-    }
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
-        if (locked_mm)
-            mmap_read_unlock(locked_mm);
+    /* A signal does not end a later pass: the restarted call would begin with the first block. */
+    if (nv_rs_uvm_ioctl_lock(locked_mm, interrupted != -ERESTARTSYS)) {
         if (need_rm_lock)
             nv_rs_rmapi_node_unlock();
         rc = interrupted;
@@ -1756,9 +1773,11 @@ next_pass:
                               cmd == NV_RS_UVM_MIGRATE ? &migrate : NULL);
     if (rc == 2 || (rc == 1 && !need_rm_lock)) {
         /* Two-phase escalation (1) or the next pass of a migrate (1 or 2): drop
-         * nv_rs_uvm_lock before taking nv_rs_rmapi_node_lock to preserve strict
-         * RM -> UVM lock order. */
+         * nv_rs_uvm_lock and mmap_lock before taking nv_rs_rmapi_node_lock to preserve
+         * strict RM -> mmap -> UVM lock order. */
         mutex_unlock(&nv_rs_uvm_lock);
+        if (locked_mm)
+            mmap_read_unlock(locked_mm);
         if (need_rm_lock)
             nv_rs_rmapi_node_unlock();
         need_rm_lock = rc == 1;

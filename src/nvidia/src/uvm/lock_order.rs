@@ -91,7 +91,8 @@ impl Lock {
 pub enum Step {
     Take(Lock),
     /// Nonblocking try-lock acquisition that succeeds (e.g., S6 victim `BlockGuard::try_lock`);
-    /// checked for rank/leaf/servicer rules and must be matched by `Drop(Lock)`.
+    /// checked for rank/leaf/servicer rules and must be matched by `Drop(Lock)`. Only `MmapLock` may be tried out of
+    /// rank, under `Uvm` (`nv_rs_uvm_ioctl_lock`): a try does not wait, so it closes no circle.
     TryTake(Lock),
     /// Nonblocking try-lock attempt that observes contention and does NOT acquire the lock
     /// (e.g., S6 victim `BlockGuard::try_lock` busy path that aborts eviction back to LRU).
@@ -726,10 +727,13 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "uvm_migrate_cpu (managed S5: UVM_MIGRATE to CPU takes mmap_read_lock between RmapiNode and Uvm per uvm_migrate.c:881, revokes VID, CE-copies to sysmem, maps CPU per MAKE_RESIDENT_AND_MAP :268)",
+        name: "uvm_migrate_cpu (managed S5: UVM_MIGRATE_RANGE_GROUP to CPU, and UVM_MIGRATE when a GPU is not an R620 one, take mmap_read_lock per uvm_migrate.c:881, here after the try under Uvm failed because a thread changes the mappings, revoke VID, CE-copy to sysmem, map CPU per MAKE_RESIDENT_AND_MAP :268)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
+            Take(Uvm),
+            TryTakeContended(MmapLock),
+            Drop(Uvm),
             Take(MmapLock),
             Take(Uvm),
             Take(ManagedRead),
@@ -748,6 +752,36 @@ pub const PATHS: &[Path] = &[
             Drop(Uvm),
             Drop(MmapLock),
             Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_migrate_cpu_no_rm (managed S5: a pass of UVM_MIGRATE to CPU on R620 GPUs, as cpu_fault_s5_migrate \
+               does it, but under Uvm; it never waits for RmapiNode, whose holder may wait for Uvm)",
+        servicer: false,
+        steps: &[
+            // the wait for Uvm is without MmapLock, which the program's other threads need
+            Take(Uvm),
+            TryTake(MmapLock),
+            // the tree of each GPU, and whether its channel takes pushes
+            Take(Pt),
+            Drop(Pt),
+            Take(Producer),
+            Drop(Producer),
+            Take(ManagedRead),
+            Take(Block),
+            // the block's old PTEs, then one push with their invalidate and the copy
+            Take(Pt),
+            Drop(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Push,
+            // the CPU's PTEs, then the chunk goes back
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(Uvm),
+            Drop(MmapLock),
         ],
     },
     Path {
@@ -1304,6 +1338,11 @@ const fn violates_order_or_leaf(held: Lock, taking: Lock) -> bool {
     }
 }
 
+/// Whether a path that holds `held` may try `l` against the rank order ([`Step::TryTake`]).
+const fn may_try_under(held: Lock, l: Lock) -> bool {
+    matches!((held, l), (Uvm, MmapLock))
+}
+
 /// The first violation of `p`, if any.
 pub fn check(p: &Path) -> Option<Violation> {
     let mut held: [Option<Lock>; 16] = [None; 16];
@@ -1314,10 +1353,11 @@ pub fn check(p: &Path) -> Option<Violation> {
                 if p.servicer && matches!(l, RmapiNode | MmapLock | Uvm | ManagedWrite) {
                     return Some(Violation::ServicerTakes { at });
                 }
+                let tried = matches!(*s, TryTake(_));
                 if held[..n]
                     .iter()
                     .flatten()
-                    .any(|h| violates_order_or_leaf(*h, l))
+                    .any(|h| violates_order_or_leaf(*h, l) && !(tried && may_try_under(*h, l)))
                 {
                     return Some(Violation::OutOfOrder { at });
                 }
@@ -1331,7 +1371,7 @@ pub fn check(p: &Path) -> Option<Violation> {
                 if held[..n]
                     .iter()
                     .flatten()
-                    .any(|h| violates_order_or_leaf(*h, l))
+                    .any(|h| violates_order_or_leaf(*h, l) && !may_try_under(*h, l))
                 {
                     return Some(Violation::OutOfOrder { at });
                 }
@@ -1428,7 +1468,8 @@ pub fn check(p: &Path) -> Option<Violation> {
     None
 }
 
-/// The pairs `(a, b)` some path takes `b` while holding `a`: the order graph the paths make, for the cycle check.
+/// The pairs `(a, b)` some path takes `b` while holding `a`: the order graph the paths make, for the cycle check. A try
+/// makes none, because it does not wait.
 pub fn edges(out: &mut [[bool; NUM_RANKS]; NUM_RANKS]) {
     for p in PATHS {
         let mut held: [Option<Lock>; 16] = [None; 16];
@@ -1436,8 +1477,10 @@ pub fn edges(out: &mut [[bool; NUM_RANKS]; NUM_RANKS]) {
         for s in p.steps {
             match *s {
                 Take(l) | TryTake(l) => {
-                    for h in held[..n].iter().flatten() {
-                        out[h.rank() as usize][l.rank() as usize] = true;
+                    if matches!(*s, Take(_)) {
+                        for h in held[..n].iter().flatten() {
+                            out[h.rank() as usize][l.rank() as usize] = true;
+                        }
                     }
                     if n < held.len() {
                         held[n] = Some(l);

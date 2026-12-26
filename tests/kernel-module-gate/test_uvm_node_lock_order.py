@@ -678,7 +678,8 @@ class TestNodeLockOrder(unittest.TestCase):
 
         def lock_ops(text):
             ops = re.findall(
-                r"\b(mutex_(?:unlock|lock_interruptible)\s*\(\s*&nv_rs_uvm_lock\s*\)"
+                r"\b(mutex_(?:unlock|lock_interruptible|lock_killable)\s*\(\s*&nv_rs_uvm_lock\s*\)"
+                r"|nv_rs_uvm_ioctl_lock\s*\(\s*locked_mm\s*,|mmap_read_(?:lock|trylock|unlock)\s*\(\s*\w+\s*\)"
                 r"|if\s*\(\s*need_rm_lock\s*\)\s*nv_rs_rmapi_node_unlock\s*\(\s*\)"
                 r"|need_rm_lock\s*&&\s*nv_rs_rmapi_node_lock_interruptible\s*\(\s*\)"
                 r"|nv_rs_rmapi_node_(?:unlock|lock_interruptible)\s*\(\s*\)"
@@ -687,11 +688,12 @@ class TestNodeLockOrder(unittest.TestCase):
             )
             return [re.sub(r"\s+", "", op) for op in ops]
 
-        # Both locks go before the next pass takes them again, in the order RM -> UVM.
+        # All locks go before the next pass takes them again.
         self.assertEqual(
             lock_ops(block_body(body, esc.end())),
             [
                 "mutex_unlock(&nv_rs_uvm_lock)",
+                "mmap_read_unlock(locked_mm)",
                 "if(need_rm_lock)nv_rs_rmapi_node_unlock()",
                 "need_rm_lock=rc==1",
                 "gotonext_pass",
@@ -701,8 +703,20 @@ class TestNodeLockOrder(unittest.TestCase):
             lock_ops(body[body.index("next_pass:"):esc.start()]),
             [
                 "need_rm_lock&&nv_rs_rmapi_node_lock_interruptible()",
-                "mutex_lock_interruptible(&nv_rs_uvm_lock)",
+                "nv_rs_uvm_ioctl_lock(locked_mm,",
                 "if(need_rm_lock)nv_rs_rmapi_node_unlock()",
+            ],
+        )
+        # mmap_lock is only tried under the UVM lock. The wait for it comes after the UVM lock is given back.
+        self.assertEqual(
+            lock_ops(c_body(uvm_c, "nv_rs_uvm_ioctl_lock")),
+            [
+                "mutex_lock_killable(&nv_rs_uvm_lock)",
+                "mutex_lock_interruptible(&nv_rs_uvm_lock)",
+                "mmap_read_unlock(mm)",
+                "mmap_read_trylock(mm)",
+                "mutex_unlock(&nv_rs_uvm_lock)",
+                "mmap_read_lock(mm)",
             ],
         )
         # Runtime diagnostic pr_info_ratelimited must run strictly after unlocking both locks.
@@ -731,10 +745,10 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertRegex(fn, r"(?s)\bcase\s+0x50\s*:.*?flags\s*==\s*1", "UVM_DISCARD flags==1 must hold RM lock")
         self.assertRegex(
             fn,
-            r"(?s)\bcase\s+NV_RS_UVM_MIGRATE\s*:.*?len\s*!=\s*0\s*&&\s*nv_rs_uvm_migrate_is_cpu\(",
-            "UVM_MIGRATE len!=0 to the CPU must hold RM lock",
+            r"(?s)\bcase\s+NV_RS_UVM_MIGRATE\s*:\s*return[^;]*uvm_managed\s*<\s*3\s*&&\s*nv_rs_uvm_migrate_is_cpu\(",
+            "UVM_MIGRATE to the CPU with uvm_managed < 3 must hold RM lock",
         )
-        # To a GPU it starts without it: 1 when a pass needs it, 2 when the next one goes on without it.
+        # Otherwise it starts without it: 1 when a pass needs it, 2 when the next one goes on without it.
         funcs = dict(rust_functions(without_comments(
             (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))))
         self.assertRegex(
@@ -744,6 +758,12 @@ class TestNodeLockOrder(unittest.TestCase):
         )
         self.assertRegex(
             funcs["nv_rs_uvm_file_ioctl"], r"if\s+backend\.next_pass\s*!=\s*0\s*\{\s*backend\.next_pass\s*\}")
+        # r620_gpu() reads the GPU's state, which goes under the RM lock: a pass without that lock returns before it.
+        without_rm, needs_rm = funcs["managed_unmap_gpu"].split("self.migrate = None;")
+        self.assertRegex(without_rm, r"if\s+!rmapi_lock_held\(\)\s*\{\s*self\.next_pass\s*=\s*1;\s*return\b")
+        self.assertIn("r620_gpu(", needs_rm)
+        for body in (without_rm, funcs["moves_to_cpu_without_rm"], funcs["managed_populate_cpu"]):
+            self.assertNotIn("r620_gpu(", body)
         # Two-phase opcodes in C must match KernelFile::try_ioctl_without_rm in Rust.
         va_space = (ROOT / "src/nvidia/src/uvm/va_space.rs").read_text(encoding="utf-8")
         try_fn = dict(rust_functions(without_comments(va_space))).get("try_ioctl_without_rm", "")

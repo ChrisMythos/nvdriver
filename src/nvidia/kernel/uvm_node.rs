@@ -3777,6 +3777,21 @@ fn tree_target(token: u64) -> Option<(u32, uvm_push::Phys)> {
     find_tree_mut(&mut g, token).map(|t| (t.gpu_id, t.pdb()))
 }
 
+/// Whether a UVM_MIGRATE to the CPU needs nothing of RM for the GPU of tree `token` and can go without the RM API
+/// node's lock: an R620 GPU keeps its PTEs to system memory, and those to video memory go block by block with a push,
+/// as in a CPU fault. Its channel tells such a GPU, because `r620_gpu` reads state that may go while nobody holds the
+/// lock.
+fn moves_to_cpu_without_rm(token: u64) -> bool {
+    nv_rs_core::uvm::managed::is_vram_mode(uvm_managed::mode())
+        && tree_target(token).is_some_and(|(gpu_id, _)| {
+            #[cfg(not(nv_rs_edu_guest))]
+            if crate::uvm_r620::test_revoke_active(gpu_id) {
+                return false;
+            }
+            uvm_managed::uvm_ch_valid(gpu_id)
+        })
+}
+
 /// Fetches DMA addresses for `out.len()` pages starting at `start_page`, adaptively halving
 /// the batch size on `NO_MEMORY` (which `nv_rs_rmapi_os_page_dma_batch` returns if the
 /// per-call scan budget is exhausted on a 512-page batch) and propagating exact `NvStatus`.
@@ -4711,19 +4726,20 @@ struct KernelUvmBackend {
     releasing_file: bool,
     /// Only for UVM_MIGRATE: how far its passes came.
     migrate: Option<MigratePass>,
-    /// What the ioctl returns when a UVM_MIGRATE to a GPU is not done: 1, the next pass needs the RM API node's lock;
-    /// 2, it goes without that lock.
+    /// What the ioctl returns when a UVM_MIGRATE is not done: 1, the next pass needs the RM API node's lock; 2, it goes
+    /// without that lock.
     next_pass: i32,
 }
 
-/// How far the passes of one UVM_MIGRATE to a GPU came (`struct nv_rs_uvm_migrate_pass` in uvm_node.c).
+/// How far the passes of one UVM_MIGRATE came (`struct nv_rs_uvm_migrate_pass` in uvm_node.c).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MigratePass {
     /// The next pass begins here. 0: no pass was made.
     at: u64,
-    /// The pass without the RM API node's lock stopped only for chunks: the next one gets them and copies nothing. After
-    /// any other stop it also does the block at `at`, unless that needs a chunk first. So the passes always end.
+    /// To a GPU: the pass without the RM API node's lock stopped only for chunks, and the next one gets them and copies
+    /// nothing. After any other stop it also does the block at `at`, unless that needs a chunk first. So the passes
+    /// always end.
     only_chunks: bool,
 }
 
@@ -4733,6 +4749,13 @@ impl MigratePass {
     const BLOCKS: u64 = 16;
     /// The most chunks one pass with the node's lock asks RM for.
     const CHUNKS: u64 = 128;
+    /// To the CPU, about 1 ms. Every block waits for its own copy, so more passes cost next to nothing.
+    const BLOCKS_TO_CPU: u64 = 8;
+
+    /// Where a pass over `blocks` blocks from `at` on stops.
+    fn stop(at: u64, end: u64, blocks: u64) -> u64 {
+        end.min((at & !(mmu_v2::PAGE_2M - 1)).saturating_add(blocks * mmu_v2::PAGE_2M))
+    }
 }
 
 impl KernelUvmBackend {
@@ -5053,7 +5076,7 @@ fn managed_map_gpu_blocks(
     }
     let mut stop = if in_passes {
         let blocks = if locked { u64::from(!only_chunks) } else { MigratePass::BLOCKS };
-        end.min((pass.at & !(mmu_v2::PAGE_2M - 1)).saturating_add(blocks * mmu_v2::PAGE_2M))
+        MigratePass::stop(pass.at, end, blocks)
     } else {
         end
     };
@@ -6512,6 +6535,8 @@ impl Backend for KernelUvmBackend {
         managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::AccessedBy, None)
     }
 
+    /// In passes it does the blocks from `MigratePass::at` on. MORE_PROCESSING_REQUIRED: the next pass goes on without
+    /// the RM API node's lock. An error ends the call, as the lock would not help.
     fn managed_populate_cpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
         let m = uvm_managed::mode();
         if !(2..=nv_rs_core::uvm::managed::MANAGED_MODE_MAX).contains(&m) || length == 0 {
@@ -6520,6 +6545,14 @@ impl Backend for KernelUvmBackend {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let mmap_locked = unsafe { *ptr::addr_of!(CURRENT_MMAP_LOCKED) };
         let end = base.saturating_add(length);
+        let (at, stop) = match &self.migrate {
+            Some(pass) if nv_rs_core::uvm::managed::is_vram_mode(m) => {
+                let at = pass.at.max(base);
+                let blocks = if rmapi_lock_held() { 1 } else { MigratePass::BLOCKS_TO_CPU };
+                (at, MigratePass::stop(at, end, blocks))
+            }
+            _ => (base, end),
+        };
         let r = ManagedRead::lock();
         for range in ranges(&r).iter() {
             let r_end = range.base.saturating_add(u64::from(range.pages) * PAGE_4K);
@@ -6527,18 +6560,23 @@ impl Backend for KernelUvmBackend {
                 && range.tracked
                 && range.lazy
                 && range.owner == owner
-                && range.base < end
-                && base < r_end
+                && range.base < stop
+                && at < r_end
             {
                 let res = if range.s5_enabled || !range.s5.is_null() {
-                    uvm_managed::migrate_to_cpu(range, base, length, mmap_locked)
+                    uvm_managed::migrate_to_cpu(range, at, stop - at, mmap_locked)
                 } else {
-                    uvm_managed::populate_cpu(range, base, length)
+                    uvm_managed::populate_cpu(range, at, stop - at)
                 };
                 if let Err(st) = res {
                     return Ok(st);
                 }
             }
+        }
+        if stop < end && let Some(pass) = &mut self.migrate {
+            pass.at = stop;
+            self.next_pass = 2;
+            return Ok(status::MORE_PROCESSING_REQUIRED);
         }
         Ok(status::OK)
     }
@@ -6588,6 +6626,17 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         if length == 0 {
             return Ok(status::OK);
+        }
+        if self.migrate.is_some() {
+            if moves_to_cpu_without_rm(gpu_va_space) {
+                return Ok(status::OK);
+            }
+            if !rmapi_lock_held() {
+                self.next_pass = 1;
+                return Ok(status::BUSY_RETRY);
+            }
+            // the whole range at once, here and in `managed_populate_cpu`
+            self.migrate = None;
         }
         // On an R620 GPU, tracked ranges stay mapped on CPU migration unless `uvm_r620_test_revoke=1`
         // is active (S5/S6 VRAM-resident blocks already revoked their VID mappings in `migrate_to_cpu`;

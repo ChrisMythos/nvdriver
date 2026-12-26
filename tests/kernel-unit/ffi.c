@@ -745,14 +745,22 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
     (void)upgrade_va;
     return 0;
 }
+static u64 test_inserted_pages;
+/* The pages nv_rs_uvm_insert_pages_mm has mapped since the last call. */
+u64 nv_rs_test_take_inserted_pages(void)
+{
+    u64 pages = test_inserted_pages;
+
+    test_inserted_pages = 0;
+    return pages;
+}
 int nv_rs_uvm_insert_pages_mm(void *mapping_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count)
 {
-    (void)mapping_ptr;
     (void)window_va;
-    (void)chunk;
     (void)array;
-    (void)first;
-    (void)count;
+    if (!mapping_ptr || !chunk || first > 512u || count > 512u - first)
+        abort();
+    test_inserted_pages += count;
     return 0;
 }
 void *nv_rs_uvm_vma_mapping(void *vma_ptr) { return vma_ptr; }
