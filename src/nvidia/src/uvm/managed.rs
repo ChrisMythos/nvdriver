@@ -707,13 +707,23 @@ pub fn table_has_live_entries(t: &impl WindowTables, window: u64) -> bool {
     (0..PAGES_PER_BLOCK).any(|p| t.read_4k(window, p) & super::mmu_v2::PTE_VALID_TRUE != 0)
 }
 
-/// Splits a valid 2 MiB PTE into an attached 4 KiB table of equivalent entries (`block_gpu_split_2m`); a no-op for
-/// any other slot state.
-pub fn split_2m(t: &mut impl WindowTables, window: u64) -> Result<(), NoMemory> {
-    if let SlotState::Pte2M(pte) = t.slot(window) {
-        t.attach_table(window, &|page| super::mmu_v2::split_2m_pte(pte, page))?;
-    }
-    Ok(())
+/// Replaces the valid 2 MiB PTE `pte` that the slot holds by an attached 4 KiB table of equivalent entries
+/// (`block_gpu_split_2m`). The pages of `without` get none: stock's `block_gpu_unmap_split_2m` writes those it unmaps
+/// invalid into the new table too (uvm_va_block.c:7119-7205). The caller passes the PTE because a slot in video memory
+/// is read over PCIe.
+pub fn split_2m(
+    t: &mut impl WindowTables,
+    window: u64,
+    pte: u64,
+    without: &PageMask,
+) -> Result<(), NoMemory> {
+    t.attach_table(window, &|page| {
+        if without.test(page) {
+            0
+        } else {
+            super::mmu_v2::split_2m_pte(pte, page)
+        }
+    })
 }
 
 /// Maps the pages of `mask` in `window`. `pte_2m`: the 2 MiB PTE to use when `mask` is the whole window and the
@@ -742,7 +752,7 @@ pub fn map_window(
         }
     }
     match state {
-        SlotState::Pte2M(_) => split_2m(t, window)?,
+        SlotState::Pte2M(pte) => split_2m(t, window, pte, &PageMask::empty())?,
         SlotState::Empty => t.attach_table(window, &|_| 0)?,
         SlotState::Table => {}
     }
@@ -794,12 +804,11 @@ pub fn unmap_window(t: &mut impl WindowTables, window: u64, mask: &PageMask) -> 
             t.clear_slot(window);
             UnmapResult::Unmapped
         }
-        SlotState::Pte2M(_) => {
-            if split_2m(t, window).is_err() {
+        SlotState::Pte2M(pte) => {
+            if split_2m(t, window, pte, mask).is_err() {
                 t.clear_slot(window);
                 return UnmapResult::OverUnmapped;
             }
-            clear_4k(t, window, mask);
             UnmapResult::Unmapped
         }
         SlotState::Table => {

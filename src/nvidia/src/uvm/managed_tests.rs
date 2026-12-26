@@ -394,6 +394,7 @@ struct FakeTree {
     /// attaches that may still allocate a new table; `None`: unlimited
     budget: Option<usize>,
     writes_under_2m: usize,
+    slot_reads: core::cell::Cell<usize>,
 }
 
 impl FakeTree {
@@ -421,6 +422,7 @@ impl FakeTree {
 
 impl WindowTables for FakeTree {
     fn slot(&self, window: u64) -> SlotState {
+        self.slot_reads.set(self.slot_reads.get() + 1);
         let low = self.low.get(&window).copied().unwrap_or(0);
         if low & mmu_v2::PTE_VALID_TRUE != 0 {
             SlotState::Pte2M(low)
@@ -484,9 +486,9 @@ impl WindowTables for FakeTree {
         // step 2: the 2 MiB PTE goes
         self.low.remove(&window);
         if was_2m {
-            assert_eq!(
-                self.snapshot(window),
-                before,
+            assert!(
+                (self.snapshot(window).iter().zip(&before))
+                    .all(|(now, was)| now.is_none() || now == was),
                 "a split changed a translation"
             );
         }
@@ -698,12 +700,61 @@ fn merge_needs_an_empty_table_and_two_phases() {
     assert_eq!(translation(&t, WIN, 1), None);
 }
 
+/// Splits the 2 MiB PTE of the window, if it has one.
+fn split(t: &mut FakeTree) -> Result<(), NoMemory> {
+    match t.slot(WIN) {
+        SlotState::Pte2M(pte) => split_2m(t, WIN, pte, &PageMask::empty()),
+        _ => Ok(()),
+    }
+}
+
+/// A slot in video memory is read over PCIe, so whoever takes a part out of a 2 MiB PTE, or maps a part under it,
+/// looks at the slot once.
+#[test]
+fn a_part_of_a_2m_pte_is_changed_with_one_look_at_the_slot() {
+    let part = PageMask::of_region(BlockRegion::new(48, 64));
+    let mapped_2m = || {
+        let mut t = FakeTree::default();
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+        t.slot_reads.set(0);
+        t
+    };
+    let expected = |in_part: Option<fn(usize) -> u64>| -> Vec<Option<u64>> {
+        (0..PAGES_PER_BLOCK)
+            .map(|p| {
+                if part.test(p) {
+                    in_part.map(|pte| pte(p))
+                } else {
+                    Some(mmu_v2::split_2m_pte(pte_2m(), p))
+                }
+            })
+            .collect()
+    };
+
+    let mut t = mapped_2m();
+    assert_eq!(unmap_window(&mut t, WIN, &part), UnmapResult::Unmapped);
+    assert_eq!(t.slot_reads.get(), 1);
+    assert_eq!(t.snapshot(WIN), expected(None));
+
+    let mut t = mapped_2m();
+    assert_eq!(
+        map_window(&mut t, WIN, &part, None, &pte_4k),
+        Ok(MapResult::Mapped4K)
+    );
+    // `write_4k` of this tree looks at the slot too, to find writes under a 2 MiB PTE
+    assert_eq!(t.slot_reads.get(), 1 + part.weight() as usize);
+    assert_eq!(
+        (t.snapshot(WIN), t.writes_under_2m),
+        (expected(Some(pte_4k)), 0)
+    );
+}
+
 #[test]
 fn split_and_merge_round_trip_keep_translations() {
     let mut t = FakeTree::default();
     map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
     let before = t.snapshot(WIN);
-    split_2m(&mut t, WIN).unwrap();
+    split(&mut t).unwrap();
     assert_eq!(t.slot(WIN), SlotState::Table);
     assert_eq!(t.snapshot(WIN), before);
     // back to 2 MiB: the 4 KiB entries go (unmapped, invalidated), then the merge
@@ -786,7 +837,7 @@ fn fuzz_block_operations_keep_the_model() {
                     UnmapResult::OverUnmapped => model.iter_mut().for_each(|m| *m = None),
                 },
                 _ => {
-                    if split_2m(&mut t, WIN).is_err() {
+                    if split(&mut t).is_err() {
                         assert!(matches!(t.slot(WIN), SlotState::Pte2M(_)));
                     }
                 }

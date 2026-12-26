@@ -10991,6 +10991,25 @@ mod r13_tests {
         unsafe { with_rmapi_lock(|| drop(m)) };
     }
 
+    /// The CPU takes a part of a block that has a 2 MiB PTE: that entry is read once, and the table that replaces it
+    /// is not read at all.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_cpu_fault_under_a_2m_pte_reads_it_once() {
+        let _vid = tests::fake_vid_mem::install(Migrates::GPU, 1, 64);
+        let m = Migrates::touched(4, 1000);
+        assert_eq!(m.migrate(0, 4), Some(status::OK));
+        for block in 0..4 {
+            assert!(matches!(m.slot(block), mm::SlotState::Pte2M(_)));
+            tests::fake_vid_mem::with(|fake| fake.reads = 0);
+            m.cpu_fault(block);
+            assert_eq!(tests::fake_vid_mem::with(|fake| fake.reads), 1);
+            assert_eq!(m.slot(block), mm::SlotState::Table);
+        }
+        // the tables go back to their allocator
+        unsafe { with_rmapi_lock(|| drop(m)) };
+    }
+
     /// A shader that touches single pages of a block moves 64 KiB each. Two faults on the halves of one 128 KiB are a
     /// sweep: the block moves whole, at once or as soon as the second one comes. Where the CPU used a part of the block
     /// last, stock's growth stays.
