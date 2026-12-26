@@ -17,6 +17,7 @@
 #include <linux/rwsem.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/stat.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -325,6 +326,16 @@ u32 nv_rs_uvm_r620_fault_irq(void)
     return uvm_r620_fault_irq;
 }
 
+static unsigned int uvm_r620_fault_look_us;
+module_param(uvm_r620_fault_look_us, uint, 0644);
+MODULE_PARM_DESC(uvm_r620_fault_look_us, "How long the R620 fault thread looks for a next fault before it arms the interrupt again, in us (0 not at all, at most 50; default 0)");
+
+u32 nv_rs_uvm_r620_fault_look_us(void);
+u32 nv_rs_uvm_r620_fault_look_us(void)
+{
+    return READ_ONCE(uvm_r620_fault_look_us);
+}
+
 static DECLARE_RWSEM(nv_rs_uvm_managed_sem);
 #define NV_RS_UVM_BLOCK_LOCKS 64
 static struct mutex nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];
@@ -505,6 +516,9 @@ void nv_rs_uvm_fault_poll_stop(void)
 }
 
 static DEFINE_MUTEX(nv_rs_uvm_r620_fault_mutex);
+/* Calls that wait for the mutex. The two work items below are not counted: the poller does not run beside the fault
+ * interrupt, and a packet that the other one takes the mutex for ends a look by itself. */
+static atomic_t nv_rs_uvm_r620_fault_waiters = ATOMIC_INIT(0);
 static atomic_t nv_rs_uvm_r620_fault_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_fault_work, nv_rs_uvm_r620_fault_work_fn);
@@ -536,7 +550,15 @@ static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work)
 void nv_rs_uvm_r620_fault_lock(void);
 void nv_rs_uvm_r620_fault_lock(void)
 {
-    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+    nv_rs_lock_counted(&nv_rs_uvm_r620_fault_mutex, &nv_rs_uvm_r620_fault_waiters, TASK_UNINTERRUPTIBLE);
+}
+
+/* Whether the fault thread, which holds the mutex, may go on looking for a next fault: no call waits for the mutex and
+ * no other task for this CPU. That task may be the program that makes the next fault. */
+bool nv_rs_uvm_r620_fault_look_on(void);
+bool nv_rs_uvm_r620_fault_look_on(void)
+{
+    return atomic_read(&nv_rs_uvm_r620_fault_waiters) == 0 && single_task_running() && !need_resched();
 }
 
 void nv_rs_uvm_r620_fault_unlock(void);

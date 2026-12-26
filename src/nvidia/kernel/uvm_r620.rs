@@ -97,6 +97,10 @@ unsafe extern "C" {
     fn nv_rs_uvm_r620_faults() -> u32;
     /// The `uvm_r620_fault_irq` module parameter (uvm_node.c, managed plan S7; default 1).
     fn nv_rs_uvm_r620_fault_irq() -> u32;
+    /// The `uvm_r620_fault_look_us` module parameter (uvm_node.c).
+    fn nv_rs_uvm_r620_fault_look_us() -> u32;
+    /// No call waits for the fault service mutex and no other task for this CPU (uvm_node.c).
+    fn nv_rs_uvm_r620_fault_look_on() -> bool;
     /// The `uvm_managed`, `uvm_r620_test_revoke` (1 or 0), and `uvm_r620_vram_cap_mb` module parameters (uvm_node.c).
     fn nv_rs_uvm_managed_param() -> u32;
     fn nv_rs_uvm_r620_test_revoke() -> u32;
@@ -1363,11 +1367,57 @@ pub(crate) fn irq_top(_vector: u32) -> u32 {
     }
 }
 
-/// Threaded bottom half (`R620_IRQ_OPS.thread`, `nv_rs_irq_thread`): holds `FaultService`, runs up to
-/// `MAX_BH_LOOPS = 4` replayable+NR service passes, then acquires `FaultIntr` to clear `bh_masked`,
-/// run flush-aware storm checks, and unmask + two-step `write_get` (NO `retrigger_top` in BH).
+/// `uvm_r620_fault_look_us` in ns: how long the fault thread looks for a next fault, 0 (the default) not at all.
+fn look_ns() -> u64 {
+    u64::from(unsafe { nv_rs_uvm_r620_fault_look_us() }.min(ri::MAX_LOOK_US)) * 1000
+}
+
+/// The passes of [`irq_thread`], for the holder of `FaultService`.
+struct ThreadPasses<'a, W: Fn() -> bool> {
+    f: &'a mut Faults,
+    /// The interrupt's thread has something to do besides the faults.
+    other_work: W,
+}
+
+impl<W: Fn() -> bool> ri::FaultPasses for ThreadPasses<'_, W> {
+    fn pass(&mut self) -> ri::PassEnd {
+        let (fetched, popped, _) = run_one_service_pass(self.f);
+        ri::PassEnd {
+            fetched,
+            popped,
+            lost: self.f.lost,
+        }
+    }
+
+    fn pending(&mut self) -> bool {
+        let mut hw = Hw::of(self.f);
+        self.f.st.ring.pending(&mut hw)
+    }
+
+    fn arrived(&mut self) -> bool {
+        let mut hw = Hw::of(self.f);
+        self.f.st.ring.arrived(&mut hw)
+    }
+
+    fn wanted_elsewhere(&mut self) -> bool {
+        (self.other_work)() || nr_peek_pending() != 0 || !unsafe { nv_rs_uvm_r620_fault_look_on() }
+    }
+
+    fn now_ns(&mut self) -> u64 {
+        ga10x_gsp::precise_ns()
+    }
+
+    fn relax(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+
+/// Threaded bottom half (`R620_IRQ_OPS.thread`, `nv_rs_irq_thread`): holds `FaultService`, runs the replayable+NR
+/// service passes ([`ri::run_passes`]), then acquires `FaultIntr` to clear `bh_masked`, run flush-aware storm checks,
+/// and unmask + two-step `write_get` (NO `retrigger_top` in BH). `other_work` tells whether the thread has something
+/// else to serve, which ends a look for the next fault.
 #[inline(never)]
-pub(crate) fn irq_thread(_vector: u32) {
+pub(crate) fn irq_thread(_vector: u32, other_work: impl Fn() -> bool) {
     let mut fallback_diag: Option<(ri::StormReason, u64, u64, u64, *mut c_void, bool)> = None;
     {
         let svc = Svc::lock();
@@ -1376,8 +1426,7 @@ pub(crate) fn irq_thread(_vector: u32) {
             let mut guard = IntrLock::lock();
             guard.state().st.irq_flush_gen
         };
-        let mut total_serviced = 0u32;
-        let mut loops_run = 0u32;
+        let mut passes = ri::Passes::default();
         if f.registered
             && !f.owed
             && !f.lost
@@ -1385,22 +1434,7 @@ pub(crate) fn irq_thread(_vector: u32) {
             && !f.table.is_null()
             && !f.cpu.is_null()
         {
-            for loop_idx in 0..ri::MAX_BH_LOOPS {
-                loops_run += 1;
-                let (fetched, popped, _) = run_one_service_pass(f);
-                total_serviced = total_serviced
-                    .saturating_add(fetched)
-                    .saturating_add(popped);
-                if f.lost {
-                    break;
-                }
-                if loop_idx + 1 < ri::MAX_BH_LOOPS {
-                    let mut hw = Hw::of(f);
-                    if !f.st.ring.pending(&mut hw) {
-                        break;
-                    }
-                }
-            }
+            passes = ri::run_passes(&mut ThreadPasses { f, other_work }, look_ns());
         }
         let cached_get = f.st.ring.cached_get;
         let cached_put = f.st.ring.cached_put;
@@ -1408,7 +1442,7 @@ pub(crate) fn irq_thread(_vector: u32) {
         let now_ns = ga10x_gsp::precise_ns();
         let mut guard = IntrLock::lock();
         let ir = guard.state();
-        ir.st.stats.bh_loops = ir.st.stats.bh_loops.saturating_add(u64::from(loops_run));
+        ir.st.stats.bh_loops = ir.st.stats.bh_loops.saturating_add(u64::from(passes.loops));
         let mut hw = IntrHw(ir.pci);
         if let ri::BhOutcome::FallbackToPoll {
             reason,
@@ -1417,7 +1451,7 @@ pub(crate) fn irq_thread(_vector: u32) {
         } = ir.st.bh_unmask_rearm_step(
             &mut hw,
             snap_irq_flush_gen,
-            total_serviced,
+            passes.serviced,
             channel_lost,
             now_ns,
             cached_get,

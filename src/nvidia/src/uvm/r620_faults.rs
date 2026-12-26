@@ -1142,6 +1142,18 @@ impl Ring {
         true
     }
 
+    /// The entry at GET is valid and PUT is past it, so the next [`Self::fetch`] finds it. Unlike [`Self::pending`] it
+    /// reads PUT only once the entry is valid, and an entry that PUT does not show yet does not count.
+    pub fn arrived(&mut self, hw: &mut impl FaultHw) -> bool {
+        if self.max_faults == 0 || !hw.entry_is_valid(self.cached_get) {
+            return false;
+        }
+        if self.cached_get == self.cached_put {
+            self.cached_put = self.read_put(hw);
+        }
+        self.cached_get != self.cached_put
+    }
+
     /// `fetch_fault_buffer_entries` (uvm_gpu_replayable_faults.c:824-993): reads PUT when GET caught up with the
     /// cached one, then for each entry up to PUT (at most `max_batch` in BatchReady mode): waits for VALID (in
     /// BatchReady mode an entry not ready ends a batch that has one), decodes it, clears VALID, coalesces it

@@ -556,24 +556,50 @@ impl SimHw {
         }
         self.run_thread = false;
         let snap = st.irq_flush_gen;
-        let mut serviced = 0u32;
-        for loop_idx in 0..MAX_BH_LOOPS {
-            let avail = self.queued();
-            let take = avail.min(max_per_pass);
-            if take > 0 {
-                self.hw_get = (self.hw_get + take) % self.ring_size;
-                serviced += take;
-            }
-            if loop_idx + 1 < MAX_BH_LOOPS && self.queued() == 0 {
-                break;
-            }
-        }
+        let serviced = run_passes(
+            &mut SimPasses {
+                hw: self,
+                max_per_pass,
+            },
+            0,
+        )
+        .serviced;
         let cached_get = self.hw_get;
         self.in_bh_or_resume = true;
         let _ = st.bh_unmask_rearm_step(self, snap, serviced, false, now_ns, cached_get);
         self.in_bh_or_resume = false;
         serviced
     }
+}
+
+/// The passes of [`SimHw::run_bh`]: no look for a next fault.
+struct SimPasses<'a> {
+    hw: &'a mut SimHw,
+    max_per_pass: u32,
+}
+
+impl FaultPasses for SimPasses<'_> {
+    fn pass(&mut self) -> PassEnd {
+        let fetched = self.hw.queued().min(self.max_per_pass);
+        self.hw.hw_get = (self.hw.hw_get + fetched) % self.hw.ring_size;
+        PassEnd {
+            fetched,
+            ..PassEnd::default()
+        }
+    }
+    fn pending(&mut self) -> bool {
+        self.hw.queued() != 0
+    }
+    fn arrived(&mut self) -> bool {
+        unreachable!("a look without look_ns")
+    }
+    fn wanted_elsewhere(&mut self) -> bool {
+        unreachable!("a look without look_ns")
+    }
+    fn now_ns(&mut self) -> u64 {
+        0
+    }
+    fn relax(&mut self) {}
 }
 
 impl IrqRegs for SimHw {
@@ -1597,4 +1623,130 @@ fn prepare_rejects_unchecked_or_mismatched_leaf_bit() {
         assert!(!st.leaf_valid());
         assert!(st.leaf_quiesced());
     }
+}
+
+/// Faults that arrive at given times, passes of 20 us and looks of 100 ns.
+struct Timed {
+    now: u64,
+    arrivals: Vec<u64>,
+    served: usize,
+    looks: u32,
+    /// From then on the thread has other work.
+    other_work_at: u64,
+    lost: bool,
+}
+
+const PASS_NS: u64 = 20_000;
+
+impl Timed {
+    fn new(arrivals: &[u64]) -> Self {
+        Self {
+            now: 0,
+            arrivals: arrivals.to_vec(),
+            served: 0,
+            looks: 0,
+            other_work_at: u64::MAX,
+            lost: false,
+        }
+    }
+
+    /// `n` faults, each `gap` after the pass that served the one before.
+    fn one_after_another(n: u64, gap: u64) -> Self {
+        let arrivals: Vec<u64> = (0..n).map(|i| i * (PASS_NS + gap)).collect();
+        Self::new(&arrivals)
+    }
+}
+
+impl FaultPasses for Timed {
+    fn pass(&mut self) -> PassEnd {
+        let before = self.served;
+        while self.pending() {
+            self.served += 1;
+        }
+        self.now += PASS_NS;
+        PassEnd {
+            fetched: (self.served - before) as u32,
+            popped: 0,
+            lost: self.lost,
+        }
+    }
+    fn pending(&mut self) -> bool {
+        self.arrivals
+            .get(self.served)
+            .is_some_and(|&at| at <= self.now)
+    }
+    fn arrived(&mut self) -> bool {
+        self.looks += 1;
+        self.pending()
+    }
+    fn wanted_elsewhere(&mut self) -> bool {
+        self.now >= self.other_work_at
+    }
+    fn now_ns(&mut self) -> u64 {
+        self.now
+    }
+    fn relax(&mut self) {
+        self.now += 100;
+    }
+}
+
+#[test]
+fn a_fault_soon_after_the_replay_is_served_without_another_interrupt() {
+    let mut io = Timed::one_after_another(6, 5_000);
+    let passes = run_passes(&mut io, 8_000);
+    // more passes than MAX_BH_LOOPS: a pass that a look found does not count
+    assert_eq!((passes.loops, passes.serviced, io.served), (6, 6, 6));
+    // and the last look ends after its 8 us
+    assert_eq!(io.now, 6 * PASS_NS + 5 * 5_000 + 8_000);
+}
+
+#[test]
+fn without_a_look_the_thread_arms_the_interrupt_at_once() {
+    let mut io = Timed::one_after_another(6, 5_000);
+    let passes = run_passes(&mut io, 0);
+    assert_eq!((passes.loops, passes.serviced, io.looks), (1, 1, 0));
+    assert_eq!(io.now, PASS_NS);
+    // faults that are already there take up to MAX_BH_LOOPS passes, as before
+    let mut io = Timed::one_after_another(6, 0);
+    assert_eq!(run_passes(&mut io, 0).loops, MAX_BH_LOOPS);
+}
+
+#[test]
+fn a_fault_after_the_look_is_left_to_the_interrupt() {
+    let mut io = Timed::one_after_another(2, 9_000);
+    let passes = run_passes(&mut io, 8_000);
+    assert_eq!((passes.loops, passes.serviced), (1, 1));
+    assert_eq!(io.now, PASS_NS + 8_000);
+}
+
+#[test]
+fn other_work_ends_a_look_and_the_window_ends_them_all() {
+    let mut io = Timed::one_after_another(6, 5_000);
+    io.other_work_at = 2 * PASS_NS + 5_000 + 1_000;
+    assert_eq!(run_passes(&mut io, 8_000).loops, 2);
+    assert_eq!(io.now, io.other_work_at);
+
+    // a program that faults again 6 us after each replay keeps the thread for the window and the pass running at its end
+    let mut io = Timed::one_after_another(1_000, 6_000);
+    let passes = run_passes(&mut io, 8_000);
+    assert_eq!(
+        u64::from(passes.loops),
+        LOOK_WINDOW_NS / (PASS_NS + 6_000) + 1
+    );
+    assert_eq!(io.now, passes.loops as u64 * PASS_NS + 7 * 6_000);
+    // with a fault always pending the passes that count follow
+    let mut io = Timed::one_after_another(1_000, 0);
+    assert_eq!(run_passes(&mut io, 8_000).loops, 13);
+    assert_eq!(io.now, LOOK_WINDOW_NS + 3 * PASS_NS);
+}
+
+#[test]
+fn a_pass_without_faults_or_with_a_lost_channel_is_not_followed_by_a_look() {
+    let mut io = Timed::new(&[]);
+    assert_eq!(run_passes(&mut io, 8_000).loops, 1);
+    assert_eq!((io.looks, io.now), (0, PASS_NS));
+    let mut io = Timed::one_after_another(3, 0);
+    io.lost = true;
+    assert_eq!(run_passes(&mut io, 8_000).loops, 1);
+    assert_eq!(io.looks, 0);
 }

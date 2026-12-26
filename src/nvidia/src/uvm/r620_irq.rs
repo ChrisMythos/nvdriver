@@ -35,6 +35,90 @@ pub const IRQ_MODE_INTX: u32 = 4;
 /// yielding `FaultService` so `flush_locked()` / teardown never starve (S7 W4).
 pub const MAX_BH_LOOPS: u32 = 4;
 
+/// How long after its wakeup the fault thread may still look for a next fault ([`run_passes`]). It bounds the run of the
+/// thread for a program that faults page after page: this window, the pass that runs when it ends, and up to
+/// [`MAX_BH_LOOPS`] - 1 more while faults are pending. Who waits for `FaultService` ends the looks earlier.
+pub const LOOK_WINDOW_NS: u64 = 200_000;
+
+/// The longest look for one next fault; the module parameter `uvm_r620_fault_look_us` goes up to it.
+pub const MAX_LOOK_US: u32 = 50;
+
+/// What the fault thread's passes need: the servicer under `FaultService`.
+pub trait FaultPasses {
+    /// Serves what the buffers hold.
+    fn pass(&mut self) -> PassEnd;
+    /// `uvm_parent_gpu_replayable_faults_pending`: a register read when the entry at GET is not valid.
+    fn pending(&mut self) -> bool;
+    /// The entry at GET is valid and PUT is past it. No register read while the entry is not valid.
+    fn arrived(&mut self) -> bool;
+    /// The thread has other work, or another task waits for `FaultService` or for this CPU.
+    fn wanted_elsewhere(&mut self) -> bool;
+    fn now_ns(&mut self) -> u64;
+    fn relax(&mut self);
+}
+
+/// How a pass of [`FaultPasses`] ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassEnd {
+    pub fetched: u32,
+    pub popped: u32,
+    /// The UVM kernel channel takes no pushes any more.
+    pub lost: bool,
+}
+
+/// The passes of one run of the fault thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Passes {
+    pub loops: u32,
+    /// Replayable faults and non-replayable packets.
+    pub serviced: u32,
+}
+
+/// The passes between the fault interrupt and arming it again: at most [`MAX_BH_LOOPS`] while faults are pending.
+///
+/// With `look_ns` > 0 (deviation: stock arms the interrupt as soon as nothing is pending) the thread watches the next
+/// entry that long after a pass that served faults. A program that walks through its pages faults again a few
+/// microseconds after the replay, and is then served without an interrupt and a thread switch. Such passes do not count
+/// towards [`MAX_BH_LOOPS`]; they end [`LOOK_WINDOW_NS`] after the wakeup. The interrupt stays masked meanwhile: a fault
+/// after the last look raises it when it is armed again, as one during a pass does.
+pub fn run_passes(io: &mut impl FaultPasses, look_ns: u64) -> Passes {
+    let mut all = Passes::default();
+    let mut counted = 0u32;
+    let window_end = io.now_ns().saturating_add(LOOK_WINDOW_NS);
+    loop {
+        let end = io.pass();
+        all.loops = all.loops.saturating_add(1);
+        all.serviced = all
+            .serviced
+            .saturating_add(end.fetched)
+            .saturating_add(end.popped);
+        if end.lost {
+            return all;
+        }
+        if look_ns != 0 && end.fetched != 0 && look(io, look_ns, window_end) {
+            continue;
+        }
+        counted += 1;
+        if counted >= MAX_BH_LOOPS || !io.pending() {
+            return all;
+        }
+    }
+}
+
+/// Watches the next entry for `look_ns`, not past `window_end`: true when it has a fault.
+fn look(io: &mut impl FaultPasses, look_ns: u64, window_end: u64) -> bool {
+    let end = io.now_ns().saturating_add(look_ns).min(window_end);
+    loop {
+        if io.now_ns() >= end || io.wanted_elsewhere() {
+            return false;
+        }
+        if io.arrived() {
+            return true;
+        }
+        io.relax();
+    }
+}
+
 /// Storm-breaker threshold: consecutive unproductive IRQ wakeups (with `flush_gen == irq_flush_gen`).
 pub const CONSECUTIVE_EMPTY_IRQS: u32 = 64;
 

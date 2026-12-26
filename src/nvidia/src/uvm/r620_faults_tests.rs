@@ -1007,6 +1007,27 @@ fn a_fetch_takes_every_ready_entry_and_writes_get_once_in_two_steps() {
 }
 
 #[test]
+fn an_entry_has_arrived_once_it_is_valid_and_put_is_past_it() {
+    let mut sim = Sim::new(16);
+    let mut ring = Ring::new(16);
+    ring.reinit(&mut sim);
+    assert!(!ring.arrived(&mut sim));
+    assert!(sim.fault(fault_at(0), 1));
+    assert!(!ring.arrived(&mut sim), "not valid yet");
+    assert!(sim.relax());
+    // valid, but PUT does not show it: `pending` says yes, a fetch would find nothing
+    sim.put = 0;
+    assert!(ring.pending(&mut sim));
+    assert!(!ring.arrived(&mut sim));
+    sim.put = 1;
+    assert!(ring.arrived(&mut sim));
+    let mut b = batch();
+    ring.fetch(&mut sim, FetchMode::BatchReady, 256, &CTX, &mut b);
+    assert_eq!(b.num_cached_faults, 1);
+    assert!(!ring.arrived(&mut sim));
+}
+
+#[test]
 fn the_ring_wraps() {
     let mut sim = Sim::new(8);
     sim.get = 6;

@@ -911,6 +911,21 @@ impl Events {
         self.kcb.dispatch();
     }
 
+    /// Something waits for the IRQ thread besides the replayable faults: what [`ga10x_thread`] dispatches after them.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn has_thread_work(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
+            || self.fast_semsurf_wake.load(Ordering::Acquire)
+            || self.vblank_pending_seq.iter().any(|seq| {
+                let seq = seq.load(Ordering::Acquire);
+                seq != 0 && seq & VBLANK_PENDING_CLAIMED_BIT == 0
+            })
+            || self.hotplug_plug_pending.load(Ordering::Acquire) != 0
+            || self.hotplug_unplug_pending.load(Ordering::Acquire) != 0
+            || self.has_pending_kcb()
+            || SEMSURF_KCB.has_pending()
+    }
+
     /// Dispatches pending display and kernel callbacks from the IRQ thread.
     ///
     /// # Safety
@@ -1237,7 +1252,7 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, vector: u32) {
         let e = &*ctx.cast::<Events>();
         #[cfg(not(nv_rs_edu_guest))]
         if e.r620_fault_wake.swap(false, Ordering::AcqRel) {
-            crate::uvm_r620::irq_thread(vector);
+            crate::uvm_r620::irq_thread(vector, || e.has_thread_work());
         }
         #[cfg(nv_rs_edu_guest)]
         let _ = vector;

@@ -831,6 +831,8 @@ u32 nv_rs_uvm_r620_kchan(void) { return 2; }
 u32 nv_rs_uvm_r620_kchan_hang(void) { return 0; }
 u32 nv_rs_uvm_r620_faults(void) { return 3; }
 u32 nv_rs_uvm_r620_fault_irq(void) { return 1; }
+u32 nv_rs_uvm_r620_fault_look_us(void) { return 0; }
+bool nv_rs_uvm_r620_fault_look_on(void) { return true; }
 u32 nv_rs_uvm_managed_param(void) { return 2; }
 u32 nv_rs_uvm_r620_test_revoke(void) { return 0; }
 static u32 test_vram_refill_kick_now;
