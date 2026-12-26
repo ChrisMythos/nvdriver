@@ -164,6 +164,30 @@ impl PageMask {
             .all(|(a, b)| (*a & !*b) == 0)
     }
 
+    /// The 64 KiB pages the mask is made of, bit n for the pages `16 * n..16 * n + 16`. `None`: it has a part of one.
+    pub fn whole_big_pages(&self) -> Option<u32> {
+        let mut big = 0u32;
+        for page in 0..PAGES_PER_BLOCK / PAGES_PER_BIG_PAGE {
+            match (self.words[page / 4] >> (page % 4 * PAGES_PER_BIG_PAGE)) as u16 {
+                0 => {}
+                u16::MAX => big |= 1 << page,
+                _ => return None,
+            }
+        }
+        Some(big)
+    }
+
+    /// The mask that [`Self::whole_big_pages`] gives `big` for.
+    pub fn of_big_pages(big: u32) -> Self {
+        let mut m = Self::empty();
+        for page in 0..PAGES_PER_BLOCK / PAGES_PER_BIG_PAGE {
+            if big >> page & 1 != 0 {
+                m.words[page / 4] |= u64::from(u16::MAX) << (page % 4 * PAGES_PER_BIG_PAGE);
+            }
+        }
+        m
+    }
+
     /// Lowest set page index (`0..PAGES_PER_BLOCK`), or `None` when empty.
     pub fn first_set(&self) -> Option<usize> {
         self.next_page(0, true)

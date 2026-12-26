@@ -2379,7 +2379,7 @@ pub(crate) fn service_fault(
     }
 }
 
-/// Stage O8a: maximum pipelined full-2 MiB VID blocks queued in one replayable fault batch before
+/// Stage O8a: maximum pipelined VID blocks queued in one replayable fault batch before
 /// draining Stage 2 (heap-allocated inside `uvm_r620::Faults`, zero kernel stack usage).
 pub(crate) const FAULT_BATCH_MAX_MAPS: usize = 64;
 /// Stage O8a: maximum distinct PDBs queued for coalesced Upgrade TLB invalidation in one batch.
@@ -2391,7 +2391,8 @@ const FAULT_BATCH_MAX_INVAL_WINDOWS: usize = nv_rs_core::uvm::r620_faults::MAX_B
 /// channel (replays, invalidates, CPU faults) waits behind them.
 pub(super) const MIGRATE_WINDOW: usize = 8;
 
-/// One deferred 2 MiB VID PTE installation whose async CE populate DMA is already in flight on `UvmCh`.
+/// The deferred VID PTEs of one block whose async CE populate DMA is already in flight on `UvmCh`: a 2 MiB PTE, or for
+/// a GPU fault also 4 KiB PTEs for some of its 64 KiB pages.
 /// Invariant I4: `s5.last_ce_gpu_id`, `s5.last_ce_build`, and `s5.residency.last_ce_payload` are
 /// recorded on the block BEFORE dropping `BlockGuard` in Stage 1, so concurrent teardown always waits
 /// for the CE ticket even before Stage 2 runs.
@@ -2405,9 +2406,19 @@ pub(crate) struct PendingBlockMap {
     pub ce_build: u64,
     pub ce_payload: u64,
     pub slab_id: u32,
+    /// The 64 KiB pages that get PTEs ([`PageMask::whole_big_pages`]). All of them: one 2 MiB PTE. Not a [`PageMask`],
+    /// with which copies of this struct would become calls of `memcpy`.
+    pub big: u32,
     pub prot: Protection,
     /// Queued by the fault service. Otherwise by a migrate, whose ioctl keeps the tree from going (`nv_rs_uvm_lock`).
     pub by_fault: bool,
+}
+
+impl PendingBlockMap {
+    /// Where the pages begin. The block may do so behind its window.
+    fn first_va(&self) -> u64 {
+        self.window + u64::from(self.big.trailing_zeros()) * PAGE_64K
+    }
 }
 
 /// Heap-allocated batching state of one user: the fault service (`uvm_r620`, under `FaultService`) or one migrate to
@@ -2536,28 +2547,39 @@ pub(crate) struct BatchMapErr {
     pub errno: i32,
 }
 
-/// Whether the whole block of `m` is still in the chunk its copy went to.
-fn stage2_block_resident(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> bool {
-    (flags & BLOCK_LEAKED) == 0
+/// The pages of `m` that are still in the chunk its copy went to.
+fn stage2_pages_left(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> PageMask {
+    let same_chunk = (flags & BLOCK_LEAKED) == 0
         && !s5.residency.lost_on_session_stop
         && s5
             .residency
             .vram_chunk
-            .is_some_and(|c| c.slab_id == m.slab_id && c.phys_base == m.vram_phys)
-        && s5.residency.gpu_resident.is_full()
+            .is_some_and(|c| c.slab_id == m.slab_id && c.phys_base == m.vram_phys);
+    if same_chunk {
+        PageMask::of_big_pages(m.big).and(&s5.residency.gpu_resident)
+    } else {
+        PageMask::empty()
+    }
 }
 
-/// Stage 2 validity predicate for [`finish_fault_batch_maps`]: returns `(clear_ce_tracker, still_valid)`.
-/// Requires exact `(ce_build, ce_payload)` match, unleaked backing, matching VRAM chunk, full GPU
-/// residency, and empty `gpu_mapped_vid` so a newer CE or concurrent `ReadOnly` mapping is never clobbered.
-fn stage2_block_map_valid(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> (bool, bool) {
-    let not_leaked = (flags & BLOCK_LEAKED) == 0;
-    let matched_ce =
-        s5.last_ce_build == m.ce_build && s5.residency.last_ce_payload == m.ce_payload;
-    let clear_ce = matched_ce && not_leaked;
-    let still_valid =
-        clear_ce && s5.residency.gpu_mapped_vid.is_empty() && stage2_block_resident(flags, s5, m);
-    (clear_ce, still_valid)
+/// What [`finish_fault_batch_maps`] does with the block of `m`, whose copy is done: `(clear_ce_tracker, pages)`, the
+/// pages that get PTEs. Never one that has a PTE (a concurrent `ReadOnly` mapping), and none while a newer copy may
+/// still run (another ticket).
+///
+/// A migrate maps all of its entry or nothing, and then looks again. For a GPU fault it is what is left of the entry:
+/// the CPU may take back a page of it again and again, and the GPU would fault for ever on the others. A ticket of 0
+/// says that whoever took a page has waited for all copies of the block.
+fn stage2_pages_to_map(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> (bool, PageMask) {
+    let ticket = s5.residency.last_ce_payload;
+    let matched_ce = s5.last_ce_build == m.ce_build && ticket == m.ce_payload;
+    let clear_ce = matched_ce && (flags & BLOCK_LEAKED) == 0;
+    let left = stage2_pages_left(flags, s5, m).and_not(&s5.residency.gpu_mapped_vid);
+    let map = if m.by_fault {
+        matched_ce || ticket == 0
+    } else {
+        matched_ce && PageMask::of_big_pages(m.big).is_subset_of(&left)
+    };
+    (clear_ce, if map { left } else { PageMask::empty() })
 }
 
 /// The invalidate after PTEs were added for a GPU fault or a migrate: noted in `batch`
@@ -2577,15 +2599,15 @@ fn note_or_push_upgrade(
     }
 }
 
-/// Stage 2 of the O8a CE pipeline: waits for each queued async CE DMA in FIFO order (overlapping CPU 2 MiB VID PTE
+/// Stage 2 of the O8a CE pipeline: waits for each queued async CE DMA in FIFO order (overlapping CPU VID PTE
 /// installation of earlier blocks with remaining in-flight CE DMAs), strictly installing each VID PTE only AFTER its CE
 /// DMA completes (zero stale-PTE race), clearing `last_ce_payload` on completion, and noting the invalidate of each in
 /// `batch` ([`FaultBatchState::record_inval`]). The newest `keep` entries stay queued, moved to the front. An error
 /// does not stop it: the blocks behind it are finished too.
 ///
-/// A block that was taken back meanwhile (CPU fault, eviction) is skipped. For one that a GPU fault was served for, a
-/// migrate looks again and maps what is missing, as stock's second pass does (uvm_migrate.c:640-690): the fault may have
-/// mapped a part of it only, or another tree of the process. The fault service skips it.
+/// Pages that were taken back meanwhile (CPU fault, eviction) are skipped ([`stage2_pages_to_map`]). For a block that a
+/// GPU fault was served for, a migrate looks again and maps what is missing, as stock's second pass does
+/// (uvm_migrate.c:640-690): the fault may have mapped a part of it only, or another tree of the process.
 ///
 /// The caller holds neither `ManagedRead` nor a `BlockGuard`: only `FaultService`, or a migrate's `nv_rs_uvm_lock` with
 /// or without the RM API node's lock before it.
@@ -2601,9 +2623,6 @@ pub(crate) fn finish_fault_batch_maps(
         return Ok(());
     }
     let mut first_err: Option<BatchMapErr> = None;
-    let full_mask = PageMask {
-        words: [u64::MAX; 8],
-    };
     for idx in 0..done {
         let m = batch.maps[idx];
         let failed = |errno: i32| BatchMapErr {
@@ -2614,7 +2633,7 @@ pub(crate) fn finish_fault_batch_maps(
             // Mark BLOCK_LEAKED under ManagedRead + BlockGuard (`last_ce_payload` already saved in Stage 1).
             let r = ManagedRead::lock();
             let table = ranges(&r);
-            if let Some((ri, bi, _, block)) = find_live(table, m.owner, m.window)
+            if let Some((ri, bi, _, block)) = find_live(table, m.owner, m.first_va())
                 && let Some(range) = table.as_slice().get(ri)
             {
                 let _bg = BlockGuard::lock(m.owner, block.window());
@@ -2632,29 +2651,34 @@ pub(crate) fn finish_fault_batch_maps(
         {
             let r = ManagedRead::lock();
             let table = ranges(&r);
-            if let Some((ri, bi, _, block)) = find_live(table, m.owner, m.window)
+            if let Some((ri, bi, _, block)) = find_live(table, m.owner, m.first_va())
                 && block.window() == m.window
                 && let Some(range) = table.as_slice().get(ri)
             {
                 let mut look_again = false;
                 let bg = BlockGuard::lock(m.owner, block.window());
                 if let Some((b, Some(s5))) = slot_live_mut(range, bi) {
-                    let (clear_ce, still_valid) = stage2_block_map_valid(b.flags(), s5, &m);
+                    let (clear_ce, pages) = stage2_pages_to_map(b.flags(), s5, &m);
                     if clear_ce {
                         s5.residency.last_ce_payload = 0;
                         s5.residency.last_ce_session = 0;
                         s5.last_ce_build = 0;
                     }
-                    if still_valid {
+                    if !pages.is_empty() {
                         let scope = find_tree_mut(&mut PtGuard::lock(), m.token)
                             .and_then(|tree| tree.upgrade_scope(m.window));
-                        let map_res = map_2m_or_4k(mm::PteSize::Pte2M, |size| {
+                        let size = if pages.is_full() {
+                            mm::PteSize::Pte2M
+                        } else {
+                            mm::PteSize::Pte4K
+                        };
+                        let map_res = map_2m_or_4k(size, |size| {
                             map_vid_into_tree(
                                 b,
                                 m.token,
                                 m.by_fault.then_some(m.pdb),
                                 m.window,
-                                &full_mask,
+                                &pages,
                                 m.vram_phys,
                                 size,
                                 m.prot,
@@ -2662,19 +2686,24 @@ pub(crate) fn finish_fault_batch_maps(
                         });
                         match map_res {
                             Ok(()) => {
-                                s5.residency.apply_map_gpu_vid(&full_mask);
+                                s5.residency.apply_map_gpu_vid(&pages);
                                 if m.by_fault {
                                     SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
                                 }
                                 mapped = Some((m.pdb, scope));
                             }
                             Err(-19) => {}
+                            // No memory for a table. An error would end the service for all faults of the batch. The
+                            // fault comes again. Then it gets a 2 MiB PTE, which needs no table, or its table ahead.
+                            Err(ENOMEM) if m.by_fault => {}
                             Err(e) => {
                                 first_err.get_or_insert(failed(e));
                             }
                         }
                     } else {
-                        look_again = !m.by_fault && stage2_block_resident(b.flags(), s5, &m);
+                        look_again = !m.by_fault
+                            && PageMask::of_big_pages(m.big)
+                                .is_subset_of(&stage2_pages_left(b.flags(), s5, &m));
                     }
                 }
                 drop(bg);
@@ -4318,8 +4347,8 @@ fn settle_ce_ticket_or_leak(b: &BlockBacking, s5: &mut S5Block) -> Result<(), Nv
 
 /// The methods of [`ce_revoke_and_copy_to_cpu`]'s push. Its first copy is never pipelined, as in stock
 /// (`block_copy_push`, uvm_va_block.c:3765-3774): a push does not wait for earlier work of its own channel
-/// (`push_acquire_tracker_entry`, uvm_push.c:84-86), and a block whose copy to video memory still runs has no mapping
-/// to revoke yet, so no WFI holds a pipelined copy back behind it.
+/// (`push_acquire_tracker_entry`, uvm_push.c:84-86), and pages whose copy to video memory still runs have no mapping to
+/// revoke yet, so there may be no WFI that holds a pipelined copy back behind it.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn encode_revoke_and_copy_to_cpu<S: uvm_push::Sink>(
@@ -4958,6 +4987,19 @@ fn map_sys_into_tree(
         MapResult::NeedsMerge => {}
     }
     Ok(())
+}
+
+/// Sees to it that `window` has a 4 KiB table in tree `token` and no 2 MiB PTE, for 4 KiB PTEs that are written when a
+/// copy is done. The table is made while the copy runs, also beside a 64 KiB table, and nothing that needs memory is
+/// left for later. `false`: there is no such table, or the VA space goes.
+#[inline(never)]
+fn table_ahead(token: u64, expected_pdb: Option<uvm_push::Phys>, window: u64) -> bool {
+    let mut g = PtGuard::lock();
+    let Some(tree) = live_tree_mut(&mut g, token, expected_pdb) else {
+        return false;
+    };
+    tree.pde0_alloc(window)
+        .is_some_and(|(p0, i0)| tree.attach_small_table(p0, i0).is_some())
 }
 
 /// Has `map` write PTEs of `size`, or 4 KiB PTEs where a 2 MiB PTE does not go in (ENOMEM). That is so while the slot
@@ -5860,19 +5902,27 @@ fn execute_make_resident_gpu_inner(
                         }
                         return S5ExecOutcome::ChannelErr(-5);
                     };
-                    // `finish_fault_batch_maps` takes a block with PTEs to video memory for one that a fault was served
-                    // for meanwhile, and the fault service then leaves it without a PTE
+                    // `finish_fault_batch_maps` takes pages with a mark for ones that a fault was served for meanwhile, and
+                    // leaves them alone. The mark may be from another tree of the process, though.
                     let can_defer = can_queue
                         && pending_ce.is_some()
-                        && s5.residency.gpu_mapped_vid.is_empty()
-                        && pte_size == mm::PteSize::Pte2M
-                        && scratch.masks.gpu_map_vid.is_full()
+                        && !s5.residency.gpu_mapped_vid.intersects(&scratch.masks.gpu_map_vid)
                         && (chunk.phys_base & (PAGE_2M - 1)) == 0
                         && batch.as_deref().is_some_and(|bs| bs.n_maps < FAULT_BATCH_MAX_MAPS);
-                    if can_defer
+                    let big = scratch.masks.gpu_map_vid.whole_big_pages().filter(|_| {
+                        can_defer
+                            && (pte_size == mm::PteSize::Pte2M
+                                || is_fault_service && table_ahead(token, expected_pdb, block.window()))
+                    });
+                    if let Some(big) = big
                         && let Some((ce_build, ce_payload)) = pending_ce.take()
                         && let Some(bs) = batch.as_deref_mut()
                     {
+                        if pte_size != mm::PteSize::Pte2M && scope.is_none() {
+                            // The table may have brought a directory with it. That one is there when the PTEs are
+                            // written, and only the window would be noted then.
+                            bs.record_inval(gpu_id, pdb, None);
+                        }
                         let _ = bs.push_pending_map(PendingBlockMap {
                             token,
                             pdb,
@@ -5882,6 +5932,7 @@ fn execute_make_resident_gpu_inner(
                             ce_build,
                             ce_payload,
                             slab_id: chunk.slab_id,
+                            big,
                             prot,
                             by_fault: is_fault_service,
                         });
@@ -5949,7 +6000,7 @@ fn execute_make_resident_gpu_inner(
                 }
                 mm::PlanStep::InvalidateAndReplay { membar, .. } => {
                     if did_defer_map {
-                        // Stage 2 installs the 2 MiB VID PTE after CE completes and coalesces PDB invalidate.
+                        // Stage 2 installs the VID PTEs after CE completes and coalesces PDB invalidate.
                     } else if did_map || inval_owed {
                         // `inval_owed`: a fault on a block that is mapped, but the GPU may still have an old TLB entry
                         let pushed = match membar {
@@ -7390,6 +7441,17 @@ pub(super) fn update_policy(
     }
 }
 
+/// UvmCh timed out or became invalid while [`s5_teardown_block_post_flush`] waited for a copy of the block: its CPU
+/// pages are never freed, and its chunk is not released but quarantined. Returns whether there was one.
+fn leak_unfinished_copy(b: &BlockBacking, s5: &mut S5Block) -> bool {
+    b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
+    let Some(chunk) = s5.residency.vram_chunk else {
+        return false;
+    };
+    release_or_quarantine_vram_chunk_with_lru(chunk, Some(&mut s5.lru_slot), FlushOutcome::Failed);
+    true
+}
+
 /// Executes the post-invalidate teardown plan for one S5 block under `ManagedWrite` (exclusive ownership of `range`
 /// and `scratch` slot 0), strictly enforcing invariant I4 (`WaitUvmChTracker` -> `FreeCpuChunks` / `ReleaseVramChunk`
 /// or `QuarantineVramChunk`; never calling RM release under `managed_sem`).
@@ -7451,16 +7513,7 @@ fn s5_teardown_block_post_flush(
             mm::PlanStep::WaitUvmChTracker { target_payload } => {
                 if uvm_ch_wait_tracker(s5.last_ce_gpu_id, s5.last_ce_build, target_payload).is_err()
                 {
-                    // UvmCh timed out / became Invalid while waiting: never free CPU or release VRAM!
-                    b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
-                    if let Some(chunk) = s5.residency.vram_chunk {
-                        release_or_quarantine_vram_chunk_with_lru(
-                            chunk,
-                            Some(&mut s5.lru_slot),
-                            FlushOutcome::Failed,
-                        );
-                        cleared_vram = true;
-                    }
+                    cleared_vram |= leak_unfinished_copy(b, s5);
                     break;
                 }
             }
@@ -7499,6 +7552,14 @@ fn s5_teardown_block_post_flush(
     }
 
     if !remaining_live.is_empty() {
+        // A chunk without a page is given back or gets another block's data, and nobody asks for the ticket of the
+        // copy into it. That of a queued fault may still run.
+        if s5.residency.vram_chunk.is_some()
+            && s5.residency.gpu_resident.is_subset_of(closing)
+            && settle_ce_ticket(b, s5).is_err()
+        {
+            cleared_vram |= leak_unfinished_copy(b, s5);
+        }
         // Partial VMA close: clear dead pages from residency masks so invariants stay exact.
         for w in 0..8 {
             s5.residency.cpu_resident.words[w] &= !closing.words[w];
@@ -7781,36 +7842,78 @@ mod r13_tests {
             ce_build: 7,
             ce_payload: 100,
             slab_id: 42,
+            big: u32::MAX,
             prot: Protection::ReadWriteAtomic,
             by_fault: true,
         };
         (s5, pending)
     }
 
+    /// A migrate's entry gets its PTEs as a whole or not at all.
     #[test]
-    fn stage2_block_map_valid_rejects_stale_ce_leaked_and_existing_vid_map() {
-        let (mut s5, m) = make_s5_and_pending();
-        assert_eq!(stage2_block_map_valid(BLOCK_POPULATED, &s5, &m), (true, true));
+    fn stage2_maps_the_entry_of_a_migrate_as_a_whole() {
+        let (mut s5, mut m) = make_s5_and_pending();
+        m.by_fault = false;
+        let (all, none) = (PageMask::of_big_pages(u32::MAX), PageMask::empty());
+        let to_map = |s5: &S5Block| stage2_pages_to_map(BLOCK_POPULATED, s5, &m);
+        assert_eq!(to_map(&s5), (true, all));
 
-        // Re-migrated onto same (slab_id, phys_base) with newer CE payload: must NOT clear or map.
-        s5.residency.last_ce_payload = 101;
-        assert_eq!(stage2_block_map_valid(BLOCK_POPULATED, &s5, &m), (false, false));
+        // Another copy since, to the same chunk, or one that somebody waited for: must NOT clear or map.
+        for payload in [101, 0] {
+            s5.residency.last_ce_payload = payload;
+            assert_eq!(to_map(&s5), (false, none));
+        }
         s5.residency.last_ce_payload = 100;
 
         // Already mapped concurrently (e.g. ReadOnly SetAccessedBy): must NOT clobber.
         s5.residency.gpu_mapped_vid.set(0);
-        assert_eq!(stage2_block_map_valid(BLOCK_POPULATED, &s5, &m), (true, false));
+        assert_eq!(to_map(&s5), (true, none));
         s5.residency.gpu_mapped_vid.clear_all_in_place();
+        // the CPU took a page back
+        s5.residency.gpu_resident.clear(0);
+        assert_eq!(to_map(&s5), (true, none));
+    }
 
-        // BLOCK_LEAKED set: must NOT clear tracker or map.
-        assert_eq!(
-            stage2_block_map_valid(BLOCK_POPULATED | BLOCK_LEAKED, &s5, &m),
-            (false, false)
-        );
+    /// Of a fault's entry the pages get PTEs that are still there and have none.
+    #[test]
+    fn stage2_maps_what_is_left_of_the_entry_of_a_fault() {
+        let (mut s5, mut m) = make_s5_and_pending();
+        m.big = 1 << 3 | 1 << 9;
+        assert_eq!(m.first_va(), m.window + 3 * PAGE_64K);
+        s5.residency.gpu_resident = PageMask::of_big_pages(m.big | 1);
+        let to_map = |s5: &S5Block| stage2_pages_to_map(BLOCK_POPULATED, s5, &m);
+        assert_eq!(to_map(&s5), (true, PageMask::of_big_pages(m.big)));
+        // a neighbour with a PTE, then a page of its own with one
+        s5.residency.gpu_mapped_vid.set(0);
+        assert_eq!(to_map(&s5), (true, PageMask::of_big_pages(m.big)));
+        s5.residency.gpu_mapped_vid = PageMask::of_big_pages(1 << 9 | 1);
+        assert_eq!(to_map(&s5), (true, PageMask::of_big_pages(1 << 3)));
+        // the CPU took a page back, and has waited for the copies
+        s5.residency.gpu_resident.clear(3 * 16 + 15);
+        let mut left = PageMask::of_big_pages(1 << 3);
+        left.clear(3 * 16 + 15);
+        assert_eq!(to_map(&s5), (true, left));
+        s5.residency.last_ce_payload = 0;
+        assert_eq!(to_map(&s5), (false, left));
+        // a newer copy, which may still run
+        s5.residency.last_ce_payload = 101;
+        assert_eq!(to_map(&s5), (false, PageMask::empty()));
+    }
 
-        // Lost on session stop: tracker can clear if matched, but must NOT map.
-        s5.residency.lost_on_session_stop = true;
-        assert_eq!(stage2_block_map_valid(BLOCK_POPULATED, &s5, &m), (true, false));
+    /// Nor does any entry of a block get one whose memory is leaked, lost or another chunk since.
+    #[test]
+    fn stage2_maps_nothing_of_a_block_that_lost_its_memory() {
+        for by_fault in [false, true] {
+            let (mut s5, mut m) = make_s5_and_pending();
+            m.by_fault = by_fault;
+            let none = PageMask::empty();
+            assert_eq!(stage2_pages_to_map(BLOCK_POPULATED | BLOCK_LEAKED, &s5, &m), (false, none));
+            s5.residency.lost_on_session_stop = true;
+            assert_eq!(stage2_pages_to_map(BLOCK_POPULATED, &s5, &m), (true, none));
+            s5.residency.lost_on_session_stop = false;
+            m.slab_id += 1;
+            assert_eq!(stage2_pages_to_map(BLOCK_POPULATED, &s5, &m), (true, none));
+        }
     }
 
     /// A block whose copy to video memory still runs has no mapping to revoke, so nothing but a first copy that is not
@@ -10736,10 +10839,10 @@ mod r13_tests {
             (queued, m.moved(block))
         };
         // one, and then its neighbour
-        assert_eq!(faults(0, &[2]), (0, (vec![PAGE_64K], Migrates::big_pages(&[2]))));
+        assert_eq!(faults(0, &[2]), (1, (vec![PAGE_64K], Migrates::big_pages(&[2]))));
         assert_eq!(faults(0, &[3]), (0, (vec![2 * PAGE_64K, REST - 2 * PAGE_64K], FULL)));
         // two neighbours that are not one 128 KiB, then one that makes them so
-        assert_eq!(faults(1, &[3, 4]), (0, (vec![2 * PAGE_64K], Migrates::big_pages(&[3, 4]))));
+        assert_eq!(faults(1, &[3, 4]), (1, (vec![2 * PAGE_64K], Migrates::big_pages(&[3, 4]))));
         assert_eq!(faults(1, &[5]).1.1, FULL);
         // both at once
         assert_eq!(faults(2, &[2, 3]), (1, (vec![PAGE_2M], FULL)));
@@ -10835,8 +10938,8 @@ mod r13_tests {
         let only = |block| Op::InvalidateAt { at: Migrates::at(block), bytes: PAGE_2M };
         // the first fault makes the directory of 256 blocks
         assert_eq!(serve(&[(0, one)]), [Op::Invalidate]);
-        // 64 KiB of two blocks, a whole one whose PTE waits for its copy, and one with a table
-        assert_eq!(serve(&[(1, one), (2, FULL), (3, one)]), [only(1), only(3), only(2)]);
+        // 64 KiB of two blocks and a whole one between them, then one with a table
+        assert_eq!(serve(&[(1, one), (2, FULL), (3, one)]), [only(1), only(2), only(3)]);
         assert_eq!(serve(&[(1, Migrates::big_pages(&[9]))]), [only(1)]);
         assert_eq!(serve(&[(4, one), (256, one), (5, one)]), [Op::Invalidate]);
         assert_eq!(serve(&[(257, one)]), [only(257)]);
@@ -10855,6 +10958,222 @@ mod r13_tests {
         assert_eq!((batch.n_inval_pdbs, batch.inval_whole), (1, 1));
         batch.reset();
         assert_eq!(batch.push_invals(Migrates::GPU, None), Ok(false));
+    }
+
+    /// The faults of a batch hand over their copies one behind the other, also those that move 64 KiB of a block, and
+    /// none waits for its own. The page tables are there by then. A page gets its PTE when its copy is done.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn the_copies_of_a_fault_batch_overlap() {
+        let m = Migrates::touched(4, 1000);
+        // the last block begins behind its window
+        close_range(&mut ManagedWrite::lock(), Migrates::OWNER, Migrates::at(3), Migrates::at(3) + PAGE_64K);
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        batch.reset();
+        m.gpu.take_ops();
+        let pages = |block: u64| Migrates::big_pages(&[block as usize + 1, 9]);
+        let limit = m.gpu.limit();
+        limit.store(test_gpu::queued(Migrates::GPU), Ordering::SeqCst);
+        for block in 0..4 {
+            let served = Migrates::gpu_faults(m.tree, block, &pages(block), Some(&mut *batch));
+            assert_eq!((served, m.slot(block)), (BlockServiced::AllMapped, mm::SlotState::Table));
+        }
+        assert_eq!((Migrates::windows(batch), batch.n_inval_pdbs), (vec![0, 1, 2, 3], 0));
+        assert!((0..4).all(|block| !Migrates::mapped_pages(m.tree, block, &Migrates::big_pages(&[9]))));
+        assert!(Migrates::copy_sizes(&m.gpu.take_ops()).is_empty());
+        limit.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+        assert_eq!((batch.n_maps, batch.n_inval_windows), (0, 4));
+        assert_eq!(Migrates::copy_sizes(&m.gpu.take_ops()), [PAGE_64K; 8]);
+        for block in 0..3 {
+            assert_eq!(m.moved(block).1, pages(block));
+        }
+        assert!(Migrates::mapped_pages(m.tree, 3, &pages(3)));
+    }
+
+    /// Pages that the CPU took back or that were unmapped before the PTEs of their batch are written get none. What is
+    /// left of their entry in video memory does. Where its first page is unmapped the entry is not found, and the next
+    /// fault maps the others, without a copy.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_queued_part_of_a_block_that_went_gets_no_pte() {
+        let m = Migrates::up(&[2], 1000, 1000);
+        m.fill_pool();
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        batch.reset();
+        let (went, left) = (Migrates::big_pages(&[0]), Migrates::big_pages(&[8]));
+        for block in 0..2 {
+            let served = Migrates::gpu_faults(m.tree, block, &went.or(&left), Some(&mut *batch));
+            assert_eq!(served, BlockServiced::AllMapped);
+        }
+        // the new directory
+        assert_eq!((batch.n_maps, batch.push_invals(Migrates::GPU, None)), (2, Ok(true)));
+        m.cpu_fault(0);
+        close_range(&mut ManagedWrite::lock(), Migrates::OWNER, Migrates::at(1), Migrates::at(1) + PAGE_64K);
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+        assert_eq!((batch.n_maps, batch.n_inval_pdbs, batch.n_inval_windows), (0, 1, 1));
+        m.gpu.take_ops();
+        for block in 0..2 {
+            let mapped = |page: usize| {
+                let mut g = PtGuard::lock();
+                mm::translation(tree_at(&mut g, m.tree).unwrap(), Migrates::at(block), page).is_some()
+            };
+            assert!((0..PAGES_PER_BLOCK).all(|page| mapped(page) == (block == 0 && left.test(page))));
+            let served = Migrates::gpu_faults(m.tree, block, &left, Some(&mut *batch));
+            assert_eq!((served, batch.n_maps), (BlockServiced::AllMapped, 0));
+            assert!((0..PAGES_PER_BLOCK).all(|page| mapped(page) == left.test(page)));
+        }
+        assert!(Migrates::copy_sizes(&m.gpu.take_ops()).is_empty());
+    }
+
+    /// The CPU polls a page of a block of which the GPU needs others. The copy for the GPU takes the page along each
+    /// time, and the CPU has it back before the PTEs are written. The GPU gets the others all the same: were it all or
+    /// nothing, it would fault for ever. That holds for a part of a block and for a whole one, which then gets 4 KiB
+    /// PTEs.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_page_the_cpu_polls_does_not_keep_the_others_from_the_gpu() {
+        const POLLED: usize = 15;
+        for live in [16usize, 32] {
+            let m = Migrates::touched(1, 1000);
+            let end = Migrates::at(0) + live as u64 * PAGE_64K;
+            if end < Migrates::at(1) {
+                close_range(&mut ManagedWrite::lock(), Migrates::OWNER, end, Migrates::at(1));
+            }
+            let mut memory = migrate_window().unwrap();
+            let batch = memory.get();
+            batch.reset();
+            // more than half of every region, which brings the rest along
+            let needed = Migrates::big_pages(&Vec::from_iter((0..live).filter(|page| page % 16 < 9)));
+            assert_eq!(Migrates::gpu_faults(m.tree, 0, &needed, Some(&mut *batch)), BlockServiced::AllMapped);
+            let all = Vec::from_iter(0..live);
+            assert_eq!((batch.n_maps, PageMask::of_big_pages(batch.maps[0].big)), (1, Migrates::big_pages(&all)));
+            let polled = Migrates::at(0) + POLLED as u64 * PAGE_64K;
+            assert!(cpu_fault(Migrates::OWNER, ptr::dangling_mut(), polled, false) >= 0);
+            assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+            let others = Migrates::big_pages(&all).and_not(&Migrates::big_pages(&[POLLED]));
+            assert_eq!((m.moved(0).1, m.slot(0)), (others, mm::SlotState::Table));
+        }
+    }
+
+    /// What is left of a whole block needs a table when its PTEs are written. Without memory for it the entry is
+    /// skipped, and the other faults of the batch are not harmed. The next fault maps the block and copies only the
+    /// 64 KiB that the CPU took back.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_queued_block_without_memory_for_its_late_table_is_skipped() {
+        let m = Migrates::touched(2, 1000);
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        batch.reset();
+        for block in 0..2 {
+            assert_eq!(Migrates::gpu_faults(m.tree, block, &FULL, Some(&mut *batch)), BlockServiced::AllMapped);
+        }
+        assert_eq!(batch.n_maps, 2);
+        m.cpu_fault(0);
+        let oom = tests::PtAllocOomGuard::enable();
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+        drop(oom);
+        assert_eq!((m.marks(0), m.local()), (PageMask::empty(), vec![1]));
+        m.gpu.take_ops();
+        let one = Migrates::big_pages(&[5]);
+        assert_eq!(Migrates::gpu_faults(m.tree, 0, &one, None), BlockServiced::AllMapped);
+        assert!(Migrates::mapped_pages(m.tree, 0, &one));
+        assert_eq!(Migrates::copy_sizes(&m.gpu.take_ops()), [PAGE_64K]);
+    }
+
+    /// The only pages of a block in video memory are unmapped while their copy still runs. Nobody asks for the ticket
+    /// of a chunk without a page, so the close waits: the chunk may go to another block or back to RM right after it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_partial_close_waits_for_the_copy_into_the_chunk_it_leaves_empty() {
+        for lost in [false, true] {
+            let m = Migrates::touched(1, 1000);
+            let mut memory = migrate_window().unwrap();
+            let batch = memory.get();
+            batch.reset();
+            let (limit, before) = (m.gpu.limit(), test_gpu::queued(Migrates::GPU));
+            limit.store(before, Ordering::SeqCst);
+            let one = Migrates::big_pages(&[5]);
+            assert_eq!(Migrates::gpu_faults(m.tree, 0, &one, Some(&mut *batch)), BlockServiced::AllMapped);
+            assert_eq!((batch.n_maps, test_gpu::queued(Migrates::GPU)), (1, before + 1));
+            let closed = AtomicBool::new(false);
+            let early = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let at = Migrates::at(0) + 5 * PAGE_64K;
+                    close_range(&mut ManagedWrite::lock(), Migrates::OWNER, at, at + PAGE_64K);
+                    closed.store(true, Ordering::SeqCst);
+                });
+                std::thread::sleep(core::time::Duration::from_millis(50));
+                let early = closed.load(Ordering::SeqCst);
+                if lost {
+                    test_gpu::lose(Migrates::GPU);
+                } else {
+                    limit.store(u64::MAX, Ordering::SeqCst);
+                }
+                early
+            });
+            assert!(!early, "closed while the copy ran");
+            let state = m.with_block(0, |b, s5| {
+                let r = &s5.residency;
+                (b.flags() & BLOCK_LEAKED != 0, r.vram_chunk.is_some(), r.last_ce_payload == 0)
+            });
+            // a copy that may never have finished: the chunk is quarantined, the block's memory never freed
+            assert_eq!(state, if lost { (true, false, false) } else { (false, true, true) });
+            if !lost {
+                m.to_cpu(0);
+                assert!(m.chunk(0).is_none());
+                assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+                assert_eq!((batch.n_maps, m.marks(0)), (0, PageMask::empty()));
+            }
+        }
+    }
+
+    /// A block that had 64 KiB PTEs has a table, but not the one for the PTEs of a queued fault. That one is made ahead
+    /// too. Were there no memory for it when the PTEs are written, the pages would have marks but no PTEs.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_queued_fault_gets_its_4k_table_beside_a_64k_table() {
+        let m = Migrates::touched(1, 1000);
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        batch.reset();
+        let tables = |make: bool| {
+            let mut g = PtGuard::lock();
+            let tree = tree_at(&mut g, m.tree).unwrap();
+            let (p0, i0) = tree.pde0_of(Migrates::at(0)).unwrap();
+            if make {
+                assert!(tree.find_or_alloc_big_child(p0, i0).is_some());
+            }
+            (tree.find_big_child(p0, i0).is_some(), tree.find_child(p0, i0).is_some())
+        };
+        assert_eq!((tables(true), m.slot(0)), ((true, false), mm::SlotState::Table));
+        let one = Migrates::big_pages(&[5]);
+        let served = Migrates::gpu_faults(m.tree, 0, &one, Some(&mut *batch));
+        assert_eq!((served, batch.n_maps, tables(false)), (BlockServiced::AllMapped, 1, (true, true)));
+        assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+        assert_eq!(m.moved(0), (vec![PAGE_64K], one));
+    }
+
+    /// Without memory for its page table a fault is refused at once, as without a batch. When the PTEs of a batch are
+    /// written, an error would end the service for all of its faults.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_fault_without_memory_for_its_page_table_is_not_queued() {
+        let m = Migrates::touched(1, 1000);
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        batch.reset();
+        let one = Migrates::big_pages(&[5]);
+        let mut fault = || (Migrates::gpu_faults(m.tree, 0, &one, Some(&mut *batch)), batch.n_maps);
+        let oom = tests::PtAllocOomGuard::enable();
+        assert_eq!(fault(), (BlockServiced::FallbackPerFault, 0));
+        drop(oom);
+        // the copy is there already
+        assert_eq!(fault(), (BlockServiced::AllMapped, 0));
+        assert_eq!(m.moved(0), (vec![PAGE_64K], one));
     }
 
     /// An invalidate that did not complete, although the channel lives on, is not forgotten: the block is mapped, but
@@ -10883,6 +11202,7 @@ mod r13_tests {
             if batched {
                 let served = Migrates::gpu_faults(m.tree, 1, &one, Some(&mut *batch));
                 assert_eq!((served, root(None).1), (BlockServiced::AllMapped, false));
+                assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
                 assert!(batch.push_invals(Migrates::GPU, None).is_err());
             } else {
                 assert!(matches!(Migrates::gpu_faults(m.tree, 1, &one, None), BlockServiced::Failed(_)));
@@ -10891,6 +11211,7 @@ mod r13_tests {
             m.gpu.take_ops();
             for block in [1, 2] {
                 assert_eq!(Migrates::gpu_faults(m.tree, block, &one, Some(&mut *batch)), BlockServiced::AllMapped);
+                assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
                 assert_eq!(batch.push_invals(Migrates::GPU, None), Ok(true));
                 assert!(m.gpu.take_ops().contains(&Op::Invalidate), "{block}");
             }

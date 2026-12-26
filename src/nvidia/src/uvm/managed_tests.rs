@@ -17,6 +17,33 @@ fn stock_num_blocks(start: u64, end: u64) -> u64 {
 }
 
 #[test]
+fn a_mask_of_whole_64k_pages_fits_into_32_bits() {
+    for big in [0, 1, 1 << 31, 0x8001_0410, u32::MAX] {
+        let mask = PageMask::of_big_pages(big);
+        assert_eq!(mask.whole_big_pages(), Some(big));
+        for page in 0..PAGES_PER_BLOCK {
+            assert_eq!(
+                mask.test(page),
+                big >> (page / PAGES_PER_BIG_PAGE) & 1 != 0,
+                "{big:#x} {page}"
+            );
+        }
+    }
+    assert!(PageMask::of_big_pages(u32::MAX).is_full());
+    // a page less or more, at the first and the last page of a 64 KiB page and across two of them
+    for page in [0, 15, 16, 500, 511] {
+        let mut mask = PageMask::empty();
+        mask.set(page);
+        assert_eq!(mask.whole_big_pages(), None, "{page}");
+        let mut mask = PageMask::of_big_pages(u32::MAX);
+        mask.clear(page);
+        assert_eq!(mask.whole_big_pages(), None, "{page}");
+    }
+    let across = PageMask::of_region(BlockRegion::new(8, 24));
+    assert_eq!(across.whole_big_pages(), None);
+}
+
+#[test]
 fn block_geometry_matches_stock_formulas() {
     let cases = [
         (0x7f00_0000_0000u64, 16 * MIB),      // aligned, 8 full blocks
