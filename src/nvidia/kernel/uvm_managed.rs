@@ -10731,11 +10731,11 @@ mod r13_tests {
         assert_eq!(m.gpu.take_ops().iter().filter(|op| **op == Op::Invalidate).count(), 3);
     }
 
-    /// Page tables in video memory are read over PCIe. A migrate reads one entry per block, the slot, also to find the old
-    /// tables of a pass and for blocks that are there already.
+    /// Page tables in video memory are read over PCIe. A migrate reads only the slots with a 2 MiB PTE: those of blocks
+    /// that are there already. It knows that the others are empty, also where it takes old tables out.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn a_migrate_reads_one_entry_of_the_page_tables_per_block() {
+    fn a_migrate_reads_no_entry_of_the_page_tables_that_is_empty() {
         let _vid = tests::fake_vid_mem::install(Migrates::GPU, 1, 64);
         let m = Migrates::touched(16, 1000);
         let reads = || {
@@ -10743,10 +10743,9 @@ mod r13_tests {
             assert_eq!(Migrates::bare_pass(16), status::OK);
             tests::fake_vid_mem::with(|fake| fake.reads)
         };
-        // and one more before it writes a PTE
-        assert_eq!((reads(), reads()), (2 * 16, 16));
+        assert_eq!((reads(), reads()), (0, 16));
         m.cpu_takes_a_page_of(0..16);
-        assert_eq!(reads(), 2 * 16);
+        assert_eq!(reads(), 0);
         assert_eq!(m.local(), Vec::from_iter(0..16));
         // the tables go back to their allocator
         unsafe { with_rmapi_lock(|| drop(m)) };

@@ -257,12 +257,13 @@ struct PtPage {
     /// tables (`pages`), lazily allocated on first 64 KiB mapping so pure 2M/4K/managed trees
     /// pay zero extra allocation and `find_big_child` is a single null check.
     big_children: *mut u32,
-    /// For a leaf page table (`level == 4`): 512-bit bitmap (`[u64; 8]`) whose bit `i` is set
-    /// whenever entry `i` (`offset = i * 8`) may be non-zero. Maintained fail-closed by
+    /// For PDE0 (level 3) and a leaf page table (level 4): 512-bit bitmap (`[u64; 8]`) whose bit
+    /// `i` is set whenever word `i` (`offset = i * 8`) may be non-zero. Maintained fail-closed by
     /// [`SysmemPageTree::write64`], [`SysmemPageTree::write64_batch`], and
-    /// [`SysmemPageTree::zero64_batch`] so [`SysmemPageTree::small_chunk_empty`] runs in O(1)
-    /// without BAR1 MMIO reads. Null for directories.
-    small_nonzero: *mut u64,
+    /// [`SysmemPageTree::zero64_batch`], the only writers of a table, so that
+    /// [`SysmemPageTree::read64`] and [`SysmemPageTree::small_chunk_empty`] need no BAR1 MMIO read
+    /// for an empty word. Null for the directories above PDE0, and without memory for it.
+    nonzero: *mut u64,
     level: u8,
     coherent: bool,
     /// Not 0: in the GPU's kernel-side video memory (`phys` is its FB address, `cpu` null), stock's default page-table
@@ -278,14 +279,22 @@ impl PtPage {
         self.vid_gen != 0
     }
 
+    /// Word `idx` of this table is 0 ([`Self::nonzero`]). `false`: it may be anything.
+    #[inline]
+    fn known_zero(&self, idx: usize) -> bool {
+        !self.nonzero.is_null()
+            && idx < 512
+            && unsafe { *self.nonzero.add(idx >> 6) } >> (idx & 63) & 1 == 0
+    }
+
     #[inline]
     fn set_nonzero_bit(&self, idx: usize, nonzero: bool) {
-        if self.small_nonzero.is_null() || idx >= 512 {
+        if self.nonzero.is_null() || idx >= 512 {
             return;
         }
         let bit = 1u64 << (idx & 63);
         unsafe {
-            let word = self.small_nonzero.add(idx >> 6);
+            let word = self.nonzero.add(idx >> 6);
             if nonzero {
                 *word |= bit;
             } else {
@@ -296,7 +305,7 @@ impl PtPage {
 
     #[inline]
     fn update_nonzero_batch(&self, first_idx: usize, vals: &[u64], clear_zeros: bool) {
-        if self.small_nonzero.is_null() {
+        if self.nonzero.is_null() {
             return;
         }
         for (k, &v) in vals.iter().enumerate() {
@@ -314,7 +323,7 @@ impl PtPage {
 
     #[inline]
     fn clear_nonzero_range(&self, start: usize, count: usize) {
-        if self.small_nonzero.is_null() || count == 0 || start >= 512 {
+        if self.nonzero.is_null() || count == 0 || start >= 512 {
             return;
         }
         let end = start.saturating_add(count).min(512);
@@ -328,7 +337,7 @@ impl PtPage {
             } else {
                 ((1u64 << take) - 1) << bit_off
             };
-            unsafe { *self.small_nonzero.add(w) &= !mask };
+            unsafe { *self.nonzero.add(w) &= !mask };
             idx += take;
         }
     }
@@ -696,7 +705,7 @@ impl SysmemPageTree {
             children,
             pending_split,
             big_children: ptr::null_mut(),
-            small_nonzero: ptr::null_mut(),
+            nonzero: ptr::null_mut(),
             level,
             coherent: false,
             vid_gen: 0,
@@ -719,10 +728,10 @@ impl SysmemPageTree {
             free_children(children);
             return None;
         }
-        if level == 4 {
-            // Best-effort O(1) occupancy bitmap; if allocation returns null under OOM,
-            // `small_chunk_empty` falls back cleanly to the exact 16-entry `read64` scan.
-            page.small_nonzero = alloc_bitmap_512();
+        if level >= 3 {
+            // Best-effort occupancy bitmap; if allocation returns null under OOM, `read64` and
+            // `small_chunk_empty` fall back cleanly to reading the table.
+            page.nonzero = alloc_bitmap_512();
         }
         if vid.is_some() {
             self.vid = vid;
@@ -1018,7 +1027,7 @@ impl SysmemPageTree {
     /// Frees one table's DMA/vidmem page and child, 64 KiB child, pending-split, and occupancy arrays.
     fn release_page(&self, page: &PtPage) {
         self.free_table(page);
-        free_children(page.small_nonzero.cast());
+        free_children(page.nonzero.cast());
         free_children(page.pending_split.cast());
         free_children(page.big_children);
         free_children(page.children);
@@ -1856,8 +1865,8 @@ impl SysmemPageTree {
         } else if page.cpu.is_null() {
             return false;
         }
-        if !page.small_nonzero.is_null() && (base_ip & 0xf) == 0 {
-            let word = unsafe { *page.small_nonzero.add((base_ip >> 6) as usize) };
+        if !page.nonzero.is_null() && (base_ip & 0xf) == 0 {
+            let word = unsafe { *page.nonzero.add((base_ip >> 6) as usize) };
             return ((word >> (base_ip & 63)) & 0xffff) == 0;
         }
         for sub in 0..16u32 {
@@ -2134,6 +2143,11 @@ impl SysmemPageTree {
     /// `None`: no such table, `offset` is past it or not 8-byte aligned, or a video-memory table whose BAR1 window
     /// did not return the bytes ([`vid_pt_rd64`]). A video-memory table has a null `cpu` pointer. `None` is not an
     /// empty entry: a caller that cannot read must not treat the slot as clear.
+    ///
+    /// A read of video memory goes over PCIe and takes about 0.6 us, so a word known to be 0 ([`PtPage::nonzero`]) is
+    /// not read. Every GPU fault asks twice for the low half of its PDE0 entry, which is 0 unless the entry has a
+    /// 2 MiB PTE or a 64 KiB table. Stock never reads its tables: it keeps their state beside the block
+    /// (`uvm_va_block_gpu_state_t`, uvm_va_block.h).
     fn read64(&self, page_idx: usize, offset: u32) -> Option<u64> {
         let page = self.pages.as_slice().get(page_idx)?;
         if offset > 4096 - 8 || offset % 8 != 0 {
@@ -2147,6 +2161,11 @@ impl SysmemPageTree {
                 || (rmapi_lock_held() && vid_generation(self.gpu_id) != Some(page.vid_gen))
             {
                 return None;
+            }
+            if page.known_zero((offset >> 3) as usize) {
+                #[cfg(all(test, not(nv_rs_edu_guest)))]
+                vid_mem::assert_zero(&area.window, page.phys + u64::from(offset));
+                return Some(0);
             }
             return vid_pt_rd64(&area.window, page.phys + u64::from(offset));
         }
@@ -9791,6 +9810,14 @@ mod tests {
                 Some(fake.words[word])
             })
         }
+
+        /// The word at `pa`, which a tree does not read because it knows that it is 0 (`PtPage::known_zero`), is 0.
+        pub(crate) fn assert_zero(window: &PtWindow, pa: u64) {
+            on(window.gpu, |fake| {
+                assert_eq!(fake.words[((pa - BASE) / 8) as usize], 0, "{pa:#x}");
+                Some(())
+            });
+        }
     }
 
     /// A tree of `gpu` with its root made under the RM API lock.
@@ -10370,6 +10397,63 @@ mod tests {
         assert_eq!(unmapped, pde0_split::Unmap4k::Unreadable);
         assert_eq!(tree.pages.len(), pages);
         fake_vid_mem::with(|fake| assert_eq!(fake.words, before));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// A word of a table in video memory that must be 0 is not read over PCIe. One that may be anything is: it holds an
+    /// entry, or a write of it failed, or there was no memory to remember. A table out of reach has no empty words.
+    #[test]
+    fn an_empty_word_of_a_video_memory_table_is_not_read() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let pte = pte_2m(0x20_0000);
+        let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, pte);
+        let (p0, slot) = tree.pde0_of(VA).unwrap();
+        // the low half of a PDE0 entry, and how many reads it took
+        let low = |tree: &SysmemPageTree, slot: u16| {
+            fake_vid_mem::with(|fake| fake.reads = 0);
+            let low = unsafe { with_rmapi_lock(|| tree.pde0_low(p0, slot)) };
+            (low, fake_vid_mem::with(|fake| fake.reads))
+        };
+        let fail_writes = |fail| fake_vid_mem::with(|fake| fake.fail_writes = fail);
+        assert_eq!((low(&tree, slot), low(&tree, slot + 1)), ((Some(pte), 1), (Some(0), 0)));
+        fake_vid_mem::with(|fake| fake.fail_reads = true);
+        assert_eq!((low(&tree, slot), low(&tree, slot + 1)), ((None, 1), (Some(0), 0)));
+        fake_vid_mem::with(|fake| fake.fail_reads = false);
+
+        // a clear that failed left the PTE, a store that failed may have left anything
+        fail_writes(true);
+        tree.clear_pde0(p0, slot);
+        assert!(!tree.write64(p0, u32::from(slot + 1) * 16, pte));
+        assert!(!tree.write64_batch(p0, u32::from(slot + 2) * 16, &[pte, 0]));
+        fail_writes(false);
+        assert_eq!(low(&tree, slot), (Some(pte), 1));
+        assert_eq!([slot + 1, slot + 2].map(|slot| low(&tree, slot)), [(Some(0), 1); 2]);
+        assert!(tree.zero64_batch(p0, u32::from(slot) * 16, 6));
+        assert_eq!([slot, slot + 1, slot + 2].map(|slot| low(&tree, slot)), [(Some(0), 0); 3]);
+
+        // a 4 KiB table leaves the low half 0, a 64 KiB table does not
+        unsafe {
+            with_rmapi_lock(|| {
+                assert!(tree.attach_small_table(p0, slot).is_some());
+                assert!(tree.find_or_alloc_big_child(p0, slot + 1).is_some());
+            });
+        }
+        assert_eq!(low(&tree, slot), (Some(0), 0));
+        assert!(matches!(low(&tree, slot + 1), (Some(pde), 1) if pde != 0));
+
+        let known = mem::replace(&mut tree.pages.as_mut_slice()[p0].nonzero, ptr::null_mut());
+        assert_eq!(low(&tree, slot), (Some(0), 1));
+        tree.pages.as_mut_slice()[p0].nonzero = known;
+
+        // another allocator has the page now; and the video memory is gone
+        fake_vid_mem::with(|fake| fake.generation = 2);
+        assert_eq!(low(&tree, slot), (None, 0));
+        fake_vid_mem::with(|fake| fake.generation = 1);
+        let area = tree.vid.take();
+        assert_eq!(low(&tree, slot), (None, 0));
+        tree.vid = area;
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
@@ -14507,7 +14591,7 @@ mod tests {
         fake_vid_mem::with(|f| assert_eq!(f.reads, 0));
 
         // 4. Remapping chunk 0 with a 64 KiB-contiguous run promotes into big_pt[0] with 0 BAR1 reads
-        //    in small_chunk_empty (only PDE0 low check may read once on alloc_big_child_with_pte).
+        //    in small_chunk_empty.
         let phys_64k = 0x6_0000_0000u64;
         unsafe {
             with_rmapi_lock(|| {
@@ -14535,7 +14619,7 @@ mod tests {
             tree.read64(bp, 0).unwrap(),
             expected_sysmem_pte(phys_64k, false)
         );
-        // Only 1 read from alloc_big_child_with_pte's pde0_low check + 1 read in assert above (0 from small_chunk_empty).
+        // The read in the assert above; neither small_chunk_empty nor the check of the empty PDE0 half needs one.
         fake_vid_mem::with(|f| assert!(f.reads <= 3, "unexpected BAR1 reads: {}", f.reads));
 
         // 5. Fail-closed invariants on write failure:
@@ -14698,8 +14782,8 @@ mod tests {
             assert_eq!(f.scalar_writes, 0);
             // 2 big batches (chunks 1..4, 5..9) + 1 small batch (chunk 4) = 3 total batch writes.
             assert_eq!(f.batch_writes, 3);
-            // Only 1 read for big_pt[4] check on the 4 KiB fallback chunk; 0 reads from small_chunk_empty.
-            assert_eq!(f.reads, 1);
+            // big_pt[4], which the 4 KiB fallback chunk checks, was cleared above; 0 reads from small_chunk_empty.
+            assert_eq!(f.reads, 0);
         });
         for rel in [0u64, 1, 2, 4, 5, 6, 7] {
             let abs = (rel + 1) as u32;
@@ -15717,7 +15801,7 @@ mod r13_tests {
                 children,
                 big_children,
                 pending_split: ptr::null_mut(),
-                small_nonzero: ptr::null_mut(),
+                nonzero: ptr::null_mut(),
                 level: 3,
                 coherent: true,
                 vid_gen: 0,
