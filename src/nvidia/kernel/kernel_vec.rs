@@ -701,6 +701,8 @@ mod tests {
         fn alloc(bytes: usize) -> *mut c_void {
             let block = UvmHeap::alloc(bytes + 32).cast::<u8>();
             assert!(!block.is_null());
+            // SAFETY: the block has room for the size (16 bytes), the `bytes` to give out and the
+            // guard, and `UvmHeap` aligns it for a `usize`.
             unsafe {
                 block.cast::<usize>().write(bytes);
                 block
@@ -711,6 +713,8 @@ mod tests {
             }
         }
         unsafe fn free(pointer: *mut c_void) {
+            // SAFETY: the caller passes a pointer that `alloc` returned, once. So the block begins 16
+            // bytes before it, with the size, and the guard follows the `bytes`.
             unsafe {
                 let block = pointer.cast::<u8>().sub(16);
                 let bytes = block.cast::<usize>().read();
