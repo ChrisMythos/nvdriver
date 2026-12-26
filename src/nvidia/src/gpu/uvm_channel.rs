@@ -851,8 +851,57 @@ pub const fn invalidate_membar(update: super::gsp_client::PteUpdate) -> uvm_push
 /// batch passes the depth of the biggest page size it changed (`tlb_batch_flush_invalidate_all`, uvm_tlb_batch.c:
 /// 80-87; `page_table_depth_ampere`, uvm_ampere_mmu.c:39-48: 3 for 2 MiB, 4 for 4 KiB and 64 KiB), which never names
 /// a higher level than this; the managed path does not record which levels a change touched (PDE0 splits and merges,
-/// new directories), so the widest is invalidated, as the worker's VF invalidate does (no level field).
+/// new directories), so the widest is invalidated, as the worker's VF invalidate does (no level field). In an
+/// invalidate of one window ([`UpgradeInval`]) it takes the directory entries above that window along.
 pub const INVALIDATE_DEPTH: u32 = 0;
+
+/// The TLB invalidates after PTEs were written that allow more than the ones they replaced. One that is missing makes
+/// the GPU fault again; it cannot reach freed memory. The GPU keeps the entries of all other addresses.
+///
+/// Stock invalidates each block's PTEs by themselves in the push that writes them (`tlb_batch_flush_invalidate_per_va`,
+/// uvm_tlb_batch.c:47-78), and a whole VA space only for more than 4 parts of one block (uvm_tlb_batch.h:36) or for new
+/// directories (uvm_mmu.c:741, 825). Not for the page tables of Hopper and Blackwell, which have one level more.
+pub struct UpgradeInval<'a> {
+    /// The VA spaces; at most 16.
+    pub pdbs: &'a [uvm_push::Phys],
+    /// Bit i: `pdbs[i]` is invalidated whole.
+    pub whole: u16,
+    /// Else only these 2 MiB windows of it: the address, and in the low bits the index in `pdbs`.
+    pub windows: &'a [u64],
+}
+
+impl UpgradeInval<'_> {
+    const WINDOW: u64 = 2 << 20;
+
+    /// A window goes with [`INVALIDATE_DEPTH`], where stock names depth 3 (UP_TO_PDE0). "The PDE caches covering the
+    /// specified VA range" go from the depth down (uvm_hal.h:118-144), so an old entry for a directory above the window
+    /// goes too. Whoever linked that directory may not have invalidated yet, or never will, because there was no memory
+    /// for the page table below it. With depth 3 the GPU could then fault on the window without end.
+    pub fn encode<S: uvm_push::Sink>(&self, p: &mut uvm_push::Push<S>) -> uvm_push::Result<()> {
+        use uvm_push::{Membar, PushError};
+        let is_whole = |i: usize| {
+            let bit = 1u16.checked_shl(i as u32);
+            bit.is_some_and(|bit| self.whole & bit != 0)
+        };
+        let root = |i: usize| {
+            let pdb = self.pdbs.get(i);
+            pdb.and_then(|pdb| invalidate_pdb(pdb.address, pdb.aperture))
+                .ok_or(PushError::Invalid)
+        };
+        for i in (0..self.pdbs.len()).filter(|&i| is_whole(i)) {
+            p.tlb_invalidate_all(root(i)?, INVALIDATE_DEPTH, Membar::None)?;
+        }
+        for &window in self.windows {
+            let i = (window % Self::WINDOW) as usize;
+            let at = window & !(Self::WINDOW - 1);
+            if !is_whole(i) {
+                let (depth, bytes) = (INVALIDATE_DEPTH, Self::WINDOW);
+                p.tlb_invalidate_va(root(i)?, depth, at, bytes, bytes, Membar::None)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The PDB aperture of a UVM page tree matching `SET_PAGE_DIRECTORY` (`!root_vid` = sysmem):
 /// [`uvm_push::Aperture::Vid`] (`MEM_OP_C_TLB_INVALIDATE_PDB_APERTURE_VID_MEM = 0`) when the root page

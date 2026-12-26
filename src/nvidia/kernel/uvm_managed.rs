@@ -2369,7 +2369,9 @@ pub(crate) fn service_fault(
 /// draining Stage 2 (heap-allocated inside `uvm_r620::Faults`, zero kernel stack usage).
 pub(crate) const FAULT_BATCH_MAX_MAPS: usize = 64;
 /// Stage O8a: maximum distinct PDBs queued for coalesced Upgrade TLB invalidation in one batch.
-pub(crate) const FAULT_BATCH_MAX_INVAL_PDBS: usize = 16;
+const FAULT_BATCH_MAX_INVAL_PDBS: usize = 16;
+/// The most 2 MiB windows a batch invalidates one by one: every fault of it may be in another one.
+const FAULT_BATCH_MAX_INVAL_WINDOWS: usize = nv_rs_core::uvm::r620_faults::MAX_BATCH;
 /// The copies a migrate has queued at most. One of 2 MiB takes about 82 us and the CPU's work for the next block about
 /// 5 us, so 8 keep the copy engine busy while the thread is scheduled away for up to 0.5 ms. Everything else on the
 /// channel (replays, invalidates, CPU faults) waits behind them.
@@ -2399,8 +2401,12 @@ pub(crate) struct PendingBlockMap {
 pub(crate) struct FaultBatchState {
     pub maps: [PendingBlockMap; FAULT_BATCH_MAX_MAPS],
     pub n_maps: usize,
-    pub inval_pdbs: [uvm_push::Phys; FAULT_BATCH_MAX_INVAL_PDBS],
+    /// What [`Self::push_invals`] invalidates, as [`uvm_channel::UpgradeInval`] has it.
+    inval_pdbs: [uvm_push::Phys; FAULT_BATCH_MAX_INVAL_PDBS],
     pub n_inval_pdbs: usize,
+    inval_whole: u16,
+    inval_windows: [u64; FAULT_BATCH_MAX_INVAL_WINDOWS],
+    n_inval_windows: usize,
     /// The blocks whose PTEs to video memory [`merge_ahead`] took: bit n is the n-th window from `merged_from` on.
     merged: u32,
     merged_from: u64,
@@ -2409,8 +2415,12 @@ pub(crate) struct FaultBatchState {
 impl FaultBatchState {
     pub(crate) fn reset(&mut self) {
         self.n_maps = 0;
-        self.n_inval_pdbs = 0;
+        self.forget_invals();
         self.merged = 0;
+    }
+
+    fn forget_invals(&mut self) {
+        (self.n_inval_pdbs, self.n_inval_windows, self.inval_whole) = (0, 0, 0);
     }
 
     fn merged_ahead(&self, window: u64) -> bool {
@@ -2418,31 +2428,71 @@ impl FaultBatchState {
         n < u64::from(u32::BITS) && self.merged >> n & 1 != 0
     }
 
-    /// Deduplicates `pdb` into `inval_pdbs` so all Upgrade mappings for the same GPU VA space
-    /// coalesce into ONE `tlb_invalidate_all` fused with the batch `replay_faults` push.
-    pub(crate) fn record_inval_pdb(&mut self, gpu_id: u32, pdb: uvm_push::Phys) -> Result<(), i32> {
+    /// Notes that PTEs of the GPU VA space `pdb` allow more now, those of the 2 MiB `window` or any (`None`,
+    /// [`SysmemPageTree::upgrade_scope`]). All that is noted goes into one push with the replay of the batch
+    /// ([`Self::push_invals`]).
+    pub(crate) fn record_inval(
+        &mut self,
+        gpu_id: u32,
+        pdb: uvm_push::Phys,
+        window: Option<u64>,
+    ) -> Result<(), i32> {
         if pdb.address == 0 {
             return Ok(());
         }
         let n = self.n_inval_pdbs.min(FAULT_BATCH_MAX_INVAL_PDBS);
-        for &existing in &self.inval_pdbs[..n] {
-            if existing == pdb {
-                return Ok(());
+        let i = match self.inval_pdbs[..n].iter().position(|known| *known == pdb) {
+            Some(i) => i,
+            None => {
+                let i = if n < FAULT_BATCH_MAX_INVAL_PDBS {
+                    n
+                } else {
+                    self.push_invals(gpu_id, None)?;
+                    0
+                };
+                self.inval_pdbs[i] = pdb;
+                self.n_inval_pdbs = i + 1;
+                i
             }
+        };
+        let (bit, w) = (1u16 << i, self.n_inval_windows);
+        match window {
+            Some(window) if self.inval_whole & bit == 0 && w < FAULT_BATCH_MAX_INVAL_WINDOWS => {
+                self.inval_windows[w] = window | i as u64;
+                self.n_inval_windows = w + 1;
+            }
+            _ => self.inval_whole |= bit,
         }
-        if n >= FAULT_BATCH_MAX_INVAL_PDBS {
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::ga10x_uvmch::push_inval_and_replay(gpu_id, &self.inval_pdbs[..n], None)?;
-            #[cfg(nv_rs_edu_guest)]
-            let _ = gpu_id;
-            self.n_inval_pdbs = 0;
-            self.inval_pdbs[0] = pdb;
-            self.n_inval_pdbs = 1;
-            return Ok(());
-        }
-        self.inval_pdbs[n] = pdb;
-        self.n_inval_pdbs = n + 1;
         Ok(())
+    }
+
+    /// Pushes the noted invalidates with `replay` behind them and forgets them. `false`: there was none, and nothing
+    /// was pushed.
+    pub(crate) fn push_invals(
+        &mut self,
+        gpu_id: u32,
+        replay: Option<uvm_push::Replay>,
+    ) -> Result<bool, i32> {
+        let n = self.n_inval_pdbs.min(FAULT_BATCH_MAX_INVAL_PDBS);
+        if n == 0 {
+            return Ok(false);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let pushed = {
+            let inval = uvm_channel::UpgradeInval {
+                pdbs: &self.inval_pdbs[..n],
+                whole: self.inval_whole,
+                windows: &self.inval_windows[..self.n_inval_windows.min(FAULT_BATCH_MAX_INVAL_WINDOWS)],
+            };
+            crate::ga10x_uvmch::push_inval_and_replay(gpu_id, &inval, replay)
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let pushed = {
+            let _ = (gpu_id, replay, &self.inval_windows);
+            Ok(())
+        };
+        self.forget_invals();
+        pushed.map(|()| true)
     }
 
     pub(crate) fn push_pending_map(&mut self, map: PendingBlockMap) -> bool {
@@ -2499,9 +2549,9 @@ fn stage2_block_map_valid(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> (boo
 
 /// Stage 2 of the O8a CE pipeline: waits for each queued async CE DMA in FIFO order (overlapping CPU 2 MiB VID PTE
 /// installation of earlier blocks with remaining in-flight CE DMAs), strictly installing each VID PTE only AFTER its CE
-/// DMA completes (zero stale-PTE race), clearing `last_ce_payload` on completion, and recording each mapped PDB into
-/// `batch.inval_pdbs`. The newest `keep` entries stay queued, moved to the front. An error does not stop it: the blocks
-/// behind it are finished too.
+/// DMA completes (zero stale-PTE race), clearing `last_ce_payload` on completion, and noting the invalidate of each in
+/// `batch` ([`FaultBatchState::record_inval`]). The newest `keep` entries stay queued, moved to the front. An error
+/// does not stop it: the blocks behind it are finished too.
 ///
 /// A block that was taken back meanwhile (CPU fault, eviction) is skipped. For one that a GPU fault was served for, a
 /// migrate looks again and maps what is missing, as stock's second pass does (uvm_migrate.c:640-690): the fault may have
@@ -2548,7 +2598,7 @@ pub(crate) fn finish_fault_batch_maps(
             first_err.get_or_insert(failed(err.errno));
             continue;
         }
-        let mut mapped_pdb: Option<uvm_push::Phys> = None;
+        let mut mapped: Option<(uvm_push::Phys, Option<u64>)> = None;
         {
             let r = ManagedRead::lock();
             let table = ranges(&r);
@@ -2566,6 +2616,8 @@ pub(crate) fn finish_fault_batch_maps(
                         s5.last_ce_build = 0;
                     }
                     if still_valid {
+                        let scope = find_tree_mut(&mut PtGuard::lock(), m.token)
+                            .and_then(|tree| tree.upgrade_scope(m.window));
                         let map_res = map_2m_or_4k(mm::PteSize::Pte2M, |size| {
                             map_vid_into_tree(
                                 b,
@@ -2584,7 +2636,7 @@ pub(crate) fn finish_fault_batch_maps(
                                 if m.by_fault {
                                     SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
                                 }
-                                mapped_pdb = Some(m.pdb);
+                                mapped = Some((m.pdb, scope));
                             }
                             Err(-19) => {}
                             Err(e) => {
@@ -2607,8 +2659,8 @@ pub(crate) fn finish_fault_batch_maps(
                 }
             }
         }
-        if let Some(pdb) = mapped_pdb
-            && let Err(e) = batch.record_inval_pdb(gpu_id, pdb)
+        if let Some((pdb, scope)) = mapped
+            && let Err(e) = batch.record_inval(gpu_id, pdb, scope)
         {
             first_err.get_or_insert(failed(e));
         }
@@ -2771,7 +2823,7 @@ pub(crate) fn service_fault_block(
         }
     }
     if let Some(bs) = batch {
-        match bs.record_inval_pdb(gpu_id, tree_pdb) {
+        match bs.record_inval(gpu_id, tree_pdb, None) {
             Ok(()) => {
                 SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
                 BlockServiced::AllMapped
@@ -5521,7 +5573,7 @@ fn execute_make_resident_gpu_inner(
             scratch.target = b.live_mask;
         }
         let target_live = scratch.target.and(&b.live_mask);
-        let Some((target_slot, target_mapped, pdb, can_queue, inval_held)) = ({
+        let Some((target_slot, target_mapped, pdb, can_queue, inval_held, scope)) = ({
             let mut g = PtGuard::lock();
             find_tree_mut(&mut g, token).and_then(|t| {
                 if let Some(exp) = expected_pdb
@@ -5542,7 +5594,8 @@ fn execute_make_resident_gpu_inner(
                 // the pass. A slot that loses its 4 KiB table takes no PTE while any such table is being invalidated.
                 let can_queue = is_fault_service
                     || slot != mm::SlotState::Table && !table_needs_rm(t, block.window(), true);
-                Some((slot, mapped, t.pdb(), can_queue, t.migrate_inval_held))
+                let scope = t.upgrade_scope(block.window());
+                Some((slot, mapped, t.pdb(), can_queue, t.migrate_inval_held, scope))
             })
         }) else {
             return S5ExecOutcome::Gone;
@@ -5912,7 +5965,7 @@ fn execute_make_resident_gpu_inner(
                         {
                             // Left to the replay of the batch or to the end of the migrate. The PTEs only allow more
                             // than the ones they replaced, so an old TLB entry can do no more than make the GPU fault.
-                            if let Err(e) = bs.record_inval_pdb(gpu_id, pdb) {
+                            if let Err(e) = bs.record_inval(gpu_id, pdb, scope) {
                                 return S5ExecOutcome::ChannelErr(e);
                             }
                         } else {
@@ -6376,7 +6429,7 @@ fn execute_policy_sysmem_fault(
         && s5.residency.cpu_resident.is_full()
         && s5.residency.cpu_chunk_order9
         && SYS_2M.load(Ordering::Relaxed) != 0;
-    let target_slot = {
+    let (target_slot, scope) = {
         let mut g = PtGuard::lock();
         let Some(tree) = find_tree_mut(&mut g, token) else {
             return S5ExecOutcome::Gone;
@@ -6384,7 +6437,7 @@ fn execute_policy_sysmem_fault(
         if tree.is_detached() || tree.pdb() != pdb {
             return S5ExecOutcome::Gone;
         }
-        tree.slot(block.window())
+        (tree.slot(block.window()), tree.upgrade_scope(block.window()))
     };
     if full_sys && target_slot == mm::SlotState::Table {
         match merge_prepare_2m_pushed(token, Some(pdb), block.window()) {
@@ -6416,7 +6469,7 @@ fn execute_policy_sysmem_fault(
         Err(_) => return S5ExecOutcome::NoMemory,
     }
     if let Some(bs) = batch {
-        match bs.record_inval_pdb(gpu_id, pdb) {
+        match bs.record_inval(gpu_id, pdb, scope) {
             Ok(()) => {
                 SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
                 S5ExecOutcome::Done
@@ -7012,7 +7065,7 @@ fn execute_set_accessed_by(
 }
 
 /// How far [`prefetch`] came. A migrate with a window notes there that an invalidate is owed
-/// ([`FaultBatchState::record_inval_pdb`]).
+/// ([`FaultBatchState::record_inval`]).
 pub(super) enum Prefetched {
     /// To the end. `true`: PTEs were written and their invalidate is still owed.
     All(bool),
@@ -10780,6 +10833,56 @@ mod r13_tests {
         assert_eq!(m.moved(2), (vec![PAGE_64K], Migrates::big_pages(&[9])));
         assert_eq!(Migrates::gpu_faults(m.tree, 2, &Migrates::big_pages(&[2, 3]), None), BlockServiced::AllMapped);
         assert_eq!(m.moved(2), (vec![2 * PAGE_64K], Migrates::big_pages(&[2, 3, 9])));
+    }
+
+    /// The replay of a fault batch invalidates the blocks that got PTEs and leaves the GPU its other TLB entries, as in
+    /// stock (uvm_tlb_batch.c:47-78). All of the VA space goes with a new page directory and beside a migrate that
+    /// holds its invalidate back.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_fault_batch_invalidates_only_the_blocks_it_mapped() {
+        let m = Migrates::up(&[300], 1000, 1000);
+        m.fill_pool();
+        let mut memory = migrate_window().unwrap();
+        let batch = memory.get();
+        let mut serve = |faults: &[(u64, PageMask)]| {
+            batch.reset();
+            for (block, pages) in faults {
+                let served = Migrates::gpu_faults(m.tree, *block, pages, Some(&mut *batch));
+                assert_eq!(served, BlockServiced::AllMapped);
+            }
+            assert_eq!(finish_fault_batch_maps(Migrates::GPU, batch, 0), Ok(()));
+            m.gpu.take_ops();
+            assert_eq!(batch.push_invals(Migrates::GPU, Some(uvm_push::Replay::Start)), Ok(true));
+            assert_eq!(batch.push_invals(Migrates::GPU, Some(uvm_push::Replay::Start)), Ok(false));
+            let mut ops = m.gpu.take_ops();
+            assert!(matches!(ops.pop(), Some(Op::Release(_))));
+            ops
+        };
+        let one = Migrates::big_pages(&[5]);
+        let only = |block| Op::InvalidateAt { at: Migrates::at(block), bytes: PAGE_2M };
+        // the first fault makes the directory of 256 blocks
+        assert_eq!(serve(&[(0, one)]), [Op::Invalidate]);
+        // 64 KiB of two blocks, a whole one whose PTE waits for its copy, and one with a table
+        assert_eq!(serve(&[(1, one), (2, FULL), (3, one)]), [only(1), only(3), only(2)]);
+        assert_eq!(serve(&[(1, Migrates::big_pages(&[9]))]), [only(1)]);
+        assert_eq!(serve(&[(4, one), (256, one), (5, one)]), [Op::Invalidate]);
+        assert_eq!(serve(&[(257, one)]), [only(257)]);
+        let held = |held| tree_at(&mut PtGuard::lock(), m.tree).expect("tree").migrate_inval_held = held;
+        held(true);
+        assert_eq!(serve(&[(6, one)]), [Op::Invalidate]);
+        held(false);
+
+        // more than there is room for
+        batch.reset();
+        let pdb = tree_at(&mut PtGuard::lock(), m.tree).expect("tree").pdb();
+        for n in 0..=FAULT_BATCH_MAX_INVAL_WINDOWS as u64 {
+            let before = batch.inval_whole;
+            assert_eq!((before, batch.record_inval(Migrates::GPU, pdb, Some(n * PAGE_2M))), (0, Ok(())));
+        }
+        assert_eq!((batch.n_inval_pdbs, batch.inval_whole), (1, 1));
+        batch.reset();
+        assert_eq!(batch.push_invals(Migrates::GPU, None), Ok(false));
     }
 
     /// Memory that is nowhere yet and shall be on the GPU is there whole after the first fault, as in stock

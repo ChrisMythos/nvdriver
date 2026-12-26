@@ -1826,6 +1826,15 @@ impl SysmemPageTree {
             .is_none_or(|(p0, i0)| !leaf_2m && self.find_child(p0, i0).is_none())
     }
 
+    /// What to invalidate after a GPU fault was served with PTEs in `window`: that window, or everything (`None`)
+    /// where the PTEs bring a directory with them, as in stock (uvm_mmu.c:741), and while an invalidate of others is
+    /// held back by a migrate or did not complete. Asked before the PTEs are written. In MMU format version 3
+    /// everything: its levels are not those of `uvm_channel::UpgradeInval`.
+    fn upgrade_scope(&self, window: u64) -> Option<u64> {
+        let owed = self.migrate_inval_held || self.tlb_rollback_pending;
+        (!self.v3 && !owed && self.pde0_of(window).is_some()).then_some(window)
+    }
+
     /// Returns `true` when all `16` 4 KiB PTEs starting at `base_ip` in `small_pt` are readable and zero.
     fn small_chunk_empty(&self, small_pt: usize, base_ip: u32) -> bool {
         let Some(page) = self.pages.as_slice().get(small_pt) else {
@@ -8315,7 +8324,7 @@ pub(crate) fn r620_service_fault(
 
 /// Stage O8a: heap-allocated fault batch CE pipeline & PDB invalidate coalescing state, for `uvm_r620`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) use uvm_managed::{FaultBatchState, FAULT_BATCH_MAX_INVAL_PDBS};
+pub(crate) use uvm_managed::FaultBatchState;
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_service_fault_block(

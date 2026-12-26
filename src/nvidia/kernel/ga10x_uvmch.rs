@@ -1970,34 +1970,24 @@ pub(crate) fn record_fused_invalidates(count: u64, ns: u64) {
     }
 }
 
-/// Pushes coalesced per-PDB Upgrade TLB invalidates (depth 0, `Membar::None`) and an optional
-/// `replay_faults(replay)` in ONE `UvmCh` push, flushing any posted BAR1 WC VIDMEM page-table
-/// writes to FB first and waiting once for completion (O8a).
+/// Pushes the TLB invalidates of `inval` (no membar) and an optional `replay_faults(replay)` in ONE `UvmCh`
+/// push, flushing any posted BAR1 WC VIDMEM page-table writes to FB first and waiting once for completion (O8a).
 #[inline(never)]
 pub(crate) fn push_inval_and_replay(
     gpu_id: u32,
-    pdbs: &[Phys],
+    inval: &uc::UpgradeInval<'_>,
     replay: Option<uvm_push::Replay>,
 ) -> Result<(), i32> {
-    if pdbs.is_empty() {
-        return match replay {
-            Some(r) => push_live(gpu_id, |p| p.replay_faults(r)),
-            None => Ok(()),
-        };
-    }
     let start = ga10x_gsp::precise_ns();
-    push_live_for_inval(gpu_id, pdbs, |p| {
-        for &pdb in pdbs {
-            let phys = uc::invalidate_pdb(pdb.address, pdb.aperture).ok_or(PushError::Invalid)?;
-            p.tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, Membar::None)?;
-        }
+    push_live_for_inval(gpu_id, inval.pdbs, |p| {
+        inval.encode(p)?;
         if let Some(r) = replay {
             p.replay_faults(r)?;
         }
         Ok(())
     })?;
     let ns = ga10x_gsp::precise_ns().saturating_sub(start);
-    record_fused_invalidates(pdbs.len() as u64, ns);
+    record_fused_invalidates(inval.pdbs.len() as u64, ns);
     Ok(())
 }
 
@@ -2518,7 +2508,10 @@ pub(crate) mod test_gpu {
         Copy { dst: u64, src: u64, bytes: u32, pipelined: bool },
         Fill { dst: u64, elements: u32 },
         WaitForIdle,
+        /// Of a whole VA space.
         Invalidate,
+        /// Of the `bytes` around `at`.
+        InvalidateAt { at: u64, bytes: u64 },
         /// The tracking semaphore's payload.
         Release(u32),
     }
@@ -2539,6 +2532,16 @@ pub(crate) mod test_gpu {
                     host::WFI => ops.push(Op::WaitForIdle),
                     host::MEM_OP_D if word >> 27 == host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE >> 27 => {
                         ops.push(Op::Invalidate);
+                    }
+                    // a replay or a cancel has the same operation, and says so in its REPLAY field
+                    host::MEM_OP_D
+                        if word >> 27 == host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE_TARGETED >> 27
+                            && reg(host::MEM_OP_C) >> 2 & 7 == 0 =>
+                    {
+                        ops.push(Op::InvalidateAt {
+                            at: u64::from(reg(host::MEM_OP_B)) << 32 | u64::from(reg(host::MEM_OP_A) & !0xfff),
+                            bytes: 0x1000 << (reg(host::MEM_OP_A) & 0x3f),
+                        });
                     }
                     ce::LAUNCH_DMA if word & ce::LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD != 0 => {
                         ops.push(Op::Release(reg(ce::SET_SEMAPHORE_PAYLOAD)));

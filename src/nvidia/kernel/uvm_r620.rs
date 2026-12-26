@@ -1016,15 +1016,9 @@ impl ServiceIo for Hw {
         let map_res = crate::uvm_node::r620_finish_fault_batch(self.gpu_id, self.batch);
         if flush_invalidates
             && let Some(bs) = unsafe { self.batch.as_mut() }
-            && bs.n_inval_pdbs > 0
         {
-            let n = bs
-                .n_inval_pdbs
-                .min(crate::uvm_node::FAULT_BATCH_MAX_INVAL_PDBS);
-            bs.n_inval_pdbs = 0;
-            let inv_res =
-                crate::ga10x_uvmch::push_inval_and_replay(self.gpu_id, &bs.inval_pdbs[..n], None);
-            return map_res.and(inv_res);
+            let inv_res = bs.push_invals(self.gpu_id, None);
+            return map_res.and(inv_res.map(|_| ()));
         }
         map_res
     }
@@ -1057,17 +1051,9 @@ impl ServiceIo for Hw {
     fn replay(&mut self, replay: Replay) -> Result<(), i32> {
         let replay = push_replay(replay);
         if let Some(bs) = unsafe { self.batch.as_mut() }
-            && bs.n_inval_pdbs > 0
+            && bs.push_invals(self.gpu_id, Some(replay))?
         {
-            let n = bs
-                .n_inval_pdbs
-                .min(crate::uvm_node::FAULT_BATCH_MAX_INVAL_PDBS);
-            bs.n_inval_pdbs = 0;
-            return crate::ga10x_uvmch::push_inval_and_replay(
-                self.gpu_id,
-                &bs.inval_pdbs[..n],
-                Some(replay),
-            );
+            return Ok(());
         }
         crate::ga10x_uvmch::push_live(self.gpu_id, |p| p.replay_faults(replay))
     }

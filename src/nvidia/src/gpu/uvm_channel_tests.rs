@@ -671,6 +671,49 @@ fn the_pushed_invalidate_is_stocks_tlb_invalidate_all() {
     }
 }
 
+/// Whole VA spaces first, then single 2 MiB windows, dword for dword the stock HAL's, all at every level. A window of a
+/// VA space that goes whole is left out, and an index past the list is refused.
+#[test]
+fn an_upgrade_invalidates_single_windows_as_stock_does() {
+    const AT: u64 = 0x2_0000_0000;
+    let root = |address| uvm_push::Phys {
+        address,
+        aperture: uvm_push::Aperture::Vid,
+    };
+    let pdbs = [root(0x1000), root(0x5_ff20_0000)];
+    let push = |whole, windows: &[u64]| {
+        let mut buf = [0u32; 64];
+        let mut p = uvm_push::Push::new(&mut buf[..], 64);
+        let inval = UpgradeInval {
+            pdbs: &pdbs,
+            whole,
+            windows,
+        };
+        let r = inval.encode(&mut p);
+        let n = p.dwords() as usize;
+        r.map(|()| buf[..n].to_vec())
+    };
+    let all = |pdb| {
+        let mut calls = stock::TLB_INVALIDATE_ALL.iter();
+        let call = calls.find(|v| (v.0, v.1, v.2, v.3) == (pdb, 1, INVALIDATE_DEPTH, 0));
+        call.unwrap().4
+    };
+    // pdb, VID, depth, base, size, no membar
+    let wanted = (pdbs[1].address, 1, INVALIDATE_DEPTH, AT, 2 << 20, 0);
+    let mut calls = stock::TLB_INVALIDATE_VA.iter();
+    let call = calls.find(|v| (v.0, v.1, v.2, v.3, v.4, v.6) == wanted);
+    let window = call.unwrap().7;
+
+    let both = [all(0x1000), all(0x5_ff20_0000)].concat();
+    assert_eq!(push(0b11, &[]).unwrap(), both);
+    assert_eq!(push(0, &[AT | 1]).unwrap(), window);
+    let mixed = [all(0x1000), window].concat();
+    assert_eq!(push(0b01, &[AT, AT | 1]).unwrap(), mixed);
+    assert_eq!(push(0b10, &[AT | 1]).unwrap(), all(0x5_ff20_0000));
+    assert_eq!(push(0, &[AT | 2]), Err(uvm_push::PushError::Invalid));
+    assert_eq!(push(0, &[]).unwrap(), []);
+}
+
 #[test]
 fn vidmem_pdb_flushes_bar1_wc_to_fb_strictly_before_pushed_invalidate() {
     use uvm_push::{Aperture, Phys};
