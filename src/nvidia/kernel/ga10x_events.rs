@@ -2616,6 +2616,27 @@ mod tests {
         assert_eq!(pm2_after.vblank_seqs, [0, 0, 0, 0]);
     }
 
+    /// Whatever [`ga10x_thread`] serves after the faults ends a look for the next fault.
+    #[test]
+    fn has_thread_work_sees_what_the_irq_thread_serves_after_the_faults() {
+        let cell = GSP_EVENT_EMPTY;
+        let e = unsafe { &*cell.get() };
+        assert!(!e.has_thread_work());
+        for flag in [&e.pending, &e.hotplug_plug_pending, &e.hotplug_unplug_pending] {
+            flag.store(1, Ordering::Release);
+            assert!(e.has_thread_work());
+            flag.store(0, Ordering::Release);
+        }
+        e.fast_semsurf_wake.store(true, Ordering::Release);
+        assert!(e.has_thread_work());
+        e.fast_semsurf_wake.store(false, Ordering::Release);
+        assert_eq!(e.record_vblank_capture(1), 1);
+        assert!(e.has_thread_work());
+        // claimed by another dispatcher: nothing left for the thread
+        let _ = e.take_pending_modeset();
+        assert!(!e.has_thread_work());
+    }
+
     #[test]
     fn take_pending_modeset_isolates_capture_between_claim_and_dispatch() {
         let cell = GSP_EVENT_EMPTY;
