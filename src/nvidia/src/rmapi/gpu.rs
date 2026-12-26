@@ -77,7 +77,7 @@ use crate::rmapi::providers::kernel_bus::{self, Chipset};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
 use crate::rmapi::rusd;
-use crate::rmapi::server::{ObjectRef, Objects, Scope};
+use crate::rmapi::server::{ObjectRef, Objects, Scope, INTERNAL_CLIENT_UVM_VRAM};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::GpuTable;
@@ -9291,16 +9291,25 @@ fn try_grant_client_video<A: RmAlloc>(
     }
 }
 
-/// Cold OOM path: synchronously drains any deferred UVM VRAM pending-release slabs for
-/// `gpu_id` (submitted through CE scrub-on-free to preserve CWE-226 and I4 quarantine) so
-/// a deferred managed free never causes a spurious `NO_MEMORY` on RM VRAM allocations.
-/// Caller already holds `nv_rs_rmapi_node_lock` (rank 0); `engine.drain_uvm_pending_vram`
-/// takes only leaf `VramPool` (rank 10).
+/// One slab of UVM: 2 MiB (`uvm_vram_grant_2m_locked`).
+const UVM_SLAB_BYTES: u64 = 2 << 20;
+/// The slabs that UVM gives up at least for an allocation that does not fit.
+const UVM_FREE_SLABS_FIRST: usize = 4;
+
+/// Cold OOM path: synchronously takes up to `most` slabs back from UVM for `gpu_id` (submitted
+/// through CE scrub-on-free to preserve CWE-226 and I4 quarantine). `free`: those that UVM only
+/// keeps ready, and none if it has fewer than this. `None`: those whose release is deferred, so
+/// a deferred managed free never causes a spurious `NO_MEMORY` on RM VRAM allocations. Returns
+/// whether RM got one.
+/// Caller already holds `nv_rs_rmapi_node_lock` (rank 0); `engine.drain_uvm_pending_vram` and
+/// `engine.take_free_uvm_vram` take only leaf `VramPool` (rank 10).
 #[inline(never)]
-fn drain_uvm_pending_vram_on_oom<A: RmAlloc>(
+fn reclaim_uvm_vram_on_oom<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu_id: u32,
+    mut free: Option<usize>,
+    most: usize,
 ) -> bool {
     // Keep stack scratch <= 64 B per array so x86-64 soft-float LLVM never lowers zero-init
     // into a `memset` libcall (`check_kernel_module.py`).
@@ -9308,12 +9317,19 @@ fn drain_uvm_pending_vram_on_oom<A: RmAlloc>(
     let mut slabs = [(0u32, false); BATCH];
     let mut extents = [(0u64, 0u64); BATCH];
     let mut released_any = false;
+    let mut left = most;
     // Bounded upper iteration count (> PENDING_CHUNK_CAP / BATCH) guards against a buggy mock.
     for _ in 0..8192 {
-        let n = engine.drain_uvm_pending_vram(gpu_id, &mut slabs).min(BATCH);
+        let out = &mut slabs[..left.min(BATCH)];
+        let n = match &mut free {
+            Some(least) => engine.take_free_uvm_vram(gpu_id, core::mem::replace(least, 1), out),
+            None => engine.drain_uvm_pending_vram(gpu_id, out),
+        }
+        .min(out.len());
         if n == 0 {
             break;
         }
+        left -= n;
         let mut idx = 0usize;
         if channel::release_uvm_vram_slabs(memory, engine, gpu_id, &mut extents, &mut || {
             if idx < n {
@@ -9327,7 +9343,7 @@ fn drain_uvm_pending_vram_on_oom<A: RmAlloc>(
             released_any = true;
         }
     }
-    if released_any {
+    if released_any && free.is_none() {
         engine.note_uvm_pending_vram_released(gpu_id);
     }
     released_any
@@ -9341,7 +9357,12 @@ fn drain_uvm_pending_vram_on_oom<A: RmAlloc>(
 /// the last one, then re-arms; this call still returns the alloc error (stock step 17).
 /// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
 /// On `NO_MEMORY` (or `INVALID_ARGUMENT` from heap fragmentation), synchronously drains
-/// any deferred UVM VRAM pending-release slabs for `gpu_id` and retries once.
+/// any deferred UVM VRAM pending-release slabs for `gpu_id` and retries once. If that is not
+/// enough, UVM gives up slabs it only keeps ready, as many as the request lacks and then twice
+/// as many each time, until it fits. Stock's PMA takes them back from UVM as well
+/// (`_pmaEvictPages`), and like there a request that cannot succeed takes none
+/// (`pmaRegmapScanDiscontiguous`: `NV_ERR_NO_MEMORY`, not `NV_ERR_IN_USE`). An allocation of UVM
+/// itself goes without: it fills that very pool.
 #[inline(never)]
 pub fn grant_client_video<A: RmAlloc>(
     memory: &mut memory::Table<A>,
@@ -9351,16 +9372,32 @@ pub fn grant_client_video<A: RmAlloc>(
     region: &memory::VideoRegion,
     turing_plus: bool,
 ) -> Result<memory::ScrubGrant, NvStatus> {
-    match try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus) {
-        Ok(grant) => Ok(grant),
-        Err(st)
-            if (st == status::NO_MEMORY || st == status::INVALID_ARGUMENT)
-                && drain_uvm_pending_vram_on_oom(memory, engine, gpu_id) =>
-        {
-            try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus)
-        }
-        Err(st) => Err(st),
+    let for_uvm = get(block, 0) == INTERNAL_CLIENT_UVM_VRAM;
+    let no_room = |granted: &Result<memory::ScrubGrant, NvStatus>| {
+        matches!(granted, Err(status::NO_MEMORY | status::INVALID_ARGUMENT))
+    };
+    let mut granted = try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus);
+    if no_room(&granted) && reclaim_uvm_vram_on_oom(memory, engine, gpu_id, None, usize::MAX) {
+        granted = try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus);
     }
+    if !no_room(&granted) || for_uvm {
+        return granted;
+    }
+    let Some(lacks) = memory.video_shortfall(gpu_id, block, region, turing_plus) else {
+        return granted;
+    };
+    let mut least = (lacks.div_ceil(UVM_SLAB_BYTES) as usize).max(1);
+    let mut most = least.max(UVM_FREE_SLABS_FIRST);
+    let mut taken = false;
+    while no_room(&granted) && reclaim_uvm_vram_on_oom(memory, engine, gpu_id, Some(least), most) {
+        taken = true;
+        granted = try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus);
+        (least, most) = (1, most.saturating_mul(2));
+    }
+    if taken && granted.is_err() {
+        engine.note_video_free(gpu_id);
+    }
+    granted
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {

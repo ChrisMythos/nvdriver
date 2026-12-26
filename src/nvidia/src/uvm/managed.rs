@@ -1820,10 +1820,14 @@ pub fn select_block_page_residency(
 // Stage S5: Pure `UvmPmmPool` free VRAM chunk pool & quarantine state machine (managed plan S5).
 // ---------------------------------------------------------------------------------------------------------------
 
-/// High-water mark of free 2 MiB VRAM chunks kept in `UvmPmmPool` (512 MiB; managed plan S5).
+/// The most free 2 MiB VRAM chunks kept in `UvmPmmPool` (512 MiB; managed plan S5).
 pub const VRAM_POOL_HIGH_WATER: usize = 256;
-/// Low-water mark below which `needs_refill()` triggers the background refill work item (256 MiB; managed plan S5).
-pub const VRAM_POOL_LOW_WATER: usize = 128;
+/// The free chunks kept without any managed memory (32 MiB): enough for the first GPU faults on a new managed buffer,
+/// until the refill work that its mmap started brings more.
+pub const VRAM_POOL_RESERVE: usize = 16;
+/// How long chunks that are no longer needed stay in the pool. Programs often free managed memory and allocate it again,
+/// and other programs get the chunks before that if video memory runs out.
+pub const VRAM_POOL_KEEP_NS: u64 = 1_000_000_000;
 /// Size of one VRAM root chunk (2 MiB, matching `VA_BLOCK_SIZE`).
 pub const VRAM_CHUNK_BYTES: u64 = VA_BLOCK_SIZE;
 /// Size of one VRAM root chunk in MiB.
@@ -1896,11 +1900,15 @@ pub struct SessionDrainStats {
 /// without `PMA_ALLOCATE_REVERSE_ALLOC`, which scans upwards from the lowest free frame. An application that frees
 /// and allocates again therefore mostly gets the same chunks back, and a FIFO here would hand it different ones each
 /// time (memory throughput depends on which chunks back a buffer). The heap only covers chunks that are in the pool:
-/// freed ones come back after the deferred drain, and only up to `HIGH_WATER`.
+/// freed ones come back after the deferred drain, and only up to [`Self::high_water`].
 ///
 /// Protected in the kernel by the leaf spinlock [`super::lock_order::Lock::VramPool`]. The fault servicer ONLY pops
 /// chunks here (never calls RM inline); a dedicated refill work item takes `RmapiNode` without any UVM lock, grants
-/// up to `HIGH_WATER`, and pushes them under `VramPool`.
+/// up to [`Self::high_water`], and pushes them under `VramPool`.
+///
+/// How many chunks it holds follows the managed memory there is ([`Self::high_water`]). Every CUDA context registers its
+/// GPU with UVM, and most of them never have a managed range. Stock takes its first chunks from PMA at the first managed
+/// page (`alloc_root_chunk`, uvm_pmm_gpu.c).
 ///
 /// Once [`Self::quarantine_all_on_invalid`] is called (`UvmCh::Invalid`), every buffered and in-use chunk is
 /// permanently quarantined and NEVER returned to RM `Table` (invariant I4).
@@ -1911,6 +1919,11 @@ pub struct UvmPmmPool {
     in_use: u32,
     quarantined: u32,
     cap_chunks: u32,
+    /// The blocks of the managed ranges that can be in video memory. The ranges outlive the session and the last release
+    /// of a GPU.
+    blocks: u32,
+    /// Since when there are more free chunks than needed ([`VRAM_POOL_KEEP_NS`]).
+    excess_since_ns: u64,
     invalid: bool,
     refill_queued: bool,
 }
@@ -1924,12 +1937,15 @@ impl UvmPmmPool {
             in_use: 0,
             quarantined: 0,
             cap_chunks: vram_cap_mb / VRAM_CHUNK_MB,
+            blocks: 0,
+            excess_since_ns: 0,
             invalid: false,
             refill_queued: false,
         }
     }
 
-    /// Initializes or resets the pool in place for a fresh GSP session without constructing a large stack temporary.
+    /// Initializes or resets the pool in place for a fresh GSP session without constructing a large stack temporary. The
+    /// managed ranges are still there.
     pub fn init_in_place(&mut self, vram_cap_mb: u32) {
         self.len = 0;
         self.in_use = 0;
@@ -1946,6 +1962,61 @@ impl UvmPmmPool {
 
     pub const fn cap_chunks(&self) -> u32 {
         self.cap_chunks
+    }
+
+    /// A managed range of `blocks` blocks comes that can be in video memory.
+    pub fn add_range(&mut self, blocks: u32) {
+        self.blocks = self.blocks.saturating_add(blocks);
+    }
+
+    /// Such a range goes. Only the first one that leaves an excess starts its time: otherwise a program that keeps mapping
+    /// and unmapping something small would keep the chunks here for all time.
+    pub fn drop_range(&mut self, blocks: u32, now_ns: u64) {
+        if self.excess() == 0 {
+            self.excess_since_ns = now_ns;
+        }
+        self.blocks = self.blocks.saturating_sub(blocks);
+    }
+
+    /// The table of managed ranges is gone.
+    pub fn forget_ranges(&mut self) {
+        self.blocks = 0;
+    }
+
+    /// How many free chunks the refill work aims at: two for each block of managed memory. So even at the low water mark
+    /// each block can get one at once, whatever the refill work waits for.
+    pub const fn high_water(&self) -> usize {
+        let wanted = self.blocks as usize * 2;
+        if wanted > VRAM_POOL_HIGH_WATER {
+            VRAM_POOL_HIGH_WATER
+        } else if wanted < VRAM_POOL_RESERVE {
+            VRAM_POOL_RESERVE
+        } else {
+            wanted
+        }
+    }
+
+    /// Below this many free chunks the refill work starts.
+    pub const fn low_water(&self) -> usize {
+        self.high_water() / 2
+    }
+
+    /// The free chunks above [`Self::high_water`], because managed memory went.
+    pub const fn excess(&self) -> usize {
+        if self.invalid {
+            0
+        } else {
+            (self.len as usize).saturating_sub(self.high_water())
+        }
+    }
+
+    /// Those of them that go back to RM now.
+    pub const fn excess_due(&self, now_ns: u64) -> usize {
+        if now_ns.saturating_sub(self.excess_since_ns) < VRAM_POOL_KEEP_NS {
+            0
+        } else {
+            self.excess()
+        }
     }
 
     pub const fn free_count(&self) -> usize {
@@ -2028,38 +2099,44 @@ impl UvmPmmPool {
         Some(lowest)
     }
 
+    /// Takes the lowest free chunk out of the pool, for RM. `None` if the pool is empty or `UvmCh` is `Invalid`: no chunk
+    /// goes back to RM then (invariant I4).
+    pub fn take_free(&mut self) -> Option<VramChunk> {
+        if self.invalid {
+            None
+        } else {
+            self.heap_pop()
+        }
+    }
+
     /// Pops the lowest free 2 MiB VRAM chunk for a block. Returns `None` if the pool is empty or `UvmCh` is
     /// `Invalid`.
     pub fn pop_chunk(&mut self) -> Option<VramChunk> {
-        if self.invalid {
-            return None;
-        }
-        let chunk = self.heap_pop()?;
+        let chunk = self.take_free()?;
         self.in_use = self.in_use.saturating_add(1);
         Some(chunk)
     }
 
-    /// Whether the refill work item should be kicked: healthy pool, free count below [`VRAM_POOL_LOW_WATER`], and
-    /// cap headroom remaining.
+    /// Whether the refill work item should be kicked: healthy pool, free count below [`Self::low_water`], and cap headroom
+    /// remaining.
     pub const fn needs_refill(&self) -> bool {
         !self.invalid
             && self.cap_chunks > self.total_held()
-            && (self.len as usize) < VRAM_POOL_LOW_WATER
+            && (self.len as usize) < self.low_water()
     }
 
-    /// Whether the refill does not keep up: less than half of [`VRAM_POOL_LOW_WATER`] is left, although a refill starts
+    /// Whether the refill does not keep up: less than half of [`Self::low_water`] is left, although a refill starts
     /// there. A GPU fault that finds the pool empty maps system memory.
     pub const fn nearly_empty(&self) -> bool {
-        self.needs_refill() && (self.len as usize) < VRAM_POOL_LOW_WATER / 2
+        self.needs_refill() && (self.len as usize) < self.low_water() / 2
     }
 
-    /// How many chunks the refill work item should grant to reach [`VRAM_POOL_HIGH_WATER`] without exceeding
-    /// `vram_cap_mb`.
+    /// How many chunks the refill work item should grant to reach [`Self::high_water`] without exceeding `vram_cap_mb`.
     pub const fn refill_budget(&self) -> usize {
         if self.invalid {
             return 0;
         }
-        let to_high = VRAM_POOL_HIGH_WATER.saturating_sub(self.len as usize);
+        let to_high = self.high_water().saturating_sub(self.len as usize);
         let headroom = self.cap_chunks.saturating_sub(self.total_held()) as usize;
         if to_high < headroom {
             to_high
@@ -2079,7 +2156,7 @@ impl UvmPmmPool {
         }
     }
 
-    /// Marks the refill work item finished so a subsequent drop below `LOW_WATER` can arm it again.
+    /// Marks the refill work item finished so a subsequent drop below [`Self::low_water`] can arm it again.
     pub fn finish_refill(&mut self) {
         self.refill_queued = false;
     }

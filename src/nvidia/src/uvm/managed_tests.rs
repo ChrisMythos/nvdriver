@@ -1393,7 +1393,6 @@ fn s5_types_stay_compact_for_kernel_stack_budget() {
     assert_eq!(MANAGED_MODE_EVICT, 4);
     assert_eq!(MANAGED_MODE_MAX, 4);
     assert_eq!(VRAM_POOL_HIGH_WATER, 256);
-    assert_eq!(VRAM_POOL_LOW_WATER, 128);
     assert_eq!(core::mem::size_of::<VramLruEntry>(), 56);
 }
 
@@ -1506,8 +1505,10 @@ fn s5_mode_validation_and_failsafe_downgrades() {
 
 #[test]
 fn s5_vram_pool_watermarks_cap_and_quarantine() {
-    // 1024 MiB cap -> 512 chunks of 2 MiB; HIGH_WATER = 256, LOW_WATER = 128.
+    // 1024 MiB cap -> 512 chunks of 2 MiB; high water mark 256, low 128.
     let mut pool = UvmPmmPool::new(1024);
+    pool.add_range(128);
+    assert_eq!((pool.low_water(), pool.high_water()), (128, 256));
     assert_eq!(pool.cap_chunks(), 512);
     assert!(pool.is_ready());
     assert!(pool.needs_refill());
@@ -1532,7 +1533,7 @@ fn s5_vram_pool_watermarks_cap_and_quarantine() {
         Err(PoolPushError::Full)
     );
 
-    // Pop 128 chunks -> 128 remain (at LOW_WATER: no refill yet); 129th pop -> 127 (< LOW_WATER -> needs_refill).
+    // Pop 128 chunks -> 128 remain (at the low water mark: no refill yet); 129th pop -> 127 (needs_refill).
     let mut popped = Vec::new();
     for i in 0..128u32 {
         let c = pool.pop_chunk().unwrap();
@@ -1604,7 +1605,7 @@ fn s5_vram_pool_watermarks_cap_and_quarantine() {
     assert_eq!(stats.quarantined, 258);
     assert_eq!(stats.in_use_abandoned, 126);
 
-    // Fresh session via init_in_place with a small cap (16 MiB = 8 chunks < LOW_WATER) and healthy drain.
+    // Fresh session via init_in_place with a small cap (16 MiB = 8 chunks) and healthy drain.
     pool.init_in_place(16);
     assert_eq!(pool.cap_chunks(), 8);
     assert_eq!(pool.refill_budget(), 8);
@@ -1627,6 +1628,101 @@ fn s5_vram_pool_watermarks_cap_and_quarantine() {
     assert!(
         pool.is_invalid(),
         "drained pool stays closed until init_in_place"
+    );
+}
+
+/// The pool aims at two free chunks for each block of managed memory, within its limits. So at the low water mark each
+/// block can still get one at once.
+#[test]
+fn the_vram_pool_follows_the_managed_memory() {
+    let mut pool = UvmPmmPool::new(4096);
+    let mut gone = 0;
+    for (blocks, high) in [
+        (0, 16),
+        (1, 16),
+        (8, 16),
+        (9, 18),
+        (100, 200),
+        (127, 254),
+        (128, 256),
+        (129, 256),
+        (u32::MAX, 256),
+    ] {
+        pool.add_range(blocks);
+        assert_eq!((pool.low_water(), pool.high_water()), (high / 2, high));
+        assert!(pool.low_water() >= (blocks as usize).min(128));
+        assert_eq!(pool.refill_budget(), high);
+        gone += 1;
+        pool.drop_range(blocks, gone);
+        assert_eq!(pool.high_water(), VRAM_POOL_RESERVE);
+    }
+    // two ranges count together, more than can be counted is as many as can be, and none is never less than none
+    pool.add_range(10);
+    pool.add_range(20);
+    assert_eq!(pool.high_water(), 60);
+    pool.drop_range(10, 0);
+    assert_eq!(pool.high_water(), 40);
+    pool.add_range(u32::MAX);
+    pool.drop_range(u32::MAX, 0);
+    pool.drop_range(1, 0);
+    assert_eq!(pool.high_water(), VRAM_POOL_RESERVE);
+    // the ranges are still there after a session has ended
+    pool.add_range(30);
+    pool.drain_for_session_stop(|_| ());
+    pool.init_in_place(4096);
+    assert_eq!(pool.high_water(), 60);
+    pool.forget_ranges();
+    assert_eq!(pool.high_water(), VRAM_POOL_RESERVE);
+}
+
+/// What is above the mark because managed memory went is kept for a while. RM gets it after that, but never from a pool
+/// that is closed.
+#[test]
+fn the_vram_pool_keeps_unneeded_chunks_for_a_while() {
+    let chunk = |id: u32| VramChunk::new(0, id, u64::from(id) * VA_BLOCK_SIZE);
+    let mut pool = UvmPmmPool::new(1024);
+    pool.add_range(30);
+    pool.add_range(20);
+    for id in 1..=100 {
+        assert_eq!(pool.push_refilled(chunk(id)), Ok(()));
+    }
+    let long_after = u64::MAX;
+    assert_eq!((pool.excess(), pool.excess_due(long_after)), (0, 0));
+    pool.drop_range(20, 5_000);
+    assert_eq!((pool.excess(), pool.refill_budget()), (40, 0));
+    let due = 5_000 + VRAM_POOL_KEEP_NS;
+    // a clock that seems to go back is no reason to give them away
+    let at = [0, 5_000, due - 1, due, long_after].map(|now| pool.excess_due(now));
+    assert_eq!(at, [0, 0, 0, 40, 40]);
+    // the next range that goes does not begin the time again
+    pool.add_range(1);
+    pool.drop_range(1, due);
+    assert_eq!((pool.excess_due(due), pool.excess()), (40, 40));
+    // managed memory comes back
+    pool.add_range(20);
+    assert_eq!((pool.excess(), pool.excess_due(long_after)), (0, 0));
+    pool.drop_range(50, due);
+    assert_eq!(
+        (pool.excess_due(due), pool.excess_due(long_after)),
+        (0, 100 - VRAM_POOL_RESERVE)
+    );
+
+    // a chunk for RM is not in use, one for a block is
+    assert_eq!(pool.take_free(), Some(chunk(1)));
+    assert_eq!(
+        (pool.free_count(), pool.in_use_count(), pool.total_held()),
+        (99, 0, 99)
+    );
+    assert_eq!(pool.pop_chunk(), Some(chunk(2)));
+    assert_eq!(
+        (pool.free_count(), pool.in_use_count(), pool.total_held()),
+        (98, 1, 99)
+    );
+
+    let _ = pool.quarantine_all_on_invalid();
+    assert_eq!(
+        (pool.take_free(), pool.excess(), pool.excess_due(long_after)),
+        (None, 0, 0)
     );
 }
 
@@ -2812,6 +2908,7 @@ fn fuzz_s5_planner_invariants() {
             _ => 64,
         };
         let mut pool = UvmPmmPool::new(cap_mb);
+        pool.add_range(128);
         let mut next_slab_id = 1u32;
         let mut rm_returned_after_invalid = 0u32;
         let mut uvm_ch_valid = true;
@@ -5775,6 +5872,7 @@ fn uvm_pmm_pool_recycle_accounting_and_invalid_quarantine_i4() {
     //    (simulating pending recycle), then push_refilled them back after hardware CE zeroing.
     let cap_chunks = VRAM_POOL_HIGH_WATER + 4;
     let mut pool = UvmPmmPool::new((cap_chunks as u32) * VRAM_CHUNK_MB);
+    pool.add_range(128);
     for slab in 0..VRAM_POOL_HIGH_WATER {
         let c = VramChunk::new(0, slab as u32 + 1, (slab as u64 + 1) * VA_BLOCK_SIZE);
         assert_eq!(pool.push_refilled(c), Ok(()));
@@ -5816,6 +5914,7 @@ fn uvm_pmm_pool_recycle_accounting_and_invalid_quarantine_i4() {
 
     // 2. Cap-bounded recycle: when cap_chunks < HIGH_WATER, CapExceeded stops recycle cleanly.
     let mut small = UvmPmmPool::new(2 * VRAM_CHUNK_MB);
+    small.add_range(128);
     let c0 = VramChunk::new(0, 10, 0x1_0000_0000);
     let c1 = VramChunk::new(0, 11, 0x1_0020_0000);
     let c2 = VramChunk::new(0, 12, 0x1_0040_0000);

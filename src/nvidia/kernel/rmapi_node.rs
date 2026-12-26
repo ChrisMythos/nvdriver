@@ -4374,10 +4374,14 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_lock() {
+        if BUSY.get() {
+            std::thread::sleep(core::time::Duration::from_millis(2));
+        }
         HELD.set(true);
     }
 
-    /// A try takes the node mutex, unless [`super::test_node_lock_busy`] says that someone else has it.
+    /// A try takes the node mutex, unless [`super::test_node_lock_busy`] says that someone else has it. A lock then waits
+    /// for 2 ms.
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
         let free = !BUSY.get();

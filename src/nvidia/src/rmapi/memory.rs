@@ -1452,6 +1452,13 @@ pub fn video_sorted(
     video_sorted_for_arch(block, region, sorted_used, false)
 }
 
+/// Copies the parameter block of a request, for a placement that must not write it.
+fn copy_request(scratch: &mut [u8; PARAMS], block: &[u8]) {
+    let n = block.len().min(PARAMS);
+    // le::idx::copy, because a plain loop of 128 bytes became memcpy.
+    crate::le::idx::copy(&mut scratch[..n], &block[..n]);
+}
+
 /// Architecture-aware [`video_sorted`] (`turing_plus = true` selects `NV_MMU_PTE_KIND_GENERIC_MEMORY`
 /// `0x06` instead of Volta's `0x00`/`0xfe`).
 pub fn video_sorted_for_arch(
@@ -4841,9 +4848,7 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
     ) -> Result<bool, NvStatus> {
         let mut scratch = [0u8; PARAMS];
-        let n = block.len().min(PARAMS);
-        // le::idx::copy, because a plain loop of 128 bytes became memcpy.
-        crate::le::idx::copy(&mut scratch[..n], &block[..n]);
+        copy_request(&mut scratch, block);
         match self.video_alloc_for_arch(gpu, &mut scratch, region, turing_plus) {
             Ok(video) => {
                 self.free_scatter_id(video.scatter_id);
@@ -4853,6 +4858,29 @@ impl<A: RmAlloc> Table<A> {
             Err(st) if self.no_fit_yet(gpu, st) => Ok(false),
             Err(st) => Err(st),
         }
+    }
+
+    /// How many bytes this request lacks beside those that are not allocated. Memory that is still being zeroed counts as
+    /// free, because the allocation waits for it. 0 also where enough is free, but not in one piece. `None`: it would fail
+    /// with nothing else allocated.
+    #[inline(never)]
+    pub fn video_shortfall(
+        &mut self,
+        gpu: u32,
+        block: &[u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+    ) -> Option<u64> {
+        let mut scratch = [0u8; PARAMS];
+        copy_request(&mut scratch, block);
+        let video = video_sorted_for_arch(&mut scratch, region, &[], turing_plus).ok()?;
+        let heap = Extent {
+            base: region.base,
+            last: region.last,
+        };
+        let (used, _) = self.video_heap_stats(gpu, heap).ok()?;
+        let bytes = region.last.checked_sub(region.base)?.saturating_add(1);
+        Some(video.size.saturating_sub(bytes.saturating_sub(used)))
     }
 
     /// Makes `scrub_union` hold every pending span of `gpu`.

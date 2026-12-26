@@ -270,9 +270,14 @@ fn the_fault_servicer_takes_no_global_lock() {
     ] {
         assert_eq!(refill_body.matches(unlock).count(), 1, "{unlock}");
     }
-    // Stage S5: RM VRAM OOM drain hooks run under caller's RmapiNode lock and take ONLY leaf
+    // Stage S5: RM VRAM OOM drain hooks and the one for freed memory run under caller's RmapiNode lock and take ONLY leaf
     // VramPool spinlock — NEVER re-locking RmapiNode or taking any UVM lock.
-    for oom_fn in ["drain_pending_for_oom", "note_pending_released_for_oom"] {
+    for oom_fn in [
+        "drain_pending_for_oom",
+        "take_free_for_oom",
+        "note_video_free",
+        "note_pending_released_for_oom",
+    ] {
         let oom_body = body(&managed, oom_fn);
         for forbidden in [
             "rmapi_node_lock",
@@ -399,6 +404,19 @@ fn r620_managed_and_fault_servicer_hooks_are_wired() {
             objs.contains(needle),
             "kernel/ga10x_objects.rs missing `{needle}`"
         );
+    }
+    // Both engines that grant video memory ask UVM for some when there is none left. Without it the trait's defaults
+    // answer, and programs get NO_MEMORY beside memory UVM only keeps ready.
+    for file in ["kernel/rmapi_engine.rs", "kernel/ga10x_objects.rs"] {
+        let engine = source(file);
+        for call in [
+            "uvm_node::r620_drain_pending_vram_for_oom(",
+            "uvm_node::r620_take_free_vram_for_oom(",
+            "uvm_node::r620_note_video_free(",
+            "uvm_node::r620_note_pending_vram_released(",
+        ] {
+            assert!(engine.contains(call), "{file} missing `{call}`");
+        }
     }
 
     // Regression guard (Run 109 Kink #4 VIDMEM PDB blocker): pushed UVM TLB invalidates and VA

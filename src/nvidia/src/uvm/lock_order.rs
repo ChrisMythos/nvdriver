@@ -759,7 +759,7 @@ pub const PATHS: &[Path] = &[
     },
     // ---- managed plan S5: VRAM residency with CE migration (`uvm_managed=3`) ----
     Path {
-        name: "vram_pool_refill_work (managed S5: dedicated refill work takes RmapiNode blocking with zero UVM locks, for a few chunks at a time, grants up to HIGH_WATER, pushes under leaf VramPool)",
+        name: "vram_pool_refill_work (managed S5: dedicated refill work takes RmapiNode blocking with zero UVM locks, for a few chunks at a time, grants up to the high water mark, pushes under leaf VramPool)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
@@ -1063,6 +1063,21 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
+        name: "managed_range_added (managed S5: the mmap of a managed range and vm_ops->close of its last page tell the pool \
+               how much managed memory there is and kick the refill work under leaf VramPool)",
+        servicer: false,
+        steps: &[
+            Take(MmapLock),
+            Take(Uvm),
+            Take(ManagedWrite),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(ManagedWrite),
+            Drop(Uvm),
+            Drop(MmapLock),
+        ],
+    },
+    Path {
         name: "uvmch_invalid_quarantine (managed S5: UvmCh timeout/RC under Producer marks channel Invalid and quarantines UvmPmmPool under leaf VramPool)",
         servicer: false,
         steps: &[Take(Producer), Take(VramPool), Drop(VramPool), Drop(Producer)],
@@ -1073,7 +1088,7 @@ pub const PATHS: &[Path] = &[
         steps: &[StopRefillWork],
     },
     Path {
-        name: "rm_alloc_video_oom_drain_uvm_pending (RM VRAM OOM under RmapiNode drains deferred UVM pending slabs under leaf VramPool only, never re-locking RmapiNode or taking any UVM lock)",
+        name: "rm_alloc_video_oom_drain_uvm_pending (RM VRAM OOM under RmapiNode drains deferred UVM pending slabs under leaf VramPool only, never re-locking RmapiNode or taking any UVM lock; so does a program's freed VRAM, which kicks the refill work)",
         servicer: false,
         steps: &[
             Take(RmapiNode),

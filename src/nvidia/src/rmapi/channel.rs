@@ -748,6 +748,16 @@ pub trait Engine {
         0
     }
 
+    /// Like [`Self::drain_uvm_pending_vram`], but takes slabs that UVM only keeps ready for its next GPU faults, and none
+    /// if it has fewer than `least`. Never for an allocation of UVM itself.
+    fn take_free_uvm_vram(&mut self, _gpu: u32, _least: usize, _out: &mut [(u32, bool)]) -> usize {
+        0
+    }
+
+    /// RM has more video memory free than before: a program freed some, or UVM gave up slabs for an allocation that failed
+    /// all the same. UVM may have been refused some before.
+    fn note_video_free(&mut self, _gpu: u32) {}
+
     /// Notifies the UVM VRAM pool that RM reclaimed deferred pending slabs for `gpu`.
     fn note_uvm_pending_vram_released(&mut self, _gpu: u32) {}
 
@@ -1686,6 +1696,7 @@ pub fn release_video_final<A: RmAlloc>(
     };
     scrub_freed_video(memory, engine, gpu, offset, bytes, scatter_id);
     memory.release_video_scatter(backing);
+    engine.note_video_free(gpu);
 }
 
 /// [`release_video_final`] once no live memory handle or export pin still holds

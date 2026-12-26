@@ -2220,6 +2220,23 @@ impl nv_rs_core::rmapi::channel::Engine for Ga10xScrubEngine<'_> {
     fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
         crate::ga10x_scrub::rearm(self.g)
     }
+    // These hooks take only the leaf `VramPool` and never `Ga10xGpu`.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn drain_uvm_pending_vram(&mut self, gpu: u32, out: &mut [(u32, bool)]) -> usize {
+        crate::uvm_node::r620_drain_pending_vram_for_oom(gpu, out)
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn take_free_uvm_vram(&mut self, gpu: u32, least: usize, out: &mut [(u32, bool)]) -> usize {
+        crate::uvm_node::r620_take_free_vram_for_oom(gpu, least, out)
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn note_video_free(&mut self, gpu: u32) {
+        crate::uvm_node::r620_note_video_free(gpu);
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn note_uvm_pending_vram_released(&mut self, gpu: u32) {
+        crate::uvm_node::r620_note_pending_vram_released(gpu);
+    }
 }
 
 /// Allocates zeroed video memory from the main RM VRAM heap (`ControlNode.classes.memory`)

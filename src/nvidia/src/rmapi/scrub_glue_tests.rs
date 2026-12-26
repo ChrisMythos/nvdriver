@@ -40,8 +40,12 @@ struct Scripted {
     batch_submits: u32,
     /// Deferred UVM VRAM pending-release slabs `(gpu_id, slab_id, quarantine)` drained on OOM.
     uvm_pending: Vec<(u32, u32, bool)>,
+    /// UVM VRAM slabs `(gpu_id, slab_id)` that UVM only keeps ready.
+    uvm_free: Vec<(u32, u32)>,
     /// Count of `note_uvm_pending_vram_released` notifications received.
     uvm_released_notes: u32,
+    /// Count of `note_video_free` notifications received.
+    video_free_notes: u32,
 }
 
 impl Scripted {
@@ -67,7 +71,9 @@ impl Scripted {
             unpin_on_retry: false,
             batch_submits: 0,
             uvm_pending: Vec::new(),
+            uvm_free: Vec::new(),
             uvm_released_notes: 0,
+            video_free_notes: 0,
         }
     }
 }
@@ -328,6 +334,22 @@ impl Engine for Scripted {
         }
         self.uvm_pending = kept;
         n
+    }
+    fn take_free_uvm_vram(&mut self, gpu: u32, least: usize, out: &mut [(u32, bool)]) -> usize {
+        if self.uvm_free.iter().filter(|&&(g, _)| g == gpu).count() < least {
+            return 0;
+        }
+        let mut n = 0usize;
+        while n < out.len()
+            && let Some(i) = self.uvm_free.iter().position(|&(g, _)| g == gpu)
+        {
+            out[n] = (self.uvm_free.remove(i).1, false);
+            n += 1;
+        }
+        n
+    }
+    fn note_video_free(&mut self, _: u32) {
+        self.video_free_notes += 1;
     }
     fn note_uvm_pending_vram_released(&mut self, _: u32) {
         self.uvm_released_notes += 1;
@@ -1909,4 +1931,173 @@ fn grant_client_video_drains_deferred_uvm_pending_vram_on_oom_with_cwe226_and_qu
     assert!(table2
         .find(INTERNAL_CLIENT_UVM_VRAM_QUARANTINED, 303)
         .is_some());
+}
+
+/// One slab of UVM.
+const SLAB: u64 = 2 << 20;
+/// A client of a program.
+const PROGRAM: u32 = 0xc1d0_0001;
+
+/// A heap with room for 40 slabs, all of them UVM's: 1 to 40, in this order.
+fn full_of_uvm_slabs() -> (memory::Table, Scripted, VideoRegion) {
+    let (mut table, engine) = armed();
+    for slab in 1..=40u32 {
+        table
+            .insert(memory::Object {
+                client: super::server::INTERNAL_CLIENT_UVM_VRAM,
+                handle: slab,
+                gpu: 7,
+                size: SLAB,
+                backing: memory::Backing::Video {
+                    offset: u64::from(slab - 1) * SLAB,
+                    bytes: SLAB,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+    }
+    let region = VideoRegion {
+        base: 0,
+        last: 40 * SLAB - 1,
+    };
+    (table, engine, region)
+}
+
+/// Asks for `bytes` in one piece, for `owner`.
+fn grant_bytes(
+    table: &mut memory::Table,
+    engine: &mut Scripted,
+    region: &VideoRegion,
+    owner: u32,
+    bytes: u64,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    let mut block = video_block();
+    block[0..4].copy_from_slice(&owner.to_le_bytes());
+    block[64..72].copy_from_slice(&bytes.to_le_bytes());
+    gpu::grant_client_video(table, engine, 7, &mut block, region, false)
+}
+
+/// The slabs UVM only keeps ready go to a program that would get no memory otherwise: zeroed first, and as many as it
+/// lacks, but at least 4. The freed ones go before them, and those of another GPU stay.
+#[test]
+fn a_program_gets_the_slabs_uvm_keeps_ready_when_memory_runs_out() {
+    // (freed, wanted, free slabs taken)
+    for (freed, wanted, taken) in [
+        (0, 1, 4),
+        (0, 4, 4),
+        (0, 5, 5),
+        (0, 20, 20),
+        (0, 40, 40),
+        (2, 2, 0),
+        (2, 3, 4),
+        (2, 40, 38),
+    ] {
+        let (mut table, mut engine, region) = full_of_uvm_slabs();
+        engine.uvm_pending = (1..=freed).map(|slab| (7, slab, false)).collect();
+        engine.uvm_free.push((9, 1000));
+        engine
+            .uvm_free
+            .extend((freed + 1..=40).map(|slab| (7, slab)));
+        let granted = grant_bytes(&mut table, &mut engine, &region, PROGRAM, wanted * SLAB);
+        assert_clean_at(granted.expect("memory"), 0);
+        let gone = (freed + taken) as usize;
+        assert_eq!(engine.uvm_free.len(), 1 + 40 - gone, "{freed} {wanted}");
+        assert_eq!(engine.uvm_free[0], (9, 1000));
+        let uvm = super::server::INTERNAL_CLIENT_UVM_VRAM;
+        let owned = (1..=40u32).filter(|&slab| table.find(uvm, slab).is_some());
+        assert_eq!(owned.count(), 40 - gone);
+        let zeroed: u64 = engine.submitted.iter().map(|&(_, bytes, _)| bytes).sum();
+        assert_eq!(zeroed, gone as u64 * SLAB, "all of it is zeroed first");
+        // only after a freed one does UVM know that RM has memory again
+        assert_eq!(engine.uvm_released_notes, u32::from(freed > 0));
+        assert_eq!(engine.video_free_notes, 0);
+    }
+}
+
+/// A request that no slab of UVM can help takes none: one that is wrong, one for more than the heap has, and one for more
+/// than is free with all of them.
+#[test]
+fn a_request_that_cannot_succeed_leaves_uvm_its_slabs() {
+    for (bytes, in_use, error) in [
+        (0, 0, status::INVALID_ARGUMENT),
+        (41 * SLAB, 0, status::NO_MEMORY),
+        (40 * SLAB, 1, status::NO_MEMORY),
+        (31 * SLAB, 10, status::NO_MEMORY),
+    ] {
+        let (mut table, mut engine, region) = full_of_uvm_slabs();
+        engine.uvm_free = (in_use + 1..=40).map(|slab| (7, slab)).collect();
+        let granted = grant_bytes(&mut table, &mut engine, &region, PROGRAM, bytes);
+        assert_eq!(granted, Err(error), "{bytes}");
+        assert_eq!(engine.uvm_free.len(), 40 - in_use as usize);
+        assert!(engine.submitted.is_empty());
+        assert_eq!(engine.video_free_notes, 0);
+    }
+}
+
+/// Enough is free, but not in one piece: slabs are taken until there is one. If there never is, UVM hears that RM has the
+/// memory free.
+#[test]
+fn a_request_for_one_piece_takes_slabs_until_there_is_one() {
+    let in_use = |used: fn(u32) -> bool, slabs: u64| {
+        let (mut table, mut engine, region) = full_of_uvm_slabs();
+        engine.uvm_free = (1..=40).filter(|&s| !used(s)).map(|s| (7, s)).collect();
+        let granted = grant_bytes(&mut table, &mut engine, &region, PROGRAM, slabs * SLAB);
+        (granted, engine.uvm_free.len(), engine.video_free_notes)
+    };
+    let (granted, left, unused) = in_use(|slab| slab == 2, 3);
+    assert_clean_at(granted.expect("memory"), 2 * SLAB);
+    assert_eq!((left, unused), (39 - 4, 0));
+    // the first 12 are the wrong ones
+    let (granted, left, unused) = in_use(|slab| slab <= 28 && slab % 2 == 0, 12);
+    assert_clean_at(granted.expect("memory"), 28 * SLAB);
+    assert_eq!((left, unused), (0, 0));
+    // 4 slabs apart from each other first, then 8
+    let (granted, left, unused) = in_use(|slab| slab <= 8 && slab % 2 == 0, 3);
+    assert_clean_at(granted.expect("memory"), 8 * SLAB);
+    assert_eq!((left, unused), (36 - 4 - 8, 0));
+    let (granted, left, unused) = in_use(|slab| slab % 2 == 0, 2);
+    assert_eq!((granted, left, unused), (Err(status::NO_MEMORY), 0, 1));
+}
+
+/// UVM hears when a program frees video memory, but not of its own slabs.
+#[test]
+fn uvm_hears_of_the_video_memory_a_program_frees() {
+    let (mut table, mut engine, region) = full_of_uvm_slabs();
+    engine.uvm_pending.push((7, 1, false));
+    let granted = grant_bytes(&mut table, &mut engine, &region, PROGRAM, SLAB);
+    assert_clean_at(granted.expect("memory"), 0);
+    assert_eq!(engine.video_free_notes, 0);
+    let backing = memory::Backing::Video {
+        offset: 0,
+        bytes: SLAB,
+        page: PAGE_64K,
+        pte_kind: 0,
+        scatter_id: 0,
+    };
+    assert!(channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        backing
+    ));
+    assert_eq!(engine.video_free_notes, 1);
+}
+
+/// UVM fills its pool with such allocations, so it must not empty it for them. The freed ones it gets back as before.
+#[test]
+fn uvm_does_not_take_its_own_free_slabs() {
+    let (mut table, mut engine, region) = full_of_uvm_slabs();
+    engine.uvm_free = (2..=40).map(|slab| (7, slab)).collect();
+    let own = super::server::INTERNAL_CLIENT_UVM_VRAM;
+    let granted = grant_bytes(&mut table, &mut engine, &region, own, SLAB);
+    assert_eq!(granted, Err(status::NO_MEMORY));
+    engine.uvm_pending.push((7, 1, false));
+    let granted = grant_bytes(&mut table, &mut engine, &region, own, SLAB);
+    assert_clean_at(granted.expect("the freed one"), 0);
+    assert_eq!((engine.uvm_free.len(), engine.video_free_notes), (39, 0));
 }

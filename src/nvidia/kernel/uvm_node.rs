@@ -8361,6 +8361,20 @@ pub(crate) fn r620_drain_pending_vram_for_oom(gpu_id: u32, out: &mut [(u32, bool
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_take_free_vram_for_oom(
+    gpu_id: u32,
+    least: usize,
+    out: &mut [(u32, bool)],
+) -> usize {
+    uvm_managed::take_free_for_oom(gpu_id, least, out)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_note_video_free(gpu_id: u32) {
+    uvm_managed::note_video_free(gpu_id);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_note_pending_vram_released(gpu_id: u32) {
     uvm_managed::note_pending_released_for_oom(gpu_id);
 }

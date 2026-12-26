@@ -681,7 +681,8 @@ pub const fn fault_access_mask(a: Access) -> u32 {
 /// window)` (matching stock `service_fault_batch_block_locked`, `uvm_gpu_replayable_faults.c:1428-1582`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockServiced {
-    /// Every faulted page in the coalesced window mask was serviced and mapped: replay all of them.
+    /// Every faulted page in the coalesced window mask was serviced and mapped: replay all of them. Also where they wait
+    /// for video memory: replayed without a PTE they fault again.
     AllMapped,
     /// The VA space tree rooted at `pdb` is gone/detached (`Serviced::Gone` for every fault in the window).
     Gone,
@@ -796,7 +797,8 @@ pub struct Stats {
     pub prefetch_disables: u64,
     pub prefetch_enables: u64,
     pub errors: u64,
-    /// Mode 3: faults serviced into a managed block ([`Serviced::Mapped`]), duplicates included.
+    /// Mode 3: faults serviced into a managed block ([`Serviced::Mapped`]), duplicates included. One that waits for video
+    /// memory counts at every replay.
     pub serviced: u64,
     /// Mode 3: faults the driver did not service ([`Serviced::NotManaged`], [`Serviced::Gone`]).
     pub not_managed: u64,

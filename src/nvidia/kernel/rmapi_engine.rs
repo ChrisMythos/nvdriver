@@ -12892,6 +12892,15 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn take_free_uvm_vram(&mut self, gpu: u32, least: usize, out: &mut [(u32, bool)]) -> usize {
+        crate::uvm_node::r620_take_free_vram_for_oom(gpu, least, out)
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn note_video_free(&mut self, gpu: u32) {
+        crate::uvm_node::r620_note_video_free(gpu);
+    }
+
     fn note_uvm_pending_vram_released(&mut self, gpu: u32) {
         #[cfg(not(nv_rs_edu_guest))]
         {
