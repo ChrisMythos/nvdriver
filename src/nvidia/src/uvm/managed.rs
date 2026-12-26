@@ -643,7 +643,8 @@ pub trait WindowTables {
             self.write_4k(window, first + i, pte);
         }
     }
-    /// Clears contiguous entries `[first .. first + count]` of the attached 4 KiB (or 64 KiB) table.
+    /// Clears contiguous entries `[first .. first + count]` of the attached 4 KiB (or 64 KiB) table. A 64 KiB PTE that
+    /// reaches beyond them is split, or goes as a whole where it cannot be split now.
     fn clear_4k_run(&mut self, window: u64, first: usize, count: usize) {
         for i in 0..count {
             self.write_4k(window, first + i, 0);
@@ -668,7 +669,9 @@ pub enum MapResult {
 /// What [`unmap_window`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnmapResult {
-    /// Exactly the requested pages lost their translation.
+    /// The requested pages lost their translation, and perhaps their neighbours under a 64 KiB PTE
+    /// ([`WindowTables::clear_4k_run`]). Those still count as mapped: a later unmap then invalidates once more, and the
+    /// fault service maps by the PTEs and not by that mark.
     Unmapped,
     /// Splitting a 2 MiB PTE needed a page table that could not be allocated: the whole window was cleared instead,
     /// so no translation to the unmapped pages survives; the other pages of the window lost theirs too.

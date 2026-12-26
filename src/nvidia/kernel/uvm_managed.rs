@@ -5589,7 +5589,7 @@ fn execute_make_resident_gpu_inner(
                 let revoke = &scratch.masks.gpu_revoke;
                 if without_rm && !revoke.is_empty() && !revoke.is_full() {
                     // Part of a 64 KiB PTE may go. Its split needs an invalidate by the runtime worker ([`SplitTlb`]),
-                    // and while RM's lock is busy the whole PTE would stay: the GPU would go on using system memory.
+                    // and while RM's lock is busy the whole PTE would go: the GPU would fault on the neighbours.
                     return S5ExecOutcome::NoMemory;
                 }
             }
@@ -8791,7 +8791,7 @@ mod r13_tests {
     }
 
     /// Beside a 64 KiB PTE to system memory: a 4 KiB table is made with RM's lock. So is the split of that PTE, whose
-    /// invalidate needs the lock; without a split the GPU would go on using system memory for the pages that moved.
+    /// invalidate needs the lock; without a split the neighbours of the pages that move would lose their PTE.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn a_migrate_without_rm_does_not_split_a_big_pte() {
@@ -8834,6 +8834,66 @@ mod r13_tests {
         assert_eq!((first_pass, state().0), (None, vec![]));
         assert_eq!(m.migrate_bytes(PAGE_4K, 4 * PAGE_4K, true), Some(status::OK));
         assert_eq!(state().0, [1, 2, 3, 4]);
+    }
+
+    /// While RM's lock is busy a 64 KiB PTE cannot be split. When a part of its pages is unmapped (munmap) or moves (a
+    /// GPU fault), it goes as a whole: the GPU reaches no page that was freed or is elsewhere now, and the neighbours get
+    /// a PTE again with their next fault.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_64k_pte_that_cannot_be_split_goes_as_a_whole() {
+        let _worker = tests::TlbInvalidateGuard::completes();
+        for busy in [false, true] {
+            // half a window has no 2 MiB chunk: two PTEs of 64 KiB, to system memory
+            let m = Migrates::up(&[1], 0, 8);
+            let close = |pages: core::ops::Range<u64>| {
+                let at = |page| Migrates::BASE + page * PAGE_4K;
+                rmapi_node::test_node_lock_busy(busy);
+                close_range(&mut ManagedWrite::lock(), Migrates::OWNER, at(pages.start), at(pages.end));
+                rmapi_node::test_node_lock_busy(false);
+            };
+            close(256..512);
+            assert_eq!(m.migrate_bytes(0, 32 * PAGE_4K, true), Some(status::OK));
+            // the first 32 pages with a PTE; each PTE is to the memory that has the page
+            let mapped = || {
+                let resident = m.with_block(0, |_, s5| s5.residency.gpu_resident);
+                let mut g = PtGuard::lock();
+                let tree = tree_at(&mut g, m.tree).expect("tree");
+                let mapped = |page: &usize| {
+                    let pte = tree.read_4k(Migrates::BASE, *page);
+                    let local = pte & (3 << 1) == mmu_v2::PTE_APERTURE_VIDEO_MEMORY;
+                    let valid = pte & mmu_v2::PTE_VALID_TRUE != 0;
+                    assert!(!valid || local == resident.test(*page), "page {page}: {pte:#x}");
+                    valid
+                };
+                (0..32).filter(mapped).collect::<Vec<_>>()
+            };
+            let fault = |page: usize| {
+                let mut pages = PageMask::empty();
+                pages.set(page);
+                rmapi_node::test_node_lock_busy(busy);
+                let done = Migrates::gpu_faults(m.tree, 0, &pages, None);
+                rmapi_node::test_node_lock_busy(false);
+                assert_eq!(done, BlockServiced::AllMapped);
+            };
+            assert_eq!(mapped(), Vec::from_iter(0..32));
+
+            close(1..2);
+            let split = Vec::from_iter((0..32).filter(|page| *page != 1));
+            assert_eq!(mapped(), if busy { Vec::from_iter(16..32) } else { split.clone() });
+            fault(0);
+            assert_eq!(mapped(), split);
+
+            vram_pool(&mut VramPoolGuard::lock())
+                .pool
+                .set_vram_cap_mb(8 * mm::VRAM_CHUNK_MB);
+            m.fill_pool();
+            // a page that thrashes does not move with its neighbours
+            m.with_block(0, |_, s5| s5.thrashing.thrashing_pages.set(21));
+            fault(20);
+            assert!(m.with_block(0, |_, s5| s5.residency.gpu_resident.test(20)));
+            assert!(mapped().contains(&20));
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]

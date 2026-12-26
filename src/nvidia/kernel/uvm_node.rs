@@ -202,8 +202,8 @@ fn environment() -> Environment {
 /// Downgrade TLB flush, while `find_child_in`/`dir_child` treats it as absent (`CHILD_DETACHED >= len`).
 const CHILD_DETACHED: u32 = 1 << 31;
 
-/// 2 MiB PTEs split into 4 KiB tables (a 4 KiB write or unmap inside the window), and splits that found no memory
-/// for the table and cleared the whole window instead.
+/// 2 MiB PTEs split into 4 KiB tables (a 4 KiB write or unmap inside the window), and splits that did not happen, so
+/// that the whole window or, under a 64 KiB PTE, all of its pages were cleared instead.
 static PDE0_SPLITS: AtomicU32 = AtomicU32::new(0);
 pub(crate) static PDE0_SPLIT_FAILURES: AtomicU32 = AtomicU32::new(0);
 
@@ -3373,56 +3373,34 @@ impl WindowTables for SysmemPageTree {
             return;
         };
         let p = page & 0x1ff;
-        let split_tlb = self.split_tlb();
-        let pt = match self.find_child(p0, i0) {
-            Some(pt) => {
-                if self.find_big_child(p0, i0).is_some()
-                    && !self.split_64k_if_valid(
-                        p0,
-                        i0,
-                        window + (p as u64) * PAGE_4K,
-                        pt,
-                        pte == 0,
-                        split_tlb,
-                    )
-                {
-                    return;
-                }
-                pt
-            }
-            None => {
-                let Some(bp) = self.find_big_child(p0, i0) else {
-                    return;
-                };
-                let big_idx = (p >> 4) as u32;
-                let Some(pte_64k) = self.read64(bp, big_idx * 8) else {
-                    return;
-                };
-                if pte == 0 && pte_64k & mmu_v2::PTE_VALID_TRUE == 0 {
-                    return;
-                }
-                match self.attach_zeroed_at(p0, i0) {
-                    Some(pt) => {
-                        if !self.split_64k_if_valid(
-                            p0,
-                            i0,
-                            window + (p as u64) * PAGE_4K,
-                            pt,
-                            pte == 0,
-                            split_tlb,
-                        ) {
-                            return;
-                        }
-                        pt
-                    }
-                    None => {
-                        if pte == 0 {
-                            let _ = self.write64(bp, big_idx * 8, 0);
-                        }
+        let small = self.find_child(p0, i0);
+        let pt = match self.find_big_child(p0, i0) {
+            None => small,
+            Some(bp) => {
+                let big_off = ((p >> 4) as u32) * 8;
+                if small.is_none() {
+                    let Some(pte_64k) = self.read64(bp, big_off) else {
+                        return;
+                    };
+                    if pte == 0 && pte_64k & mmu_v2::PTE_VALID_TRUE == 0 {
                         return;
                     }
                 }
+                let va = window + (p as u64) * PAGE_4K;
+                let split_tlb = self.split_tlb();
+                let split = small
+                    .or_else(|| self.attach_zeroed_at(p0, i0))
+                    .filter(|&pt| self.split_64k_if_valid(p0, i0, va, pt, pte == 0, split_tlb));
+                if split.is_none() && pte == 0 {
+                    // the page is freed or moves next, so its translation may not stay
+                    PDE0_SPLIT_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.write64(bp, big_off, 0);
+                }
+                split
             }
+        };
+        let Some(pt) = pt else {
+            return;
         };
         #[cfg(not(nv_rs_edu_guest))]
         let pte = if self.ga10x_leaf {
