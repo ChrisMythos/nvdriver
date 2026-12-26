@@ -5672,13 +5672,13 @@ fn execute_make_resident_gpu_inner(
                     } else if did_map || inval_held {
                         // `inval_held`: a fault on a block that is mapped, but the GPU may still have an old TLB entry
                         if membar == mm::InvalidateMembar::None
-                            && is_fault_service
                             && let Some(bs) = batch.as_deref_mut()
                         {
+                            // Left to the replay of the batch or to the end of the migrate. The PTEs only allow more
+                            // than the ones they replaced, so an old TLB entry can do no more than make the GPU fault.
                             if let Err(e) = bs.record_inval_pdb(gpu_id, pdb) {
                                 return S5ExecOutcome::ChannelErr(e);
                             }
-                            SERVICED_BLOCKS.fetch_add(u64::from(did_map), Ordering::Relaxed);
                         } else {
                             let update = match membar {
                                 mm::InvalidateMembar::None => PteUpdate::Upgrade,
@@ -5687,9 +5687,9 @@ fn execute_make_resident_gpu_inner(
                             if let Err(e) = pushed_only_invalidate(gpu_id, pdb, update) {
                                 return S5ExecOutcome::ChannelErr(e);
                             }
-                            if is_fault_service {
-                                SERVICED_BLOCKS.fetch_add(u64::from(did_map), Ordering::Relaxed);
-                            }
+                        }
+                        if is_fault_service {
+                            SERVICED_BLOCKS.fetch_add(u64::from(did_map), Ordering::Relaxed);
                         }
                     }
                 }
@@ -6762,12 +6762,12 @@ fn execute_set_accessed_by(
     Ok(needs_fallback_flush)
 }
 
-/// How far [`prefetch`] came.
+/// How far [`prefetch`] came. A migrate with a window notes there that an invalidate is owed
+/// ([`FaultBatchState::record_inval_pdb`]).
 pub(super) enum Prefetched {
     /// To the end. `true`: PTEs were written and their invalidate is still owed.
     All(bool),
-    /// To `at`, and no invalidate is owed for what is before it but not in the window: the block there needs a chunk,
-    /// the pool is empty and RM may have more.
+    /// To `at`: the block there needs a chunk, the pool is empty and RM may have more.
     NeedChunk,
     /// To `at`, as [`Prefetched::NeedChunk`]: the window has [`MIGRATE_WINDOW`] copies. The caller drops `managed_sem`,
     /// finishes the oldest and goes on.
@@ -8875,9 +8875,9 @@ mod r13_tests {
             m.leave_tables(255..256);
             assert_eq!(m.migrate(250, 10), Some(status::OK));
             assert_eq!(m.local(), Vec::from_iter(250..260));
-            // the block with an old 4 KiB table has its own two invalidates; the one without a directory is copied by
-            // the first pass and mapped by the second
-            assert_eq!(passes(&m), [(false, 7, 1 + 2), (true, 0, 1), (false, 3, 1)]);
+            // the merge of the block with an old 4 KiB table has an invalidate of its own; the block without a
+            // directory is copied by the first pass and mapped by the second
+            assert_eq!(passes(&m), [(false, 7, 1 + 1), (true, 0, 1), (false, 3, 1)]);
         }
         {
             // no memory for the fourth block
@@ -9147,6 +9147,35 @@ mod r13_tests {
             assert_eq!(m.local(), Vec::from_iter(0..copies));
             assert!(tree_at(&mut PtGuard::lock(), m.tree).unwrap().tlb_rollback_pending);
         }
+    }
+
+    /// A block with an old 4 KiB table is not queued, but the invalidate of its PTE comes at the end of the call too. The
+    /// block waits for the GPU once, and an invalidate that is lost is still owed.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_block_that_goes_alone_is_invalidated_at_the_end_of_the_migrate() {
+        let m = Migrates::touched(4, 1000);
+        m.leave_tables(1..2);
+        let before = test_gpu::queued(Migrates::GPU);
+        assert_eq!(m.migrate_without_rm(0, 4), Some(status::OK));
+        assert_eq!(m.local(), [0, 1, 2, 3]);
+        // four copies, the merge, the end
+        assert_eq!(test_gpu::queued(Migrates::GPU) - before, 4 + 1 + 1);
+        assert_eq!(m.passes.borrow()[0].invalidates(), 2);
+
+        m.leave_tables(1..2);
+        let before = test_gpu::queued(Migrates::GPU);
+        m.gpu.limit().store(before + 2, Ordering::SeqCst);
+        let mut backend = KernelUvmBackend::default();
+        let st = std::thread::scope(|s| {
+            s.spawn(|| {
+                Migrates::wait_queued(before + 3);
+                test_gpu::lose(Migrates::GPU);
+            });
+            m.pass(&mut backend, Migrates::at(1), PAGE_2M, true)
+        });
+        assert_eq!((st, m.local()), (nv_rs_core::rmapi::status::TIMEOUT, vec![0, 1, 2, 3]));
+        assert!(tree_at(&mut PtGuard::lock(), m.tree).unwrap().tlb_rollback_pending);
     }
 
     /// The PTE of a 4 KiB page that never moves has its invalidate at the end too, and so has a window when the migrate

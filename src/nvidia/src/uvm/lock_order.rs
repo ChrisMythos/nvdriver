@@ -891,7 +891,7 @@ pub const PATHS: &[Path] = &[
             Take(Pt),
             Drop(Pt),
             Drop(Block),
-            // a GPU fault was served for the block meanwhile: what is missing, as for a block that is not queued
+            // a GPU fault was served for the block meanwhile: what is missing, with an invalidate of its own
             Take(Block),
             Take(Pt),
             Drop(Pt),
@@ -901,7 +901,7 @@ pub const PATHS: &[Path] = &[
             Push,
             Drop(Block),
             Drop(ManagedRead),
-            // a block that is not queued: its own wait, PTEs and invalidate
+            // a block that is not queued: its own wait and PTEs
             Take(ManagedRead),
             Take(Block),
             Take(Pt),
@@ -909,10 +909,9 @@ pub const PATHS: &[Path] = &[
             Push,
             Take(Pt),
             Drop(Pt),
-            Push,
             Drop(Block),
             Drop(ManagedRead),
-            // every end of the call: the rest of the window, then one invalidate for its PTEs
+            // every end of the call: the rest of the window, then one invalidate for all PTEs
             WaitQueuedCopy,
             Take(ManagedRead),
             Take(Block),

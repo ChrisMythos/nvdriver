@@ -4922,10 +4922,10 @@ impl KernelUvmBackend {
 /// already and is only mapped. MORE_PROCESSING_REQUIRED: the next pass goes on without the lock.
 ///
 /// A migrate queues its copies in a window ([`uvm_managed::MIGRATE_WINDOW`]) and writes each PTE when the copy is done.
-/// However the call ends, here the rest of the window is finished first, then one invalidate covers all its PTEs: the
-/// caller may write its semaphore. Until then an old TLB entry only makes the GPU fault, and that fault's replay brings
-/// an invalidate ([`SysmemPageTree::migrate_inval_held`]). A block of the window that got no PTE is where the next pass
-/// begins, also when the blocks behind it are done.
+/// However the call ends, here the rest of the window is finished first, then one invalidate covers all PTEs of the
+/// call, also those of blocks that were not queued: the caller may write its semaphore. Until then an old TLB entry only
+/// makes the GPU fault, and that fault's replay brings an invalidate ([`SysmemPageTree::migrate_inval_held`]). A block
+/// of the window that got no PTE is where the next pass begins, also when the blocks behind it are done.
 #[inline(never)]
 fn managed_map_gpu(
     gpu_va_space: u64,
