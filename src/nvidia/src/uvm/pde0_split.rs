@@ -181,7 +181,7 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
         let value = if i == index || unmapped[usize::from(i / 64)] >> (i % 64) & 1 != 0 {
             0
         } else {
-            split_pte(entry, pte_2m, i)
+            split_pte(entry.v3(), pte_2m, usize::from(i))
         };
         entry.write_pte(table, i, value);
     }
@@ -245,12 +245,14 @@ pub enum Write4k {
     StoreFailed,
 }
 
-/// The 4 KiB PTE of page `page` of the window that the 2 MiB PTE `pte_2m` maps, in the format of `entry`'s tree.
-fn split_pte<E: Pde0Entry>(entry: &E, pte_2m: u64, page: u16) -> u64 {
-    if entry.v3() {
-        mmu_v3::split_2m_pte(pte_2m, usize::from(page))
+/// The 4 KiB PTE of page `page` of the window that the 2 MiB PTE `pte_2m` maps, both in the format of a tree of MMU
+/// version 3 (`v3`) or 2.
+#[inline]
+pub const fn split_pte(v3: bool, pte_2m: u64, page: usize) -> u64 {
+    if v3 {
+        mmu_v3::split_2m_pte(pte_2m, page)
     } else {
-        mmu_v2::split_2m_pte(pte_2m, usize::from(page))
+        mmu_v2::split_2m_pte(pte_2m, page)
     }
 }
 
@@ -386,7 +388,7 @@ fn split_valid_2m<E: Pde0Entry>(entry: &mut E, pte_2m: u64) -> Result<E::Table, 
         let value = if unmapped[usize::from(i / 64)] >> (i % 64) & 1 != 0 {
             0
         } else {
-            split_pte(entry, pte_2m, i)
+            split_pte(entry.v3(), pte_2m, usize::from(i))
         };
         entry.write_pte(table, i, value);
     }

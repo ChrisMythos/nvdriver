@@ -660,7 +660,8 @@ pub struct NoMemory;
 #[derive(Clone, Copy, Debug)]
 pub enum TableFill<'a> {
     Empty,
-    /// The entries equivalent to the valid 2 MiB PTE `pte` (`split_2m_pte`), but none for the pages of `without`.
+    /// The entries equivalent to the valid 2 MiB PTE `pte` of the slot (`pde0_split::split_pte`), but none for the pages
+    /// of `without`.
     Split {
         pte: u64,
         without: &'a PageMask,

@@ -1097,23 +1097,10 @@ fn block_dma(b: &BlockBacking, dev: *mut c_void, gpu_id: u32, page: usize) -> Op
 }
 
 /// The managed PTE: system memory, uncached (VOL=1: stock keeps sysmem uncached unless fully coherent,
-/// uvm_va_block.c:131-156), RWA, pitch, as the eager path writes it; the GA10x/Turing kind applied as the tree stores
-/// it.
-fn managed_pte(tree: &SysmemPageTree, dma: u64) -> u64 {
-    managed_pte_for(tree.ga10x_leaf, tree.v3, dma)
-}
-
-fn managed_pte_for(ga10x_leaf: bool, v3: bool, dma: u64) -> u64 {
-    let pte = mmu_v2::make_pte_4k_kind(dma, false, Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH);
-    #[cfg(not(nv_rs_edu_guest))]
-    let pte = if ga10x_leaf {
-        crate::gsp_route::ga10x_kind(pte, v3)
-    } else {
-        pte
-    };
-    #[cfg(nv_rs_edu_guest)]
-    let _ = (ga10x_leaf, v3);
-    pte
+/// uvm_va_block.c:131-156), RWA, pitch, as the eager path writes it. The tree brings it into the format of its GPU, and
+/// for MMU version 3 that must not happen twice.
+fn managed_pte(dma: u64) -> u64 {
+    mmu_v2::make_pte_4k_kind(dma, false, Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH)
 }
 
 /// Maps the live pages of block `b` (`block`) into `tree`: one 2 MiB PTE when `allow_2m`, `uvm_managed_sys2m=1`, the
@@ -1133,7 +1120,7 @@ fn map_block(
         b.chunk_orders()
     };
     let mask_64k = orders.mask_64k;
-    let (dev, gpu_id, ga10x_leaf, v3) = (tree.dev, tree.gpu_id, tree.ga10x_leaf, tree.v3);
+    let (dev, gpu_id) = (tree.dev, tree.gpu_id);
     // every DMA mapping the PTEs need, made up front (1 call per compound chunk) so a failure is an error and not a PTE
     let mut first_dma = 0u64;
     if chunk2m {
@@ -1177,21 +1164,21 @@ fn map_block(
         && chunk2m
         && b.live_mask.is_full()
         && first_dma & (PAGE_2M - 1) == 0)
-        .then(|| managed_pte(tree, first_dma));
+        .then(|| managed_pte(first_dma));
     let pte_4k = |page: usize| -> u64 {
         let dma = if chunk2m {
             first_dma + page as u64 * PAGE_4K
         } else {
             cached_dma(page).unwrap_or(0)
         };
-        managed_pte_for(ga10x_leaf, v3, dma)
+        managed_pte(dma)
     };
     let mask = b.live_mask;
     b.note_gpu_pte_write();
     let r = if pte_2m.is_none() && mask_64k != 0 {
         let pte_64k = |sub: usize| -> Option<u64> {
             let dma = cached_dma(sub * 16)?;
-            ((dma & (PAGE_64K - 1)) == 0).then(|| managed_pte_for(ga10x_leaf, v3, dma))
+            ((dma & (PAGE_64K - 1)) == 0).then(|| managed_pte(dma))
         };
         tree.map_window_with_64k(block.window(), &mask, mask_64k, &pte_64k, &pte_4k)
             .map(|()| MapResult::Mapped4K)

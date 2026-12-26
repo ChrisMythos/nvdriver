@@ -1303,15 +1303,13 @@ impl SysmemPageTree {
 
     /// Writes the entries of [`TableFill::Split`] into `table`.
     fn fill_split(&self, table: usize, pte: u64, without: &PageMask) -> bool {
-        // in version 2 the pages differ only in the address bits, so the kind is converted once
-        let pte = if self.v3 { pte } else { self.convert_leaf_pte(pte) };
         let mut buf = mem::MaybeUninit::<[u64; 64]>::uninit();
         let buf_ptr = buf.as_mut_ptr().cast::<u64>();
         for (chunk, &without) in without.words.iter().enumerate() {
             let first = chunk * 64;
             for i in 0..64usize {
-                let entry = mmu_v2::split_2m_pte(pte, first + i);
-                let entry = if self.v3 { self.convert_leaf_pte(entry) } else { entry };
+                // the slot has it in the format of the GPU, so no `convert_leaf_pte`
+                let entry = pde0_split::split_pte(self.v3, pte, first + i);
                 // all ones for a page that stays
                 let stays = (without >> i & 1).wrapping_sub(1);
                 unsafe { ptr::write(buf_ptr.add(i), entry & stays) };
@@ -10549,20 +10547,24 @@ mod tests {
         const GPU: u32 = 7;
         const VA: u64 = 0x2_0000_0000;
         // a kind that Ampere numbers differently
-        let pte = pte_2m(0x20_0000) & !(0xff << 56) | 0xfe << 56;
+        let raw = |page: u64| {
+            let phys = 0x1_ffe0_0000 + page * PAGE_4K;
+            mmu_v2::make_pte_4k_kind(phys, true, Protection::ReadWriteAtomic, true, 0xfe)
+        };
         let mut without = PageMask { words: [0, u64::MAX, 1, 1 << 63, 0xffff_0000, 0, 0x5555_5555_5555_5555, 0] };
-        for _ in 0..2 {
+        for v3 in [false, true] {
+            let of = |page| crate::gsp_route::ga10x_kind(raw(page), v3);
             let _vid = fake_vid_mem::install(GPU, 1, 16);
-            let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, pte);
-            tree.ga10x_leaf = true;
+            let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, raw(0));
             let (p0, slot) = tree.pde0_of(VA).unwrap();
-            let fill = TableFill::Split { pte, without: &without };
+            // from here on nothing walks the tree, which has the levels of version 2
+            (tree.ga10x_leaf, tree.v3) = (true, v3);
+            let fill = TableFill::Split { pte: of(0), without: &without };
             let table = unsafe { with_rmapi_lock(|| tree.attach_at(p0, slot, fill)) }.unwrap();
             assert_eq!(tree.find_child(p0, slot), Some(table));
             for page in 0..512 {
-                let stays = crate::gsp_route::ga10x_kind(mmu_v2::split_2m_pte(pte, page), false);
-                let expected = if without.test(page) { 0 } else { stays };
-                assert_eq!(tree.read64(table, page as u32 * 8), Some(expected), "{page}");
+                let expected = if without.test(page) { 0 } else { of(page as u64) };
+                assert_eq!(tree.read64(table, page as u32 * 8), Some(expected), "{v3} {page}");
             }
             unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
             without.words.reverse();
