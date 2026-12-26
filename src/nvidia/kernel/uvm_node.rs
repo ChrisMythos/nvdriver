@@ -115,7 +115,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_vram_pool_lock_acquire();
     fn nv_rs_uvm_vram_pool_lock_release();
     fn nv_rs_uvm_r620_vram_refill_stop();
-    fn nv_rs_uvm_short_call_waits() -> bool;
+    fn nv_rs_uvm_call_waits(also_migrates: bool) -> bool;
 }
 
 /// `uvm_managed` 1..=4 (managed plan S1, S4b, S5, S6): block-backed managed ranges, eager, lazy, or VRAM-resident.
@@ -4789,10 +4789,17 @@ pub struct MigratePass {
 }
 
 impl MigratePass {
-    /// The most blocks one pass without the RM API node's lock moves, about 1.3 ms of copies. The UVM calls of all
-    /// programs wait that long. One that needs the node's lock too holds it meanwhile only if that was busy when its
-    /// turn came (uvm_node.c, `nv_rs_uvm_lock_with_rm`): then all RM calls wait too.
-    const BLOCKS: u64 = 16;
+    /// The most blocks one pass to a GPU without the RM API node's lock moves, about 2.6 ms of copies. The copy engine is
+    /// idle from the last copy of a pass to the first one of the next, so there should be few passes. A pass ends earlier
+    /// for a call that waits ([`Self::should_end`]). One that needs the node's lock too holds it meanwhile only if that was
+    /// busy when its turn came (uvm_node.c, `nv_rs_uvm_lock_with_rm`): then all RM calls wait too. Not more than
+    /// [`uvm_managed::merge_ahead`] can note.
+    const BLOCKS: u64 = 32;
+    /// After so many blocks a pass to a GPU also ends for another migrate that waits.
+    const BLOCKS_BESIDE_MIGRATES: u64 = 16;
+    /// So many blocks a pass to a GPU always looks at, and then asks at least after every so many whether a call waits.
+    /// As many as it has copies queued: a call that waits then waits for these.
+    const BLOCKS_PER_LOOK: u64 = uvm_managed::MIGRATE_WINDOW as u64;
     /// The first pass of a call that leaves the rest to the worker, about 0.33 ms, in which the worker wakes up. One pass
     /// and not two shorter ones, because the copy engine is idle from the last copy of a pass to the first one of the
     /// next.
@@ -4802,10 +4809,16 @@ impl MigratePass {
     /// To the CPU, about 1 ms. Every block waits for its own copy, so more passes cost next to nothing.
     const BLOCKS_TO_CPU: u64 = 8;
 
-    /// Whether a pass may end here, with blocks left: a call waits for `nv_rs_uvm_lock`, other than a pass of a migrate
-    /// without RM's lock (uvm_node.c).
-    fn call_waits() -> bool {
-        unsafe { nv_rs_uvm_short_call_waits() }
+    /// Whether a call waits for `nv_rs_uvm_lock`. A pass of another migrate without RM's lock counts only with
+    /// `also_migrates` (uvm_node.c).
+    fn call_waits(also_migrates: bool) -> bool {
+        unsafe { nv_rs_uvm_call_waits(also_migrates) }
+    }
+
+    /// Whether a pass to a GPU that began at `from` should end at `at`, with blocks left, because a call waits.
+    fn should_end(from: u64, at: u64) -> bool {
+        let past = |blocks| at >= Self::stop(from, u64::MAX, blocks);
+        past(Self::BLOCKS_PER_LOOK) && Self::call_waits(past(Self::BLOCKS_BESIDE_MIGRATES))
     }
 
     /// Where a pass over `blocks` blocks from `at` on stops.
@@ -5144,9 +5157,17 @@ fn managed_map_gpu_blocks(
     } else {
         end
     };
+    let from = pass.at;
     // the end of a section
     let mut stop = limit;
     while pass.at < limit {
+        // not before the blocks have a PTE again that lost theirs ahead
+        if in_passes
+            && !window.as_deref().is_some_and(|w| w.merged_from_on(pass.at))
+            && MigratePass::should_end(from, pass.at)
+        {
+            break;
+        }
         // the table is not in the order of the addresses
         let next = ranges(&r).iter().filter(ours).filter(|m| pass.at < m.end() && m.base < stop);
         let Some(range) = next.min_by_key(|m| m.base) else {
@@ -5154,6 +5175,7 @@ fn managed_map_gpu_blocks(
             break;
         };
         pass.at = pass.at.max(range.base);
+        let look = if in_passes { MigratePass::stop(pass.at, stop, MigratePass::BLOCKS_PER_LOOK) } else { stop };
         // how many copies may stay queued, where others are finished now
         let mut keep = None;
         if range.tracked {
@@ -5170,7 +5192,7 @@ fn managed_map_gpu_blocks(
                 range,
                 gpu_va_space,
                 &mut pass.at,
-                stop,
+                look.min(stop),
                 need,
                 window.as_deref_mut(),
             ) {
@@ -5201,7 +5223,7 @@ fn managed_map_gpu_blocks(
         let keep = match keep {
             Some(keep) if pass.at < stop => keep,
             _ => {
-                pass.at = range.end().min(stop);
+                pass.at = range.end().min(look.min(stop));
                 if pass.at < stop || stop == limit {
                     continue;
                 }
@@ -6667,7 +6689,7 @@ impl Backend for KernelUvmBackend {
             match managed_to_cpu(&r, owner, pass.at, stop, mmap_locked) {
                 Ok(moved) => {
                     pass.at = stop;
-                    if moved && MigratePass::call_waits() {
+                    if moved && MigratePass::call_waits(false) {
                         break;
                     }
                 }

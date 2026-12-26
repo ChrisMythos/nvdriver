@@ -69,12 +69,12 @@ static bool mutex_trylock(struct mutex *lock)
     return lock->held;
 }
 static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = false; }
-bool nv_rs_uvm_short_call_waits(void);
+bool nv_rs_uvm_call_waits(bool also_migrates);
 static int wait_as(struct mutex *lock, unsigned as)
 {
     assert(!lock->held && as == state && rm == rm_was_busy);
-    /* a pass of a migrate ends early for it, unless it is one of another migrate and RM calls go on */
-    assert(nv_rs_uvm_short_call_waits() == (rm || !migrate));
+    /* a pass of a migrate ends early for it, but for another migrate only when RM calls wait too or the pass was long */
+    assert(nv_rs_uvm_call_waits(false) == (rm || !migrate) && nv_rs_uvm_call_waits(true));
     uvm_waits++;
     waits_with_rm += rm;
     lock->held = as == TASK_UNINTERRUPTIBLE || !happens();
@@ -130,7 +130,7 @@ class UvmLockWithRm(unittest.TestCase):
             HELPERS,
             cut(r"^static atomic_t nv_rs_uvm_lock_waiters .*?;\n"),
             cut(r"^static atomic_t nv_rs_uvm_migrate_waiters .*?;\n"),
-            cut(r"^bool nv_rs_uvm_short_call_waits\(void\)\n\{.*?^\}\n"),
+            cut(r"^bool nv_rs_uvm_call_waits\(bool also_migrates\)\n\{.*?^\}\n"),
         ] + [
             cut(rf"^static int {name}\([^;{{]*\)\n{{.*?^}}\n")
             for name in ("nv_rs_uvm_lock_acquire_state", "nv_rs_uvm_lock_wait", "nv_rs_uvm_rm_lock",

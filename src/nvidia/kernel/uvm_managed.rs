@@ -2443,9 +2443,19 @@ impl FaultBatchState {
         (self.n_inval_pdbs, self.n_inval_windows, self.inval_whole) = (0, 0, 0);
     }
 
+    /// [`Self::merged`] from the window of `va` on.
+    fn merged_at(&self, va: u64) -> u32 {
+        let n = va.wrapping_sub(self.merged_from) / PAGE_2M;
+        if n < u64::from(u32::BITS) { self.merged >> n } else { 0 }
+    }
+
     fn merged_ahead(&self, window: u64) -> bool {
-        let n = window.wrapping_sub(self.merged_from) / PAGE_2M;
-        n < u64::from(u32::BITS) && self.merged >> n & 1 != 0
+        self.merged_at(window) & 1 != 0
+    }
+
+    /// Whether a block at `va` or behind it is one of [`Self::merged_ahead`].
+    pub(super) fn merged_from_on(&self, va: u64) -> bool {
+        self.merged_at(va) != 0
     }
 
     /// Notes that PTEs of the GPU VA space `pdb` allow more now, those of the 2 MiB `window` or any (`None`,
@@ -4823,7 +4833,8 @@ pub(super) fn merge_ahead(
     let Some(geo) = geometry(range) else {
         return Ok(());
     };
-    let Some(first) = geo.block_index(at).filter(|_| window.n_maps == 0) else {
+    // also not in the middle of a section whose first blocks were there already
+    let Some(first) = geo.block_index(at).filter(|_| window.n_maps == 0 && !window.merged_from_on(at)) else {
         return Ok(());
     };
     let sole = owner_trees(range.owner, &mut [0; 16]) == 1;
@@ -7258,7 +7269,10 @@ fn s5_prefetch(
         let Some(block) = geo.block(i) else {
             continue;
         };
-        if block.end < base || block.start >= end || is_slot_dead(range, i) {
+        if block.start >= end {
+            break;
+        }
+        if block.end < base || is_slot_dead(range, i) {
             continue;
         }
         if matches!(need, mm::Need::AccessedBy)
@@ -8621,15 +8635,17 @@ mod r13_tests {
     std::thread_local! {
         /// How often a migrate asks until another UVM call waits, from then on always. None: no call does.
         static CALL_WAITS_AFTER: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+        /// Another migrate waits all the time.
+        static MIGRATE_WAITS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     /// The answer of uvm_node.c.
     #[cfg(not(nv_rs_edu_guest))]
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_uvm_short_call_waits() -> bool {
+    extern "C" fn nv_rs_uvm_call_waits(also_migrates: bool) -> bool {
         let left = CALL_WAITS_AFTER.get();
         CALL_WAITS_AFTER.set(left.map(|n| n.saturating_sub(1)));
-        left == Some(0)
+        left == Some(0) || also_migrates && MIGRATE_WAITS.get()
     }
 
     /// How many holders `managed_sem` has now.
@@ -8923,7 +8939,7 @@ mod r13_tests {
     }
 
     /// The first prefetch of a fresh range: RM's lock is held for page tables and chunks, never for a copy, and a pass
-    /// without it ends after a few blocks, because another UVM call may wait for it with RM's lock held.
+    /// without it ends after 32 blocks at most, because another UVM call may wait for it with RM's lock held.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn a_migrate_copies_without_rm() {
@@ -8935,7 +8951,7 @@ mod r13_tests {
         assert_eq!(m.copied_with_rm(), 0);
         for (n, pass) in m.passes.borrow().iter().enumerate() {
             let most = if pass.locked { 128 } else { 0 };
-            assert!(pass.copied <= 16 && pass.granted <= most, "pass {n}");
+            assert!(pass.copied <= 32 && pass.granted <= most, "pass {n}");
             // one for all copies of a pass; the block that found no page directory was copied before and is mapped alone
             assert!(pass.invalidates() <= 1, "pass {n}");
         }
@@ -9528,8 +9544,8 @@ mod r13_tests {
         let m = Migrates::touched(40, 1000);
         let left = status::MORE_PROCESSING_REQUIRED;
         // whether the call makes the pass; then its status, the block the next one begins at, and `mapped`
-        let moves = [(true, left, 4), (false, left, 20), (false, left, 36), (false, status::OK, 40)];
-        let resident = [(true, left, 4), (true, left, 20), (true, left, 36), (true, status::OK, 40)];
+        let moves = [(true, left, 4), (false, left, 36), (false, status::OK, 40)];
+        let resident = [(true, left, 4), (true, left, 36), (true, status::OK, 40)];
         for (passes, mapped) in [(&moves[..], true), (&resident[..], false)] {
             let mut backend = KernelUvmBackend {
                 migrate: Some(MigratePass::default()),
@@ -9581,6 +9597,63 @@ mod r13_tests {
         CALL_WAITS_AFTER.set(Some(0));
         assert_eq!(m.blocks_back(16..24, |_| ()), (status::OK, vec![(false, 1); 8]));
         assert_eq!(m.local(), Vec::from_iter((12..16).chain(24..32)));
+    }
+
+    /// A UVM call that waits gets its turn when the pass has at least looked at eight blocks, and has no block left that
+    /// lost its PTEs ahead. Another migrate gets it after 16. The first blocks that are there already do not count as
+    /// copies, and neither does the pool or the order of the ranges matter.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_pass_to_the_gpu_ends_early_when_another_call_waits() {
+        // how often the migrate asks until a call waits, whether another migrate waits, and what the passes copy
+        for (after, other, copied) in [
+            (None, false, vec![32, 8]),
+            (Some(0), false, vec![8; 5]),
+            (Some(3), false, vec![8 + 3, 8, 8, 8, 5]),
+            (None, true, vec![16, 16, 8]),
+            (Some(0), true, vec![8; 5]),
+        ] {
+            let m = Migrates::touched(40, 1000);
+            CALL_WAITS_AFTER.set(after);
+            MIGRATE_WAITS.set(other);
+            assert_eq!(m.migrate(0, 40), Some(status::OK));
+            CALL_WAITS_AFTER.set(None);
+            let passes: Vec<_> = m.passes.take().iter().map(|pass| (pass.locked, pass.copied)).collect();
+            assert_eq!(passes, Vec::from_iter(copied.into_iter().map(|n| (false, n))), "{after:?} {other}");
+            assert_eq!(m.local(), Vec::from_iter(0..40));
+            // all of them are there: with a call that waits a pass looks at eight
+            CALL_WAITS_AFTER.set(after);
+            assert_eq!(m.migrate(0, 40), Some(status::OK));
+            (CALL_WAITS_AFTER.set(None), MIGRATE_WAITS.set(false));
+            let looks = m.passes.take().len();
+            assert_eq!(looks, if after == Some(0) { 5 } else if other { 3 } else { 2 }, "{after:?} {other}");
+        }
+        {
+            // Blocks 6 to 9 lose their PTEs before the first copy. The next section begins behind them.
+            let m = Migrates::touched(20, 1000);
+            m.cpu_takes_a_page_of(6..10);
+            CALL_WAITS_AFTER.set(Some(0));
+            assert_eq!(m.migrate(0, 20), Some(status::OK));
+            CALL_WAITS_AFTER.set(None);
+            assert_eq!(m.local(), Vec::from_iter(0..20));
+            let first = &m.passes.borrow()[0];
+            assert!(first.copied >= 10, "{}", first.copied);
+            assert!((6..10).all(|block| Migrates::mapped(m.tree, block)));
+        }
+        // Behind 16 blocks that are there already: 16 and 17 lose their PTEs ahead, 18 and 19 keep their tables because a
+        // part of them is closed. The pass must not forget the first two when it looks at the others.
+        let m = Migrates::touched(24, 1000);
+        assert_eq!(m.migrate(0, 16), Some(status::OK));
+        m.cpu_takes_a_page_of(16..20);
+        for block in 18..20 {
+            let half = Migrates::at(block) + PAGE_2M / 2;
+            close_range(&mut ManagedWrite::lock(), Migrates::OWNER, half, Migrates::at(block + 1));
+        }
+        let mut backend = KernelUvmBackend { migrate: Some(MigratePass::default()), ..KernelUvmBackend::default() };
+        CALL_WAITS_AFTER.set(Some(0));
+        m.pass(&mut backend, Migrates::BASE, 24 * PAGE_2M, false);
+        CALL_WAITS_AFTER.set(None);
+        assert!((0..18).all(|block| Migrates::mapped(m.tree, block)));
     }
 
     /// The first and the last page of the range's blocks stay in video memory, and so do the two chunks.
@@ -9882,7 +9955,7 @@ mod r13_tests {
         assert_eq!((window.n_inval_pdbs, m.gpu.take_ops().len()), (1, 2 * 8));
     }
 
-    /// However a migrate ends, it finishes its window and invalidates once: at its end, after 16 blocks, where the pool
+    /// However a migrate ends, it finishes its window and invalidates once: at its end, after 32 blocks, where the pool
     /// is empty, where a page directory is missing, on an error and with RM's lock for the whole call.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
@@ -9893,10 +9966,10 @@ mod r13_tests {
             passes.iter().map(|pass| (pass.locked, pass.copied, pass.invalidates())).collect()
         };
         {
-            let m = Migrates::touched(20, 1000);
-            assert_eq!(m.migrate(0, 20), Some(status::OK));
-            assert_eq!(m.local(), Vec::from_iter(0..20));
-            assert_eq!(passes(&m), [(false, 16, 1), (false, 4, 1)]);
+            let m = Migrates::touched(36, 1000);
+            assert_eq!(m.migrate(0, 36), Some(status::OK));
+            assert_eq!(m.local(), Vec::from_iter(0..36));
+            assert_eq!(passes(&m), [(false, 32, 1), (false, 4, 1)]);
         }
         {
             let m = Migrates::touched(140, 1000);
@@ -10164,7 +10237,7 @@ mod r13_tests {
     #[test]
     fn a_migrate_that_loses_its_invalidate_is_not_done() {
         // the end of the migrate, the end of a pass, and UVM_MIGRATE_RANGE_GROUP
-        for (blocks, copies, passes) in [(3, 3, true), (20, 16, true), (3, 3, false)] {
+        for (blocks, copies, passes) in [(3, 3, true), (36, 32, true), (3, 3, false)] {
             let m = Migrates::touched(blocks, 1000);
             let before = test_gpu::queued(Migrates::GPU);
             m.gpu.limit().store(before + copies, Ordering::SeqCst);

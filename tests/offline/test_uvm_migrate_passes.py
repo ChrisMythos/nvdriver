@@ -122,7 +122,7 @@ static void mmap_read_unlock(struct mm_struct *m)
     assert(m == &mm && m->readers == 1 && !nv_rs_uvm_lock.held);
     m->readers--;
 }
-bool nv_rs_uvm_short_call_waits(void);
+bool nv_rs_uvm_call_waits(bool also_migrates);
 /* Whether a pass of a migrate that has the lock would end early for the last call that waited for it. */
 static bool call_waits;
 /* How many waits for it had RM's lock. */
@@ -130,7 +130,8 @@ static int waits_with_rm;
 static int take(struct mutex *lock, int ended_by)
 {
     assert(!lock->held);
-    call_waits = nv_rs_uvm_short_call_waits();
+    call_waits = nv_rs_uvm_call_waits(false);
+    assert(nv_rs_uvm_call_waits(true));
     waits_with_rm += rm_lock;
     /* with mmap_lock held every mmap of the program waits for the holder of this lock too */
     assert(passes < busy || !mm.readers || writer);
@@ -803,7 +804,7 @@ class UvmMigratePasses(unittest.TestCase):
             HELPERS,
             cut(r"^static atomic_t nv_rs_uvm_lock_waiters .*?;\n"),
             cut(r"^static atomic_t nv_rs_uvm_migrate_waiters .*?;\n"),
-            cut(r"^bool nv_rs_uvm_short_call_waits\(void\)\n\{.*?^\}\n"),
+            cut(r"^bool nv_rs_uvm_call_waits\(bool also_migrates\)\n\{.*?^\}\n"),
         ] + [
             cut(rf"^static [\w ]+[ *]{name}\([^;{{]*\)\n{{.*?^}}\n")
             for name in ("nv_rs_uvm_lock_acquire_state", "nv_rs_uvm_lock_acquire", "nv_rs_uvm_lock_wait",

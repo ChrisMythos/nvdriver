@@ -159,17 +159,17 @@ static void nv_rs_uvm_lock_acquire(void)
     nv_rs_uvm_lock_acquire_state(TASK_UNINTERRUPTIBLE);
 }
 
-/* Whether a call waits for nv_rs_uvm_lock that should not wait for a whole pass of a migrate. A pass to the CPU,
- * which holds that lock, asks between two blocks and may end early. Another migrate does not count: two that cut
- * each other short would both pay for more passes, and gain nothing. One that waits with RM's lock held does count,
- * because all RM calls wait with it. Only a hint, so it needs no order. */
-bool nv_rs_uvm_short_call_waits(void);
-bool nv_rs_uvm_short_call_waits(void)
+/* Whether a call waits for nv_rs_uvm_lock that should not wait for a whole pass of a migrate. A pass, which holds
+ * that lock, asks between two blocks and may end early. Another migrate counts only with also_migrates, late in a long
+ * pass: two that cut each other short would both pay for more passes, and gain nothing. One that waits with RM's lock
+ * held always counts, because all RM calls wait with it. Only a hint, so it needs no order. */
+bool nv_rs_uvm_call_waits(bool also_migrates);
+bool nv_rs_uvm_call_waits(bool also_migrates)
 {
-    return atomic_read(&nv_rs_uvm_lock_waiters) > atomic_read(&nv_rs_uvm_migrate_waiters);
+    return atomic_read(&nv_rs_uvm_lock_waiters) > (also_migrates ? 0 : atomic_read(&nv_rs_uvm_migrate_waiters));
 }
 
-/* nv_rs_uvm_lock for a caller without RM's lock. migrate: a pass of a UVM_MIGRATE (nv_rs_uvm_short_call_waits). */
+/* nv_rs_uvm_lock for a caller without RM's lock. migrate: a pass of a UVM_MIGRATE (nv_rs_uvm_call_waits). */
 static int nv_rs_uvm_lock_wait(unsigned int state, bool migrate)
 {
     int err;
@@ -1689,9 +1689,9 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and takes both locks,
  *     nv_rs_uvm_lock_with_rm), or
  * (c) are a UVM_MIGRATE (0x33). It runs in passes. One without RM's lock copies and
- *     maps up to 16 blocks of 2 MiB to a GPU, or 8 to the CPU, under nv_rs_uvm_lock
- *     (to the CPU also mmap_lock, and fewer blocks if another call waits for the UVM
- *     lock: nv_rs_uvm_short_call_waits). It returns 2 if blocks are left, or 1 where it
+ *     maps up to 32 blocks of 2 MiB to a GPU, or 8 to the CPU, under nv_rs_uvm_lock
+ *     (to the CPU also mmap_lock), and fewer if another call waits for the UVM lock
+ *     (nv_rs_uvm_call_waits). It returns 2 if blocks are left, or 1 where it
  *     needs RM (video memory, a page table, a TLB flush by the runtime worker). The
  *     next one then has RM's lock, gets that and returns 2. So RM calls of other
  *     processes do not wait for the copies. The blocks moved until then stay moved.
