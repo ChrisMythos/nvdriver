@@ -67,15 +67,15 @@ impl PageMask {
 
     /// `uvm_page_mask_region_fill`.
     pub fn region_fill(&mut self, region: BlockRegion) {
-        for (w, word) in self.words.iter_mut().enumerate() {
-            *word |= region.word_bits(w);
+        for w in region.words() {
+            self.words[w] |= region.word_bits(w);
         }
     }
 
     /// `uvm_page_mask_region_clear`.
     pub fn region_clear(&mut self, region: BlockRegion) {
-        for (w, word) in self.words.iter_mut().enumerate() {
-            *word &= !region.word_bits(w);
+        for w in region.words() {
+            self.words[w] &= !region.word_bits(w);
         }
     }
 
@@ -127,11 +127,12 @@ impl PageMask {
 
     /// `uvm_page_mask_shift_right` (`bitmap_shift_right`): page `p` of the result is page `p + shift`.
     pub fn shift_right(&self, shift: usize) -> Self {
+        let (words, bits) = (shift / 64, shift % 64);
+        let word = |w: usize| self.words.get(w).copied().unwrap_or(0);
         let mut m = Self::empty();
-        for page in 0..PAGES_PER_BLOCK.saturating_sub(shift) {
-            if self.test(page + shift) {
-                m.set(page);
-            }
+        for (w, to) in m.words.iter_mut().enumerate() {
+            // in two steps, because a shift by 64 is not one
+            *to = word(w + words) >> bits | word(w + words + 1) << 1 << (63 - bits);
         }
         m
     }
@@ -139,11 +140,13 @@ impl PageMask {
     /// `uvm_page_mask_shift_left` (`bitmap_shift_left`, uvm_perf_prefetch.c:267): page `p + shift` of the result is
     /// page `p`.
     pub fn shift_left(&self, shift: usize) -> Self {
+        let (words, bits) = (shift / 64, shift % 64);
+        let word = |w: Option<usize>| w.map_or(0, |w| self.words[w]);
         let mut m = Self::empty();
-        for page in 0..PAGES_PER_BLOCK.saturating_sub(shift) {
-            if self.test(page) {
-                m.set(page + shift);
-            }
+        for (w, to) in m.words.iter_mut().enumerate() {
+            let from = w.checked_sub(words);
+            let below = from.and_then(|w| w.checked_sub(1));
+            *to = word(from) << bits | word(below) >> 1 >> (63 - bits);
         }
         m
     }
@@ -193,6 +196,11 @@ impl PageMask {
         self.next_page(0, true)
     }
 
+    /// The set pages, lowest first (`for_each_va_block_page_in_mask`).
+    pub fn set_pages(&self) -> impl Iterator<Item = usize> {
+        core::iter::successors(self.first_set(), |&page| self.next_page(page + 1, true))
+    }
+
     /// The first page at or after `from` that is set (`set`) or clear (`!set`), a word at a time
     /// (`find_next_bit` / `find_next_zero_bit`).
     fn next_page(&self, from: usize, set: bool) -> Option<usize> {
@@ -210,7 +218,9 @@ impl PageMask {
 
     /// `uvm_page_mask_region_empty`.
     pub fn region_empty(&self, region: BlockRegion) -> bool {
-        self.region_weight(region) == 0
+        region
+            .words()
+            .all(|w| self.words[w] & region.word_bits(w) == 0)
     }
 
     /// Sets every 64-bit word in place to `word` without constructing a stack temporary or
@@ -238,8 +248,8 @@ impl PageMask {
     /// `uvm_page_mask_region_weight`.
     pub fn region_weight(&self, region: BlockRegion) -> u32 {
         let mut n = 0;
-        for (w, word) in self.words.iter().enumerate() {
-            n += (word & region.word_bits(w)).count_ones();
+        for w in region.words() {
+            n += (self.words[w] & region.word_bits(w)).count_ones();
         }
         n
     }
@@ -277,6 +287,11 @@ impl BlockRegion {
 
     pub fn pages(&self) -> core::ops::Range<usize> {
         usize::from(self.first)..usize::from(self.outer)
+    }
+
+    /// The words of a [`PageMask`] that have a page of the region.
+    fn words(&self) -> core::ops::Range<usize> {
+        usize::from(self.first) / 64..usize::from(self.outer).div_ceil(64)
     }
 
     /// The bits of the region in word `word` of a [`PageMask`].
@@ -641,6 +656,17 @@ pub enum SlotState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoMemory;
 
+/// What a 4 KiB table holds when it is attached ([`WindowTables::attach_table`]).
+#[derive(Clone, Copy, Debug)]
+pub enum TableFill<'a> {
+    Empty,
+    /// The entries equivalent to the valid 2 MiB PTE `pte` (`split_2m_pte`), but none for the pages of `without`.
+    Split {
+        pte: u64,
+        without: &'a PageMask,
+    },
+}
+
 /// The PDE0 slots of one GPU page tree, as the block operations need them. Windows are 2 MiB-aligned VAs; pages are
 /// window-relative (VA bits 20:12).
 pub trait WindowTables {
@@ -651,12 +677,12 @@ pub trait WindowTables {
     /// Makes the slot `Empty`: clears a 2 MiB PTE, or detaches the 4 KiB table (kept by the tree for reuse until the
     /// tree goes).
     fn clear_slot(&mut self, window: u64);
-    /// Attaches a 4 KiB table whose 512 entries are `fill(page)`, written before the PDE switches to it; then the slot
+    /// Attaches a 4 KiB table with the entries of `fill`, written before the PDE switches to it; then the slot
     /// is `Table`. From `Pte2M` the small PDE is written while the 2 MiB PTE still decides the walk, then the 2 MiB
     /// PTE is cleared, so every VA keeps a translation throughout (`block_gpu_split_2m` writes the lower level first
     /// because "the GPU MMU can't fetch entries from the lower levels" while the 2 MiB entry is a PTE,
     /// uvm_va_block.c:6763-6765).
-    fn attach_table(&mut self, window: u64, fill: &dyn Fn(usize) -> u64) -> Result<(), NoMemory>;
+    fn attach_table(&mut self, window: u64, fill: TableFill<'_>) -> Result<(), NoMemory>;
     /// Entry `page` of the attached 4 KiB table (0 when there is none).
     fn read_4k(&self, window: u64, page: usize) -> u64;
     /// Writes entry `page` of the attached 4 KiB table; nothing when there is none.
@@ -717,13 +743,7 @@ pub fn split_2m(
     pte: u64,
     without: &PageMask,
 ) -> Result<(), NoMemory> {
-    t.attach_table(window, &|page| {
-        if without.test(page) {
-            0
-        } else {
-            super::mmu_v2::split_2m_pte(pte, page)
-        }
-    })
+    t.attach_table(window, TableFill::Split { pte, without })
 }
 
 /// Maps the pages of `mask` in `window`. `pte_2m`: the 2 MiB PTE to use when `mask` is the whole window and the
@@ -753,7 +773,7 @@ pub fn map_window(
     }
     match state {
         SlotState::Pte2M(pte) => split_2m(t, window, pte, &PageMask::empty())?,
-        SlotState::Empty => t.attach_table(window, &|_| 0)?,
+        SlotState::Empty => t.attach_table(window, TableFill::Empty)?,
         SlotState::Table => {}
     }
     write_4k_masked(t, window, mask, pte_4k);
@@ -1608,19 +1628,15 @@ pub fn prefetch_get_hint_va_block(
             0
         };
         let leaf_count = (max_region.num_pages() as u16) + offset;
+        let in_block = PageMask::of_region(max_win);
+        // (dest_resident | faulted_win) shifted to block-relative + offset
+        let there = dest_resident.or(faulted_win).and(&in_block);
         let mut tree = BitmapTree {
-            pages: PageMask::empty(),
+            pages: there.shift_right(win_off).shift_left(usize::from(offset)),
             offset,
             leaf_count,
             level_count: tree_levels(leaf_count),
         };
-        // Populate tree.pages with (dest_resident | faulted_win) shifted to block-relative + offset.
-        for blk_p in max_region.pages() {
-            let win_p = blk_p + win_off;
-            if dest_resident.test(win_p) || faulted_win.test(win_p) {
-                tree.pages.set(blk_p + usize::from(offset));
-            }
-        }
         grow_fault_granularity_win(
             &mut tree,
             big_pages,
@@ -1629,22 +1645,24 @@ pub fn prefetch_get_hint_va_block(
             faulted_win,
             thrashing_win,
         );
-        for blk_p in max_region.pages() {
-            let win_p = blk_p + win_off;
-            if !faulted_win.test(win_p) || thrashing_win.is_some_and(|t| t.test(win_p)) {
-                continue;
-            }
+        let mut faulted = faulted_win.and(&in_block);
+        if let Some(thrashing) = thrashing_win {
+            faulted = faulted.and_not(thrashing);
+        }
+        let mut from = 0;
+        while let Some(win_p) = faulted.next_page(from, true) {
+            let blk_p = (win_p - win_off) as u16;
             let (first, outer) =
-                compute_prefetch_region(blk_p as u16, &tree, max_region, config.threshold);
+                compute_prefetch_region(blk_p, &tree, max_region, config.threshold);
             if first < outer {
                 out_prefetch.region_fill(BlockRegion::new(
                     usize::from(first) + win_off,
                     usize::from(outer) + win_off,
                 ));
             }
-            if outer == max_region.outer {
-                break;
-            }
+            // The region is the largest subtree around the page that is dense enough. All pages up to its end are in it too,
+            // and what is around it is the same for them, so they would get the same one again.
+            from = (usize::from(outer) + win_off).max(win_p + 1);
         }
     }
 
@@ -4933,10 +4951,7 @@ impl BlockThrashingState {
         if any_unpinned {
             let req_code = Self::encode_proc(requester);
             let mut max_consecutive = 0u8;
-            for page in 0..PAGES_PER_BLOCK {
-                if !pages.test(page) || already_pinned.test(page) {
-                    continue;
-                }
+            for page in pages.and_not(&already_pinned).set_pages() {
                 let prev_ns = self.page_last_event_ns[page];
                 let prev_code = self.page_last_proc[page];
                 if prev_ns != 0 {

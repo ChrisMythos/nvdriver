@@ -15,7 +15,7 @@ use nv_rs_core::gpu::uvm_push;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
-use nv_rs_core::uvm::managed::{NoMemory, PageMask, SlotState, WindowTables};
+use nv_rs_core::uvm::managed::{NoMemory, PageMask, SlotState, TableFill, WindowTables};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -303,43 +303,40 @@ impl PtPage {
         }
     }
 
+    /// Runs `f` on each word of the bitmap that has a bit of the entries `[start, start + count)`: the word, the number
+    /// of the first of these entries in it, and their bits.
     #[inline]
-    fn update_nonzero_batch(&self, first_idx: usize, vals: &[u64], clear_zeros: bool) {
+    fn each_nonzero_word(&self, start: usize, count: usize, f: impl Fn(&mut u64, usize, u64)) {
         if self.nonzero.is_null() {
-            return;
-        }
-        for (k, &v) in vals.iter().enumerate() {
-            let idx = first_idx.saturating_add(k);
-            if idx >= 512 {
-                break;
-            }
-            if v != 0 {
-                self.set_nonzero_bit(idx, true);
-            } else if clear_zeros {
-                self.set_nonzero_bit(idx, false);
-            }
-        }
-    }
-
-    #[inline]
-    fn clear_nonzero_range(&self, start: usize, count: usize) {
-        if self.nonzero.is_null() || count == 0 || start >= 512 {
             return;
         }
         let end = start.saturating_add(count).min(512);
         let mut idx = start;
         while idx < end {
-            let w = idx >> 6;
-            let bit_off = idx & 63;
-            let take = (64 - bit_off).min(end - idx);
-            let mask = if take == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << take) - 1) << bit_off
-            };
-            unsafe { *self.nonzero.add(w) &= !mask };
+            let bit = idx & 63;
+            let take = (64 - bit).min(end - idx);
+            let bits = u64::MAX >> (64 - take) << bit;
+            f(unsafe { &mut *self.nonzero.add(idx >> 6) }, idx, bits);
             idx += take;
         }
+    }
+
+    #[inline]
+    fn update_nonzero_batch(&self, first_idx: usize, vals: &[u64], clear_zeros: bool) {
+        self.each_nonzero_word(first_idx, vals.len(), |word, first, bits| {
+            let bit = first & 63;
+            let mut set = 0u64;
+            for (i, &v) in vals.iter().skip(first - first_idx).take(64 - bit).enumerate() {
+                set |= u64::from(v != 0) << (bit + i);
+            }
+            let keep = if clear_zeros { !bits } else { u64::MAX };
+            *word = *word & keep | set;
+        });
+    }
+
+    #[inline]
+    fn clear_nonzero_range(&self, start: usize, count: usize) {
+        self.each_nonzero_word(start, count, |word, _, bits| *word &= !bits);
     }
 }
 
@@ -1304,59 +1301,41 @@ impl SysmemPageTree {
         Some(table)
     }
 
-    fn fill_table_chunked(&self, table: usize, fill: &dyn Fn(usize) -> u64) -> bool {
+    /// Writes the entries of [`TableFill::Split`] into `table`.
+    fn fill_split(&self, table: usize, pte: u64, without: &PageMask) -> bool {
+        // in version 2 the pages differ only in the address bits, so the kind is converted once
+        let pte = if self.v3 { pte } else { self.convert_leaf_pte(pte) };
         let mut buf = mem::MaybeUninit::<[u64; 64]>::uninit();
         let buf_ptr = buf.as_mut_ptr().cast::<u64>();
-        for chunk in 0..8usize {
-            let base = chunk * 64;
+        for (chunk, &without) in without.words.iter().enumerate() {
+            let first = chunk * 64;
             for i in 0..64usize {
-                let pte = fill(base + i);
-                #[cfg(not(nv_rs_edu_guest))]
-                let pte = if self.ga10x_leaf {
-                    crate::gsp_route::ga10x_kind(pte, self.v3)
-                } else {
-                    pte
-                };
-                unsafe { ptr::write(buf_ptr.add(i), pte) };
+                let entry = mmu_v2::split_2m_pte(pte, first + i);
+                let entry = if self.v3 { self.convert_leaf_pte(entry) } else { entry };
+                // all ones for a page that stays
+                let stays = (without >> i & 1).wrapping_sub(1);
+                unsafe { ptr::write(buf_ptr.add(i), entry & stays) };
             }
             let vals = unsafe { slice::from_raw_parts(buf_ptr.cast_const(), 64) };
-            if !self.write64_batch(table, (base as u32) * 8, vals) {
+            if !self.write64_batch(table, (first as u32) * 8, vals) {
                 return false;
             }
         }
         true
     }
 
-    fn attach_zeroed_at(&mut self, p0: usize, slot: u16) -> Option<usize> {
+    fn attach_at(&mut self, p0: usize, slot: u16, fill: TableFill<'_>) -> Option<usize> {
         if !self.active || self.vid_lost {
             return None;
         }
         let entry = self.child_slot(p0, slot)?;
         let (table, reused) = self.alloc_or_reuse_small_table(entry)?;
-        if reused && !self.zero64_batch(table, 0, 512) {
-            return None;
-        }
-        let child = self.pages.as_slice()[table];
-        unsafe { ptr::write(entry, table as u32) };
-        let pde = self.pde(child.phys, child.vid());
-        let off = u32::from(slot) * 16;
-        if !self.write64(p0, off + 8, pde) {
-            unsafe { ptr::write(entry, 0) };
-            return None;
-        }
-        if self.find_big_child(p0, slot).is_none() && !self.write64(p0, off, 0) {
-            return None;
-        }
-        Some(table)
-    }
-
-    fn attach_at(&mut self, p0: usize, slot: u16, fill: &dyn Fn(usize) -> u64) -> Option<usize> {
-        if !self.active || self.vid_lost {
-            return None;
-        }
-        let entry = self.child_slot(p0, slot)?;
-        let (table, _) = self.alloc_or_reuse_small_table(entry)?;
-        if !self.fill_table_chunked(table, fill) {
+        let filled = match fill {
+            // a new table is empty
+            TableFill::Empty => !reused || self.zero64_batch(table, 0, 512),
+            TableFill::Split { pte, without } => self.fill_split(table, pte, without),
+        };
+        if !filled {
             return None;
         }
         let child = self.pages.as_slice()[table];
@@ -3403,7 +3382,7 @@ impl WindowTables for SysmemPageTree {
         }
     }
 
-    fn attach_table(&mut self, window: u64, fill: &dyn Fn(usize) -> u64) -> Result<(), NoMemory> {
+    fn attach_table(&mut self, window: u64, fill: TableFill<'_>) -> Result<(), NoMemory> {
         let (p0, i0) = self.pde0_alloc(window).ok_or(NoMemory)?;
         self.attach_at(p0, i0, fill).map(|_| ()).ok_or(NoMemory)
     }
@@ -3452,7 +3431,7 @@ impl WindowTables for SysmemPageTree {
                 let va = window + (p as u64) * PAGE_4K;
                 let split_tlb = self.split_tlb();
                 let split = small
-                    .or_else(|| self.attach_zeroed_at(p0, i0))
+                    .or_else(|| self.attach_at(p0, i0, TableFill::Empty))
                     .filter(|&pt| self.split_64k_if_valid(p0, i0, va, pt, pte == 0, split_tlb));
                 if split.is_none() && pte == 0 {
                     // the page is freed or moves next, so its translation may not stay
@@ -3485,7 +3464,7 @@ impl WindowTables for SysmemPageTree {
         let has_big = self.find_big_child(p0, i0).is_some();
         let pt = match self.find_child(p0, i0) {
             Some(pt) => pt,
-            None if has_big => match self.attach_zeroed_at(p0, i0) {
+            None if has_big => match self.attach_at(p0, i0, TableFill::Empty) {
                 Some(pt) => pt,
                 None => return,
             },
@@ -10521,6 +10500,73 @@ mod tests {
         assert_eq!(low(&tree, slot), (None, 0));
         tree.vid = area;
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// The bits of a table that say which entries may hold something are the entries that do, whatever was stored
+    /// last. After a store that failed they are all entries that held something or should have got it.
+    #[test]
+    fn the_bits_of_a_table_follow_its_entries() {
+        const GPU: u32 = 7;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let (mut tree, mut pools) = tree_with_vid_2m(GPU, 0x2_0000_0000, pte_2m(0x20_0000));
+        let table = unsafe { with_rmapi_lock(|| tree.alloc_page(4)) }.unwrap();
+        let page = tree.pages.as_slice()[table];
+        assert!(page.vid());
+        let mut may_hold = [false; 512];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..2000 {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            let (first, bits) = ((state >> 33) as usize % 512, state >> 11);
+            let count = 1 + (state >> 45) as usize % (512 - first);
+            let fails = round % 5 == 0;
+            fake_vid_mem::with(|fake| fake.fail_writes = fails);
+            let done = if round % 3 == 0 {
+                tree.zero64_batch(table, first as u32 * 8, count as u32)
+            } else {
+                let vals: std::vec::Vec<u64> = (0..count).map(|i| bits.rotate_left(i as u32) & 1).collect();
+                for (held, v) in may_hold[first..].iter_mut().zip(&vals) {
+                    *held = *v != 0 || fails && *held;
+                }
+                tree.write64_batch(table, first as u32 * 8, &vals)
+            };
+            assert_eq!(done, !fails);
+            if round % 3 == 0 && done {
+                may_hold[first..first + count].fill(false);
+            }
+            for (i, held) in may_hold.iter().enumerate() {
+                let bit = unsafe { *page.nonzero.add(i / 64) } >> (i % 64) & 1;
+                assert_eq!(bit != 0, *held, "{round} {i}");
+            }
+        }
+        fake_vid_mem::with(|fake| fake.fail_writes = false);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// The table that replaces a 2 MiB PTE has the entry of each page that stays, in the format of the GPU, and nothing
+    /// for the others.
+    #[test]
+    fn a_split_writes_the_entries_of_the_pages_that_stay() {
+        const GPU: u32 = 7;
+        const VA: u64 = 0x2_0000_0000;
+        // a kind that Ampere numbers differently
+        let pte = pte_2m(0x20_0000) & !(0xff << 56) | 0xfe << 56;
+        let mut without = PageMask { words: [0, u64::MAX, 1, 1 << 63, 0xffff_0000, 0, 0x5555_5555_5555_5555, 0] };
+        for _ in 0..2 {
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let (mut tree, mut pools) = tree_with_vid_2m(GPU, VA, pte);
+            tree.ga10x_leaf = true;
+            let (p0, slot) = tree.pde0_of(VA).unwrap();
+            let fill = TableFill::Split { pte, without: &without };
+            let table = unsafe { with_rmapi_lock(|| tree.attach_at(p0, slot, fill)) }.unwrap();
+            assert_eq!(tree.find_child(p0, slot), Some(table));
+            for page in 0..512 {
+                let stays = crate::gsp_route::ga10x_kind(mmu_v2::split_2m_pte(pte, page), false);
+                let expected = if without.test(page) { 0 } else { stays };
+                assert_eq!(tree.read64(table, page as u32 * 8), Some(expected), "{page}");
+            }
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+            without.words.reverse();
+        }
     }
 
     std::thread_local! {

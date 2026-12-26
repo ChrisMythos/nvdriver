@@ -43,6 +43,64 @@ fn a_mask_of_whole_64k_pages_fits_into_32_bits() {
     assert_eq!(across.whole_big_pages(), None);
 }
 
+/// The operations that work on whole words give what the pages one by one give.
+#[test]
+fn word_operations_agree_with_single_pages() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let every = || 0..PAGES_PER_BLOCK;
+    for round in 0..300 {
+        // dense, sparse and with whole words of ones and zeros
+        let mut mask = PageMask::empty();
+        for word in &mut mask.words {
+            *word = match rng(&mut seed) % 5 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => rng(&mut seed) & rng(&mut seed) & rng(&mut seed) & rng(&mut seed),
+                _ => rng(&mut seed),
+            };
+        }
+        let pages: Vec<usize> = every().filter(|&p| mask.test(p)).collect();
+        assert_eq!(mask.set_pages().collect::<Vec<_>>(), pages);
+        let (a, b) = (rng(&mut seed) as usize % 513, rng(&mut seed) as usize % 513);
+        for region in [
+            (a, b),
+            (b, a),
+            (a, a),
+            (0, 64),
+            (64, 512),
+            (a / 64 * 64, 512),
+        ] {
+            let region = BlockRegion::new(region.0, region.1);
+            let inside = |p: &usize| region.pages().contains(p);
+            let count = pages.iter().filter(|p| inside(p)).count();
+            assert_eq!(mask.region_weight(region) as usize, count, "{region:?}");
+            assert_eq!(mask.region_empty(region), count == 0, "{region:?}");
+            let (mut filled, mut cleared) = (mask, mask);
+            filled.region_fill(region);
+            cleared.region_clear(region);
+            for p in every() {
+                assert_eq!(filled.test(p), mask.test(p) || inside(&p), "{region:?} {p}");
+                assert_eq!(
+                    cleared.test(p),
+                    mask.test(p) && !inside(&p),
+                    "{region:?} {p}"
+                );
+            }
+        }
+        for shift in [0, 1, 63, 64, 65, 448, 511, 512, 600, round] {
+            let (right, left) = (mask.shift_right(shift), mask.shift_left(shift));
+            for p in every() {
+                assert_eq!(right.test(p), mask.test(p + shift), "{shift} {p}");
+                assert_eq!(
+                    left.test(p),
+                    p >= shift && mask.test(p - shift),
+                    "{shift} {p}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn block_geometry_matches_stock_formulas() {
     let cases = [
@@ -451,7 +509,7 @@ impl WindowTables for FakeTree {
             self.pending_merge_inval.insert(window);
         }
     }
-    fn attach_table(&mut self, window: u64, fill: &dyn Fn(usize) -> u64) -> Result<(), NoMemory> {
+    fn attach_table(&mut self, window: u64, fill: TableFill<'_>) -> Result<(), NoMemory> {
         assert!(!self.table.contains_key(&window));
         let before = self.snapshot(window);
         let t = match self.detached.remove(&window) {
@@ -468,7 +526,12 @@ impl WindowTables for FakeTree {
             }
         };
         for (p, e) in self.tables[t].iter_mut().enumerate() {
-            *e = fill(p);
+            *e = match fill {
+                TableFill::Split { pte, without } if !without.test(p) => {
+                    mmu_v2::split_2m_pte(pte, p)
+                }
+                _ => 0,
+            };
         }
         // step 1: the small PDE goes in while the 2 MiB PTE (if any) still decides the walk
         self.table.insert(window, t);
@@ -3892,7 +3955,7 @@ fn target_mapped_reads_ptes_only_where_the_plan_depends_on_them() {
         fn clear_slot(&mut self, _: u64) {
             unreachable!()
         }
-        fn attach_table(&mut self, _: u64, _: &dyn Fn(usize) -> u64) -> Result<(), NoMemory> {
+        fn attach_table(&mut self, _: u64, _: TableFill<'_>) -> Result<(), NoMemory> {
             unreachable!()
         }
         fn write_4k(&mut self, _: u64, _: usize, _: u64) {
