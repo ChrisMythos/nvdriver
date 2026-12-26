@@ -1014,6 +1014,12 @@ pub const PATHS: &[Path] = &[
             Drop(Pt),
             Drop(Block),
             Drop(ManagedRead),
+            // the end of a pass that leaves blocks: the CPU's PTEs of the next one go while the last copies run, unless it
+            // is busy
+            Take(ManagedRead),
+            TryTake(Block),
+            Drop(Block),
+            Drop(ManagedRead),
             // every end of the call: the rest of the window, then one invalidate for all PTEs
             WaitQueuedCopy,
             Take(ManagedRead),

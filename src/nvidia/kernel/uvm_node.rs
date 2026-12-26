@@ -5242,6 +5242,11 @@ fn managed_map_gpu_blocks(
         r = ManagedRead::lock();
     }
     if in_passes && pass.at < end {
+        if window.is_some_and(|w| w.n_maps > 0)
+            && let Some(range) = ranges(&r).iter().find(|m| contains(m, pass.at))
+        {
+            uvm_managed::unmap_cpu_ahead(range, pass.at, end);
+        }
         drop(r);
         if locked {
             let left = (end - pass.at).div_ceil(mmu_v2::PAGE_2M).min(MigratePass::CHUNKS);

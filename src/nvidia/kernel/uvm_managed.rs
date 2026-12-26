@@ -4809,6 +4809,23 @@ fn merge_prepare_2m_pushed(
     push_merge_flush(token, flush)
 }
 
+/// Takes the CPU's PTEs of the block at `at`, with which the next pass of a migrate to `end` begins, while the last
+/// copies of this one run. Otherwise the copy engine waits for that. If the CPU touches a page in between, it gets the
+/// PTE back, and the next pass takes it again. Only for a block that moves as a whole.
+#[inline(never)]
+pub(super) fn unmap_cpu_ahead(range: &ManagedRange, at: u64, end: u64) {
+    let found = geometry(range).and_then(|geo| geo.block_index(at).and_then(|i| Some((i, geo.block(i)?))));
+    let Some((i, block)) = found.filter(|(i, b)| b.start >= at && b.end < end && !is_slot_dead(range, *i)) else {
+        return;
+    };
+    let guard = BlockGuard::try_lock(range.owner, block.window());
+    if let Some((_, Some(s5))) = guard.as_ref().and_then(|_| slot_live_mut(range, i)) {
+        let mapped = s5.residency.cpu_mapped;
+        unmap_cpu_runs(range.mapping, block.window(), &mapped);
+        s5.residency.apply_unmap_cpu(&mapped);
+    }
+}
+
 /// The most a pass copies from [`merge_ahead`] on until a block that lost its PTEs has one again: 4 MiB, about 0.16 ms.
 const MERGE_AHEAD_PAGES: u32 = 1024;
 
@@ -9597,6 +9614,31 @@ mod r13_tests {
         CALL_WAITS_AFTER.set(Some(0));
         assert_eq!(m.blocks_back(16..24, |_| ()), (status::OK, vec![(false, 1); 8]));
         assert_eq!(m.local(), Vec::from_iter((12..16).chain(24..32)));
+    }
+
+    /// A pass that leaves blocks takes the CPU's PTEs of the first of them while its last copies run, if the whole block
+    /// moves. The CPU may have them back before the next pass.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_pass_to_the_gpu_unmaps_the_first_block_of_the_next_one() {
+        for (pages, unmapped) in [(PAGE_2M / PAGE_4K, true), (1, false)] {
+            let m = Migrates::touched(34, 1000);
+            let mut backend = KernelUvmBackend {
+                migrate: Some(MigratePass::default()),
+                ..KernelUvmBackend::default()
+            };
+            let bytes = 32 * PAGE_2M + pages * PAGE_4K;
+            let st = m.pass(&mut backend, Migrates::BASE, bytes, false);
+            assert_eq!((st, m.local().len()), (status::MORE_PROCESSING_REQUIRED, 32));
+            let on_cpu = |block| {
+                m.with_block(block, |_, s5| (s5.residency.cpu_resident.is_full(), s5.residency.cpu_mapped.is_empty()))
+            };
+            assert_eq!((on_cpu(32), on_cpu(33)), ((true, unmapped), (true, false)));
+            m.cpu_fault(32);
+            assert_eq!(on_cpu(32), (true, false));
+            assert_eq!(m.migrate(0, 34), Some(status::OK));
+            assert_eq!(m.local().len(), 34);
+        }
     }
 
     /// A UVM call that waits gets its turn when the pass has at least looked at eight blocks, and has no block left that
