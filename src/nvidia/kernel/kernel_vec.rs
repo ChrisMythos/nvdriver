@@ -2,7 +2,8 @@
 //! [`Heap`]: `nv_rs_uvm_kvzalloc` / `nv_rs_uvm_kvfree` unless named otherwise.
 //!
 //! Elements are copied by [`copy_elements`], whose volatile stores keep LLVM from
-//! emitting `memcpy`/`memmove` calls in `nvidia_rs.ko`.
+//! emitting `memcpy`/`memmove` calls in `nvidia_rs.ko`. [`KernelVec::push_zeroed_with`]
+//! zeroes with volatile stores, to avoid one of `memset`.
 use core::ffi::c_void;
 use core::marker::PhantomData;
 use core::mem::{self, MaybeUninit};
