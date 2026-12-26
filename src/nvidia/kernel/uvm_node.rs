@@ -577,7 +577,7 @@ struct SysmemPageTree {
     /// True once a Downgrade flush after `clear_pde0` failed: blocks reuse of any `CHILD_DETACHED`
     /// subtable and 2 MiB leaf promotion in `SysmemPageTree` until a subsequent Downgrade flush confirms.
     detached_flush_failed: bool,
-    /// Monotonic counter bumped on each `begin_detached_downgrade_flush` / `mark_detached_flush_failed`.
+    /// Monotonic counter bumped on each `next_detached_epoch` / `mark_detached_flush_failed`.
     detached_epoch: u64,
     /// Highest `detached_epoch` whose Downgrade flush failed.
     failed_detach_epoch: u64,
@@ -1118,8 +1118,14 @@ impl SysmemPageTree {
         }
     }
 
-    fn mark_detached_flush_failed(&mut self) {
+    /// For a table that was detached just now. An invalidate confirms it only when it was pushed after that.
+    fn next_detached_epoch(&mut self) -> u64 {
         self.detached_epoch = self.detached_epoch.saturating_add(1);
+        self.detached_epoch
+    }
+
+    fn mark_detached_flush_failed(&mut self) {
+        self.next_detached_epoch();
         self.set_detached_flush_failed(true);
         self.failed_detach_epoch = self.failed_detach_epoch.max(self.detached_epoch);
     }
@@ -1129,9 +1135,8 @@ impl SysmemPageTree {
     }
 
     fn begin_detached_downgrade_flush(&mut self) -> u64 {
-        self.detached_epoch = self.detached_epoch.saturating_add(1);
         DETACHED_FLUSHES_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-        self.detached_epoch
+        self.next_detached_epoch()
     }
 
     fn end_detached_downgrade_flush(&mut self, start_epoch: u64, ok: bool) {
@@ -1368,7 +1373,7 @@ impl SysmemPageTree {
         }
         while cur < len && len - cur >= PAGE_2M {
             if let Some((p0, i0)) = self.pde0_of(va + cur)
-                && (self.find_child(p0, i0).is_some() || self.find_big_child(p0, i0).is_some())
+                && self.slot_has_table(p0, i0)
             {
                 detached |= self.clear_pde0(p0, i0);
             }
@@ -1708,6 +1713,11 @@ impl SysmemPageTree {
         mmu_v2::dir_child(slice, slot, self.pages.len())
     }
 
+    /// Whether a 4 KiB or a 64 KiB table is attached to PDE0 `slot` of directory `p0`.
+    fn slot_has_table(&self, p0: usize, slot: u16) -> bool {
+        self.find_child(p0, slot).is_some() || self.find_big_child(p0, slot).is_some()
+    }
+
     /// Lazily allocates a 64 KiB big-page table (`32` entries) under PDE0 `slot` of `p0`, writes
     /// its initial 64 KiB PTE at `big_idx` bottom-up (`580.178.04 uvm_mmu.c:708`, `620.73.04
     /// uvm_mmu.c:727-730`), and then publishes the dual-PDE big half at `slot * 16` using the
@@ -1792,6 +1802,11 @@ impl SysmemPageTree {
         let p1 = self.find_or_alloc_child(p2, i2, 2)?;
         let p0 = self.find_or_alloc_child(p1, i1, 3)?;
         Some((p0, i0))
+    }
+
+    /// Whether a page table is attached under `window`. Reads no table: one in video memory is behind PCIe.
+    fn window_has_table(&self, window: u64) -> bool {
+        self.pde0_of(window).is_some_and(|(p0, i0)| self.slot_has_table(p0, i0))
     }
 
     /// Whether mapping pages of `window` makes a page table: a directory above it, or its 4 KiB table unless the whole
@@ -2175,10 +2190,7 @@ impl SysmemPageTree {
     /// and up to the end of the directory.
     fn tableless_slots(&self, p0: usize, slot: u16, max: u64) -> u16 {
         let end = slot + max.min(256 - u64::from(slot)) as u16;
-        let has_table = |&s: &u16| {
-            self.find_child(p0, s).is_some() || self.find_big_child(p0, s).is_some()
-        };
-        (slot..end).find(has_table).unwrap_or(end) - slot
+        (slot..end).find(|&s| self.slot_has_table(p0, s)).unwrap_or(end) - slot
     }
 
     /// Writes the 2 MiB PTEs of up to `windows` windows from the 2 MiB aligned `va` on, with one
@@ -3294,7 +3306,7 @@ impl WindowTables for SysmemPageTree {
         };
         if low & mmu_v2::PTE_VALID_TRUE != 0 {
             SlotState::Pte2M(low)
-        } else if self.find_child(p0, i0).is_some() || self.find_big_child(p0, i0).is_some() {
+        } else if self.slot_has_table(p0, i0) {
             SlotState::Table
         } else {
             SlotState::Empty
@@ -3306,10 +3318,7 @@ impl WindowTables for SysmemPageTree {
             return Err(NoMemory);
         }
         let (p0, i0) = self.pde0_alloc(window).ok_or(NoMemory)?;
-        if self.find_child(p0, i0).is_some()
-            || self.find_big_child(p0, i0).is_some()
-            || self.slot_blocked_by_unflushed_detach(p0, i0)
-        {
+        if self.slot_has_table(p0, i0) || self.slot_blocked_by_unflushed_detach(p0, i0) {
             return Err(NoMemory);
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -4732,8 +4741,8 @@ pub struct MigratePass {
 }
 
 impl MigratePass {
-    /// The blocks one pass without the RM API node's lock moves, about 1.3 ms of copies. Another UVM call may wait for
-    /// `nv_rs_uvm_lock` with the node's lock held, and must not hold up the RM calls of all programs for longer.
+    /// The most blocks one pass without the RM API node's lock moves, about 1.3 ms of copies. Another UVM call may wait
+    /// for `nv_rs_uvm_lock` with the node's lock held, and must not hold up the RM calls of all programs for longer.
     const BLOCKS: u64 = 16;
     /// The most chunks one pass with the node's lock asks RM for.
     const CHUNKS: u64 = 128;
@@ -4922,6 +4931,7 @@ impl KernelUvmBackend {
 /// already and is only mapped. MORE_PROCESSING_REQUIRED: the next pass goes on without the lock.
 ///
 /// A migrate queues its copies in a window ([`uvm_managed::MIGRATE_WINDOW`]) and writes each PTE when the copy is done.
+/// A pass without the node's lock takes old 4 KiB tables out before its first copy ([`uvm_managed::merge_ahead`]).
 /// However the call ends, here the rest of the window is finished first, then one invalidate covers all PTEs of the
 /// call, also those of blocks that were not queued: the caller may write its semaphore. Until then an old TLB entry only
 /// makes the GPU fault, and that fault's replay brings an invalidate ([`SysmemPageTree::migrate_inval_held`]). A block
@@ -5054,7 +5064,7 @@ fn managed_map_gpu_blocks(
         }
         in_passes = false;
     }
-    let stop = if in_passes {
+    let mut stop = if in_passes {
         let blocks = if locked { u64::from(!only_chunks) } else { MigratePass::BLOCKS };
         end.min((pass.at & !(mmu_v2::PAGE_2M - 1)).saturating_add(blocks * mmu_v2::PAGE_2M))
     } else {
@@ -5069,6 +5079,14 @@ fn managed_map_gpu_blocks(
         };
         pass.at = pass.at.max(range.base);
         if range.tracked {
+            if in_passes
+                && !locked
+                && let Some(window) = window.as_deref_mut()
+                && let Err(st) =
+                    uvm_managed::merge_ahead(range, gpu_va_space, pass.at, &mut stop, window)
+            {
+                return Ok(st);
+            }
             match uvm_managed::prefetch(
                 &r,
                 range,

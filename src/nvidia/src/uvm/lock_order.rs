@@ -871,8 +871,20 @@ pub const PATHS: &[Path] = &[
             Take(Uvm),
             Take(VramPool),
             Drop(VramPool),
-            // a block's copy is queued
+            // old 4 KiB tables go before the first copy: no busy block is waited for, one invalidate for all
             Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(VramPool),
+            Drop(VramPool),
+            TryTake(Block),
+            Take(Pt),
+            Drop(Pt),
+            Drop(Block),
+            Push,
+            Take(Pt),
+            Drop(Pt),
+            // a block's copy is queued
             Take(Block),
             Take(Pt),
             Drop(Pt),
