@@ -2212,20 +2212,40 @@ pub(crate) fn s4a_counters() -> (u64, u64, u64) {
 /// The pushed TLB invalidate of the tree rooted at `pdb` (with its true `Aperture::Vid` or
 /// `Aperture::Sys`) on the UVM kernel channel (`ga10x_uvmch::push_live_for_inval`: flushes posted
 /// BAR1 WC VIDMEM page-table writes to FB under `Producer` before submitting `tlb_invalidate_all`,
-/// never through the runtime worker). Err: the errno of a push that did not complete.
+/// never through the runtime worker). Err: the errno of a push that did not complete. That of an upgrade is made up for
+/// ([`upgrade_lost`]), so the caller holds no `PtGuard`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(super) fn pushed_only_invalidate(
     gpu_id: u32,
     pdb: uvm_push::Phys,
     update: PteUpdate,
 ) -> Result<(), i32> {
-    let Some(phys) = uvm_channel::invalidate_pdb(pdb.address, pdb.aperture) else {
-        return Err(-22);
-    };
     let membar = uvm_channel::invalidate_membar(update);
-    crate::ga10x_uvmch::push_live_for_inval(gpu_id, &[phys], |p| {
-        p.tlb_invalidate_all(phys, uvm_channel::INVALIDATE_DEPTH, membar)
-    })
+    let pushed = match uvm_channel::invalidate_pdb(pdb.address, pdb.aperture) {
+        Some(phys) => crate::ga10x_uvmch::push_live_for_inval(gpu_id, &[phys], |p| {
+            p.tlb_invalidate_all(phys, uvm_channel::INVALIDATE_DEPTH, membar)
+        }),
+        None => Err(-22),
+    };
+    if pushed.is_err() && update == PteUpdate::Upgrade {
+        upgrade_lost(gpu_id, &[pdb]);
+    }
+    pushed
+}
+
+/// The invalidate of new PTEs in the GPU VA spaces `pdbs` did not complete. The GPU may keep an old TLB entry without
+/// them and fault on a mapped page, which by itself brings only a replay: without end. Now the next fault there and the
+/// next ioctl invalidate everything ([`SysmemPageTree::inval_owed`]).
+#[cfg(not(nv_rs_edu_guest))]
+#[cold]
+#[inline(never)]
+fn upgrade_lost(gpu_id: u32, pdbs: &[uvm_push::Phys]) {
+    let mut g = PtGuard::lock();
+    for tree in trees(&mut g).iter_mut() {
+        if tree.active && tree.gpu_id == gpu_id && pdbs.iter().any(|pdb| *pdb == tree.pdb()) {
+            tree.tlb_rollback_pending = true;
+        }
+    }
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2431,14 +2451,9 @@ impl FaultBatchState {
     /// Notes that PTEs of the GPU VA space `pdb` allow more now, those of the 2 MiB `window` or any (`None`,
     /// [`SysmemPageTree::upgrade_scope`]). All that is noted goes into one push with the replay of the batch
     /// ([`Self::push_invals`]).
-    pub(crate) fn record_inval(
-        &mut self,
-        gpu_id: u32,
-        pdb: uvm_push::Phys,
-        window: Option<u64>,
-    ) -> Result<(), i32> {
+    pub(crate) fn record_inval(&mut self, gpu_id: u32, pdb: uvm_push::Phys, window: Option<u64>) {
         if pdb.address == 0 {
-            return Ok(());
+            return;
         }
         let n = self.n_inval_pdbs.min(FAULT_BATCH_MAX_INVAL_PDBS);
         let i = match self.inval_pdbs[..n].iter().position(|known| *known == pdb) {
@@ -2447,7 +2462,8 @@ impl FaultBatchState {
                 let i = if n < FAULT_BATCH_MAX_INVAL_PDBS {
                     n
                 } else {
-                    self.push_invals(gpu_id, None)?;
+                    // after an error the next faults make up for it, and the replay finds out if the channel is gone
+                    let _ = self.push_invals(gpu_id, None);
                     0
                 };
                 self.inval_pdbs[i] = pdb;
@@ -2463,11 +2479,10 @@ impl FaultBatchState {
             }
             _ => self.inval_whole |= bit,
         }
-        Ok(())
     }
 
-    /// Pushes the noted invalidates with `replay` behind them and forgets them. `false`: there was none, and nothing
-    /// was pushed.
+    /// Pushes the noted invalidates with `replay` behind them and forgets them, after an error too ([`upgrade_lost`]).
+    /// `false`: there was none, and nothing was pushed.
     pub(crate) fn push_invals(
         &mut self,
         gpu_id: u32,
@@ -2484,7 +2499,11 @@ impl FaultBatchState {
                 whole: self.inval_whole,
                 windows: &self.inval_windows[..self.n_inval_windows.min(FAULT_BATCH_MAX_INVAL_WINDOWS)],
             };
-            crate::ga10x_uvmch::push_inval_and_replay(gpu_id, &inval, replay)
+            let pushed = crate::ga10x_uvmch::push_inval_and_replay(gpu_id, &inval, replay);
+            if pushed.is_err() {
+                upgrade_lost(gpu_id, inval.pdbs);
+            }
+            pushed
         };
         #[cfg(nv_rs_edu_guest)]
         let pushed = {
@@ -2545,6 +2564,23 @@ fn stage2_block_map_valid(flags: u32, s5: &S5Block, m: &PendingBlockMap) -> (boo
     let still_valid =
         clear_ce && s5.residency.gpu_mapped_vid.is_empty() && stage2_block_resident(flags, s5, m);
     (clear_ce, still_valid)
+}
+
+/// The invalidate after PTEs were added for a GPU fault or a migrate: noted in `batch`
+/// ([`FaultBatchState::record_inval`]), or without one pushed and waited for, of the whole VA space.
+fn note_or_push_upgrade(
+    batch: Option<&mut FaultBatchState>,
+    gpu_id: u32,
+    pdb: uvm_push::Phys,
+    window: Option<u64>,
+) -> Result<(), i32> {
+    match batch {
+        Some(batch) => {
+            batch.record_inval(gpu_id, pdb, window);
+            Ok(())
+        }
+        None => pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade),
+    }
 }
 
 /// Stage 2 of the O8a CE pipeline: waits for each queued async CE DMA in FIFO order (overlapping CPU 2 MiB VID PTE
@@ -2659,10 +2695,8 @@ pub(crate) fn finish_fault_batch_maps(
                 }
             }
         }
-        if let Some((pdb, scope)) = mapped
-            && let Err(e) = batch.record_inval(gpu_id, pdb, scope)
-        {
-            first_err.get_or_insert(failed(e));
+        if let Some((pdb, scope)) = mapped {
+            batch.record_inval(gpu_id, pdb, scope);
         }
     }
     batch.n_maps = count - done;
@@ -2822,22 +2856,12 @@ pub(crate) fn service_fault_block(
             Err(_) => return BlockServiced::FallbackPerFault,
         }
     }
-    if let Some(bs) = batch {
-        match bs.record_inval(gpu_id, tree_pdb, None) {
-            Ok(()) => {
-                SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                BlockServiced::AllMapped
-            }
-            Err(e) => BlockServiced::Failed(e),
+    match note_or_push_upgrade(batch, gpu_id, tree_pdb, None) {
+        Ok(()) => {
+            SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            BlockServiced::AllMapped
         }
-    } else {
-        match pushed_only_invalidate(gpu_id, tree_pdb, PteUpdate::Upgrade) {
-            Ok(()) => {
-                SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                BlockServiced::AllMapped
-            }
-            Err(e) => BlockServiced::Failed(e),
-        }
+        Err(e) => BlockServiced::Failed(e),
     }
 }
 
@@ -5573,7 +5597,7 @@ fn execute_make_resident_gpu_inner(
             scratch.target = b.live_mask;
         }
         let target_live = scratch.target.and(&b.live_mask);
-        let Some((target_slot, target_mapped, pdb, can_queue, inval_held, scope)) = ({
+        let Some((target_slot, target_mapped, pdb, can_queue, inval_owed, scope)) = ({
             let mut g = PtGuard::lock();
             find_tree_mut(&mut g, token).and_then(|t| {
                 if let Some(exp) = expected_pdb
@@ -5595,7 +5619,7 @@ fn execute_make_resident_gpu_inner(
                 let can_queue = is_fault_service
                     || slot != mm::SlotState::Table && !table_needs_rm(t, block.window(), true);
                 let scope = t.upgrade_scope(block.window());
-                Some((slot, mapped, t.pdb(), can_queue, t.migrate_inval_held, scope))
+                Some((slot, mapped, t.pdb(), can_queue, t.inval_owed(), scope))
             })
         }) else {
             return S5ExecOutcome::Gone;
@@ -5958,24 +5982,18 @@ fn execute_make_resident_gpu_inner(
                 mm::PlanStep::InvalidateAndReplay { membar, .. } => {
                     if did_defer_map {
                         // Stage 2 installs the 2 MiB VID PTE after CE completes and coalesces PDB invalidate.
-                    } else if did_map || inval_held {
-                        // `inval_held`: a fault on a block that is mapped, but the GPU may still have an old TLB entry
-                        if membar == mm::InvalidateMembar::None
-                            && let Some(bs) = batch.as_deref_mut()
-                        {
+                    } else if did_map || inval_owed {
+                        // `inval_owed`: a fault on a block that is mapped, but the GPU may still have an old TLB entry
+                        let pushed = match membar {
                             // Left to the replay of the batch or to the end of the migrate. The PTEs only allow more
                             // than the ones they replaced, so an old TLB entry can do no more than make the GPU fault.
-                            if let Err(e) = bs.record_inval(gpu_id, pdb, scope) {
-                                return S5ExecOutcome::ChannelErr(e);
+                            mm::InvalidateMembar::None => {
+                                note_or_push_upgrade(batch.as_deref_mut(), gpu_id, pdb, scope)
                             }
-                        } else {
-                            let update = match membar {
-                                mm::InvalidateMembar::None => PteUpdate::Upgrade,
-                                mm::InvalidateMembar::Sys => PteUpdate::Downgrade,
-                            };
-                            if let Err(e) = pushed_only_invalidate(gpu_id, pdb, update) {
-                                return S5ExecOutcome::ChannelErr(e);
-                            }
+                            mm::InvalidateMembar::Sys => pushed_only_invalidate(gpu_id, pdb, PteUpdate::Downgrade),
+                        };
+                        if let Err(e) = pushed {
+                            return S5ExecOutcome::ChannelErr(e);
                         }
                         if is_fault_service {
                             SERVICED_BLOCKS.fetch_add(u64::from(did_map), Ordering::Relaxed);
@@ -6468,22 +6486,12 @@ fn execute_policy_sysmem_fault(
         Err(-19) => return S5ExecOutcome::Gone,
         Err(_) => return S5ExecOutcome::NoMemory,
     }
-    if let Some(bs) = batch {
-        match bs.record_inval(gpu_id, pdb, scope) {
-            Ok(()) => {
-                SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                S5ExecOutcome::Done
-            }
-            Err(e) => S5ExecOutcome::ChannelErr(e),
+    match note_or_push_upgrade(batch, gpu_id, pdb, scope) {
+        Ok(()) => {
+            SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            S5ExecOutcome::Done
         }
-    } else {
-        match pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade) {
-            Ok(()) => {
-                SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
-                S5ExecOutcome::Done
-            }
-            Err(e) => S5ExecOutcome::ChannelErr(e),
-        }
+        Err(e) => S5ExecOutcome::ChannelErr(e),
     }
 }
 
@@ -10877,12 +10885,56 @@ mod r13_tests {
         batch.reset();
         let pdb = tree_at(&mut PtGuard::lock(), m.tree).expect("tree").pdb();
         for n in 0..=FAULT_BATCH_MAX_INVAL_WINDOWS as u64 {
-            let before = batch.inval_whole;
-            assert_eq!((before, batch.record_inval(Migrates::GPU, pdb, Some(n * PAGE_2M))), (0, Ok(())));
+            assert_eq!(batch.inval_whole, 0);
+            batch.record_inval(Migrates::GPU, pdb, Some(n * PAGE_2M));
         }
         assert_eq!((batch.n_inval_pdbs, batch.inval_whole), (1, 1));
         batch.reset();
         assert_eq!(batch.push_invals(Migrates::GPU, None), Ok(false));
+    }
+
+    /// An invalidate that did not complete, although the channel lives on, is not forgotten: the block is mapped, but
+    /// the GPU may not know. The next fault on it brings one of the whole VA space, and so does each one until an ioctl
+    /// has made up for it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_fault_after_a_lost_invalidate_brings_another_one() {
+        for batched in [true, false] {
+            let m = Migrates::up(&[4], 1000, 1000);
+            m.fill_pool();
+            let mut memory = migrate_window().unwrap();
+            let batch = memory.get();
+            batch.reset();
+            let one = Migrates::big_pages(&[5]);
+            // the push refuses a root that is not aligned
+            let root = |root: Option<u64>| {
+                let mut g = PtGuard::lock();
+                let tree = tree_at(&mut g, m.tree).unwrap();
+                let old = tree.root_phys;
+                tree.root_phys = root.unwrap_or(old);
+                (old, tree.tlb_rollback_pending)
+            };
+            let good = root(None).0;
+            root(Some(good + 8));
+            if batched {
+                let served = Migrates::gpu_faults(m.tree, 1, &one, Some(&mut *batch));
+                assert_eq!((served, root(None).1), (BlockServiced::AllMapped, false));
+                assert!(batch.push_invals(Migrates::GPU, None).is_err());
+            } else {
+                assert!(matches!(Migrates::gpu_faults(m.tree, 1, &one, None), BlockServiced::Failed(_)));
+            }
+            assert_eq!((root(Some(good)).1, batch.n_inval_pdbs), (true, 0));
+            m.gpu.take_ops();
+            for block in [1, 2] {
+                assert_eq!(Migrates::gpu_faults(m.tree, block, &one, Some(&mut *batch)), BlockServiced::AllMapped);
+                assert_eq!(batch.push_invals(Migrates::GPU, None), Ok(true));
+                assert!(m.gpu.take_ops().contains(&Op::Invalidate), "{block}");
+            }
+            // an ioctl made up for it
+            tree_at(&mut PtGuard::lock(), m.tree).unwrap().tlb_rollback_pending = false;
+            assert_eq!(Migrates::gpu_faults(m.tree, 1, &one, Some(&mut *batch)), BlockServiced::AllMapped);
+            assert_eq!(batch.push_invals(Migrates::GPU, None), Ok(false));
+        }
     }
 
     /// Memory that is nowhere yet and shall be on the GPU is there whole after the first fault, as in stock

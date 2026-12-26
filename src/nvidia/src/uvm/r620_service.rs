@@ -1550,7 +1550,8 @@ fn cancel_precise_body(
 /// cancel-only, the prefetch filter adjusted, then either the precise cancel of the first fatal VA space or the
 /// BATCH_FLUSH policy's flush (CACHED_PUT, or UPDATE_PUT past [`REPLAY_UPDATE_PUT_RATIO`] percent duplicates) with a
 /// replay START; and at least one replay START per pass (:3098-3101). Errors end the pass (stock breaks out of the
-/// loop too); the replay at the end is still pushed.
+/// loop too); the replay at the end is still pushed, also behind those of earlier batches: the accesses of the batch
+/// that failed wait for one. Stock cancels them instead (`cancel_fault_batch`, :3040-3048), which replays too.
 pub fn service_pass(
     io: &mut impl ServiceIo,
     _lock: &ServiceLock,
@@ -1636,11 +1637,11 @@ pub fn service_pass(
         num_replays = num_replays.saturating_add(1);
         pass.batches += 1;
     };
-    if num_replays == 0 {
+    if num_replays == 0 || result.is_err() {
         match io.replay(Replay::Start) {
             Ok(()) => {
                 st.stats.replays = st.stats.replays.saturating_add(1);
-                num_replays = 1;
+                num_replays = num_replays.saturating_add(1);
             }
             Err(e) => {
                 if result.is_ok() {
@@ -1788,6 +1789,8 @@ mod r13_tests {
         ops: Vec<Op>,
         fail_block_window: Option<u64>,
         fail_finish_flush: Option<bool>,
+        /// PUT after the first replay: new faults.
+        late_put: Option<u32>,
     }
 
     fn encode_fault(inst: u64, addr: u64) -> [u32; 8] {
@@ -1881,6 +1884,7 @@ mod r13_tests {
 
         fn replay(&mut self, _replay: Replay) -> Result<(), i32> {
             self.ops.push(Op::Replay);
+            self.put = self.late_put.take().unwrap_or(self.put);
             Ok(())
         }
 
@@ -1936,6 +1940,7 @@ mod r13_tests {
             ops: Vec::new(),
             fail_block_window: None,
             fail_finish_flush: None,
+            late_put: None,
         };
         let mut st = ServiceState::new(4, ctx);
         st.servicing = true;
@@ -1967,6 +1972,7 @@ mod r13_tests {
             ops: Vec::new(),
             fail_block_window: Some(0x0060_0000),
             fail_finish_flush: None,
+            late_put: None,
         };
         let mut st_err = ServiceState::new(4, ctx);
         st_err.servicing = true;
@@ -1981,6 +1987,39 @@ mod r13_tests {
             ]
         );
 
+        // The same in the second batch of a pass: the replay of the first was too early for its accesses.
+        let mut io_second = PipelineIo {
+            entries: vec![
+                encode_fault(inst, 0x0040_0000),
+                encode_fault(inst, 0x0060_0000),
+                [0; 8],
+                [0; 8],
+            ],
+            get: 0,
+            put: 1,
+            ops: Vec::new(),
+            fail_block_window: Some(0x0060_0000),
+            fail_finish_flush: None,
+            late_put: Some(2),
+        };
+        let mut st_second = ServiceState::new(4, ctx);
+        st_second.servicing = true;
+        let pass_second = service_pass(&mut io_second, &lock, &mut st_second, &mut work, &table);
+        assert_eq!(pass_second.result, Err(ServiceError::Push(-5)));
+        assert_eq!(pass_second.replays, 2);
+        assert_eq!(
+            io_second.ops,
+            vec![
+                Op::Block(0x0040_0000),
+                Op::FinishBatch(false),
+                Op::Replay,
+                Op::Block(0x0060_0000),
+                Op::FinishBatch(true),
+                Op::Replay,
+                Op::FinishBatch(true),
+            ]
+        );
+
         // Pass-end safety FinishBatch(true) error is surfaced when earlier steps succeeded.
         let mut io_fin = PipelineIo {
             entries: vec![encode_fault(inst, 0x0040_0000), [0; 8], [0; 8], [0; 8]],
@@ -1989,6 +2028,7 @@ mod r13_tests {
             ops: Vec::new(),
             fail_block_window: None,
             fail_finish_flush: Some(true),
+            late_put: None,
         };
         let mut st_fin = ServiceState::new(4, ctx);
         st_fin.servicing = true;

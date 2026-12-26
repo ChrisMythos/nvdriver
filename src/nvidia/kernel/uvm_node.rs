@@ -1831,8 +1831,13 @@ impl SysmemPageTree {
     /// held back by a migrate or did not complete. Asked before the PTEs are written. In MMU format version 3
     /// everything: its levels are not those of `uvm_channel::UpgradeInval`.
     fn upgrade_scope(&self, window: u64) -> Option<u64> {
-        let owed = self.migrate_inval_held || self.tlb_rollback_pending;
-        (!self.v3 && !owed && self.pde0_of(window).is_some()).then_some(window)
+        (!self.v3 && !self.inval_owed() && self.pde0_of(window).is_some()).then_some(window)
+    }
+
+    /// The GPU may have old TLB entries for any page that has a PTE: an invalidate is held back by a migrate, or one
+    /// did not complete. So a GPU fault on such a page needs one too, of everything.
+    fn inval_owed(&self) -> bool {
+        self.migrate_inval_held || self.tlb_rollback_pending
     }
 
     /// Returns `true` when all `16` 4 KiB PTEs starting at `base_ip` in `small_pt` are readable and zero.

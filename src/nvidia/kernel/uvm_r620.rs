@@ -1050,8 +1050,10 @@ impl ServiceIo for Hw {
     #[inline(never)]
     fn replay(&mut self, replay: Replay) -> Result<(), i32> {
         let replay = push_replay(replay);
+        // After an error the replay goes alone, or the accesses that wait for it would wait for ever. What still finds
+        // no PTE faults again, and that fault brings the invalidate.
         if let Some(bs) = unsafe { self.batch.as_mut() }
-            && bs.push_invals(self.gpu_id, Some(replay))?
+            && bs.push_invals(self.gpu_id, Some(replay)) == Ok(true)
         {
             return Ok(());
         }
