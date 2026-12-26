@@ -6281,6 +6281,8 @@ fn execute_make_resident_cpu(
                 }
             }
             mm::PlanStep::InsertCpuPages { major_fault } => {
+                // Before the first PTE: if one cannot be written, marks without a PTE are left, and not the other way round.
+                s5.residency.apply_insert_cpu(&scratch.masks.cpu_insert);
                 let (flags, chunk) = (b.flags(), b.chunk());
                 if chunk.is_null() {
                     return Err(EFAULT);
@@ -6345,7 +6347,6 @@ fn execute_make_resident_cpu(
                         return Err(if rc == ENOMEM { ENOMEM } else { EFAULT });
                     }
                 }
-                s5.residency.apply_insert_cpu(&scratch.masks.cpu_insert);
                 was_major |= major_fault;
             }
             _ => {}
@@ -6933,16 +6934,17 @@ fn s5_cpu_fault(
             }
             // Re-insert hardware PTEs when `fault_page` was already marked cpu_resident+cpu_mapped
             // (`.page_mkwrite` RO->RW upgrade or hardware PTE zapped by fork/mremap), even when a
-            // prefetched VRAM/nowhere neighbor ran without including `fault_page` in `cpu_insert`.
+            // prefetched VRAM/nowhere neighbor ran without including `fault_page` in `cpu_insert`. Only pages marked as
+            // mapped: a PTE without a mark would stay when the page moves to the GPU, and the CPU would read old data.
             if was_noop_candidate && !scratch.masks.cpu_insert.test(fault_page) && b.populated() {
                 let (flags, chunk) = (b.flags(), b.chunk());
                 if chunk.is_null() {
                     return EFAULT;
                 }
                 let array = flags & BLOCK_CHUNK_2M == 0;
-                let cpu_live = s5.residency.cpu_resident.and(&b.live_mask);
+                let mapped = s5.residency.cpu_mapped.and(&b.live_mask);
                 let mut pos = 0usize;
-                while let Some(run) = cpu_live.next_contiguous_run(pos) {
+                while let Some(run) = mapped.next_contiguous_run(pos) {
                     let run_start = block.window() + u64::from(run.first) * PAGE_4K;
                     let run_end = block.window() + u64::from(run.outer) * PAGE_4K;
                     let up = if mkwrite && page_va >= run_start && page_va < run_end {
@@ -9465,6 +9467,29 @@ mod r13_tests {
             let blocks = [0, 8, 2].map(|blocks| if mmap_locked { blocks * 512 } else { 0 });
             assert_eq!(inserted, blocks);
         }
+    }
+
+    /// Two threads fault on the same page of a block of which the CPU has other pages without a PTE, as after an eviction. The
+    /// second one finds the page mapped and writes PTEs again, but none that the block has no mark for: the next migrate to
+    /// the GPU would leave that one, and the CPU would go on with the old page.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_cpu_fault_writes_no_pte_without_a_mark() {
+        unsafe extern "C" {
+            fn nv_rs_test_take_inserted_pages() -> u64;
+        }
+        let m = Migrates::on_the_gpu(&[1]);
+        let fault = |page: u64| {
+            let rc = cpu_fault(Migrates::OWNER, ptr::dangling_mut(), Migrates::BASE + page * PAGE_4K, false);
+            assert!(rc >= 0, "{rc}");
+            unsafe { nv_rs_test_take_inserted_pages() }
+        };
+        let marks = || m.with_block(0, |_, s5| s5.residency.cpu_mapped.weight());
+        let _ = (fault(0), fault(256));
+        assert_eq!((marks(), m.with_block(0, |_, s5| s5.residency.cpu_resident.weight())), (32, 32));
+        m.with_block(0, |_, s5| s5.residency.cpu_mapped.clear_all_in_place());
+        assert_eq!([fault(0), fault(0)], [16, 16]);
+        assert_eq!(marks(), 16);
     }
 
     /// A deferred TLB flush may ask for RM's lock before every pass. Such a pass moves one block, so the passes end.
