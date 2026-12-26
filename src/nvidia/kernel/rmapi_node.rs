@@ -12495,27 +12495,30 @@ mod scrub_wait_tests {
     }
 
     /// The scrub channel stops during the wait, and the call of another program zeroes the frame and makes a new
-    /// channel, whose numbers begin at 1 again. The waiting request does not wait for its old number.
+    /// channel, whose numbers begin at 1 again. The waiting request does not wait for its old number, also when the new
+    /// channel has a scrub with that number that hangs.
     #[test]
     fn a_scrub_channel_made_anew_during_the_wait() {
-        with_one_frame(|program, _| {
-            const MINE: u32 = 0x5000_0001;
-            for scrub in 1..=3 {
-                assert_eq!(program.alloc(MINE).status, 0);
-                program.free(MINE);
-                end_scrubs(scrub.min(2));
-            }
-            while_it_waits(std::vec![Box::new(move || {
-                // SAFETY: the test owns the node.
-                let memory = unsafe { &mut (*program.node).classes.memory };
-                assert_eq!(memory.scrub_pending(GPU), 1);
-                assert!(memory.sync_zero_pending(GPU, u64::MAX, &mut |_, _| true));
-                channel_made_anew(crate::ga10x::get(GPU).expect("test gpu"));
-            })]);
-            let start = now_ns();
-            assert_eq!(program.alloc(MINE).status, 0);
-            assert!(now_ns() - start < LIMIT_NS / 2, "waited for a scrub that never comes");
-        });
+        for submitted in [1, 3] {
+            with_one_frame(|program, _| {
+                const MINE: u32 = 0x5000_0001;
+                for scrub in 1..=3 {
+                    assert_eq!(program.alloc(MINE).status, 0);
+                    program.free(MINE);
+                    end_scrubs(scrub.min(2));
+                }
+                while_it_waits(std::vec![Box::new(move || {
+                    // SAFETY: the test owns the node.
+                    let memory = unsafe { &mut (*program.node).classes.memory };
+                    assert_eq!(memory.scrub_pending(GPU), 1);
+                    assert!(memory.sync_zero_pending(GPU, u64::MAX, &mut |_, _| true));
+                    channel_made_anew(crate::ga10x::get(GPU).expect("test gpu"), submitted);
+                })]);
+                let start = now_ns();
+                assert_eq!(program.alloc(MINE).status, 0, "{submitted}");
+                assert!(now_ns() - start < LIMIT_NS / 2, "waited for a scrub that never comes");
+            });
+        }
     }
 
     /// With `gtt_evict` the wait stays under the lock: every run of the request may move another program's memory away.
@@ -12608,16 +12611,20 @@ mod scrub_wait_tests {
             }
             7
         };
-        let over = |gpu, seq| {
-            assert_eq!((DEPTH.get(), gpu, seq), (1, 1, 5), "asks under the lock");
+        let over = || {
+            assert_eq!(DEPTH.get(), 1, "asks under the lock");
             // SAFETY: a fixture clock.
             unsafe { fixture_clock_advance(poll_ns) };
             asked.set(asked.get() + 1);
             asked.get() == polls
         };
+        let waiter = |gpu, seq| {
+            assert_eq!((DEPTH.get(), gpu, seq), (1, 1, 5));
+            over
+        };
         with_lock(|| {
             // SAFETY: the lock is held once, and no reference into the node lives.
-            assert_eq!(unsafe { with_unlocked_scrub_wait(node, (at, len), run, over) }, 7);
+            assert_eq!(unsafe { with_unlocked_scrub_wait(node, (at, len), run, waiter) }, 7);
         });
         assert_eq!(top[len - 1], 0x1a, "the reply of the last run");
         // SAFETY: the test owns the node.
@@ -15290,20 +15297,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     }
 }
 
-/// `run` for an RM_ALLOC. While video memory that it needs is still being zeroed (`over` says until when), the node's
-/// lock is free for others. Then it runs again with its original arguments: until it has its memory, the constructor of
-/// class 0x40 changes neither its parameters nor an object. Not with `gtt_evict`: each run may move one more object of
-/// another program away. Stock holds its API lock for writing during this wait (stock divergence SD-274).
+/// `run` for an RM_ALLOC. While video memory that it needs is still being zeroed, the node's lock is free for others;
+/// what `waiter` returns for the GPU and the scrub says when that is over. Then it runs again with its original
+/// arguments: until it has its memory, the constructor of class 0x40 changes neither its parameters nor an object. Not
+/// with `gtt_evict`: each run may move one more object of another program away. Stock holds its API lock for writing
+/// during this wait (stock divergence SD-274).
 ///
 /// # Safety
 /// As [`nv_rs_rmapi_execute`]. The caller holds the node's lock once, no other lock and no reference into the node.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn with_unlocked_scrub_wait(
+unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
     node: *mut Node,
     top: (*mut u8, usize),
     run: impl Fn() -> i32,
-    over: impl Fn(u32, u32) -> bool,
+    waiter: impl Fn(u32, u32) -> Over,
 ) -> i32 {
     use crate::ga10x_gsp::{now_ns, poll_pausing, sleep_us};
     use crate::ga10x_scrub::SCRUB_TIMEOUT_US;
@@ -15332,7 +15340,7 @@ unsafe fn with_unlocked_scrub_wait(
             first_wait.get_or_insert_with(now_ns);
             // The lock is retaken without a look at signals: this call never failed with EINTR here. A short wait
             // keeps it, as `poll_sleep` does.
-            let ended = poll_pausing(SCRUB_TIMEOUT_US, || over(gpu, seq), || {
+            let ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || {
                 nv_rs_rmapi_node_unlock();
                 sleep_us(20);
                 nv_rs_rmapi_node_lock();

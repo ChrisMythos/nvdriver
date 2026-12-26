@@ -137,6 +137,8 @@ pub(crate) struct CeScrubber {
     /// `last_submit.wrapping_add(1).max(1)` so seq 0 is never a fence target
     /// (`scrub_seq_reached(0, 0)` is true).
     last_submit: u32,
+    /// How many channels this GPU has had. The seqs of each begin at 1.
+    pub(crate) channel: u32,
     /// `retire` stopped `SCRUB_CLIENT`. False when the client is still live.
     retire_clean: bool,
     /// `retire` ran and the RM node has not yet disarmed or held this gpu.
@@ -596,6 +598,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     .ok_or(EINVAL)?;
     submit_and_wait(g, dwords, 1, INIT_TIMEOUT_US)?;
 
+    g.scrub.channel = g.scrub.channel.wrapping_add(1);
     g.scrub.state = STATE_ACTIVE;
     ga10x_gsp::note(
         g.pci,
@@ -883,12 +886,10 @@ pub(crate) fn sample(g: &mut Ga10xGpu) -> Option<u32> {
     read_sem(g)
 }
 
-/// Whether nothing is left to wait for: scrub `seq` has ended, the channel has stopped, or it was made anew and has not
-/// counted as far as `seq` ([`rearm`] starts again at 1).
-pub(crate) fn wait_over(g: &mut Ga10xGpu, seq: u32) -> bool {
-    sample(g).is_none_or(|done| {
-        ce::scrub_seq_reached(done, seq) || !ce::scrub_seq_reached(g.scrub.last_submit, seq)
-    })
+/// Whether nothing is left to wait for: scrub `seq` of the channel with the number `channel` has ended, or that channel
+/// has stopped or was made anew.
+pub(crate) fn wait_over(g: &mut Ga10xGpu, channel: u32, seq: u32) -> bool {
+    g.scrub.channel != channel || sample(g).is_none_or(|done| ce::scrub_seq_reached(done, seq))
 }
 
 /// Consumes a scrub-channel RC or a retire the RM node has not handled yet.
@@ -2067,14 +2068,15 @@ pub(crate) mod tests {
         g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, last).expect("semaphore");
     }
 
-    /// A new channel in place of the old one, after its first push ([`init_inner`]).
-    pub(crate) fn channel_made_anew(g: &mut Ga10xGpu) {
-        (g.scrub.gp_put, g.scrub.last_submit) = (1, 1);
+    /// A new channel in place of the old one, after `submitted` pushes. Only the one of [`init_inner`] has ended.
+    pub(crate) fn channel_made_anew(g: &mut Ga10xGpu, submitted: u32) {
+        (g.scrub.gp_put, g.scrub.last_submit) = (submitted, submitted);
+        g.scrub.channel += 1;
         scrubs_ended(g, 1);
     }
 
-    /// A wait ends with its scrub, and also when that scrub cannot end any more: a new channel counts from 1 again, a
-    /// stopped one or a GPU that is gone does not count.
+    /// A wait ends with its scrub, and also when that scrub cannot end any more: the channel has stopped, the GPU is
+    /// gone, or the channel was made anew, whatever the new one has to do.
     #[test]
     fn a_wait_is_over_when_its_scrub_cannot_end_any_more() {
         const GPU: u32 = 0x7777_00fa;
@@ -2083,18 +2085,18 @@ pub(crate) mod tests {
             for i in 0..3 {
                 assert_eq!(submit_range(g, i * 0x1_0000, 0x1_0000), Ok(()));
             }
-            let over = |g: &mut Ga10xGpu| [1, 2, 3].map(|seq| wait_over(g, seq));
-            assert_eq!(over(g), [false; 3]);
+            let over = |g: &mut Ga10xGpu, channel| [1, 2, 3].map(|seq| wait_over(g, channel, seq));
+            let old = g.scrub.channel;
+            assert_eq!(over(g, old), [false; 3]);
             scrubs_ended(g, 2);
-            assert_eq!(over(g), [true, true, false]);
-            channel_made_anew(g);
-            assert_eq!(over(g), [true; 3]);
-            assert_eq!(submit_range(g, 0, 0x1_0000), Ok(()));
-            assert_eq!(over(g), [true, false, true], "its own second scrub");
+            assert_eq!(over(g, old), [true, true, false]);
+            channel_made_anew(g, 3);
+            assert_eq!(over(g, old), [true; 3]);
+            assert_eq!(over(g, old + 1), [true, false, false], "its own scrubs");
             g.scrub.state = STATE_FAILED;
-            assert_eq!(over(g), [true; 3]);
+            assert_eq!(over(g, old + 1), [true; 3]);
         });
-        assert!(crate::gsp_route::scrub_wait_over(GPU, 3));
+        assert!(crate::gsp_route::scrub_wait_over(GPU, 3)());
     }
 
     /// USERD goes to the BAR1 window, from its top, while the window has a free page, and below it otherwise.
