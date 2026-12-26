@@ -435,6 +435,13 @@ fn the_checker_catches_each_violation() {
             lock: VramPool
         })
     );
+    assert_eq!(
+        bad(&[Take(MmapLock), YieldUvm, Drop(MmapLock)], false),
+        Some(Violation::YieldUnder {
+            at: 1,
+            lock: MmapLock
+        })
+    );
     assert_eq!(bad(&[Drop(Pt)], false), Some(Violation::NotHeld { at: 0 }));
     assert_eq!(bad(&[Take(Pt)], false), Some(Violation::Leaked));
     // a runtime-worker fallback under managed_sem for writing or a block is allowed (mode 3 pushes; the fallback runs
@@ -674,9 +681,14 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
         [Step::Take(Lock::Uvm), Step::TryTake(Lock::MmapLock)]
     );
     assert_eq!(
-        to_cpu[to_cpu.len() - 2..],
-        [Step::Drop(Lock::Uvm), Step::Drop(Lock::MmapLock)]
+        to_cpu[to_cpu.len() - 3..],
+        [
+            Step::Drop(Lock::Uvm),
+            Step::Drop(Lock::MmapLock),
+            Step::YieldUvm
+        ]
     );
+    assert_eq!(no_rm[0].steps.last(), Some(&Step::YieldUvm));
     let in_block = pos(no_rm[1], Step::Take(Lock::Block))..pos(no_rm[1], Step::Drop(Lock::Block));
     assert!(to_cpu[in_block].contains(&Step::Push));
     for step in no_rm.iter().flat_map(|p| p.steps) {

@@ -112,6 +112,8 @@ pub enum Step {
     /// The refill work's wait, after it dropped [`Lock::RmapiNode`], until a program that waits for that lock has it
     /// (`nv_rs_rmapi_node_unlock_to_waiters`).
     YieldRmapiNode,
+    /// The same for [`Lock::Uvm`], between two passes of a migrate (`nv_rs_uvm_ioctl`).
+    YieldUvm,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,
     /// `nv_rs_irq_quiesce` / `nv_rs_irq_close`: disables the IRQ and calls `synchronize_irq`, waiting for
@@ -782,6 +784,7 @@ pub const PATHS: &[Path] = &[
             Drop(ManagedRead),
             Drop(Uvm),
             Drop(MmapLock),
+            YieldUvm,
         ],
     },
     Path {
@@ -967,6 +970,7 @@ pub const PATHS: &[Path] = &[
             Drop(ManagedRead),
             Push,
             Drop(Uvm),
+            YieldUvm,
         ],
     },
     Path {
@@ -1263,7 +1267,7 @@ pub enum Violation {
     /// Step `at` waits for a queued copy under `managed_sem` or a lock behind it. Several copies may be ahead of that
     /// one, and the finish takes `managed_sem` next: a writer waiting between the two holds would be a deadlock.
     CopyWaitUnder { at: usize, lock: Lock },
-    /// Step `at` lets other programs take the RM API node's lock first and sleeps meanwhile, with a lock held.
+    /// Step `at` lets others take a lock first and sleeps meanwhile, with a lock held.
     YieldUnder { at: usize, lock: Lock },
 }
 
@@ -1429,7 +1433,7 @@ pub fn check(p: &Path) -> Option<Violation> {
                     return Some(Violation::CopyWaitUnder { at, lock });
                 }
             }
-            YieldRmapiNode => {
+            YieldRmapiNode | YieldUvm => {
                 if let Some(lock) = held[..n].iter().flatten().copied().next() {
                     return Some(Violation::YieldUnder { at, lock });
                 }

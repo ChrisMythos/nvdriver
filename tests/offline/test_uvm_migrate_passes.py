@@ -1,10 +1,11 @@
-"""nv_rs_uvm_ioctl (uvm_node.c): the locks of each pass of a UVM_MIGRATE, and what a signal does between two passes."""
+"""nv_rs_uvm_ioctl (uvm_node.c): the locks of each pass of a UVM_MIGRATE, and signals and other calls between two."""
 import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from test_rmapi_lock_yield import HELPERS
 from test_s2idle_keep_gpu import ROOT, cc_cmd
 
 PRELUDE = r"""
@@ -23,7 +24,12 @@ typedef unsigned long long u64;
 #define ERESTARTNOINTR 513
 #define GFP_KERNEL_ACCOUNT 0
 #define __user
+#define likely(x) (x)
 #define unlikely(x) (x)
+#define ATOMIC_INIT(x) (x)
+#define TASK_INTERRUPTIBLE 1
+#define TASK_UNINTERRUPTIBLE 2
+#define TASK_KILLABLE 0x102
 #define pr_info_ratelimited(...) ((void)snprintf(NULL, 0, __VA_ARGS__))
 
 struct mm_struct { int readers; };
@@ -31,6 +37,10 @@ static struct mm_struct mm;
 static struct { struct mm_struct *mm; } task = { &mm }, *current = &task;
 struct mutex { bool held; };
 static struct mutex nv_rs_uvm_lock;
+typedef int atomic_t;
+static int atomic_read(const atomic_t *v) { return *v; }
+static void atomic_inc(atomic_t *v) { ++*v; }
+static void atomic_dec(atomic_t *v) { --*v; }
 static bool rm_lock;
 static unsigned uvm_managed;
 struct file { const void *f_op; void *private_data; };
@@ -87,9 +97,21 @@ static int take(struct mutex *lock, int ended_by)
     lock->held = true;
     return 0;
 }
+static bool mutex_trylock(struct mutex *lock) { assert(!lock->held); return passes < busy && (lock->held = true); }
+static bool mutex_is_locked(struct mutex *lock) { return lock->held; }
+static void mutex_lock(struct mutex *lock) { take(lock, KILL + 1); }
 static int mutex_lock_interruptible(struct mutex *lock) { return take(lock, INTERRUPT); }
 static int mutex_lock_killable(struct mutex *lock) { return take(lock, KILL); }
 static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = false; }
+
+/* A migrate waits for a call that waits for its turn, and holds nothing meanwhile. */
+static unsigned waited_us;
+static void udelay(unsigned us)
+{
+    assert(!nv_rs_uvm_lock.held && !mm.readers && !rm_lock);
+    waited_us += us;
+}
+static void usleep_range(unsigned min, unsigned max) { assert(min < max); udelay(max); }
 
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
@@ -234,6 +256,15 @@ int main(void)
         assert(migrate(what, RC(1, 0)) == -ERESTARTNOINTR);
         RAN(mmap);
         signal_pending = NONE;
+
+        /* a call that waits goes first after every pass, but one that gets no CPU does not hold up the migrate */
+        busy = 9;
+        waited_us = 0;
+        assert(migrate(what, RC(2, 1, 0)) == 0 && waited_us == 0);
+        nv_rs_uvm_lock_waiters = 1;
+        assert(migrate(what, RC(0)) == 0 && waited_us == 0);
+        assert(migrate(what, RC(2, 1, 0)) == 0 && waited_us >= 2 * 200 && waited_us <= 2 * 510);
+        nv_rs_uvm_lock_waiters = 0;
     }
     return 0;
 }
@@ -254,10 +285,10 @@ class UvmMigratePasses(unittest.TestCase):
             *(cut(rf"^struct {name} \{{.*?^\}};\n") for name in (
                 "nv_rs_external_map_diagnostic", "nv_rs_uvm_residency_samples", "nv_rs_uvm_migrate_pass")),
         ]
-        functions = [
+        functions = [HELPERS, cut(r"^static atomic_t nv_rs_uvm_lock_waiters .*?;\n")] + [
             cut(rf"^static \w+ {name}\([^;{{]*\)\n{{.*?^}}\n")
-            for name in ("nv_rs_uvm_migrate_is_cpu", "nv_rs_uvm_cmd_needs_rm_lock", "nv_rs_uvm_ioctl_lock",
-                         "nv_rs_uvm_ioctl")
+            for name in ("nv_rs_uvm_lock_acquire_state", "nv_rs_uvm_migrate_is_cpu", "nv_rs_uvm_cmd_needs_rm_lock",
+                         "nv_rs_uvm_ioctl_lock", "nv_rs_uvm_ioctl")
         ]
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")

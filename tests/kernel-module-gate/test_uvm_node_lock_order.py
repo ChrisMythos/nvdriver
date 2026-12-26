@@ -422,11 +422,14 @@ class TestNodeLockOrder(unittest.TestCase):
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
 
-    def test_every_wait_for_the_node_mutex_is_counted(self):
-        # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
-        # nv_rs_rmapi_lock_acquire() and nv_rs_rmapi_lock_acquire_interruptible()
-        waits = re.findall(r"\b(mutex_lock\w*)\s*\(\s*&nv_rs_rmapi_lock\s*\)", self.rmapi)
-        self.assertEqual(waits, ["mutex_lock", "mutex_lock_interruptible"])
+    def test_every_wait_for_the_node_and_uvm_mutexes_is_counted(self):
+        # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us, and nv_rs_lock_yield() lets a
+        # waiter go first; both see only the waits of nv_rs_lock_counted()
+        uvm = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
+        for source, lock, waits in ((self.rmapi, "nv_rs_rmapi_lock", 2), (uvm, "nv_rs_uvm_lock", 1)):
+            self.assertNotRegex(source, rf"\bmutex_lock\w*\s*\(\s*&{lock}\s*\)")
+            counted = re.findall(rf"\bnv_rs_lock_counted\s*\(\s*&{lock}\s*,\s*&{lock}_waiters\s*,", source)
+            self.assertEqual(len(counted), waits)
 
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
@@ -678,8 +681,9 @@ class TestNodeLockOrder(unittest.TestCase):
 
         def lock_ops(text):
             ops = re.findall(
-                r"\b(mutex_(?:unlock|lock_interruptible|lock_killable)\s*\(\s*&nv_rs_uvm_lock\s*\)"
-                r"|nv_rs_uvm_ioctl_lock\s*\(\s*locked_mm\s*,|mmap_read_(?:lock|trylock|unlock)\s*\(\s*\w+\s*\)"
+                r"\b(mutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)|nv_rs_uvm_lock_acquire\w*\s*\("
+                r"|nv_rs_uvm_ioctl_lock\s*\(\s*locked_mm\s*,|nv_rs_lock_yield\s*\(\s*&nv_rs_uvm_lock\s*,"
+                r"|mmap_read_(?:lock|trylock|unlock)\s*\(\s*\w+\s*\)"
                 r"|if\s*\(\s*need_rm_lock\s*\)\s*nv_rs_rmapi_node_unlock\s*\(\s*\)"
                 r"|need_rm_lock\s*&&\s*nv_rs_rmapi_node_lock_interruptible\s*\(\s*\)"
                 r"|nv_rs_rmapi_node_(?:unlock|lock_interruptible)\s*\(\s*\)"
@@ -688,13 +692,14 @@ class TestNodeLockOrder(unittest.TestCase):
             )
             return [re.sub(r"\s+", "", op) for op in ops]
 
-        # All locks go before the next pass takes them again.
+        # All locks go before the next pass takes them again, and a call that waits for the UVM lock goes first.
         self.assertEqual(
             lock_ops(block_body(body, esc.end())),
             [
                 "mutex_unlock(&nv_rs_uvm_lock)",
                 "mmap_read_unlock(locked_mm)",
                 "if(need_rm_lock)nv_rs_rmapi_node_unlock()",
+                "nv_rs_lock_yield(&nv_rs_uvm_lock,",
                 "need_rm_lock=rc==1",
                 "gotonext_pass",
             ],
@@ -711,8 +716,7 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertEqual(
             lock_ops(c_body(uvm_c, "nv_rs_uvm_ioctl_lock")),
             [
-                "mutex_lock_killable(&nv_rs_uvm_lock)",
-                "mutex_lock_interruptible(&nv_rs_uvm_lock)",
+                "nv_rs_uvm_lock_acquire_state(",
                 "mmap_read_unlock(mm)",
                 "mmap_read_trylock(mm)",
                 "mutex_unlock(&nv_rs_uvm_lock)",

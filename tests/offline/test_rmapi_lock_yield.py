@@ -1,4 +1,5 @@
-"""nv_rs_rmapi_node_unlock_to_waiters (rmapi_node.c): a worker that takes the lock again at once lets waiters go first."""
+"""lock_waiters.h: the waits for a mutex are counted, and a worker that takes it again at once lets waiters go first
+(nv_rs_rmapi_node_unlock_to_waiters in rmapi_node.c; test_uvm_migrate_passes.py has the passes of a migrate)."""
 from pathlib import Path
 import re
 import subprocess
@@ -7,11 +8,18 @@ import unittest
 
 from test_s2idle_keep_gpu import ROOT, cc_cmd
 
+# without its kernel headers
+HELPERS = re.sub(r"^#include .*$", "", (ROOT / "kernel-open/nvidia/lock_waiters.h").read_text(), flags=re.M)
 PRELUDE = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
+#define EINTR 4
+#define likely(x) (x)
 #define noinline __attribute__((noinline))
+#define TASK_INTERRUPTIBLE 1
+#define TASK_UNINTERRUPTIBLE 2
+#define TASK_KILLABLE 0x102
 #define NEVER 1000000u
 
 struct mutex { bool worker, waiter; };
@@ -19,6 +27,9 @@ static struct mutex nv_rs_rmapi_lock;
 typedef int atomic_t;
 static atomic_t nv_rs_rmapi_lock_waiters;
 static int atomic_read(const atomic_t *v) { return *v; }
+static unsigned counted;
+static void atomic_inc(atomic_t *v) { ++*v; counted++; }
+static void atomic_dec(atomic_t *v) { --*v; }
 
 /* The waiters see a free lock from `awake` on, and keep it for `hold` us. */
 static struct waiter { unsigned awake, hold; bool waits; } waiter[2];
@@ -26,6 +37,19 @@ static unsigned now, slept;
 
 static bool mutex_is_locked(struct mutex *lock) { return lock->worker || lock->waiter; }
 static void mutex_unlock(struct mutex *lock) { assert(lock->worker); lock->worker = false; }
+static bool mutex_trylock(struct mutex *lock) { return !mutex_is_locked(lock) && (lock->worker = true); }
+/* A wait: the lock's holder sees it in the count. */
+static int wait_result;
+static unsigned waited_as;
+static int wait_as(struct mutex *lock, unsigned state)
+{
+    assert(mutex_is_locked(lock) && nv_rs_rmapi_lock_waiters == 1);
+    waited_as = state;
+    return wait_result;
+}
+static void mutex_lock(struct mutex *lock) { wait_as(lock, TASK_UNINTERRUPTIBLE); }
+static int mutex_lock_interruptible(struct mutex *lock) { return wait_as(lock, TASK_INTERRUPTIBLE); }
+static int mutex_lock_killable(struct mutex *lock) { return wait_as(lock, TASK_KILLABLE); }
 
 static void pass(unsigned us)
 {
@@ -65,6 +89,25 @@ static unsigned yield_to(struct waiter a, struct waiter b)
     return now;
 }
 
+static void waits_are_counted(void)
+{
+    const unsigned states[] = { TASK_UNINTERRUPTIBLE, TASK_INTERRUPTIBLE, TASK_KILLABLE };
+
+    for (size_t i = 0; i < 3; i++) {
+        nv_rs_rmapi_lock = (struct mutex){ 0 };
+        counted = waited_as = 0;
+        assert(nv_rs_lock_counted(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters, states[i]) == 0);
+        assert(nv_rs_rmapi_lock.worker && counted == 0 && waited_as == 0);
+        for (wait_result = -EINTR; wait_result <= 0; wait_result += EINTR) {
+            int err = nv_rs_lock_counted(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters, states[i]);
+
+            assert(err == (states[i] == TASK_UNINTERRUPTIBLE ? 0 : wait_result));
+            assert(waited_as == states[i] && nv_rs_rmapi_lock_waiters == 0);
+        }
+        assert(counted == 2);
+    }
+}
+
 int main(void)
 {
     const struct waiter none = { 0 }, spins = { 1, 100, true }, sleeps = { 35, 100, true }, gone = { NEVER, 1, true };
@@ -78,6 +121,8 @@ int main(void)
     assert(yield_to(spins, sleeps) == 1 && nv_rs_rmapi_lock_waiters == 1);
     /* a waiter that gets no CPU does not stop the worker */
     assert(yield_to(gone, none) >= 200 && now <= 510 && !nv_rs_rmapi_lock.waiter);
+    nv_rs_rmapi_lock_waiters = 0;
+    waits_are_counted();
     return 0;
 }
 """
@@ -86,10 +131,9 @@ int main(void)
 class RmapiLockYield(unittest.TestCase):
     def test_waiters_go_first_and_the_worker_goes_on(self) -> None:
         source = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
-        functions = [
+        functions = [HELPERS] + [
             re.search(rf"^[\w ]+ {name}\(void\);\n[\w ]+ {name}\(void\)\n{{.*?^}}\n", source, re.S | re.M).group(0)
-            for name in (
-                "nv_rs_rmapi_node_unlock", "nv_rs_rmapi_lock_is_contended", "nv_rs_rmapi_node_unlock_to_waiters")
+            for name in ("nv_rs_rmapi_node_unlock", "nv_rs_rmapi_node_unlock_to_waiters")
         ]
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory, "test")

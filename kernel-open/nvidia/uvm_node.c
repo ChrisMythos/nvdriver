@@ -27,6 +27,7 @@
 #include "gpu_bridge.h"
 #include "gpu_owner.h"
 #include "dmabuf_p2p.h"
+#include "lock_waiters.h"
 #include "nv_rs_wq.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -117,6 +118,18 @@ int nv_rs_rmapi_node_lock_interruptible(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 
+static atomic_t nv_rs_uvm_lock_waiters = ATOMIC_INIT(0);
+
+static int nv_rs_uvm_lock_acquire_state(unsigned int state)
+{
+    return nv_rs_lock_counted(&nv_rs_uvm_lock, &nv_rs_uvm_lock_waiters, state);
+}
+
+static void nv_rs_uvm_lock_acquire(void)
+{
+    nv_rs_uvm_lock_acquire_state(TASK_UNINTERRUPTIBLE);
+}
+
 bool nv_rs_uvm_drain_deferred_work(void);
 extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
@@ -125,7 +138,7 @@ bool nv_rs_uvm_drain_deferred_work(void)
     bool pending;
 
     nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -1190,7 +1203,7 @@ void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len)
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)
 {
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     nv_rs_uvm_retire_gpu_page_trees(dev);
     nv_rs_uvm_unmap_gpu_dev(dev);
     mutex_unlock(&nv_rs_uvm_lock);
@@ -1200,7 +1213,7 @@ void nv_rs_uvm_retire_pci_dma(struct device *dev)
  * and its BAR1 window go: page trees with tables there stop using them (same rmapi -> uvm order as elsewhere). */
 void nv_rs_uvm_vid_area_ending(u32 gpu_id)
 {
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     nv_rs_uvm_vid_area_lost(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
 }
@@ -1209,7 +1222,7 @@ bool nv_rs_uvm_gpu_in_use(u32 gpu_id)
 {
     bool in_use;
 
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     in_use = nv_rs_uvm_gpu_has_va_space(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
     return in_use;
@@ -1415,7 +1428,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     if (!handle)
         return 0;
     nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -1489,7 +1502,7 @@ static long nv_rs_uvm_export_dmabuf(struct nv_rs_uvm_handle *handle, unsigned lo
     /* the lookup only reads this file's VA space; the export resolves the memory again under
      * the RM API lock, so a mapping that changes in between exports memory the caller still
      * owns or fails */
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+    if (nv_rs_uvm_lock_acquire_state(TASK_INTERRUPTIBLE))
         return -ERESTARTSYS;
     rc = nv_rs_uvm_file_external_object(handle->state, p.va, p.size, &client, &object, &offset);
     mutex_unlock(&nv_rs_uvm_lock);
@@ -1689,8 +1702,7 @@ static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool killable)
     bool mmap_locked = false;
 
     for (;;) {
-        int err = killable ? mutex_lock_killable(&nv_rs_uvm_lock)
-                           : mutex_lock_interruptible(&nv_rs_uvm_lock);
+        int err = nv_rs_uvm_lock_acquire_state(killable ? TASK_KILLABLE : TASK_INTERRUPTIBLE);
 
         if (err && mmap_locked)
             mmap_read_unlock(mm);
@@ -1780,6 +1792,8 @@ next_pass:
             mmap_read_unlock(locked_mm);
         if (need_rm_lock)
             nv_rs_rmapi_node_unlock();
+        /* A migrate would take nv_rs_uvm_lock again before a call that waits for it. */
+        nv_rs_lock_yield(&nv_rs_uvm_lock, &nv_rs_uvm_lock_waiters);
         need_rm_lock = rc == 1;
         /* Stock takes the locks of a migrate uninterruptibly (uvm_migrate.c:881-882),
          * so it never returns EINTR: after a signal always begin again. */
@@ -1848,13 +1862,13 @@ static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct 
 
     if (current->mm)
         return;
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     again = nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, false);
     mutex_unlock(&nv_rs_uvm_lock);
     if (again <= 0)
         return;
     nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, true);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -1896,7 +1910,7 @@ static void nv_rs_uvm_vma_open_managed_common(struct vm_area_struct *vma, bool t
     }
     boundary = vma->vm_start == original->vm_start ? (u64)vma->vm_end : (u64)vma->vm_start;
     vma->vm_private_data = vma;
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     rc = nv_rs_uvm_file_vma_split(handle->state, boundary);
     if (rc)
         nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start, (u64)original->vm_end,
@@ -1923,7 +1937,7 @@ static void nv_rs_uvm_vma_close_common(struct vm_area_struct *vma, bool tracked)
         unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)vma->vm_pgoff << PAGE_SHIFT,
                             vma->vm_end - vma->vm_start, 1);
     nv_rs_uvm_vma_teardown_stop(handle, vma);
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, tracked);
     mutex_unlock(&nv_rs_uvm_lock);
     vma->vm_private_data = NULL;
@@ -1939,7 +1953,7 @@ static void nv_rs_uvm_vma_open_semaphore(struct vm_area_struct *vma)
     nv_rs_uvm_disable_vma(vma);
     if (!is_fork && original) {
         if (handle) {
-            mutex_lock(&nv_rs_uvm_lock);
+            nv_rs_uvm_lock_acquire();
             nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start,
                                       (u64)original->vm_end, false);
             mutex_unlock(&nv_rs_uvm_lock);
@@ -1990,7 +2004,7 @@ static vm_fault_t nv_rs_uvm_cpu_fault(struct vm_fault *vmf, bool mkwrite)
     if (!handle)
         return VM_FAULT_SIGBUS;
     if (global)
-        mutex_lock(&nv_rs_uvm_lock);
+        nv_rs_uvm_lock_acquire();
     rc = nv_rs_uvm_file_cpu_fault(handle->state, vma, (u64)vmf->address,
                                   (vmf->flags & FAULT_FLAG_WRITE) != 0, mkwrite);
     if (global)
@@ -2042,7 +2056,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     vma->vm_ops = &nv_rs_uvm_vm_ops;
     vma->vm_private_data = vma;
 
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+    if (nv_rs_uvm_lock_acquire_state(TASK_INTERRUPTIBLE))
         return -ERESTARTSYS;
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
@@ -2214,7 +2228,7 @@ void nv_rs_uvm_node_exit(void)
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_acquire();
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();

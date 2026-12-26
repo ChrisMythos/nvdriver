@@ -1021,7 +1021,7 @@ mod tests {
         let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
         assert!(adapter.contains("module_param(uvm_page_table_location, charp, 0444);"));
         let ending = body(adapter, "void nv_rs_uvm_vid_area_ending(u32 gpu_id)");
-        let locked = ending.find("mutex_lock(&nv_rs_uvm_lock);").unwrap();
+        let locked = ending.find("nv_rs_uvm_lock_acquire();").unwrap();
         assert!(locked < ending.find("nv_rs_uvm_vid_area_lost(gpu_id);").unwrap());
     }
 

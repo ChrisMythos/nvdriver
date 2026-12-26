@@ -46,6 +46,7 @@ static void destroy_workqueue(void *queue) { assert(queue && !timer_pending); }
 static unsigned nv_rs_pci_gpu_id(void *lease) { assert(lease == &pci); return 7; }
 static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }
+static void nv_rs_uvm_lock_acquire(void) { mutex_lock(&nv_rs_uvm_lock); }
 static struct device *nv_rs_pci_device(struct nv_rs_pci *lease) { return &lease->dev; }
 static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {

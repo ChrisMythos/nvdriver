@@ -79,6 +79,7 @@
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
+#include "lock_waiters.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
 #include "procfs_params.h"
@@ -258,30 +259,16 @@ extern int nv_rs_gpu_nice_drm_master(void *node, u32 gpu_id, u32 pid, u64 start_
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
-/* Portable waiter count (works on all kernels 5.15–7.3+ and PREEMPT_RT without
- * reaching into struct mutex internals). Uncontended fast path succeeds on
- * mutex_trylock() with zero extra atomic traffic on nv_rs_rmapi_lock_waiters. */
 static atomic_t nv_rs_rmapi_lock_waiters = ATOMIC_INIT(0);
 
 static inline void nv_rs_rmapi_lock_acquire(void)
 {
-    if (likely(mutex_trylock(&nv_rs_rmapi_lock)))
-        return;
-    atomic_inc(&nv_rs_rmapi_lock_waiters);
-    mutex_lock(&nv_rs_rmapi_lock);
-    atomic_dec(&nv_rs_rmapi_lock_waiters);
+    nv_rs_lock_counted(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters, TASK_UNINTERRUPTIBLE);
 }
 
 static inline int nv_rs_rmapi_lock_acquire_interruptible(void)
 {
-    int rc;
-
-    if (likely(mutex_trylock(&nv_rs_rmapi_lock)))
-        return 0;
-    atomic_inc(&nv_rs_rmapi_lock_waiters);
-    rc = mutex_lock_interruptible(&nv_rs_rmapi_lock);
-    atomic_dec(&nv_rs_rmapi_lock_waiters);
-    return rc;
+    return nv_rs_lock_counted(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters, TASK_INTERRUPTIBLE);
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -366,22 +353,12 @@ bool nv_rs_rmapi_lock_is_contended(void)
 {
     return atomic_read(&nv_rs_rmapi_lock_waiters) > 0;
 }
-/* Unlock for a worker that takes the lock again at once: it would win every time against a waiter that has yet to see
- * the lock free or to wake up. Waits until one of the waiters has the lock, at most about 0.5 ms. It does not wait for
- * all of them: with several busy callers there is always one, and the worker has to get its turn too. The caller holds
- * no other lock and may sleep. */
+/* Unlock for a worker that takes the lock again at once (nv_rs_lock_yield). */
 void nv_rs_rmapi_node_unlock_to_waiters(void);
 void nv_rs_rmapi_node_unlock_to_waiters(void)
 {
-    int i;
-
     nv_rs_rmapi_node_unlock();
-    for (i = 0; i < 20 && nv_rs_rmapi_lock_is_contended() && !mutex_is_locked(&nv_rs_rmapi_lock); i++) {
-        if (i < 10)
-            udelay(1);
-        else
-            usleep_range(20, 50);
-    }
+    nv_rs_lock_yield(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters);
 }
 /* Dedicated leaf spinlock guarding the lock-decoupled 0x00da SemaphoreSurface
  * fast table in gsp_route.rs. Using a real Linux spinlock disables preemption
