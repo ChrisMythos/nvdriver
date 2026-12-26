@@ -3118,7 +3118,7 @@ impl SysmemPageTree {
 /// needs `nv_rs_rmapi_lock`) in the caller's context.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitTlb {
-    /// The caller holds `nv_rs_rmapi_lock`: every UVM ioctl (uvm_node.c takes it before the UVM lock).
+    /// The caller holds `nv_rs_rmapi_lock`: every UVM ioctl that needs it (uvm_node.c).
     Locked,
     /// `.mmap` runs under `mmap_lock` with only the UVM lock (uvm_node.c lock order: rmapi, then UVM): the split
     /// only tries `nv_rs_rmapi_lock`, as `flush_gpu_tlb_trylock` does, and does not run without it.
@@ -4754,8 +4754,9 @@ pub struct MigratePass {
 }
 
 impl MigratePass {
-    /// The most blocks one pass without the RM API node's lock moves, about 1.3 ms of copies. Another UVM call may wait
-    /// for `nv_rs_uvm_lock` with the node's lock held, and must not hold up the RM calls of all programs for longer.
+    /// The most blocks one pass without the RM API node's lock moves, about 1.3 ms of copies. The UVM calls of all
+    /// programs wait that long. One that needs the node's lock too holds it meanwhile only if that was busy when its
+    /// turn came (uvm_node.c, `nv_rs_uvm_lock_with_rm`): then all RM calls wait too.
     const BLOCKS: u64 = 16;
     /// The most chunks one pass with the node's lock asks RM for.
     const CHUNKS: u64 = 128;

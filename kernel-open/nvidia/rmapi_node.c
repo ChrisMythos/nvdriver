@@ -325,7 +325,8 @@ bool nv_rs_rmapi_tgid_alive(struct pid *tgid)
 }
 
 /* The UVM node and GA10x code take this lock to change the object tables, use GSP-RM's RPC
- * channel or access video memory through the BAR0 window. Acquire it before the UVM lock.
+ * channel or access video memory through the BAR0 window. It comes before the UVM lock: with that
+ * one held it is only tried (nv_rs_rmapi_node_trylock, nv_rs_rmapi_node_trylock_bounded).
  * The ioctl pins user pages before acquiring this lock. */
 void nv_rs_rmapi_node_lock(void);
 void nv_rs_rmapi_node_lock(void)
@@ -341,6 +342,11 @@ int nv_rs_rmapi_node_trylock(void);
 int nv_rs_rmapi_node_trylock(void)
 {
     return mutex_trylock(&nv_rs_rmapi_lock);
+}
+bool nv_rs_rmapi_node_trylock_bounded(void);
+bool nv_rs_rmapi_node_trylock_bounded(void)
+{
+    return nv_rs_lock_try_bounded(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters);
 }
 /* noinline: tools/hotpath_probe_plan.py measures the holds with a probe on it. */
 void nv_rs_rmapi_node_unlock(void);

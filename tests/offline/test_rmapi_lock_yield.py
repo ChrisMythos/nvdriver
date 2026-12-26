@@ -1,5 +1,6 @@
 """lock_waiters.h: the waits for a mutex are counted, and a worker that takes it again at once lets waiters go first
-(nv_rs_rmapi_node_unlock_to_waiters in rmapi_node.c; test_uvm_migrate_passes.py has the passes of a migrate)."""
+(nv_rs_rmapi_node_unlock_to_waiters in rmapi_node.c; test_uvm_migrate_passes.py has the passes of a migrate). A caller
+that must not wait tries for a bounded time and counts too."""
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,7 @@ PRELUDE = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #define EINTR 4
+#define NSEC_PER_USEC 1000L
 #define likely(x) (x)
 #define noinline __attribute__((noinline))
 #define TASK_INTERRUPTIBLE 1
@@ -22,6 +24,7 @@ PRELUDE = r"""
 #define TASK_KILLABLE 0x102
 #define NEVER 1000000u
 
+typedef unsigned long long u64;
 struct mutex { bool worker, waiter; };
 static struct mutex nv_rs_rmapi_lock;
 typedef int atomic_t;
@@ -51,10 +54,9 @@ static void mutex_lock(struct mutex *lock) { wait_as(lock, TASK_UNINTERRUPTIBLE)
 static int mutex_lock_interruptible(struct mutex *lock) { return wait_as(lock, TASK_INTERRUPTIBLE); }
 static int mutex_lock_killable(struct mutex *lock) { return wait_as(lock, TASK_KILLABLE); }
 
+static unsigned free_at;
 static void pass(unsigned us)
 {
-    static unsigned free_at;
-
     /* nobody gets the lock while the worker waits with it */
     assert(!nv_rs_rmapi_lock.worker);
     for (; us; us--) {
@@ -72,7 +74,10 @@ static void pass(unsigned us)
     }
 }
 static void udelay(unsigned us) { pass(us); }
-static void usleep_range(unsigned min, unsigned max) { assert(min < max); slept++; pass(max); }
+/* On a busy machine the sleeper gets the CPU that much later. */
+static unsigned late;
+static void usleep_range(unsigned min, unsigned max) { assert(min < max); slept++; pass(max + late); }
+static u64 ktime_get_ns(void) { return now * 1000ull; }
 
 """
 MAIN = r"""
@@ -108,6 +113,27 @@ static void waits_are_counted(void)
     }
 }
 
+/* Somebody holds the lock until `held`, and the tries go on until `now`. The caller holds another lock meanwhile, so
+ * they end after 0.5 ms also if every sleep takes long. */
+static void tries_are_counted_and_bounded(void)
+{
+    const struct { unsigned held, late, now; bool gets; } cases[] = {
+        { 0, 0, 0, true }, { 5, 0, 5, true }, { 35, 0, 60, true }, { NEVER, 0, 510, false },
+        { 35, 3000, 3060, true }, { NEVER, 3000, 3060, false },
+    };
+
+    waiter[0].waits = waiter[1].waits = false;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        now = counted = 0;
+        late = cases[i].late;
+        free_at = cases[i].held;
+        nv_rs_rmapi_lock = (struct mutex){ .waiter = free_at > 0 };
+        assert(nv_rs_lock_try_bounded(&nv_rs_rmapi_lock, &nv_rs_rmapi_lock_waiters) == cases[i].gets);
+        assert(nv_rs_rmapi_lock.worker == cases[i].gets && now == cases[i].now);
+        assert(counted == (cases[i].held > 0) && nv_rs_rmapi_lock_waiters == 0);
+    }
+}
+
 int main(void)
 {
     const struct waiter none = { 0 }, spins = { 1, 100, true }, sleeps = { 35, 100, true }, gone = { NEVER, 1, true };
@@ -123,6 +149,7 @@ int main(void)
     assert(yield_to(gone, none) >= 200 && now <= 510 && !nv_rs_rmapi_lock.waiter);
     nv_rs_rmapi_lock_waiters = 0;
     waits_are_counted();
+    tries_are_counted_and_bounded();
     return 0;
 }
 """

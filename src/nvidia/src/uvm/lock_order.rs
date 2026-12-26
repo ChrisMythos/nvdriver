@@ -15,11 +15,17 @@
 //! `pt_lock` -> UVM channel producer -> DMA adapter `ctx->lock` -> CPU DMA table spinlock -> VRAM pool spinlock ->
 //! NR work spinlock -> fault IRQ raw spinlock (13 ranks).
 //!
+//! A pass of a migrate holds `nv_rs_uvm_lock` for more than 1 ms, and every RM call would wait for it behind a UVM call
+//! that waits with the node lock. Such a call therefore waits for `nv_rs_uvm_lock` with nothing held and then tries for
+//! the node lock ([`Step::TryTake`], the `uvm_call_with_rm` paths). Only if that stays busy does it wait in the order
+//! above, as the other paths with both locks show it.
+//!
 //! Stock's order for the same objects (uvm_lock.h:30-470): `mmap_lock` (UVM_LOCK_ORDER_MMAP_LOCK) before the VA space
 //! lock (UVM_LOCK_ORDER_VA_SPACE, `managed_sem` here), before a VA block's lock (UVM_LOCK_ORDER_VA_BLOCK), before the
 //! page tree lock (UVM_LOCK_ORDER_PAGE_TREE), before a channel's pool lock (UVM_LOCK_ORDER_CHANNEL); the replayable
 //! service lock (UVM_LOCK_ORDER_ISR) comes before the VA space lock, as the bottom half takes it first
-//! (uvm_gpu_replayable_faults.c:2988-3000 then :2336).
+//! (uvm_gpu_replayable_faults.c:2988-3000 then :2336). RM's locks (UVM_LOCK_ORDER_RM_API, UVM_LOCK_ORDER_RM_GPUS) come
+//! after the VA space lock there, not before it (620.73.04 uvm_lock.h:533-538).
 #![forbid(unsafe_code)]
 
 /// Number of distinct lock ranks in [`Lock`] (`0..NUM_RANKS`).
@@ -91,8 +97,10 @@ impl Lock {
 pub enum Step {
     Take(Lock),
     /// Nonblocking try-lock acquisition that succeeds (e.g., S6 victim `BlockGuard::try_lock`);
-    /// checked for rank/leaf/servicer rules and must be matched by `Drop(Lock)`. Only `MmapLock` may be tried out of
-    /// rank, under `Uvm` (`nv_rs_uvm_ioctl_lock`): a try does not wait, so it closes no circle.
+    /// checked for rank/leaf/servicer rules and must be matched by `Drop(Lock)`. Only `MmapLock` and `RmapiNode` may be
+    /// tried out of rank, under `Uvm` (`nv_rs_uvm_ioctl_lock`, `nv_rs_uvm_lock_with_rm`): a try closes no circle, because
+    /// it does not wait, or for `RmapiNode` at most about 0.5 ms. A TLB flush of mmap and munmap tries `RmapiNode` with
+    /// more locks held (`flush_gpu_tlb_trylock`); no path here shows that.
     TryTake(Lock),
     /// Nonblocking try-lock attempt that observes contention and does NOT acquire the lock
     /// (e.g., S6 victim `BlockGuard::try_lock` busy path that aborts eviction back to LRU).
@@ -513,6 +521,43 @@ pub const PATHS: &[Path] = &[
             Drop(CpuDma),
             Drop(Pt),
             WorkerFallback,
+            Rpc,
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_call_with_rm (a UVM call that needs RM while a pass of a migrate has Uvm, nv_rs_uvm_lock_with_rm: it \
+               waits for that without RmapiNode, then tries for RmapiNode)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            TryTakeContended(Uvm),
+            Drop(RmapiNode),
+            Take(Uvm),
+            TryTake(RmapiNode),
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            WorkerFallback,
+            Rpc,
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_call_with_rm, RmapiNode stays busy (it gives Uvm back and waits for both in the normal order)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            TryTakeContended(Uvm),
+            Drop(RmapiNode),
+            Take(Uvm),
+            TryTakeContended(RmapiNode),
+            Drop(Uvm),
+            Take(RmapiNode),
+            Take(Uvm),
             Rpc,
             Drop(Uvm),
             Drop(RmapiNode),
@@ -1344,7 +1389,7 @@ const fn violates_order_or_leaf(held: Lock, taking: Lock) -> bool {
 
 /// Whether a path that holds `held` may try `l` against the rank order ([`Step::TryTake`]).
 const fn may_try_under(held: Lock, l: Lock) -> bool {
-    matches!((held, l), (Uvm, MmapLock))
+    matches!((held, l), (Uvm, MmapLock | RmapiNode))
 }
 
 /// The first violation of `p`, if any.

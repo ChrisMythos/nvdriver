@@ -424,12 +424,34 @@ class TestNodeLockOrder(unittest.TestCase):
 
     def test_every_wait_for_the_node_and_uvm_mutexes_is_counted(self):
         # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us, and nv_rs_lock_yield() lets a
-        # waiter go first; both see only the waits of nv_rs_lock_counted()
+        # waiter go first; both see only the waits of nv_rs_lock_counted() and nv_rs_lock_try_bounded()
         uvm = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
         for source, lock, waits in ((self.rmapi, "nv_rs_rmapi_lock", 2), (uvm, "nv_rs_uvm_lock", 1)):
             self.assertNotRegex(source, rf"\bmutex_lock\w*\s*\(\s*&{lock}\s*\)")
             counted = re.findall(rf"\bnv_rs_lock_counted\s*\(\s*&{lock}\s*,\s*&{lock}_waiters\s*,", source)
             self.assertEqual(len(counted), waits)
+
+    def test_no_wait_for_the_uvm_mutex_holds_up_rm_calls(self):
+        # A pass of a migrate holds nv_rs_uvm_lock for more than 1 ms. All RM calls would wait for it behind a caller
+        # that waits with the node mutex, so callers that need both take them with nv_rs_uvm_lock_with_rm(). This sees
+        # what a function takes itself. nv_rs_uvm_vid_area_ending() and nv_rs_uvm_retire_pci_dma() wait too, with the
+        # node mutex of their callers, but only when a GPU ends or is removed.
+        uvm = without_comments((ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8"))
+        step = re.compile(r"\b(?:(nv_rs_rmapi_node_(?:try)?lock\w*|nv_rs_uvm_rm_lock|nv_rs_uvm_lock_with_rm)"
+                          r"|(nv_rs_rmapi_node_unlock)|nv_rs_uvm_lock_(?:acquire\w*|wait))\s*\(")
+        waits_with_node = set()
+        for function in re.finditer(r"^\w[\w *]*?\b(\w+)\s*\([^(){};]*\)\s*\{", uvm, re.M):
+            node = False
+            for op in step.finditer(block_body(uvm, function.end())):
+                if op[1] or op[2]:
+                    node = bool(op[1])
+                elif node:
+                    waits_with_node.add(function[1])
+        self.assertEqual(waits_with_node, {
+            "nv_rs_uvm_lock_with_rm",  # its last step, after the node mutex stayed busy
+            "nv_rs_uvm_ioctl_lock",  # mmap_lock comes between the two, and only if a thread writes it
+            "nv_rs_uvm_node_exit",  # module exit
+        })
 
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
@@ -681,12 +703,12 @@ class TestNodeLockOrder(unittest.TestCase):
 
         def lock_ops(text):
             ops = re.findall(
-                r"\b(mutex_unlock\s*\(\s*&nv_rs_uvm_lock\s*\)|nv_rs_uvm_lock_acquire\w*\s*\("
-                r"|nv_rs_uvm_ioctl_lock\s*\(\s*locked_mm\s*,|nv_rs_lock_yield\s*\(\s*&nv_rs_uvm_lock\s*,"
+                r"\b(mutex_(?:try|un)lock\s*\(\s*&nv_rs_uvm_lock\s*\)|nv_rs_uvm_lock_(?:acquire\w*|wait|with_rm)\s*\("
+                r"|nv_rs_uvm_ioctl_lock\s*\(\s*locked_mm\s*,\s*need_rm_lock\s*,"
+                r"|nv_rs_lock_yield\s*\(\s*&nv_rs_uvm_lock\s*,"
                 r"|mmap_read_(?:lock|trylock|unlock)\s*\(\s*\w+\s*\)"
-                r"|if\s*\(\s*need_rm_lock\s*\)\s*nv_rs_rmapi_node_unlock\s*\(\s*\)"
-                r"|need_rm_lock\s*&&\s*nv_rs_rmapi_node_lock_interruptible\s*\(\s*\)"
-                r"|nv_rs_rmapi_node_(?:unlock|lock_interruptible)\s*\(\s*\)"
+                r"|if\s*\(\s*(?:need_rm_lock|rm)\s*\)\s*nv_rs_rmapi_node_unlock\s*\(\s*\)"
+                r"|nv_rs_rmapi_node_(?:unlock|(?:try)?lock\w*)\s*\(\s*\)|nv_rs_uvm_rm_lock\s*\("
                 r"|need_rm_lock\s*=\s*rc\s*==\s*1|goto\s+next_pass)",
                 text,
             )
@@ -706,21 +728,35 @@ class TestNodeLockOrder(unittest.TestCase):
         )
         self.assertEqual(
             lock_ops(body[body.index("next_pass:"):esc.start()]),
-            [
-                "need_rm_lock&&nv_rs_rmapi_node_lock_interruptible()",
-                "nv_rs_uvm_ioctl_lock(locked_mm,",
-                "if(need_rm_lock)nv_rs_rmapi_node_unlock()",
-            ],
+            ["nv_rs_uvm_ioctl_lock(locked_mm,need_rm_lock,"],
         )
         # mmap_lock is only tried under the UVM lock. The wait for it comes after the UVM lock is given back.
         self.assertEqual(
             lock_ops(c_body(uvm_c, "nv_rs_uvm_ioctl_lock")),
             [
-                "nv_rs_uvm_lock_acquire_state(",
-                "mmap_read_unlock(mm)",
+                "nv_rs_uvm_lock_with_rm(",
+                "nv_rs_uvm_lock_wait(",
                 "mmap_read_trylock(mm)",
                 "mutex_unlock(&nv_rs_uvm_lock)",
                 "mmap_read_lock(mm)",
+                "nv_rs_uvm_lock_wait(",
+                "mmap_read_unlock(mm)",
+                "if(rm)nv_rs_rmapi_node_unlock()",
+            ],
+        )
+        # The RM lock is only tried under the UVM lock too, for a bounded time (test_uvm_lock_with_rm.py runs this).
+        self.assertEqual(
+            lock_ops(c_body(uvm_c, "nv_rs_uvm_lock_with_rm")),
+            [
+                "nv_rs_uvm_rm_lock(",
+                "mutex_trylock(&nv_rs_uvm_lock)",
+                "nv_rs_rmapi_node_unlock()",
+                "nv_rs_uvm_lock_wait(",
+                "nv_rs_rmapi_node_trylock_bounded()",
+                "mutex_unlock(&nv_rs_uvm_lock)",
+                "nv_rs_uvm_rm_lock(",
+                "nv_rs_uvm_lock_acquire_state(",
+                "nv_rs_rmapi_node_unlock()",
             ],
         )
         # Runtime diagnostic pr_info_ratelimited must run strictly after unlocking both locks.

@@ -385,6 +385,26 @@ fn the_checker_catches_each_violation() {
     for steps in TRIED_UNDER_MANAGED {
         assert_eq!(bad(steps, false), Some(Violation::OutOfOrder { at: 1 }));
     }
+    // the same for `RmapiNode`: under `Uvm` it may be tried, but not waited for
+    assert_eq!(
+        bad(
+            &[Take(Uvm), TryTake(RmapiNode), Drop(Uvm), Drop(RmapiNode)],
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        bad(
+            &[Take(Uvm), Take(RmapiNode), Drop(RmapiNode), Drop(Uvm)],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    // and once both are held, `MmapLock` can be tried but no longer waited for
+    assert_eq!(
+        bad(&[Take(Uvm), TryTake(RmapiNode), Take(MmapLock)], false),
+        Some(Violation::OutOfOrder { at: 2 })
+    );
     assert_eq!(
         bad(
             &[
@@ -460,6 +480,32 @@ fn the_checker_catches_each_violation() {
         ),
         None
     );
+}
+
+/// A UVM call that needs RM and finds `Uvm` taken waits for it without `RmapiNode`, or all RM calls would wait for the
+/// pass of a migrate too. Only after `RmapiNode` was busy at the try does it wait in the normal order.
+#[test]
+fn a_uvm_call_waits_for_a_pass_without_the_node_lock() {
+    let mut paths = PATHS
+        .iter()
+        .filter(|p| p.name.starts_with("uvm_call_with_rm"));
+    for normal_order in [false, true] {
+        let p = paths.next().unwrap();
+        assert_eq!(check(p), None, "{}", p.name);
+        let (mut node, mut gave_up) = (false, false);
+        for s in p.steps {
+            match *s {
+                Step::Take(Lock::RmapiNode) | Step::TryTake(Lock::RmapiNode) => node = true,
+                Step::Drop(Lock::RmapiNode) => node = false,
+                Step::TryTakeContended(Lock::RmapiNode) => gave_up = true,
+                Step::Take(Lock::Uvm) => assert_eq!(node, gave_up, "{}", p.name),
+                Step::Rpc | Step::WorkerFallback => assert!(node, "{}", p.name),
+                _ => {}
+            }
+        }
+        assert_eq!(gave_up, normal_order, "{}", p.name);
+    }
+    assert!(paths.next().is_none());
 }
 
 /// Managed S4a fix 1: a channel's release and a VA space's teardown drain the non-replayable queue under the fault

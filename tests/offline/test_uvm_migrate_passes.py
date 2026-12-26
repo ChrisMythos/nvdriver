@@ -27,6 +27,7 @@ typedef unsigned long long u64;
 #define likely(x) (x)
 #define unlikely(x) (x)
 #define ATOMIC_INIT(x) (x)
+#define NSEC_PER_USEC 1000L
 #define TASK_INTERRUPTIBLE 1
 #define TASK_UNINTERRUPTIBLE 2
 #define TASK_KILLABLE 0x102
@@ -66,7 +67,16 @@ static int nv_rs_rmapi_node_lock_interruptible(void)
     rm_lock = true;
     return 0;
 }
+static void nv_rs_rmapi_node_lock(void) { abort(); }
 static void nv_rs_rmapi_node_unlock(void) { assert(rm_lock && !nv_rs_uvm_lock.held); rm_lock = false; }
+/* RM's lock is busy when a call that has the UVM lock tries for it. */
+static bool rm_busy;
+static bool nv_rs_rmapi_node_trylock_bounded(void)
+{
+    assert(!rm_lock && !mm.readers && nv_rs_uvm_lock.held);
+    rm_lock = !rm_busy;
+    return rm_lock;
+}
 /* Another thread of the program has mmap_lock for writing until the caller waits for it. The signal comes then. */
 static bool writer;
 static int signal_in_mmap;
@@ -90,10 +100,13 @@ static void mmap_read_unlock(struct mm_struct *m)
 bool nv_rs_uvm_short_call_waits(void);
 /* Whether a pass of a migrate that has the lock would end early for the last call that waited for it. */
 static bool call_waits;
+/* How many waits for it had RM's lock. */
+static int waits_with_rm;
 static int take(struct mutex *lock, int ended_by)
 {
     assert(!lock->held);
     call_waits = nv_rs_uvm_short_call_waits();
+    waits_with_rm += rm_lock;
     /* with mmap_lock held every mmap of the program waits for the holder of this lock too */
     assert(passes < busy || !mm.readers || writer);
     if (wait_for(ended_by))
@@ -116,6 +129,7 @@ static void udelay(unsigned us)
     waited_us += us;
 }
 static void usleep_range(unsigned min, unsigned max) { assert(min < max); udelay(max); }
+static u64 ktime_get_ns(void) { return 0; }
 
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
@@ -271,14 +285,29 @@ int main(void)
         nv_rs_uvm_lock_waiters = 0;
     }
 
-    /* a pass ends early for any call that waits, but not for another migrate, unless that has RM's lock */
+    /* a pass ends early for any call that waits, but not for another migrate, also not for its pass with RM's lock */
     busy = 0;
     writer = false;
     assert(migrate(TO_CPU, RC(2, 0)) == 0 && !call_waits);
     assert(migrate(TO_GPU, RC(2, 0)) == 0 && !call_waits);
-    assert(migrate(TO_GPU, RC(1, 0)) == 0 && call_waits);
-    assert(migrate(TO_GPU, RC(1, 2, 0)) == 0 && !call_waits);
+    assert(migrate(TO_GPU, RC(1, 0)) == 0 && !call_waits);
+    RAN(0, RM);
     assert(migrate(GROUP_TO_CPU, RC(0)) == 0 && call_waits);
+    RAN(RM | MMAP);
+    /* so far nobody waited with RM's lock, or every RM call would have waited too */
+    assert(waits_with_rm == 0);
+    /* it stays busy, so the normal order it is, and now the pass does end early */
+    rm_busy = true;
+    assert(migrate(TO_GPU, RC(1, 0)) == 0 && call_waits && waits_with_rm == 1);
+    RAN(0, RM);
+    assert(migrate(TO_GPU, RC(1, 2, 0)) == 0 && !call_waits && waits_with_rm == 2);
+    rm_busy = false;
+    /* a thread writes mmap_lock: that comes between the two locks, also if a signal comes then */
+    writer = true;
+    assert(migrate(GROUP_TO_CPU, RC(0)) == 0 && call_waits && waits_with_rm == 3);
+    RAN(RM | MMAP);
+    signal_in_mmap = INTERRUPT;
+    assert(migrate(GROUP_TO_CPU, RC(0)) == -ERESTARTSYS && passes == 0);
     /* also after every signal above */
     assert(!nv_rs_uvm_lock_waiters && !nv_rs_uvm_migrate_waiters);
     return 0;
@@ -307,7 +336,8 @@ class UvmMigratePasses(unittest.TestCase):
             cut(r"^bool nv_rs_uvm_short_call_waits\(void\)\n\{.*?^\}\n"),
         ] + [
             cut(rf"^static \w+ {name}\([^;{{]*\)\n{{.*?^}}\n")
-            for name in ("nv_rs_uvm_lock_acquire_state", "nv_rs_uvm_migrate_is_cpu", "nv_rs_uvm_cmd_needs_rm_lock",
+            for name in ("nv_rs_uvm_lock_acquire_state", "nv_rs_uvm_lock_wait", "nv_rs_uvm_rm_lock",
+                         "nv_rs_uvm_lock_with_rm", "nv_rs_uvm_migrate_is_cpu", "nv_rs_uvm_cmd_needs_rm_lock",
                          "nv_rs_uvm_ioctl_lock", "nv_rs_uvm_ioctl")
         ]
         with tempfile.TemporaryDirectory() as directory:

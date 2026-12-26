@@ -108,14 +108,16 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
-/* Acquire the RM node lock before nv_rs_uvm_lock when changing GPU state. It protects the
- * GPU's RM objects and GSP-RM's RPC channel. The fault worker trylocks both in this order.
+/* What changes GPU state holds the RM node lock too. It protects the GPU's RM objects and GSP-RM's
+ * RPC channel, and comes before nv_rs_uvm_lock: with that one held it is only tried. Calls that need
+ * both take them with nv_rs_uvm_lock_with_rm(). The fault worker trylocks both in this order.
  * The kernel calls our .mmap and vm_ops->close under mmap_lock. The RM ioctl pins user
  * pages before acquiring the RM node lock. The stock UVM bridge waits for the node lock
  * during page directory unset and channel stop with both rm_api and nv_rs_uvm_lock released. */
 void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_lock_interruptible(void);
 int nv_rs_rmapi_node_trylock(void);
+bool nv_rs_rmapi_node_trylock_bounded(void);
 void nv_rs_rmapi_node_unlock(void);
 
 static atomic_t nv_rs_uvm_lock_waiters = ATOMIC_INIT(0);
@@ -134,12 +136,61 @@ static void nv_rs_uvm_lock_acquire(void)
 
 /* Whether a call waits for nv_rs_uvm_lock that should not wait for a whole pass of a migrate. A pass to the CPU,
  * which holds that lock, asks between two blocks and may end early. Another migrate does not count: two that cut
- * each other short would both pay for more passes, and gain nothing. Its pass with RM's lock does count, because
- * all RM calls wait with it. Only a hint, so it needs no order. */
+ * each other short would both pay for more passes, and gain nothing. One that waits with RM's lock held does count,
+ * because all RM calls wait with it. Only a hint, so it needs no order. */
 bool nv_rs_uvm_short_call_waits(void);
 bool nv_rs_uvm_short_call_waits(void)
 {
     return atomic_read(&nv_rs_uvm_lock_waiters) > atomic_read(&nv_rs_uvm_migrate_waiters);
+}
+
+/* nv_rs_uvm_lock for a caller without RM's lock. migrate: a pass of a UVM_MIGRATE (nv_rs_uvm_short_call_waits). */
+static int nv_rs_uvm_lock_wait(unsigned int state, bool migrate)
+{
+    int err;
+
+    if (migrate)
+        atomic_inc(&nv_rs_uvm_migrate_waiters);
+    err = nv_rs_uvm_lock_acquire_state(state);
+    if (migrate)
+        atomic_dec(&nv_rs_uvm_migrate_waiters);
+    return err;
+}
+
+/* RM's lock. It has no killable wait: any signal ends one that is not TASK_UNINTERRUPTIBLE. */
+static int nv_rs_uvm_rm_lock(unsigned int state)
+{
+    if (state != TASK_UNINTERRUPTIBLE)
+        return nv_rs_rmapi_node_lock_interruptible();
+    nv_rs_rmapi_node_lock();
+    return 0;
+}
+
+/* Takes RM's lock and nv_rs_uvm_lock, or returns -EINTR with neither. The holder of nv_rs_uvm_lock may be a pass of
+ * a migrate, which takes more than 1 ms, and all RM calls of all programs would wait for it too if this caller waited
+ * with RM's lock. So it gives that back, waits with nothing held and then tries for RM's lock, which closes no circle:
+ * others may wait in the other order. If RM's lock is busy at every try, both waits begin again, once, in the normal
+ * order. More rounds would each cost another pass, and beside steady RM calls they need not come to an end.
+ * Stock never waits for its VA space lock with RM's locks held: those are taken after it, inside each call into RM
+ * (620.73.04 uvm_lock.h:533-538). */
+static int nv_rs_uvm_lock_with_rm(unsigned int state, bool migrate)
+{
+    int err = nv_rs_uvm_rm_lock(state);
+
+    if (err || mutex_trylock(&nv_rs_uvm_lock))
+        return err;
+    nv_rs_rmapi_node_unlock();
+    err = nv_rs_uvm_lock_wait(state, migrate);
+    if (err || nv_rs_rmapi_node_trylock_bounded())
+        return err;
+    mutex_unlock(&nv_rs_uvm_lock);
+    err = nv_rs_uvm_rm_lock(state);
+    if (err)
+        return err;
+    err = nv_rs_uvm_lock_acquire_state(state);
+    if (err)
+        nv_rs_rmapi_node_unlock();
+    return err;
 }
 
 bool nv_rs_uvm_drain_deferred_work(void);
@@ -149,8 +200,7 @@ bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
 
-    nv_rs_rmapi_node_lock();
-    nv_rs_uvm_lock_acquire();
+    nv_rs_uvm_lock_with_rm(TASK_UNINTERRUPTIBLE, false);
     pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -1439,8 +1489,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     (void)inode;
     if (!handle)
         return 0;
-    nv_rs_rmapi_node_lock();
-    nv_rs_uvm_lock_acquire();
+    nv_rs_uvm_lock_with_rm(TASK_UNINTERRUPTIBLE, false);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -1596,8 +1645,8 @@ static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t siz
  *     which completes RM-free cases (empty UVM_FREE after UVM_UNMAP_EXTERNAL,
  *     no-op/invalid UVM_UNMAP_EXTERNAL, migratable UVM_SET_RANGE_GROUP) under
  *     nv_rs_uvm_lock alone and returns 1 with zero state mutation when RM lock
- *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and re-acquires
- *     nv_rs_rmapi_node_lock -> nv_rs_uvm_lock in canonical order), or
+ *     is needed (so nv_rs_uvm_ioctl drops nv_rs_uvm_lock and takes both locks,
+ *     nv_rs_uvm_lock_with_rm), or
  * (c) are a UVM_MIGRATE (0x33). It runs in passes. One without RM's lock copies and
  *     maps up to 16 blocks of 2 MiB to a GPU, or 8 to the CPU, under nv_rs_uvm_lock
  *     (to the CPU also mmap_lock, and fewer blocks if another call waits for the UVM
@@ -1705,32 +1754,28 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t 
     }
 }
 
-/* Takes nv_rs_uvm_lock for one pass of an ioctl, and mmap_lock of mm (may be NULL) for reading. The
- * holder of nv_rs_uvm_lock may be a long call of another program, so the wait for it is without mmap_lock:
- * every mmap and munmap of this program would wait too, and its page faults behind them. Only if a thread
- * writes mmap_lock or waits for that, perhaps in a munmap that needs nv_rs_uvm_lock, are both taken in the
- * order of munmap. A signal ends the wait for nv_rs_uvm_lock, with killable only SIGKILL. migrate: a pass of a
- * UVM_MIGRATE without RM's lock (nv_rs_uvm_short_call_waits). */
-static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool killable, bool migrate)
+/* Takes nv_rs_uvm_lock for one pass of an ioctl, with rm also RM's lock, and mmap_lock of mm (may be NULL) for
+ * reading. The holder of nv_rs_uvm_lock may be a long call of another program, so the wait for it is without mmap_lock:
+ * every mmap and munmap of this program would wait too, and its page faults behind them. Only if a thread writes
+ * mmap_lock or waits for that, perhaps in a munmap that needs nv_rs_uvm_lock, are both taken in the order of munmap.
+ * RM's lock comes before both, so it stays held then. A signal ends the wait for nv_rs_uvm_lock, with killable only
+ * SIGKILL; after that no lock is held. migrate: a pass of a UVM_MIGRATE (nv_rs_uvm_lock_wait). */
+static int nv_rs_uvm_ioctl_lock(struct mm_struct *mm, bool rm, bool killable, bool migrate)
 {
-    bool mmap_locked = false;
+    const unsigned int state = killable ? TASK_KILLABLE : TASK_INTERRUPTIBLE;
+    int err = rm ? nv_rs_uvm_lock_with_rm(state, migrate) : nv_rs_uvm_lock_wait(state, migrate);
 
-    for (;;) {
-        int err;
-
-        if (migrate)
-            atomic_inc(&nv_rs_uvm_migrate_waiters);
-        err = nv_rs_uvm_lock_acquire_state(killable ? TASK_KILLABLE : TASK_INTERRUPTIBLE);
-        if (migrate)
-            atomic_dec(&nv_rs_uvm_migrate_waiters);
-        if (err && mmap_locked)
-            mmap_read_unlock(mm);
-        if (err || !mm || mmap_locked || mmap_read_trylock(mm))
-            return err;
-        mutex_unlock(&nv_rs_uvm_lock);
-        mmap_read_lock(mm);
-        mmap_locked = true;
+    if (err || !mm || mmap_read_trylock(mm))
+        return err;
+    mutex_unlock(&nv_rs_uvm_lock);
+    mmap_read_lock(mm);
+    err = nv_rs_uvm_lock_wait(state, migrate && !rm);
+    if (err) {
+        mmap_read_unlock(mm);
+        if (rm)
+            nv_rs_rmapi_node_unlock();
     }
+    return err;
 }
 
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -1786,15 +1831,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (uvm_managed >= 3 && current->mm && nv_rs_uvm_migrate_is_cpu(cmd, buf, size))
         locked_mm = current->mm;
 next_pass:
-    if (need_rm_lock && nv_rs_rmapi_node_lock_interruptible()) {
-        rc = interrupted;
-        goto out_cleanup;
-    }
     /* A signal does not end a later pass: the restarted call would begin with the first block. */
-    if (nv_rs_uvm_ioctl_lock(locked_mm, interrupted != -ERESTARTSYS,
-                             cmd == NV_RS_UVM_MIGRATE && !need_rm_lock)) {
-        if (need_rm_lock)
-            nv_rs_rmapi_node_unlock();
+    if (nv_rs_uvm_ioctl_lock(locked_mm, need_rm_lock, interrupted != -ERESTARTSYS, cmd == NV_RS_UVM_MIGRATE)) {
         rc = interrupted;
         goto out_cleanup;
     }
@@ -1805,7 +1843,7 @@ next_pass:
                               cmd == NV_RS_UVM_MIGRATE ? &migrate : NULL);
     if (rc == 2 || (rc == 1 && !need_rm_lock)) {
         /* Two-phase escalation (1) or the next pass of a migrate (1 or 2): drop
-         * nv_rs_uvm_lock and mmap_lock before taking nv_rs_rmapi_node_lock to preserve
+         * nv_rs_uvm_lock and mmap_lock before waiting for nv_rs_rmapi_node_lock to preserve
          * strict RM -> mmap -> UVM lock order. */
         mutex_unlock(&nv_rs_uvm_lock);
         if (locked_mm)
@@ -1887,8 +1925,7 @@ static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct 
     mutex_unlock(&nv_rs_uvm_lock);
     if (again <= 0)
         return;
-    nv_rs_rmapi_node_lock();
-    nv_rs_uvm_lock_acquire();
+    nv_rs_uvm_lock_with_rm(TASK_UNINTERRUPTIBLE, false);
     nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, true);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
