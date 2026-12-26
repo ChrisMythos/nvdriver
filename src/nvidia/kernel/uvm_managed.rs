@@ -4599,10 +4599,10 @@ const MERGE_AHEAD_PAGES: u32 = 1024;
 /// (uvm_va_block.c:8315, 6478-6520).
 ///
 /// From here on until its 2 MiB PTE the GPU faults on a merged block, also on pages that had a PTE. [`MergePass::plan`]
-/// keeps that short and may move `stop` for it.
+/// keeps that short and may move `stop` for it: there the caller finishes all copies and calls this again.
 ///
 /// Only while nothing is queued: the wait for the invalidate, under `managed_sem`, must not be one for copies. The
-/// caller holds `nv_rs_uvm_lock`, so the process gets no other tree before the end of the migrate.
+/// caller holds `nv_rs_uvm_lock`, so the process gets no other tree before the end of the pass.
 #[inline(never)]
 pub(super) fn merge_ahead(
     range: &ManagedRange,
@@ -4650,7 +4650,7 @@ pub(super) fn merge_ahead(
     Ok(())
 }
 
-/// What [`merge_ahead`] knows of a pass.
+/// What [`merge_ahead`] knows of the rest of a pass.
 struct MergePass<'a> {
     range: &'a ManagedRange,
     geo: RangeGeometry,
@@ -4677,7 +4677,7 @@ struct MergeLook {
 }
 
 impl MergePass<'_> {
-    /// The `n`-th block of the pass.
+    /// The `n`-th block from `at` on.
     fn block(&self, n: u32) -> Option<Block> {
         self.geo.block(self.first + n as usize).filter(|block| block.start < self.stop)
     }
@@ -4737,9 +4737,9 @@ impl MergePass<'_> {
     /// behind it, it waits for the copies up to that one too. More than [`MERGE_AHEAD_PAGES`] are too many. A block for
     /// which the pool has none of its `chunks` left counts as more: it waits for an eviction or for RM.
     ///
-    /// Where that would be exceeded the pass ends (`stop`), if two tables go before it. One alone is left to
+    /// Where that would be exceeded the section ends (`stop`), if two tables go before it. One alone is left to
     /// [`prefetch`], where its merge and its copy share one wait. Tables further on may be worth an earlier end of the
-    /// pass, so that the next one takes them. That end is one more wait, so it needs three.
+    /// section, so that the next one takes them. That end is one more wait, so it needs three.
     #[inline(never)]
     fn plan(&self, mut chunks: usize, stop: &mut u64) -> u32 {
         let (mut take, mut ptes, mut to_copy) = (0u32, 0u32, 0u32);
@@ -9090,7 +9090,7 @@ mod r13_tests {
             (came, at)
         }
 
-        /// [`merge_ahead`] for the first range; the block before which the pass shall stop.
+        /// [`merge_ahead`] for the first range; the block before which the section ends.
         fn merge_ahead(&self, window: &mut FaultBatchState) -> Result<u64, NvStatus> {
             let mut stop = Self::at(self.blocks);
             let token = u64::from(Self::GPU);
@@ -10204,10 +10204,11 @@ mod r13_tests {
     }
 
     /// The GPU finds no page of a merged block until all copies before it are done. A block with PTEs that would wait for
-    /// more than 4 MiB of them is left to the next pass. A block that keeps its PTE, or has none, ends no pass.
+    /// more than 4 MiB of them is left to the next section, with an invalidate of its own. A block that keeps its PTE,
+    /// or has none, ends no section. The pass goes on: after each pass a waiting call goes first, for a whole pass.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn a_pass_ends_before_a_block_that_would_lose_its_ptes_for_too_long() {
+    fn a_section_ends_before_a_block_that_would_lose_its_ptes_for_too_long() {
         let copied = |m: &Migrates| -> Vec<(u64, usize)> {
             m.passes.borrow().iter().map(|pass| (pass.copied, pass.invalidates())).collect()
         };
@@ -10218,21 +10219,36 @@ mod r13_tests {
             Migrates::to_cpu_bytes(block, PAGE_2M / 2);
         }
         assert_eq!(m.migrate_without_rm(0, 16), Some(status::OK));
-        assert_eq!((copied(&m), m.local()), (vec![(4, 2); 4], Vec::from_iter(0..16)));
+        assert_eq!((copied(&m), m.local()), (vec![(16, 4 + 1)], Vec::from_iter(0..16)));
 
         m.leave_tables(0..12);
         assert_eq!(m.local(), [12, 13, 14, 15]);
         assert_eq!(m.migrate_without_rm(0, 16), Some(status::OK));
         assert_eq!((copied(&m), m.local()), (vec![(12, 2)], Vec::from_iter(0..16)));
+
+        // a section without a merge, for the sake of the three tables behind it
+        drop(m);
+        let m = Migrates::touched(8, 1000);
+        m.cpu_takes_a_page_of(3..6);
+        assert_eq!(m.migrate_without_rm(0, 8), Some(status::OK));
+        assert_eq!((copied(&m), m.local()), (vec![(8, 2)], Vec::from_iter(0..8)));
+
+        // a section ends with its range, and the last block of that fills the window
+        drop(m);
+        let m = Migrates::up(&[8, 8], 1000, 1000);
+        m.leave_tables(0..8);
+        m.fill_pool();
+        assert_eq!(m.migrate_without_rm(0, 16), Some(status::OK));
+        assert_eq!((copied(&m), m.local()), (vec![(16, 2)], Vec::from_iter(0..16)));
     }
 
-    /// Which blocks of a pass lose their tables, and before which block it ends. `C`: on the CPU. `T`: the same with an old
-    /// table. `P`: the CPU has one page, the others have PTEs. `X`: on the CPU, and half of the block is closed.
+    /// Which blocks of a section lose their tables, and before which block it ends. `C`: on the CPU. `T`: the same with
+    /// an old table. `P`: the CPU has one page, the others have PTEs. `X`: on the CPU, and half of the block is closed.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn a_pass_takes_tables_out_where_that_saves_waits() {
+    fn a_section_takes_tables_out_where_that_saves_waits() {
         let plans: [(&str, usize, &[u64], u64); 15] = [
-            // never two within 4 MiB of copies: no pass ends for one table
+            // never two within 4 MiB of copies: no section ends for one table
             ("CCPCCPCCPCCPCCPC", 99, &[], 16),
             ("PCPCPC", 99, &[0, 2], 4),
             // further on, an earlier end pays for three
@@ -10305,11 +10321,11 @@ mod r13_tests {
         vram_pool(&mut VramPoolGuard::lock()).pool.set_vram_cap_mb(mm::VRAM_CHUNK_MB);
         Migrates::leave_chunks(0);
         let (limit, tree, before) = (m.gpu.limit(), m.tree, test_gpu::queued(Migrates::GPU));
-        // the merge, two copies, the end of the pass
-        limit.store(before + 4, Ordering::SeqCst);
+        // the merge and two copies: the eviction is held
+        limit.store(before + 3, Ordering::SeqCst);
         let mapped = std::thread::scope(|s| {
             let mapped = s.spawn(|| {
-                Migrates::wait_until(|| test_gpu::queued(Migrates::GPU) > before + 4);
+                Migrates::wait_until(|| test_gpu::queued(Migrates::GPU) > before + 3);
                 let mapped = [0, 1].map(|block| Migrates::mapped(tree, block));
                 limit.store(u64::MAX, Ordering::SeqCst);
                 mapped
@@ -10445,8 +10461,8 @@ mod r13_tests {
     }
 
     /// `DETACHED_FLUSHES_IN_FLIGHT` keeps 2 MiB PTEs away from slots in the whole system. It is back at 0 however
-    /// [`merge_ahead`] ends after it took a table: blocks that are gone, busy or were never touched, no memory, the limit
-    /// of the pass, a lost channel.
+    /// [`merge_ahead`] ends after it took a table: blocks that are gone, busy or were never touched, no memory, the end
+    /// of a section, a lost channel.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn no_way_out_of_a_merge_leaves_its_invalidate_open() {
@@ -10460,7 +10476,7 @@ mod r13_tests {
         let window = memory.get();
         let empty = || Vec::from_iter((0..8).filter(|&block| m.slot(block) == mm::SlotState::Empty));
         {
-            // block 1 is gone and 2 is busy; 4 to 6 are 6 MiB to copy, so the pass ends before 7
+            // block 1 is gone and 2 is busy; 4 to 6 are 6 MiB to copy, so the section ends before 7
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
             close_range(&mut ManagedWrite::lock(), Migrates::OWNER, Migrates::at(1), Migrates::at(2));
             let busy = BlockGuard::lock(Migrates::OWNER, Migrates::at(2));

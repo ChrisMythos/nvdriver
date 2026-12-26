@@ -4941,7 +4941,8 @@ impl KernelUvmBackend {
 /// already and is only mapped. MORE_PROCESSING_REQUIRED: the next pass goes on without the lock.
 ///
 /// A migrate queues its copies in a window ([`uvm_managed::MIGRATE_WINDOW`]) and writes each PTE when the copy is done.
-/// A pass without the node's lock takes old 4 KiB tables out before its first copy ([`uvm_managed::merge_ahead`]).
+/// A pass without the node's lock takes old 4 KiB tables out before the copies ([`uvm_managed::merge_ahead`]), in
+/// sections where it must: a pass that ended there would let a waiting call go first after a few blocks.
 /// However the call ends, here the rest of the window is finished first, then one invalidate covers all PTEs of the
 /// call, also those of blocks that were not queued: the caller may write its semaphore. Until then an old TLB entry only
 /// makes the GPU fault, and that fault's replay brings an invalidate ([`SysmemPageTree::migrate_inval_held`]). A block
@@ -5074,13 +5075,15 @@ fn managed_map_gpu_blocks(
         }
         in_passes = false;
     }
-    let mut stop = if in_passes {
+    let limit = if in_passes {
         let blocks = if locked { u64::from(!only_chunks) } else { MigratePass::BLOCKS };
         MigratePass::stop(pass.at, end, blocks)
     } else {
         end
     };
-    while pass.at < stop {
+    // the end of a section
+    let mut stop = limit;
+    while pass.at < limit {
         // the table is not in the order of the addresses
         let next = ranges(&r).iter().filter(ours).filter(|m| pass.at < m.end() && m.base < stop);
         let Some(range) = next.min_by_key(|m| m.base) else {
@@ -5088,6 +5091,8 @@ fn managed_map_gpu_blocks(
             break;
         };
         pass.at = pass.at.max(range.base);
+        // how many copies may stay queued, where others are finished now
+        let mut keep = None;
         if range.tracked {
             if in_passes
                 && !locked
@@ -5122,18 +5127,7 @@ fn managed_map_gpu_blocks(
                     continue;
                 }
                 Ok(uvm_managed::Prefetched::WindowFull) => {
-                    // the finish takes `managed_sem` itself, and the wait for a copy must not hold it
-                    drop(r);
-                    let keep = uvm_managed::MIGRATE_WINDOW - 1;
-                    if let Some(window) = window.as_deref_mut()
-                        && let Err(failed) =
-                            uvm_managed::finish_fault_batch_maps(gpu_id, window, keep)
-                    {
-                        *owed = changed;
-                        return Err(failed);
-                    }
-                    r = ManagedRead::lock();
-                    continue;
+                    keep = Some(uvm_managed::MIGRATE_WINDOW - 1);
                 }
                 Err(st) => {
                     *owed = uvm_managed::mode() >= 2 && locked;
@@ -5141,7 +5135,26 @@ fn managed_map_gpu_blocks(
                 }
             }
         }
-        pass.at = range.end().min(stop);
+        let keep = match keep {
+            Some(keep) if pass.at < stop => keep,
+            _ => {
+                pass.at = range.end().min(stop);
+                if pass.at < stop || stop == limit {
+                    continue;
+                }
+                stop = limit;
+                0
+            }
+        };
+        // the finish takes `managed_sem` itself, and the wait for a copy must not hold it
+        drop(r);
+        if let Some(window) = window.as_deref_mut()
+            && let Err(failed) = uvm_managed::finish_fault_batch_maps(gpu_id, window, keep)
+        {
+            *owed = changed;
+            return Err(failed);
+        }
+        r = ManagedRead::lock();
     }
     if in_passes && pass.at < end {
         drop(r);
