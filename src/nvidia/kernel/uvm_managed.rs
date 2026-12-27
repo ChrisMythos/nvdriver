@@ -32,7 +32,7 @@
 //! page trees by the leaf [`PtGuard`], which is never held across an invalidate (a push may wait 4 s; a runtime-worker
 //! fallback longer) nor across a population.
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 use nv_rs_core::uvm::managed::{
     self as mm, Block, BlockRegion, FlushOutcome, MapResult, PageMask, RangeGeometry,
     PAGES_PER_BLOCK,
@@ -3103,6 +3103,38 @@ struct VramPoolState {
 /// with that lock may wait for a channel that does not stop before its faults are served.
 const VRAM_WAIT_NS: u64 = 200_000_000;
 
+/// The file of which a channel is being stopped, 0 if none is ([`ChannelStopGuard`]).
+static STOPPING_FILE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) static LAST_STOPPING_FILE: AtomicUsize = AtomicUsize::new(0);
+
+/// For as long as a channel of a file is being stopped. The stop holds the RM API node's lock and waits in GSP-RM until
+/// the channel is idle, so the kernels it still runs have to come to an end. If their faults waited for the refill work
+/// ([`EmptyPool::Wait`]), which needs that lock, each side would wait for the other one until [`VRAM_WAIT_NS`] or
+/// GSP-RM's time is over, and all RM calls with them. That lock is why one file at a time is enough.
+pub(super) struct ChannelStopGuard(());
+
+impl ChannelStopGuard {
+    pub(super) fn new(file: usize) -> Self {
+        STOPPING_FILE.store(file, Ordering::Release);
+        #[cfg(test)]
+        LAST_STOPPING_FILE.store(file, Ordering::Relaxed);
+        Self(())
+    }
+
+    /// Whether a GPU fault in memory of this file may wait for the refill work.
+    pub(super) fn lets_wait(file: usize) -> bool {
+        STOPPING_FILE.load(Ordering::Acquire) != file
+    }
+}
+
+impl Drop for ChannelStopGuard {
+    fn drop(&mut self) {
+        STOPPING_FILE.store(0, Ordering::Release);
+    }
+}
+
 /// What a block does that needs a chunk while the pool is empty ([`VramPoolState::when_empty`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EmptyPool {
@@ -3132,11 +3164,12 @@ impl VramPoolState {
     /// What to do while the pool is empty, in stock's order (`block_alloc_gpu_chunk`, uvm_va_block.c:1960-1988): memory
     /// that is still free first, then the memory of other blocks. Only a migrate can ask RM (`can_grow`). The fault
     /// service must not take the RM API lock and leaves that to the refill work. In stock it waits in the call to PMA.
-    fn when_empty(&mut self, can_grow: bool, can_evict: bool) -> EmptyPool {
+    /// Without `can_wait` ([`ChannelStopGuard::lets_wait`]) it does not wait for that work either.
+    fn when_empty(&mut self, can_grow: bool, can_wait: bool, can_evict: bool) -> EmptyPool {
         if self.pool.needs_refill() && !self.rm_oom {
             if can_grow {
                 EmptyPool::Grow
-            } else if self.refill_comes() {
+            } else if can_wait && self.refill_comes() {
                 EmptyPool::Wait
             } else {
                 EmptyPool::Sysmem
@@ -5752,7 +5785,7 @@ fn execute_make_resident_gpu_inner(
             } else if st.pool.free_count() > 0 {
                 (true, EmptyPool::Sysmem)
             } else {
-                (false, st.when_empty(can_grow, allow_evict))
+                (false, st.when_empty(can_grow, ChannelStopGuard::lets_wait(range.owner), allow_evict))
             }
         };
         if ch_valid
@@ -5924,7 +5957,7 @@ fn execute_make_resident_gpu_inner(
                             mm::VRAM_LRU_NONE
                         };
                         let empty = if c.is_none() && st.active && st.gpu_id == gpu_id {
-                            st.when_empty(can_grow, allow_evict)
+                            st.when_empty(can_grow, ChannelStopGuard::lets_wait(range.owner), allow_evict)
                         } else {
                             EmptyPool::Sysmem
                         };
@@ -12217,6 +12250,31 @@ mod r13_tests {
         // that was the end of the wait: with memory in RM again the next fault waits from now on
         waited_long(false);
         assert_eq!((fault(0), fallbacks()), (false, 2));
+    }
+
+    /// The stop of a channel waits for its kernels with the RM API node's lock, which the refill work needs. So the faults
+    /// of that program take system memory at once. Those of other programs wait for the refill work as ever, and so do
+    /// its own once the stop is over.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_fault_does_not_wait_for_a_chunk_while_its_channel_is_stopped() {
+        let m = Migrates::touched(3, 1000);
+        let first = S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed);
+        let fallbacks = || S5_POOL_EMPTY_FALLBACKS.load(Ordering::Relaxed) - first;
+        let fault = |block| {
+            assert_eq!(Migrates::gpu_faults(m.tree, block, &FULL, None), BlockServiced::AllMapped);
+            Migrates::mapped(m.tree, block)
+        };
+        Migrates::leave_chunks(0);
+        {
+            let _other = ChannelStopGuard::new(Migrates::OWNER + 1);
+            assert_eq!((fault(0), fallbacks()), (false, 0));
+        }
+        {
+            let _own = ChannelStopGuard::new(Migrates::OWNER);
+            assert_eq!(([fault(0), fault(1)], fallbacks(), m.local()), ([true; 2], 2, vec![]));
+        }
+        assert_eq!((fault(2), fallbacks()), (false, 2));
     }
 
     /// A chunk that a block gives up can wait, but not if the pool runs low.

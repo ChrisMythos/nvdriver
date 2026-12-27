@@ -6218,6 +6218,7 @@ impl Backend for KernelUvmBackend {
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
+        let _stopping = uvm_managed::ChannelStopGuard::new(unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) });
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
@@ -15831,7 +15832,20 @@ mod tests {
 #[cfg(test)]
 mod r13_tests {
     use super::*;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    /// The faults of the file whose channel is stopped have to know of it, from the start of the stop to its end.
+    #[test]
+    fn a_channel_stop_names_its_file_while_it_runs() {
+        const FILE: usize = 0xdead_beef_a000;
+        let before = unsafe { ptr::replace(ptr::addr_of_mut!(CURRENT_UVM_FILE), FILE) };
+        uvm_managed::LAST_STOPPING_FILE.store(0, Ordering::Relaxed);
+        let mut backend = KernelUvmBackend::default();
+        assert_eq!(backend.stop_channel(0xc1d0_0001_0000_0001, false), Ok(ChannelStop::Stopped));
+        assert_eq!(uvm_managed::LAST_STOPPING_FILE.load(Ordering::Relaxed), FILE);
+        assert!(uvm_managed::ChannelStopGuard::lets_wait(FILE));
+        unsafe { *ptr::addr_of_mut!(CURRENT_UVM_FILE) = before };
+    }
 
     static DETACH_TEST_LOCK: AtomicBool = AtomicBool::new(false);
 
