@@ -159,7 +159,18 @@ bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
-int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
+static u32 engine_events_calls, engine_events_busy;
+/* The next `times` calls find the RM API node busy. */
+void nv_rs_test_engine_events_busy(u32 times) { engine_events_busy = times; }
+u32 nv_rs_test_engine_events_calls(void) { return engine_events_calls; }
+int nv_rs_rmapi_engine_events(u32, u32)
+{
+    engine_events_calls++;
+    if (!engine_events_busy)
+        return 0;
+    engine_events_busy--;
+    return -EBUSY;
+}
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }

@@ -20,8 +20,9 @@
 //!
 //! The top halves only read and clear interrupt registers; the posting runs in the IRQ thread, where it tries the
 //! RM API node's lock (rmapi_node.c `nv_rs_rmapi_engine_events`) and never waits for it. When the node stays busy
-//! past the thread's tries, a deferred work item (rmapi_node.c `nv_rs_rmapi_engine_events_later`) posts what is
-//! still pending once the lock is free ([`retry`]), so delivery never waits for another interrupt.
+//! past the thread's tries (GA10x: one, [`post_or_hand_over`]), a deferred work item (rmapi_node.c
+//! `nv_rs_rmapi_events_retry`) posts what is still pending once the lock is free ([`retry`]), so delivery never waits
+//! for another interrupt.
 #[cfg_attr(any(test, feature = "host"), allow(unused_imports))]
 use core::ffi::{c_ulong, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -154,22 +155,49 @@ fn wr(pci: *mut c_void, a: u32, v: u32) {
     unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) };
 }
 
-/// Posts the event slots in `pending` of nvdriver's GPU `gpu` from the IRQ thread: the RM API node's lock is only
-/// tried, about every 50-100 us while `on`, for up to about 200 ms (the thread also runs nvdriver's own stall service
-/// on a V100); slots not posted stay pending, and the deferred retry ([`retry`]) is scheduled for them.
+/// Posts the event slots in `pending` of nvdriver's GV100 `gpu` from the IRQ thread: the RM API node's lock is only
+/// tried, about every 50-100 us while `on`, for up to about 200 ms (the thread also runs nvdriver's own stall service);
+/// slots not posted stay pending, and the deferred retry ([`retry`]) is scheduled for them.
 fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy: &AtomicU64) {
-    post_with_hook(gpu, pending, on, posts, busy, || {});
+    let mut tries = 0u32;
+    post_while(gpu, pending, on, posts, busy, || {
+        tries += 1;
+        if tries > 2000 {
+            unsafe { nv_rs_rmapi_engine_events_later() };
+            return false;
+        }
+        ga10x_gsp::sleep_us(75);
+        true
+    });
 }
 
-fn post_with_hook(
+/// [`post`] for a GA10x GPU, whose IRQ thread also serves the replayable faults and the display: while the node is busy
+/// the deferred retry waits for its lock, not the thread. Who holds the lock may wait in GSP-RM for a channel to become
+/// idle whose kernel has just faulted, and other programs' kernels fault meanwhile too. With this thread waiting, they
+/// all stood still for up to 200 ms at a time, and with them everything else on the engine. (Stock has a thread of its
+/// own for the faults, `uvm_parent_gpu_init_isr`.)
+fn post_or_hand_over(
     gpu: u32,
     pending: &AtomicU32,
     on: &AtomicBool,
     posts: &AtomicU64,
     busy: &AtomicU64,
-    mut on_before_sleep: impl FnMut(),
 ) {
-    let mut tries = 0u32;
+    post_while(gpu, pending, on, posts, busy, || {
+        crate::gsp_route::schedule_engine_events_now();
+        false
+    });
+}
+
+/// Posts what is in `pending`. `busy_again` runs when the node was busy, and tells whether to try again.
+fn post_while(
+    gpu: u32,
+    pending: &AtomicU32,
+    on: &AtomicBool,
+    posts: &AtomicU64,
+    busy: &AtomicU64,
+    mut busy_again: impl FnMut() -> bool,
+) {
     loop {
         let p = pending.swap(0, Ordering::AcqRel);
         if p == 0 {
@@ -185,31 +213,19 @@ fn post_with_hook(
         }
         pending.fetch_or(p, Ordering::AcqRel);
         busy.fetch_add(1, Ordering::Relaxed);
-        tries += 1;
-        if !on.load(Ordering::Acquire) {
+        if !on.load(Ordering::Acquire) || !busy_again() {
             return;
         }
-        // Service lock-free VBLANK/modeset events before sleeping so display flip completions
-        // are never starved behind `-EBUSY` RM-lock retries.
-        on_before_sleep();
-        if tries > 2000 {
-            unsafe { nv_rs_rmapi_engine_events_later() };
-            return;
-        }
-        ga10x_gsp::sleep_us(75);
     }
 }
 
 /// Runs the GA10x IRQ thread body in strict VBLANK-first order: lock-free modeset VBLANK/hotplug
-/// dispatch runs BEFORE RM-lock-acquiring `post()` work (and again on `-EBUSY` retries and after
-/// `post()` returns so GSP-decoded hotplug/KCB events are delivered immediately).
+/// dispatch runs BEFORE the RM-lock-acquiring posts, and again after them so GSP-decoded hotplug/KCB
+/// events are delivered immediately.
 #[inline]
-fn run_ga10x_thread_dispatch(
-    mut dispatch_modeset: impl FnMut(),
-    mut post_events: impl FnMut(&mut dyn FnMut()),
-) {
+fn run_ga10x_thread_dispatch(mut dispatch_modeset: impl FnMut(), post_events: impl FnOnce()) {
     dispatch_modeset();
-    post_events(&mut dispatch_modeset);
+    post_events();
     dispatch_modeset();
 }
 
@@ -1263,7 +1279,7 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, vector: u32) {
                     e.dispatch_modeset_pending();
                     e.dispatch_fast_semsurf_pending(gpu);
                 },
-                |on_retry| post_with_hook(gpu, &e.pending, &e.on, &e.posts, &e.busy, on_retry),
+                || post_or_hand_over(gpu, &e.pending, &e.on, &e.posts, &e.busy),
             );
         }
     }
@@ -2719,20 +2735,47 @@ mod tests {
     }
 
     #[test]
-    fn ga10x_thread_dispatches_modeset_before_on_retry_and_after_post() {
+    fn ga10x_thread_dispatches_modeset_before_and_after_post() {
         let order: RefCell<std::vec::Vec<&'static str>> = RefCell::new(std::vec::Vec::new());
         run_ga10x_thread_dispatch(
             || order.borrow_mut().push("modeset"),
-            |on_retry| {
-                order.borrow_mut().push("post_try_ebusy");
-                on_retry();
-                order.borrow_mut().push("post_ok");
-            },
+            || order.borrow_mut().push("post"),
         );
-        assert_eq!(
-            order.borrow().as_slice(),
-            &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
-        );
+        assert_eq!(order.borrow().as_slice(), &["modeset", "post", "modeset"]);
+    }
+
+    /// The thread that serves the faults never waits for the RM API node: it hands the posts over at the first busy
+    /// answer, and nothing is lost. A GV100's thread tries again.
+    #[test]
+    fn a_busy_node_does_not_hold_up_the_ga10x_irq_thread() {
+        unsafe extern "C" {
+            fn nv_rs_test_engine_events_busy(times: u32);
+            fn nv_rs_test_engine_events_calls() -> u32;
+        }
+        const SLOTS: u32 = 0b101;
+        let (pending, on) = (AtomicU32::new(SLOTS), AtomicBool::new(true));
+        let (posts, busy) = (AtomicU64::new(0), AtomicU64::new(0));
+        let counts = || (posts.load(Ordering::Relaxed), busy.load(Ordering::Relaxed));
+        let left = || pending.load(Ordering::Relaxed);
+        let calls = || unsafe { nv_rs_test_engine_events_calls() };
+        let kicks = || crate::gsp_route::TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Relaxed);
+        let (first_call, first_kick) = (calls(), kicks());
+        unsafe { nv_rs_test_engine_events_busy(3) };
+        post_or_hand_over(7, &pending, &on, &posts, &busy);
+        assert_eq!((left(), counts()), (SLOTS, (0, 1)));
+        assert_eq!((calls() - first_call, kicks() - first_kick), (1, 1));
+
+        post(7, &pending, &on, &posts, &busy);
+        assert_eq!((left(), counts()), (0, (1, 3)));
+        assert_eq!((calls() - first_call, kicks() - first_kick), (4, 1));
+
+        // stopped meanwhile: neither a try nor the retry
+        pending.store(SLOTS, Ordering::Relaxed);
+        on.store(false, Ordering::Relaxed);
+        unsafe { nv_rs_test_engine_events_busy(1) };
+        post_or_hand_over(7, &pending, &on, &posts, &busy);
+        assert_eq!((left(), counts()), (SLOTS, (1, 4)));
+        assert_eq!((calls() - first_call, kicks() - first_kick), (5, 1));
     }
 
     #[test]

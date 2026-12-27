@@ -13000,7 +13000,7 @@ static FAST_SEMSURF_THRESHOLD_GEN: [core::sync::atomic::AtomicU64; MAX_FAST_SEMS
 static FAST_SEMSURF_CB_INFLIGHT: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
-static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
+pub(crate) static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
 static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 =
@@ -13171,7 +13171,7 @@ impl FastSemSurfMem for AllocLockedSemMem {
 }
 
 #[inline(always)]
-fn schedule_engine_events_now() {
+pub(crate) fn schedule_engine_events_now() {
     #[cfg(not(any(test, feature = "host")))]
     unsafe {
         nv_rs_rmapi_engine_events_now();

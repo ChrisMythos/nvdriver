@@ -127,27 +127,124 @@ int main(void)
 """
 
 
-if __name__ == "__main__":
-    rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
-    reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
+# The retry of the RM events waits for the RM API node's lock itself, so that no IRQ thread has to.
+EVENTS_FIXTURE = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef unsigned int u32;
+typedef unsigned long long u64;
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
+struct nv_rs_pending_modeset { u32 gpu_id; };
+#define NV_RS_RMAPI_MAX_GPUS 2
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DECLARE_DELAYED_WORK(name, fn) struct delayed_work name
+#define NV_RS_SYSTEM_DFL_WQ 1
+#define msecs_to_jiffies(ms) (ms)
+#define smp_load_acquire(p) (*(p))
+
+static int nv_rs_rmapi_lock, state;
+static void *nv_rs_rmapi_state = &state;
+static bool nv_rs_rmapi_events_stopping, held, queued;
+static unsigned busy, tries, sleeps, posts, delay, stop_after;
+
+static bool mutex_trylock(int *lock)
+{
+    (void)lock;
+    assert(!held);
+    tries++;
+    if (busy) {
+        busy--;
+        return false;
+    }
+    return held = true;
+}
+static void mutex_unlock(int *lock) { (void)lock; assert(held); held = false; }
+static void nv_rs_rmapi_os_sleep_us(u32 us)
+{
+    assert(us >= 50 && us <= 100 && !held);
+    if (++sleeps == stop_after)
+        nv_rs_rmapi_events_stopping = true;
+}
+static void queue_delayed_work(int wq, struct delayed_work *work, unsigned ms)
+{
+    assert(wq == NV_RS_SYSTEM_DFL_WQ && work);
+    queued = true;
+    delay = ms;
+}
+static void mod_delayed_work(int wq, struct delayed_work *work, unsigned ms) { queue_delayed_work(wq, work, ms); }
+u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap)
+{
+    assert(held && node && out && cap == NV_RS_RMAPI_MAX_GPUS);
+    posts++;
+    return 0;
+}
+void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count) { (void)items; (void)count; assert(0); }
+void nv_rs_gpu_dispatch_pending_kcbs(void) { assert(!held); }
+void nv_rs_rmapi_engine_events_later(void);
+"""
+
+EVENTS_CHECKS = r"""
+static void run(unsigned lock_is_busy, unsigned stop)
+{
+    busy = lock_is_busy;
+    tries = sleeps = posts = 0;
+    stop_after = stop;
+    nv_rs_rmapi_events_stopping = queued = false;
+    nv_rs_rmapi_events_retry_fn(&nv_rs_rmapi_events_retry.work);
+    assert(!held);
+}
+
+int main(void)
+{
+    nv_rs_rmapi_engine_events_now();
+    assert(queued && delay == 0);
+    run(0, 0);
+    assert(posts == 1 && sleeps == 0 && !queued);
+    run(500, 0); /* the lock comes free after about 40 ms: posted then, not a timer tick later */
+    assert(posts == 1 && sleeps == 500 && !queued);
+    run(1000000, 0); /* it does not: the work comes again */
+    assert(posts == 0 && sleeps == 2000 && queued && delay > 0);
+    run(1000000, 3); /* the node goes: whoever cancels the work does not wait for it */
+    assert(posts == 0 && tries <= 5);
+}
+"""
+
+
+def run_c(name, text):
     out = ROOT / "target/pci-bridge"
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out) as work:
-        src = Path(tmp) / "rmapi-workqueues.c"
-        binary = Path(work) / "rmapi-workqueues"
-        src.write_text("\n".join((
-            FIXTURE,
-            function("uvm_node.c", "nv_rs_uvm_retire_pci_dma"),
-            function("rmapi_node.c", "nv_rs_rmapi_retire_pci_dma"),
-            function("gpu_owner.c", "retry_worker"),
-            function("gpu_owner.c", "nv_rs_gpu_owner_queue_destroy"),
-            reclaim.group().removesuffix("\n#endif"),
-            function("rmapi_node.c", "nv_rs_rmapi_stop_backing_reclaim"),
-            CHECKS,
-        )))
+        src = Path(tmp) / f"{name}.c"
+        binary = Path(work) / name
+        src.write_text(text)
         subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
+            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", src, "-o", binary],
             check=True,
         )
         subprocess.run([binary], check=True, timeout=5)
-        print("DMA recovery, unconfirmed final drain, and reclaim shutdown passed")
+
+
+if __name__ == "__main__":
+    rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+    reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
+    run_c("rmapi-workqueues", "\n".join((
+        FIXTURE,
+        function("uvm_node.c", "nv_rs_uvm_retire_pci_dma"),
+        function("rmapi_node.c", "nv_rs_rmapi_retire_pci_dma"),
+        function("gpu_owner.c", "retry_worker"),
+        function("gpu_owner.c", "nv_rs_gpu_owner_queue_destroy"),
+        reclaim.group().removesuffix("\n#endif"),
+        function("rmapi_node.c", "nv_rs_rmapi_stop_backing_reclaim"),
+        CHECKS,
+    )))
+    events = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_rmapi_events_retry,.*?void nv_rs_rmapi_engine_events_now\(void\)\n\{.*?\n\}", rmapi, re.S)
+    run_c("rmapi-events-retry", "\n".join((
+        EVENTS_FIXTURE,
+        "static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);",
+        events.group(),
+        EVENTS_CHECKS,
+    )))
+    print("DMA recovery, unconfirmed final drain, reclaim shutdown and the retry of RM events passed")

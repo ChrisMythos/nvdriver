@@ -12733,10 +12733,10 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     return n;
 }
 
-/* An IRQ thread ran out of tries (the node busy for ~200 ms in one go): the slots stay pending in the event code and
- * this work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It
- * only tries the lock too (again every 5 ms), so a teardown holding the lock never waits for it; cancelled at node
- * exit. */
+/* An IRQ thread found the node busy (GV100: for ~200 ms in one go): the slots stay pending in the event code and this
+ * work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It only tries
+ * the lock too, so a teardown holding the lock never waits for it; cancelled at node exit. Always on the same
+ * workqueue, so that it never runs twice at once, and on no CPU in particular: the IRQ thread would come first there. */
 struct nv_rs_pending_modeset {
     u32 gpu_id;
     u32 vblank_heads;
@@ -12747,6 +12747,20 @@ struct nv_rs_pending_modeset {
 
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
+
+/* The node's lock for the work, tried every 75 us or so for up to about 200 ms. */
+static bool nv_rs_rmapi_events_trylock(void)
+{
+    unsigned int tries;
+
+    for (tries = 0; !mutex_trylock(&nv_rs_rmapi_lock); tries++) {
+        if (tries >= 2000 || smp_load_acquire(&nv_rs_rmapi_events_stopping))
+            return false;
+        nv_rs_rmapi_os_sleep_us(75);
+    }
+    return true;
+}
+
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 {
     extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
@@ -12755,8 +12769,8 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
 
-    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
-        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+    if (!nv_rs_rmapi_events_trylock()) {
+        nv_rs_rmapi_engine_events_later();
         return;
     }
     if (nv_rs_rmapi_state)
@@ -12766,19 +12780,19 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
         nv_rs_gpu_events_dispatch_modeset(pending, count);
     nv_rs_gpu_dispatch_pending_kcbs();
     if (count >= ARRAY_SIZE(pending))
-        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+        nv_rs_rmapi_engine_events_later();
 }
 
 void nv_rs_rmapi_engine_events_later(void);
 void nv_rs_rmapi_engine_events_later(void)
 {
-    schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
 
 void nv_rs_rmapi_engine_events_now(void);
 void nv_rs_rmapi_engine_events_now(void)
 {
-    mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_rmapi_events_retry, 0);
+    mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_rmapi_events_retry, 0);
 }
 
 #define NV_RS_FAST_NONSTALL_MAX 64
