@@ -1405,6 +1405,12 @@ struct MemMapperNotification {
 }
 
 impl MemMapper {
+    /// It has an operation in its queue or a failure to tell. An idle one needs neither the lock nor a thread: every
+    /// Vulkan and GL program has one or two.
+    fn has_work(&self) -> bool {
+        self.used && (self.queue.q_head != 0 || self.notification_pending)
+    }
+
     fn publish_failure(&mut self, write: impl FnOnce(MemMapperNotification, u32) -> u32) {
         if self.notification_pending {
             self.notification_pending =
@@ -7137,10 +7143,7 @@ fn pump_all_mem_mappers(
         remaining,
         |slot, remaining| {
             let mm = mem_mappers()[slot];
-            if !mm.used
-                || (mm.queue.q_head == 0 && !mm.notification_pending)
-                || mem_mapper_teardown_paused(node, &mm)
-            {
+            if !mm.has_work() || mem_mapper_teardown_paused(node, &mm) {
                 return (false, false);
             }
             if gpu_filter.is_some_and(|id| id != mm.gpu) {
@@ -7255,7 +7258,9 @@ fn handle_mem_mapper_ctrl(
         }
     }
     wr(params, 0x3_8008, processed);
-    if signaled_any || queueing {
+    // Also for a fast waiter: a wait that is already over has raised the fence's threshold for RM's own waiters only,
+    // and this lowers it again.
+    if signaled_any || queueing || has_fast_semsurf_waiters() {
         let (fired_any, still_waiting) =
             poll_semsurf_waiters_and_queue(node, engine, None, &mut remaining);
         if fired_any && owner == KERNEL_MODESET_OWNER {
@@ -8757,7 +8762,7 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
     }
 }
 
-/// A live RM SemSurf waiter or MemMapper requires IRQ-thread evaluation.
+/// A live RM SemSurf waiter or a MemMapper with work requires IRQ-thread evaluation.
 /// Lock-decoupled `0x00da` fast SemSurf waiters wake via `Events::fast_semsurf_wake`
 /// without disabling hardirq OS-event posting or touching `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -8766,7 +8771,7 @@ fn has_async_waiters(node: &Node) -> bool {
     if !rm_semsurf {
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, core::sync::atomic::Ordering::Release);
     }
-    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(|m| m.used);
+    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
     rm_async
 }
@@ -19626,7 +19631,7 @@ mod tests {
             gpu_id: gpu,
         });
 
-        // Also register an active MemMapper so `has_async_waiters(&node) == true` (live desktop).
+        // Also register a MemMapper with something to tell, so `has_async_waiters(&node) == true`.
         let mm_idx = mem_mappers()
             .iter()
             .position(|m| !m.used)
@@ -19639,6 +19644,7 @@ mod tests {
                 client: 0x9999_0001,
                 parent: 0x9999_0002,
                 object: 0x9999_0003,
+                notification_pending: true,
                 ..EMPTY_MEM_MAPPER
             },
         );
@@ -19665,7 +19671,14 @@ mod tests {
         // Exercise the real C FFI fast-post + threaded `nv_rs_gpu_events` handoff end-to-end.
         sync_fast_nonstall_table(&node);
 
-        // 1) Desktop (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
+        // An idle one, as every Vulkan program has, needs no thread.
+        assert!(has_async_waiters(&node));
+        mem_mappers()[mm_idx].notification_pending = false;
+        assert!(!has_async_waiters(&node));
+        mem_mappers()[mm_idx].notification_pending = true;
+        assert!(has_async_waiters(&node));
+
+        // 1) A mapper with work (`has_async == true`) + GR0 KCB overlap: hardirq posts CUDA GR0 OS-event
         //    immediately, wakes IRQ thread for async/KCB (`rem == gr0_bit`), and threaded
         //    `nv_rs_gpu_events` sees `take_unposted == 0` so it does NOT double-post `0x1001`.
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
@@ -19988,6 +20001,58 @@ mod tests {
             FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, Ordering::Release);
             TEST_FAST_SEMSURF_SERIAL.store(false, Ordering::Release);
         }
+    }
+
+    /// A submit to a memory mapper looks after the fast waiters, also when it signals and queues nothing: a wait in it
+    /// may have raised a threshold that one of them needs.
+    #[test]
+    fn a_mapper_submit_looks_after_the_fast_waiters() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        unsafe extern "C" {
+            fn nv_rs_test_engine_events_later_calls() -> u32;
+        }
+        let _guard = lock_mirror();
+        let _serial = FastSemSurfTestGuard::acquire();
+        let (gpu, client, object, owner) = (0x206, 1, 2, 3);
+        mem_mapper_set(0, MemMapper { used: true, gpu, client, object, owner, ..EMPTY_MEM_MAPPER });
+        let mut node = Node::new();
+        let mut submit_nothing = || {
+            let mut params = std::vec![0u8; 0x3_8010];
+            // SAFETY: reads a counter of the fixture.
+            let later = || unsafe { nv_rs_test_engine_events_later_calls() };
+            let before = later();
+            let st = handle_mem_mapper_ctrl(&mut node, &mut NoEngine, owner, client, object, 0x00fe_0101, &mut params);
+            (st, later() - before)
+        };
+        let results = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let without = submit_nothing();
+                FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+                let with = submit_nothing();
+                FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, Ordering::AcqRel);
+                (without, with)
+            })
+        });
+        mem_mapper_clear(0);
+        assert_eq!(results, ((Some(0), 0), (Some(0), 1)));
+    }
+
+    /// A caller that delivers events under the RM API node's lock cannot run a fence's callback: the event work does.
+    #[test]
+    fn a_fence_callback_left_by_deliver_events_now_starts_the_event_work() {
+        use core::sync::atomic::Ordering;
+        let _guard = lock_mirror();
+        let _serial = FastSemSurfTestGuard::acquire();
+        let _rm = crate::rmapi_node::test_rmapi_node();
+        let kicks = || TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire);
+        crate::rmapi_node::deliver_events_now();
+        assert_eq!(kicks(), 0);
+        assert!(crate::ga10x_events::SEMSURF_KCB.queue(crate::ga10x_events::PendingKernelCb::default()));
+        crate::rmapi_node::deliver_events_now();
+        assert_eq!(kicks(), 1);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        assert!(!crate::ga10x_events::SEMSURF_KCB.has_pending());
     }
 
     #[test]

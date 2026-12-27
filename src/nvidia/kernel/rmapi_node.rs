@@ -328,6 +328,10 @@ pub(crate) fn deliver_events_now() {
         let node = RMAPI_NODE_PTR;
         if !node.is_null() {
             crate::gsp_route::nv_rs_gpu_events_retry(node.cast(), ptr::null_mut(), 0);
+            // a fence callback runs without the lock
+            if crate::ga10x_events::SEMSURF_KCB.has_pending() {
+                crate::gsp_route::schedule_engine_events_now();
+            }
         }
     }
 }

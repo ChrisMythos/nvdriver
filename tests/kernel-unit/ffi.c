@@ -194,7 +194,9 @@ int nv_rs_rmapi_engine_events(u32, u32)
     engine_events_busy--;
     return -EBUSY;
 }
-void nv_rs_rmapi_engine_events_later(void) {}
+static u32 engine_events_later_calls;
+void nv_rs_rmapi_engine_events_later(void) { engine_events_later_calls++; }
+u32 nv_rs_test_engine_events_later_calls(void) { return engine_events_later_calls; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_kib(void) { return 0x48c0; }
