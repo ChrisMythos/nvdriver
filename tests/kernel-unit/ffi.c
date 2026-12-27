@@ -28,12 +28,19 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
+/* A sleep takes no time. For a test that measures its waits, the clock of its thread goes on instead. */
+static _Thread_local bool fixture_sleeps_count;
+void fixture_sleeps_take_time(void);
+void fixture_sleeps_take_time(void) { fixture_sleeps_count = true; }
+static _Thread_local u64 fixture_waited_ns;
+void fixture_clock_advance(u64 ns);
+void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
 u64 nv_rs_clock_monotonic_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
-    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+    return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec + fixture_waited_ns;
 }
 
 static _Thread_local bool test_in_interrupt;
@@ -157,7 +164,11 @@ void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
-void nv_rs_os_sleep_us(u32) {}
+void nv_rs_os_sleep_us(u32 us)
+{
+    if (fixture_sleeps_count)
+        fixture_clock_advance((u64)us * 1000);
+}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 static u32 engine_events_calls, engine_events_busy;
 /* The next `times` calls find the RM API node busy. */
@@ -440,12 +451,49 @@ void nv_rs_uvm_schedule_deferred_drain(void) {}
         abort(); \
     }
 
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
+static _Thread_local struct {
+    bool active;
+    u32 tgid;
+    u64 start_time;
+    u32 uid;
+    int nice;
+    bool has_desktop_cap;
+} test_current_task;
+
+void nv_rs_test_set_current_task(
+    bool active, u32 tgid, u64 start_time, u32 uid, int nice, bool has_desktop_cap)
+{
+    test_current_task.active = active;
+    test_current_task.tgid = tgid;
+    test_current_task.start_time = start_time;
+    test_current_task.uid = uid;
+    test_current_task.nice = nice;
+    test_current_task.has_desktop_cap = has_desktop_cap;
+}
+
+#define CURRENT_TASK_STUB(result, name, field) \
+    result name(void) \
+    { \
+        if (test_current_task.active) \
+            return test_current_task.field; \
+        fputs("unexpected kernel call: " #name "\n", stderr); \
+        abort(); \
+    }
+
+CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
+CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
+CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
+CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
+CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
+void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
+void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
+{
+    (void)gpu_id;
+    (void)power_cap_mw;
+    (void)temp_max_c;
+    (void)temp_crit_c;
+}
+void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw) { (void)gpu_id; (void)power_cap_mw; }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)

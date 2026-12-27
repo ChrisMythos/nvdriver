@@ -431,6 +431,38 @@ fn timeout_leaves_the_span_to_the_running_ce() {
     assert_eq!(engine.rearms, 0);
 }
 
+/// A request that may not wait names the scrub it needs and changes nothing. Sent again, it gets the frame that it
+/// would have waited for.
+#[test]
+fn a_request_that_may_not_wait_leaves_everything_as_it_was() {
+    let waited = {
+        let (mut table, mut engine) = armed();
+        free_frame(&mut table, &mut engine);
+        grant(&mut table, &mut engine).unwrap()
+    };
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    let mut block = video_block();
+    let mut ask = |table: &mut memory::Table, engine: &mut Scripted, wait: &mut gpu::ScrubWait| {
+        gpu::grant_video(table, engine, 7, &mut block, &region(), false, wait)
+            .map_err(|st| (st, block == video_block()))
+    };
+    let mut wait = gpu::ScrubWait::Outside;
+    assert_eq!(
+        ask(&mut table, &mut engine, &mut wait),
+        Err((status::INSUFFICIENT_RESOURCES, true))
+    );
+    assert_eq!(wait, gpu::ScrubWait::Owed { gpu: 7, seq: 1 });
+    assert_eq!((table.scrub_pending(7), engine.rearms), (1, 0));
+    assert!(engine.waits.is_empty() && engine.zeros.is_empty());
+    assert!(engine.active && !table.video_held(7));
+
+    engine.sem = 1;
+    wait = gpu::ScrubWait::Outside;
+    assert_eq!(ask(&mut table, &mut engine, &mut wait), Ok(waited));
+    assert_eq!(wait, gpu::ScrubWait::Outside, "it found the frame clean");
+}
+
 /// After a real fault, recovery CPU-zeros at most `RECOVERY_ZERO_BYTES` per call
 /// and holds the gpu until the rest is done. Each later call zeros the next part.
 /// Every pending byte is zeroed exactly once before the first grant.
@@ -1976,18 +2008,38 @@ fn grant_bytes(
     owner: u32,
     bytes: u64,
 ) -> Result<memory::ScrubGrant, NvStatus> {
+    grant_bytes_waiting(
+        table,
+        engine,
+        region,
+        owner,
+        bytes,
+        &mut gpu::ScrubWait::Inside,
+    )
+}
+
+/// [`grant_bytes`] with a choice of where to wait for a scrub.
+fn grant_bytes_waiting(
+    table: &mut memory::Table,
+    engine: &mut Scripted,
+    region: &VideoRegion,
+    owner: u32,
+    bytes: u64,
+    wait: &mut gpu::ScrubWait,
+) -> Result<memory::ScrubGrant, NvStatus> {
     let mut block = video_block();
     block[0..4].copy_from_slice(&owner.to_le_bytes());
     block[64..72].copy_from_slice(&bytes.to_le_bytes());
-    gpu::grant_client_video(table, engine, 7, &mut block, region, false)
+    gpu::grant_video(table, engine, 7, &mut block, region, false, wait)
 }
 
 /// The slabs UVM only keeps ready go to a program that would get no memory otherwise: zeroed first, and as many as it
-/// lacks, but at least 4. The freed ones go before them, and those of another GPU stay.
+/// lacks, but at least 4. The freed ones go before them, and those of another GPU stay. The program has them when the
+/// request returns, also if it could wait elsewhere: UVM would take them again meanwhile.
 #[test]
 fn a_program_gets_the_slabs_uvm_keeps_ready_when_memory_runs_out() {
     // (freed, wanted, free slabs taken)
-    for (freed, wanted, taken) in [
+    for ((freed, wanted, taken), may_wait) in [
         (0, 1, 4),
         (0, 4, 4),
         (0, 5, 5),
@@ -1996,15 +2048,31 @@ fn a_program_gets_the_slabs_uvm_keeps_ready_when_memory_runs_out() {
         (2, 2, 0),
         (2, 3, 4),
         (2, 40, 38),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| {
+        [
+            (case, gpu::ScrubWait::Inside),
+            (case, gpu::ScrubWait::Outside),
+        ]
+    }) {
         let (mut table, mut engine, region) = full_of_uvm_slabs();
         engine.uvm_pending = (1..=freed).map(|slab| (7, slab, false)).collect();
         engine.uvm_free.push((9, 1000));
         engine
             .uvm_free
             .extend((freed + 1..=40).map(|slab| (7, slab)));
-        let granted = grant_bytes(&mut table, &mut engine, &region, PROGRAM, wanted * SLAB);
+        let mut wait = may_wait;
+        let granted = grant_bytes_waiting(
+            &mut table,
+            &mut engine,
+            &region,
+            PROGRAM,
+            wanted * SLAB,
+            &mut wait,
+        );
         assert_clean_at(granted.expect("memory"), 0);
+        assert_eq!(wait, may_wait, "{freed} {wanted}");
         let gone = (freed + taken) as usize;
         assert_eq!(engine.uvm_free.len(), 1 + 40 - gone, "{freed} {wanted}");
         assert_eq!(engine.uvm_free[0], (9, 1000));

@@ -6042,8 +6042,22 @@ pub fn next_semsurf_waiter_order() -> u64 {
     SEMSURF_WAITER_ORDER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// How a request for video memory waits for a scrub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrubWait {
+    /// Before it returns.
+    #[default]
+    Inside,
+    /// Not at all: it fails and leaves `Owed`. The caller waits, then sends the request again.
+    Outside,
+    /// The scrub that such a request needs.
+    Owed { gpu: u32, seq: u32 },
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
+    /// For class 0x40. The driver's own grants always wait inside.
+    pub scrub_wait: ScrubWait,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -6199,6 +6213,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub const fn new() -> Self {
         Self {
+            scrub_wait: ScrubWait::Inside,
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -9247,6 +9262,7 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
     pub nested: &'a mut [u8],
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn try_grant_client_video<A: RmAlloc>(
     memory: &mut memory::Table<A>,
@@ -9255,6 +9271,7 @@ fn try_grant_client_video<A: RmAlloc>(
     block: &mut [u8],
     region: &memory::VideoRegion,
     turing_plus: bool,
+    scrub_wait: &mut ScrubWait,
 ) -> Result<memory::ScrubGrant, NvStatus> {
     // Dynamic BAR1 (#1272): retire what the hardware now allows, free the spans whose
     // pin is gone, then keep every placement below off the VRAM still pinned.
@@ -9281,6 +9298,10 @@ fn try_grant_client_video<A: RmAlloc>(
                 None
             }
         },
+        Some(seq) if *scrub_wait == ScrubWait::Outside => {
+            *scrub_wait = ScrubWait::Owed { gpu: gpu_id, seq };
+            None
+        }
         Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
     }) {
         Ok(grant) => Ok(grant),
@@ -9363,7 +9384,6 @@ fn reclaim_uvm_vram_on_oom<A: RmAlloc>(
 /// (`_pmaEvictPages`), and like there a request that cannot succeed takes none
 /// (`pmaRegmapScanDiscontiguous`: `NV_ERR_NO_MEMORY`, not `NV_ERR_IN_USE`). An allocation of UVM
 /// itself goes without: it fills that very pool.
-#[inline(never)]
 pub fn grant_client_video<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
@@ -9372,13 +9392,44 @@ pub fn grant_client_video<A: RmAlloc>(
     region: &memory::VideoRegion,
     turing_plus: bool,
 ) -> Result<memory::ScrubGrant, NvStatus> {
+    grant_video(
+        memory,
+        engine,
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        &mut ScrubWait::Inside,
+    )
+}
+
+/// [`grant_client_video`] with a choice of where to wait for a scrub.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn grant_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+    scrub_wait: &mut ScrubWait,
+) -> Result<memory::ScrubGrant, NvStatus> {
     let for_uvm = get(block, 0) == INTERNAL_CLIENT_UVM_VRAM;
     let no_room = |granted: &Result<memory::ScrubGrant, NvStatus>| {
         matches!(granted, Err(status::NO_MEMORY | status::INVALID_ARGUMENT))
     };
-    let mut granted = try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus);
+    let attempt = |memory: &mut memory::Table<A>,
+                   engine: &mut dyn Engine,
+                   block: &mut [u8],
+                   wait: &mut ScrubWait| {
+        try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus, wait)
+    };
+    let mut granted = attempt(memory, engine, block, scrub_wait);
+    // What UVM gives up is for this request. It waits for the zeroing of that before it returns: without the caller's
+    // lock UVM would fill its pool with it again.
     if no_room(&granted) && reclaim_uvm_vram_on_oom(memory, engine, gpu_id, None, usize::MAX) {
-        granted = try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus);
+        granted = attempt(memory, engine, block, &mut ScrubWait::Inside);
     }
     if !no_room(&granted) || for_uvm {
         return granted;
@@ -9391,7 +9442,7 @@ pub fn grant_client_video<A: RmAlloc>(
     let mut taken = false;
     while no_room(&granted) && reclaim_uvm_vram_on_oom(memory, engine, gpu_id, Some(least), most) {
         taken = true;
-        granted = try_grant_client_video(memory, engine, gpu_id, block, region, turing_plus);
+        granted = attempt(memory, engine, block, &mut ScrubWait::Inside);
         (least, most) = (1, most.saturating_mul(2));
     }
     if taken && granted.is_err() {
@@ -9847,13 +9898,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
-        let (granted, skip_vram_scrub) = match grant_client_video(
+        let (granted, skip_vram_scrub) = match grant_video(
             &mut self.classes.memory,
             self.engine,
             gpu_id,
             &mut reply,
             &region,
             turing_plus,
+            &mut self.classes.scrub_wait,
         ) {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
