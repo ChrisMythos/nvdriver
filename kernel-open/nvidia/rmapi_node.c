@@ -1143,6 +1143,25 @@ struct nv_rs_ext_release_work {
 };
 
 static struct workqueue_struct *nv_rs_ext_release_wq;
+static struct workqueue_struct *nv_rs_rmapi_events_wq; /* nv_rs_rmapi_events_retry; NULL without a node */
+
+/* Nobody can start the retry of the RM events after this. It is cancelled before. */
+static void nv_rs_rmapi_destroy_events_wq(void)
+{
+    struct workqueue_struct *wq = nv_rs_rmapi_events_wq;
+
+    WRITE_ONCE(nv_rs_rmapi_events_wq, NULL);
+    if (wq)
+        destroy_workqueue(wq);
+}
+
+static void nv_rs_rmapi_destroy_workqueues(void)
+{
+    nv_rs_rmapi_destroy_events_wq();
+    if (nv_rs_ext_release_wq)
+        destroy_workqueue(nv_rs_ext_release_wq);
+    nv_rs_ext_release_wq = NULL;
+}
 
 static void nv_rs_ext_release_work_fn(struct work_struct *work)
 {
@@ -12734,9 +12753,11 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
 }
 
 /* An IRQ thread found the node busy (GV100: for ~200 ms in one go): the slots stay pending in the event code and this
- * work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It only tries
- * the lock too, so a teardown holding the lock never waits for it; cancelled at node exit. Always on the same
- * workqueue, so that it never runs twice at once, and on no CPU in particular: the IRQ thread would come first there. */
+ * work posts them once it has the lock (nv_rs_gpu_events_retry), without waiting for another interrupt. Nobody who
+ * holds the lock waits for the work: it is cancelled only at node exit, without the lock. Always on the same
+ * workqueue, so that it never runs twice at once: one of its own (nv_rs_rmapi_node_init), on no CPU in particular,
+ * because the IRQ thread would come first there, and with high priority, because it stands in for that thread and
+ * programs wait for the events: on busy CPUs it would get its turn late, after every look at the lock again. */
 struct nv_rs_pending_modeset {
     u32 gpu_id;
     u32 vblank_heads;
@@ -12748,17 +12769,20 @@ struct nv_rs_pending_modeset {
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
 
-/* The node's lock for the work, tried every 75 us or so for up to about 200 ms. */
-static bool nv_rs_rmapi_events_trylock(void)
+/* The node's lock for the work. Most calls hold it for a short time only, and one that sees somebody wait for it is
+ * slower: it sleeps while GSP-RM works instead of spinning (RPC_CONTENDED_SPIN_NS, ga10x_gsp.rs). So the work looks
+ * for about 2 ms whether the lock is free. Then it waits for its turn: programs that take the lock from each other
+ * never leave it free for a look. */
+static void nv_rs_rmapi_events_lock(void)
 {
     unsigned int tries;
 
-    for (tries = 0; !mutex_trylock(&nv_rs_rmapi_lock); tries++) {
-        if (tries >= 2000 || smp_load_acquire(&nv_rs_rmapi_events_stopping))
-            return false;
+    for (tries = 0; tries < 20; tries++) {
+        if (mutex_trylock(&nv_rs_rmapi_lock))
+            return;
         nv_rs_rmapi_os_sleep_us(75);
     }
-    return true;
+    nv_rs_rmapi_lock_acquire();
 }
 
 static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
@@ -12769,10 +12793,7 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
     static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
     u32 count = 0;
 
-    if (!nv_rs_rmapi_events_trylock()) {
-        nv_rs_rmapi_engine_events_later();
-        return;
-    }
+    nv_rs_rmapi_events_lock();
     if (nv_rs_rmapi_state)
         count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -12786,13 +12807,19 @@ static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
 void nv_rs_rmapi_engine_events_later(void);
 void nv_rs_rmapi_engine_events_later(void)
 {
-    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+    struct workqueue_struct *wq = READ_ONCE(nv_rs_rmapi_events_wq);
+
+    if (wq)
+        queue_delayed_work(wq, &nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
 
 void nv_rs_rmapi_engine_events_now(void);
 void nv_rs_rmapi_engine_events_now(void)
 {
-    mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_rmapi_events_retry, 0);
+    struct workqueue_struct *wq = READ_ONCE(nv_rs_rmapi_events_wq);
+
+    if (wq)
+        mod_delayed_work(wq, &nv_rs_rmapi_events_retry, 0);
 }
 
 #define NV_RS_FAST_NONSTALL_MAX 64
@@ -14436,7 +14463,9 @@ int nv_rs_rmapi_node_init(void)
     if (!state)
         return -ENOMEM;
     nv_rs_ext_release_wq = alloc_workqueue("nv_rs_ext_rel", WQ_UNBOUND, 0);
-    if (!nv_rs_ext_release_wq) {
+    WRITE_ONCE(nv_rs_rmapi_events_wq, alloc_workqueue("nv_rs_rm_events", WQ_UNBOUND | WQ_HIGHPRI, 0));
+    if (!nv_rs_ext_release_wq || !nv_rs_rmapi_events_wq) {
+        nv_rs_rmapi_destroy_workqueues();
         kvfree(state);
         return -ENOMEM;
     }
@@ -14449,8 +14478,7 @@ int nv_rs_rmapi_node_init(void)
 #endif
     result = nv_rs_rmapi_init(state);
     if (result) {
-        destroy_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_rmapi_destroy_workqueues();
         kvfree(state);
         return result;
     }
@@ -14537,10 +14565,7 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
         nv_rs_ho_pool_exit(&nv_rs_pat_pool);
         nv_rs_rmapi_state = NULL;
-        if (nv_rs_ext_release_wq) {
-            destroy_workqueue(nv_rs_ext_release_wq);
-            nv_rs_ext_release_wq = NULL;
-        }
+        nv_rs_rmapi_destroy_workqueues();
         kvfree(state);
     } else {
         if (compat_chardev_major) {
@@ -14666,6 +14691,7 @@ void nv_rs_rmapi_node_exit(void)
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    nv_rs_rmapi_destroy_events_wq();
     {
         unsigned long flags;
 
@@ -14793,10 +14819,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }
-    if (nv_rs_ext_release_wq) {
-        destroy_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
-    }
+    nv_rs_rmapi_destroy_workqueues();
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
     nv_rs_rmapi_trim_page_pools(0);

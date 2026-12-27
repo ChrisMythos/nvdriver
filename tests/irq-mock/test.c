@@ -31,6 +31,17 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  reset();c.mask_error=-EIO;assert(nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq)==-EIO&&!irq&&pci.refs==1);c.mask_error=0;tests++;
  reset();choose_mode=PCI_IRQ_LEGACY;vector_result=1;assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));assert(handlers[0].flags==IRQF_SHARED);assert(!nv_rs_irq_arm(irq)&&enables==0);assert(!nv_rs_irq_quiesce(irq)&&disables==0);assert(!nv_rs_irq_close(irq));tests++;
  reset();
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq) && !nv_rs_irq_arm(irq));
+ {
+     int masks = c.masks, unmasks = c.unmasks;
+
+     nv_rs_irq_synchronize(irq); /* every vector, and the sources stay on */
+     assert(syncs == 2 && disables == 0 && c.masks == masks && c.unmasks == unmasks);
+     assert(handlers[0].top(100, handlers[0].cookie) == IRQ_WAKE_THREAD);
+ }
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+ reset();
  choose_mode = PCI_IRQ_MSI;
  vector_result = 1;
  assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));

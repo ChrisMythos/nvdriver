@@ -46,6 +46,9 @@ void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress);
 #endif
 int nv_rs_irq_arm(struct nv_rs_irq *irq);
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
+/* Waits for the handlers that run now, threads included. The sources stay on and nothing is masked, so an interrupt
+ * of another source is not lost. Not from a handler, nor with a lock that one waits for. */
+void nv_rs_irq_synchronize(struct nv_rs_irq *irq);
 /* Failed mask retains every handler/vector/PCI/module lease for retry. */
 int nv_rs_irq_close(struct nv_rs_irq *irq);
 int nv_rs_irq_close_lost(struct nv_rs_irq *irq);

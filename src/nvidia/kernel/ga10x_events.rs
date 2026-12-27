@@ -52,6 +52,8 @@ unsafe extern "C" {
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_synchronize(irq: *mut c_void);
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -160,7 +162,10 @@ fn wr(pci: *mut c_void, a: u32, v: u32) {
 /// slots not posted stay pending, and the deferred retry ([`retry`]) is scheduled for them.
 fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy: &AtomicU64) {
     let mut tries = 0u32;
-    post_while(gpu, pending, on, posts, busy, || {
+    post_while(gpu, pending, on, posts, busy, |posted| {
+        if posted {
+            return true;
+        }
         tries += 1;
         if tries > 2000 {
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -176,27 +181,32 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
 /// idle whose kernel has just faulted, and other programs' kernels fault meanwhile too. With this thread waiting, they
 /// all stood still for up to 200 ms at a time, and with them everything else on the engine. (Stock has a thread of its
 /// own for the faults, `uvm_parent_gpu_init_isr`.)
-fn post_or_hand_over(
-    gpu: u32,
-    pending: &AtomicU32,
-    on: &AtomicBool,
-    posts: &AtomicU64,
-    busy: &AtomicU64,
-) {
-    post_while(gpu, pending, on, posts, busy, || {
-        crate::gsp_route::schedule_engine_events_now();
+///
+/// The retry is started once and then owes a pass ([`Events::handed_over`]): what comes meanwhile is posted by it or by
+/// the thread's next try, whichever finds the lock free first. The thread also goes back to the faults as soon as one
+/// waits. Nothing is lost by that: the interrupt that set a slot meanwhile has started the thread again.
+fn post_or_hand_over(e: &Events) {
+    let gpu = e.gpu.load(Ordering::Relaxed);
+    post_while(gpu, &e.pending, &e.on, &e.posts, &e.busy, |posted| {
+        if posted {
+            return !e.r620_fault_wake.load(Ordering::Acquire);
+        }
+        if !e.handed_over.swap(true, Ordering::AcqRel) {
+            crate::gsp_route::schedule_engine_events_now();
+        }
         false
     });
 }
 
-/// Posts what is in `pending`. `busy_again` runs when the node was busy, and tells whether to try again.
+/// Posts what is in `pending`. `go_on` is told whether a try has posted or found the node busy, and says whether to look
+/// at `pending` again.
 fn post_while(
     gpu: u32,
     pending: &AtomicU32,
     on: &AtomicBool,
     posts: &AtomicU64,
     busy: &AtomicU64,
-    mut busy_again: impl FnMut() -> bool,
+    mut go_on: impl FnMut(bool) -> bool,
 ) {
     loop {
         let p = pending.swap(0, Ordering::AcqRel);
@@ -209,11 +219,14 @@ fn post_while(
         let n = unsafe { nv_rs_rmapi_engine_events(gpu, p) };
         if n >= 0 {
             posts.fetch_add(1, Ordering::Relaxed);
-            continue;
+            if go_on(true) {
+                continue;
+            }
+            return;
         }
         pending.fetch_or(p, Ordering::AcqRel);
         busy.fetch_add(1, Ordering::Relaxed);
-        if !on.load(Ordering::Acquire) || !busy_again() {
+        if !on.load(Ordering::Acquire) || !go_on(false) {
             return;
         }
     }
@@ -287,6 +300,9 @@ pub(crate) struct Events {
     /// Set by `EventsTopBus::fast_post_nonstall` when an engine non-stall IRQ fired while
     /// lock-decoupled `0x00da` fast SemSurf waiters were armed, upgrading `HANDLED` -> `WAKE_THREAD`.
     fast_semsurf_wake: AtomicBool,
+    /// The deferred retry has been started for what is in `pending` and has not looked at it yet ([`retry`] clears this
+    /// first, then takes `pending`).
+    handed_over: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -930,16 +946,21 @@ impl Events {
     /// Something waits for the IRQ thread besides the replayable faults: what [`ga10x_thread`] dispatches after them.
     #[cfg(not(nv_rs_edu_guest))]
     fn has_thread_work(&self) -> bool {
-        self.pending.load(Ordering::Acquire) != 0
+        let handed_over = self.handed_over.load(Ordering::Acquire);
+        (self.pending.load(Ordering::Acquire) != 0 && !handed_over)
             || self.fast_semsurf_wake.load(Ordering::Acquire)
-            || self.vblank_pending_seq.iter().any(|seq| {
-                let seq = seq.load(Ordering::Acquire);
-                seq != 0 && seq & VBLANK_PENDING_CLAIMED_BIT == 0
-            })
-            || self.hotplug_plug_pending.load(Ordering::Acquire) != 0
+            || self.has_modeset_work()
+            || SEMSURF_KCB.has_pending()
+    }
+
+    /// There is something for [`Self::take_pending_modeset`] and the dispatch that follows it.
+    fn has_modeset_work(&self) -> bool {
+        self.vblank_pending_seq.iter().any(|seq| {
+            let seq = seq.load(Ordering::Acquire);
+            seq != 0 && seq & VBLANK_PENDING_CLAIMED_BIT == 0
+        }) || self.hotplug_plug_pending.load(Ordering::Acquire) != 0
             || self.hotplug_unplug_pending.load(Ordering::Acquire) != 0
             || self.has_pending_kcb()
-            || SEMSURF_KCB.has_pending()
     }
 
     /// Dispatches pending display and kernel callbacks from the IRQ thread.
@@ -1279,7 +1300,7 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, vector: u32) {
                     e.dispatch_modeset_pending();
                     e.dispatch_fast_semsurf_pending(gpu);
                 },
-                || post_or_hand_over(gpu, &e.pending, &e.on, &e.posts, &e.busy),
+                || post_or_hand_over(e),
             );
         }
     }
@@ -1342,6 +1363,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     e.msi_policy = GspSingleMsiPolicy::default();
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.pending.store(0, Ordering::Release);
+    e.handed_over.store(false, Ordering::Release);
     for seq in e.vblank_pending_seq.iter() {
         seq.store(0, Ordering::Release);
     }
@@ -1542,7 +1564,7 @@ pub(crate) fn r620_attach_fault_irq(g: &mut Ga10xGpu) -> Result<u32, i32> {
     Ok(irq_mode)
 }
 
-/// Detaches the R620 replayable-fault hardware interrupt source from `g.ev`.
+/// Detaches the R620 replayable-fault hardware interrupt source from `g.ev`. The caller has disabled its leaf.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
@@ -1557,6 +1579,16 @@ pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
         return;
     }
     unsafe {
+        if e.nleaf != 0 && e.armed.load(Ordering::Acquire) {
+            // The display and the engines use this interrupt too. To quiesce and arm it again would lose what they
+            // raise meanwhile: the arm clears the leaves.
+            // Twice: with several vectors, a thread of the first round may have found that another one had taken the
+            // flag, and that one may still be at work.
+            nv_rs_irq_synchronize(irq);
+            e.r620_fault_wake.store(false, Ordering::Release);
+            nv_rs_irq_synchronize(irq);
+            return;
+        }
         let _ = nv_rs_irq_quiesce(irq);
         e.r620_fault_wake.store(false, Ordering::Release);
         if e.nleaf == 0 {
@@ -1565,8 +1597,6 @@ pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
                 let _ = nv_rs_irq_close(old);
             }
             e.armed.store(false, Ordering::Release);
-        } else if e.armed.load(Ordering::Acquire) {
-            let _ = nv_rs_irq_arm(irq);
         }
     }
 }
@@ -1679,6 +1709,8 @@ pub(crate) fn retry(
     let mut modeset_n = 0usize;
     crate::ga10x::each_active(|g| {
         let e = &g.ev;
+        // also when the events are off: whoever sets it next starts the retry again
+        e.handed_over.swap(false, Ordering::AcqRel);
         if e.on.load(Ordering::Acquire) {
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
@@ -1704,19 +1736,20 @@ pub(crate) fn retry(
                 unsafe { nv_rs_rmapi_engine_events_later() };
             }
         }
+        if !e.has_modeset_work() {
+            return;
+        }
+        if modeset_n == modeset_out.len() {
+            // no room, or a caller that dispatches nothing: the deferred retry takes it
+            unsafe { nv_rs_rmapi_engine_events_later() };
+            return;
+        }
         let mut pm = e.take_pending_modeset();
         if pm.gpu_id == 0 {
             pm.gpu_id = g.gpu_id;
         }
-        if (pm.vblank_heads != 0
-            || pm.plug_mask != 0
-            || pm.unplug_mask != 0
-            || e.has_pending_kcb())
-            && modeset_n < modeset_out.len()
-        {
-            modeset_out[modeset_n] = pm;
-            modeset_n += 1;
-        }
+        modeset_out[modeset_n] = pm;
+        modeset_n += 1;
     });
     for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
         let mut cur = GSP_EVENT_STATE[idx].load(Ordering::Acquire);
@@ -1742,6 +1775,7 @@ pub(crate) fn retry(
         }
         let (gpu, p) = {
             let e = unsafe { &*cell.get() };
+            e.handed_over.swap(false, Ordering::AcqRel);
             if e.on.load(Ordering::Acquire) {
                 let gpu = e.gpu.load(Ordering::Relaxed);
                 let p = e.pending.swap(0, Ordering::AcqRel);
@@ -1824,6 +1858,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     r620_fault_top_bit: AtomicU32::new(0),
     r620_fault_wake: AtomicBool::new(false),
     fast_semsurf_wake: AtomicBool::new(false),
+    handed_over: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;
@@ -1895,6 +1930,7 @@ pub(crate) fn setup_and_arm_gsp(
         e.on.store(false, Ordering::Release);
         e.armed.store(false, Ordering::Release);
         e.pending.store(0, Ordering::Release);
+        e.handed_over.store(false, Ordering::Release);
         for seq in e.vblank_pending_seq.iter() {
             seq.store(0, Ordering::Release);
         }
@@ -2744,38 +2780,124 @@ mod tests {
         assert_eq!(order.borrow().as_slice(), &["modeset", "post", "modeset"]);
     }
 
-    /// The thread that serves the faults never waits for the RM API node: it hands the posts over at the first busy
-    /// answer, and nothing is lost. A GV100's thread tries again.
+    /// The thread that serves the faults never waits for the RM API node: it starts the retry at the first busy answer,
+    /// once, and nothing is lost. After a post it goes back to a fault that waits. A GV100's thread tries again.
     #[test]
     fn a_busy_node_does_not_hold_up_the_ga10x_irq_thread() {
         unsafe extern "C" {
             fn nv_rs_test_engine_events_busy(times: u32);
             fn nv_rs_test_engine_events_calls() -> u32;
+            fn nv_rs_test_engine_events_during(slots: *const AtomicU32, times: u32);
         }
         const SLOTS: u32 = 0b101;
-        let (pending, on) = (AtomicU32::new(SLOTS), AtomicBool::new(true));
-        let (posts, busy) = (AtomicU64::new(0), AtomicU64::new(0));
-        let counts = || (posts.load(Ordering::Relaxed), busy.load(Ordering::Relaxed));
-        let left = || pending.load(Ordering::Relaxed);
+        let cell = GSP_EVENT_EMPTY;
+        let e = unsafe { &*cell.get() };
+        e.gpu.store(7, Ordering::Relaxed);
+        let counts = || (e.posts.load(Ordering::Relaxed), e.busy.load(Ordering::Relaxed));
+        let left = || e.pending.load(Ordering::Relaxed);
         let calls = || unsafe { nv_rs_test_engine_events_calls() };
         let kicks = || crate::gsp_route::TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Relaxed);
         let (first_call, first_kick) = (calls(), kicks());
-        unsafe { nv_rs_test_engine_events_busy(3) };
-        post_or_hand_over(7, &pending, &on, &posts, &busy);
-        assert_eq!((left(), counts()), (SLOTS, (0, 1)));
-        assert_eq!((calls() - first_call, kicks() - first_kick), (1, 1));
+        let since = || (calls() - first_call, kicks() - first_kick);
 
-        post(7, &pending, &on, &posts, &busy);
-        assert_eq!((left(), counts()), (0, (1, 3)));
-        assert_eq!((calls() - first_call, kicks() - first_kick), (4, 1));
+        e.on.store(true, Ordering::Relaxed);
+        e.pending.store(SLOTS, Ordering::Relaxed);
+        assert!(e.has_thread_work());
+        unsafe { nv_rs_test_engine_events_busy(5) };
+        post_or_hand_over(e);
+        assert_eq!((left(), counts(), since()), (SLOTS, (0, 1), (1, 1)));
+        // the retry has them now: they do not end a look for the next fault
+        assert!(!e.has_thread_work());
+        // the next interrupt tries again, and does not start the retry a second time
+        e.pending.fetch_or(0b1000, Ordering::Relaxed);
+        post_or_hand_over(e);
+        assert_eq!((left(), counts(), since()), (0b1101, (0, 2), (2, 1)));
+
+        post(7, &e.pending, &e.on, &e.posts, &e.busy);
+        assert_eq!((left(), counts(), since()), (0, (1, 5), (6, 1)));
+
+        // slots that come during every post: the thread stays with them, but not while a fault waits
+        e.pending.store(SLOTS, Ordering::Relaxed);
+        unsafe { nv_rs_test_engine_events_during(&e.pending, 2) };
+        post_or_hand_over(e);
+        assert_eq!((left(), counts(), since()), (0, (4, 5), (9, 1)));
+        e.pending.store(SLOTS, Ordering::Relaxed);
+        e.r620_fault_wake.store(true, Ordering::Relaxed);
+        unsafe { nv_rs_test_engine_events_during(&e.pending, 1) };
+        post_or_hand_over(e);
+        assert_eq!((left(), counts(), since()), (1, (5, 5), (10, 1)));
 
         // stopped meanwhile: neither a try nor the retry
-        pending.store(SLOTS, Ordering::Relaxed);
-        on.store(false, Ordering::Relaxed);
+        e.handed_over.store(false, Ordering::Relaxed);
+        e.on.store(false, Ordering::Relaxed);
         unsafe { nv_rs_test_engine_events_busy(1) };
-        post_or_hand_over(7, &pending, &on, &posts, &busy);
-        assert_eq!((left(), counts()), (SLOTS, (1, 4)));
-        assert_eq!((calls() - first_call, kicks() - first_kick), (5, 1));
+        post_or_hand_over(e);
+        assert_eq!((left(), counts(), since()), (1, (5, 6), (11, 1)));
+    }
+
+    /// The last CUDA program ends while the display and the engines use the interrupt: it stays on.
+    #[test]
+    fn taking_the_faults_out_leaves_the_shared_interrupt_on() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_synchronize_calls() -> u32;
+        }
+        let gpu_id = 0x000c_0044u32;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let irq = core::ptr::dangling_mut::<c_void>();
+                g.ev.irq.store(irq, Ordering::Relaxed);
+                g.ev.nleaf = 1;
+                for flag in [&g.ev.armed, &g.ev.r620_fault_attached, &g.ev.r620_fault_wake] {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                g.ev.pending.store(1, Ordering::Relaxed);
+                let calls = || unsafe { nv_rs_test_irq_synchronize_calls() };
+                let before = calls();
+                r620_detach_fault_irq(g); // nv_rs_irq_quiesce would end the test
+                r620_detach_fault_irq(g); // only the first one finds something to do
+                assert_eq!(calls() - before, 2);
+                assert!(!g.ev.r620_fault_attached.load(Ordering::Relaxed));
+                assert!(!g.ev.r620_fault_wake.load(Ordering::Relaxed));
+                assert!(g.ev.armed.load(Ordering::Relaxed));
+                assert_eq!(g.ev.pending.load(Ordering::Relaxed), 1);
+                assert_eq!(g.ev.irq.swap(core::ptr::null_mut(), Ordering::Relaxed), irq);
+                g.ev.armed.store(false, Ordering::Relaxed);
+                g.ev.pending.store(0, Ordering::Relaxed);
+                g.ev.nleaf = 0;
+            });
+        });
+    }
+
+    /// The retry owes one pass for each start, also when it finds the events off.
+    #[test]
+    fn retry_takes_what_was_handed_over_and_can_be_started_again() {
+        let gpu_id = 0x000c_0043u32;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let e = &crate::ga10x::get(gpu_id).unwrap().ev;
+                e.gpu.store(gpu_id, Ordering::Relaxed);
+                for (on, posted) in [(true, 0b1000), (false, 0)] {
+                    e.on.store(on, Ordering::Relaxed);
+                    e.pending.store(0b1000, Ordering::Relaxed);
+                    e.handed_over.store(true, Ordering::Relaxed);
+                    let mut got = 0;
+                    retry(|gpu, slots| got |= if gpu == gpu_id { slots } else { 0 }, &mut []);
+                    assert_eq!(got, posted);
+                    assert!(!e.handed_over.load(Ordering::Relaxed));
+                }
+                e.pending.store(0, Ordering::Relaxed);
+
+                // display work stays for a caller that can take it
+                e.hotplug_plug_pending.store(2, Ordering::Relaxed);
+                assert_eq!(retry(|_, _| {}, &mut []), 0);
+                assert_eq!(e.hotplug_plug_pending.load(Ordering::Relaxed), 2);
+                let mut out = [PendingModeset::default()];
+                assert_eq!(retry(|_, _| {}, &mut out), 1);
+                assert_eq!((out[0].gpu_id, out[0].plug_mask), (gpu_id, 2));
+                assert_eq!(retry(|_, _| {}, &mut out), 0);
+            });
+        });
     }
 
     #[test]

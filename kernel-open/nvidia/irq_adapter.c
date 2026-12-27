@@ -363,6 +363,11 @@ done:
     mutex_unlock(&owner->transition);
     return error;
 }
+void nv_rs_irq_synchronize(struct nv_rs_irq *owner)
+{
+    unsigned int i;
+    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+}
 static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
 {
     unsigned int i;
@@ -378,7 +383,7 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
         for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
         owner->lines_enabled = false;
     }
-    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+    nv_rs_irq_synchronize(owner);
 done:
     mutex_unlock(&owner->transition);
     return error;
@@ -413,8 +418,7 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
                         disable_irq(owner->vectors[i].linux_irq);
                     owner->lines_enabled = false;
                 }
-                for (i = 0; i < owner->count; i++)
-                    synchronize_irq(owner->vectors[i].linux_irq);
+                nv_rs_irq_synchronize(owner);
                 forced_teardown = true;
             }
         }

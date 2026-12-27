@@ -141,20 +141,20 @@ struct nv_rs_pending_modeset { u32 gpu_id; };
 #define NV_RS_RMAPI_MAX_GPUS 2
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define DECLARE_DELAYED_WORK(name, fn) struct delayed_work name
-#define NV_RS_SYSTEM_DFL_WQ 1
 #define msecs_to_jiffies(ms) (ms)
-#define smp_load_acquire(p) (*(p))
+#define READ_ONCE(x) (x)
 
+struct workqueue_struct { int unused; } events_wq;
+static struct workqueue_struct *nv_rs_rmapi_events_wq;
 static int nv_rs_rmapi_lock, state;
 static void *nv_rs_rmapi_state = &state;
-static bool nv_rs_rmapi_events_stopping, held, queued;
-static unsigned busy, tries, sleeps, posts, delay, stop_after;
+static bool held, queued;
+static unsigned busy, sleeps, waits, posts, delay;
 
 static bool mutex_trylock(int *lock)
 {
     (void)lock;
     assert(!held);
-    tries++;
     if (busy) {
         busy--;
         return false;
@@ -162,19 +162,15 @@ static bool mutex_trylock(int *lock)
     return held = true;
 }
 static void mutex_unlock(int *lock) { (void)lock; assert(held); held = false; }
-static void nv_rs_rmapi_os_sleep_us(u32 us)
+static void nv_rs_rmapi_lock_acquire(void) { assert(!held); held = true; waits++; }
+static void nv_rs_rmapi_os_sleep_us(u32 us) { assert(us >= 50 && us <= 100 && !held); sleeps++; }
+static void queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *work, unsigned ms)
 {
-    assert(us >= 50 && us <= 100 && !held);
-    if (++sleeps == stop_after)
-        nv_rs_rmapi_events_stopping = true;
-}
-static void queue_delayed_work(int wq, struct delayed_work *work, unsigned ms)
-{
-    assert(wq == NV_RS_SYSTEM_DFL_WQ && work);
+    assert(wq == &events_wq && work);
     queued = true;
     delay = ms;
 }
-static void mod_delayed_work(int wq, struct delayed_work *work, unsigned ms) { queue_delayed_work(wq, work, ms); }
+static void mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *work, unsigned ms) { queue_delayed_work(wq, work, ms); }
 u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap)
 {
     assert(held && node && out && cap == NV_RS_RMAPI_MAX_GPUS);
@@ -187,28 +183,29 @@ void nv_rs_rmapi_engine_events_later(void);
 """
 
 EVENTS_CHECKS = r"""
-static void run(unsigned lock_is_busy, unsigned stop)
+static void run(unsigned lock_is_busy)
 {
     busy = lock_is_busy;
-    tries = sleeps = posts = 0;
-    stop_after = stop;
-    nv_rs_rmapi_events_stopping = queued = false;
+    sleeps = waits = posts = 0;
+    queued = false;
     nv_rs_rmapi_events_retry_fn(&nv_rs_rmapi_events_retry.work);
-    assert(!held);
+    assert(!held && posts == 1 && !queued);
 }
 
 int main(void)
 {
+    nv_rs_rmapi_engine_events_now(); /* no node yet, or no longer */
+    nv_rs_rmapi_engine_events_later();
+    assert(!queued);
+    nv_rs_rmapi_events_wq = &events_wq;
     nv_rs_rmapi_engine_events_now();
     assert(queued && delay == 0);
-    run(0, 0);
-    assert(posts == 1 && sleeps == 0 && !queued);
-    run(500, 0); /* the lock comes free after about 40 ms: posted then, not a timer tick later */
-    assert(posts == 1 && sleeps == 500 && !queued);
-    run(1000000, 0); /* it does not: the work comes again */
-    assert(posts == 0 && sleeps == 2000 && queued && delay > 0);
-    run(1000000, 3); /* the node goes: whoever cancels the work does not wait for it */
-    assert(posts == 0 && tries <= 5);
+    run(0);
+    assert(sleeps == 0 && waits == 0);
+    run(10); /* a short call: it is not made slower by a waiter */
+    assert(sleeps == 10 && waits == 0);
+    run(1000000); /* the lock is never free when the work looks: it gets its turn all the same */
+    assert(sleeps <= 40 && waits == 1);
 }
 """
 

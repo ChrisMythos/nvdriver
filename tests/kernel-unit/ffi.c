@@ -163,11 +163,23 @@ static u32 engine_events_calls, engine_events_busy;
 /* The next `times` calls find the RM API node busy. */
 void nv_rs_test_engine_events_busy(u32 times) { engine_events_busy = times; }
 u32 nv_rs_test_engine_events_calls(void) { return engine_events_calls; }
+/* During each of the next `times` posts another interrupt sets slot 0 in `slots`. */
+static u32 *engine_events_slots, engine_events_during;
+void nv_rs_test_engine_events_during(u32 *slots, u32 times)
+{
+    engine_events_slots = slots;
+    engine_events_during = times;
+}
 int nv_rs_rmapi_engine_events(u32, u32)
 {
     engine_events_calls++;
-    if (!engine_events_busy)
+    if (!engine_events_busy) {
+        if (engine_events_during) {
+            engine_events_during--;
+            __atomic_fetch_or(engine_events_slots, 1, __ATOMIC_ACQ_REL);
+        }
         return 0;
+    }
     engine_events_busy--;
     return -EBUSY;
 }
@@ -456,6 +468,9 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
+static _Atomic u32 irq_synchronize_calls;
+void nv_rs_irq_synchronize(void *) { irq_synchronize_calls++; }
+u32 nv_rs_test_irq_synchronize_calls(void) { return irq_synchronize_calls; }
 u64 nv_rs_os_cpu_clock(u32) { return nv_rs_clock_monotonic_ns(); }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
