@@ -116,6 +116,59 @@ fn page_mask_operations() {
 }
 
 #[test]
+fn page_mask_next_coalesced_run_bridges_only_allowed_gaps() {
+    let mut mask = PageMask::empty();
+    for b in 0..16 {
+        for p in 0..16 {
+            mask.set(b * 32 + p);
+        }
+    }
+    let full = PageMask::of_region(BlockRegion::new(0, PAGES_PER_BLOCK));
+    let bridge = full.and_not(&mask);
+    assert_eq!(
+        mask.next_coalesced_run(0, &bridge),
+        Some(BlockRegion::new(0, 496))
+    );
+
+    let mut blocked = bridge;
+    blocked.clear(20);
+    let r1 = mask.next_coalesced_run(0, &blocked).unwrap();
+    assert_eq!(r1, BlockRegion::new(0, 16));
+    let r2 = mask
+        .next_coalesced_run(usize::from(r1.outer), &blocked)
+        .unwrap();
+    assert_eq!(r2, BlockRegion::new(32, 496));
+    assert_eq!(
+        mask.next_coalesced_run(usize::from(r2.outer), &blocked),
+        None
+    );
+
+    // Boundary pages 0 and 511.
+    let mut ends = PageMask::empty();
+    ends.set(0);
+    ends.set(511);
+    let ends_bridge = full.and_not(&ends);
+    assert_eq!(
+        ends.next_coalesced_run(0, &ends_bridge),
+        Some(BlockRegion::new(0, 512))
+    );
+
+    // Empty bridge matches next_contiguous_run exactly.
+    let empty = PageMask::empty();
+    let (mut pos, mut c, mut n) = (0usize, Vec::new(), Vec::new());
+    while let Some(r) = mask.next_coalesced_run(pos, &empty) {
+        c.push(r);
+        pos = usize::from(r.outer);
+    }
+    pos = 0;
+    while let Some(r) = mask.next_contiguous_run(pos) {
+        n.push(r);
+        pos = usize::from(r.outer);
+    }
+    assert_eq!(c, n);
+}
+
+#[test]
 fn access_type_mask_highest_and_lowest() {
     let m = access_bit(AccessType::Read) | access_bit(AccessType::AtomicWeak);
     assert_eq!(access_mask_highest(m), Some(AccessType::AtomicWeak));

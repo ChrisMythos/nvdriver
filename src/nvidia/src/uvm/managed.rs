@@ -203,6 +203,31 @@ impl PageMask {
         Some(BlockRegion::new(first, outer))
     }
 
+    /// Like [`Self::next_contiguous_run`], joining consecutive set runs whenever every intervening
+    /// zero page is set in `may_bridge` (i.e. inside `live_mask` and not mapped on CPU), so
+    /// alternating runs become one `unmap_mapping_range` without ever crossing a closed hole
+    /// (which could belong to another mapping of the file and SIGBUS) or a kept CPU PTE.
+    pub fn next_coalesced_run(
+        &self,
+        from_page: usize,
+        may_bridge: &PageMask,
+    ) -> Option<BlockRegion> {
+        let first_run = self.next_contiguous_run(from_page)?;
+        let first = usize::from(first_run.first);
+        let mut outer = usize::from(first_run.outer);
+        while outer < PAGES_PER_BLOCK {
+            let Some(next_run) = self.next_contiguous_run(outer) else {
+                break;
+            };
+            let gap = BlockRegion::new(outer, usize::from(next_run.first));
+            if may_bridge.region_weight(gap) != gap.num_pages() as u32 {
+                break;
+            }
+            outer = usize::from(next_run.outer);
+        }
+        Some(BlockRegion::new(first, outer))
+    }
+
     /// `uvm_page_mask_region_weight`.
     pub fn region_weight(&self, region: BlockRegion) -> u32 {
         region.pages().filter(|p| self.test(*p)).count() as u32
