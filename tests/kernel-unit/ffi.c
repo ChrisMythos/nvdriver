@@ -593,6 +593,7 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     return fixture_gp102_ee_rc;
 }
 void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
+u32 nv_rs_test_engine_events_later_calls(void) { return fixture_gp102_ee_later; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
