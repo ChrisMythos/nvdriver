@@ -406,7 +406,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `f` pushes all of its methods or, on an error, the push keeps its length and flags.
-    pub(crate) fn atomic(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    fn atomic(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let (next, flags) = (self.next, self.flags);
         let r = f(self);
         if r.is_err() {
@@ -732,7 +732,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `uvm_hal_wfi_membar` (uvm_hal.h:825-830) through `uvm_hal_membar` (:811-823).
-    pub(crate) fn wfi_membar(&mut self, membar: Membar) -> Result<()> {
+    fn wfi_membar(&mut self, membar: Membar) -> Result<()> {
         self.atomic(|p| {
             p.methods(SUBCHANNEL_HOST, host::WFI, &[0])?;
             match membar {
@@ -1010,23 +1010,26 @@ impl<S: Sink> Push<S> {
     }
 }
 
-// ---- managed-path TLB invalidation and 2 MiB PDE0 merge ----
+// ---- TLB invalidation helpers and 2 MiB PDE0 merge encoder ----
 
-/// The depth of every managed-path invalidate: 0, `TLB_INVALIDATE_PAGE_TABLE_LEVEL` UP_TO_PDE3, every level of the
-/// tree (uvm_ampere_host.c:234-237), the depth stock's page-tree teardown passes (uvm_mmu.c:1225). Deviation: stock's
-/// batch passes the depth of the biggest page size it changed (`tlb_batch_flush_invalidate_all`, uvm_tlb_batch.c:
-/// 80-87; `page_table_depth_ampere`, uvm_ampere_mmu.c:39-48: 3 for 2 MiB, 4 for 4 KiB and 64 KiB), which never names
-/// a higher level than this; the managed path does not record which levels a change touched (PDE0 splits and merges,
-/// new directories), so the widest is invalidated, as the worker's VF invalidate does (no level field). In a targeted
-/// invalidate of one window it takes the directory entries above that window along.
+/// Page-table invalidation depth for [`Map2M`]: `0`, `TLB_INVALIDATE_PAGE_TABLE_LEVEL` UP_TO_PDE3 (every level of
+/// the 4-level Turing/Ampere/Ada tree, `uvm_ampere_host.c:234-237`), the depth stock's page-tree teardown passes
+/// (`uvm_mmu.c:1225`).
+///
+/// stock divergence SD-4855: stock's per-VA merge invalidation (`tlb_batch_flush_invalidate_per_va`,
+/// `uvm_tlb_batch.c:47-78`) passes `page_table_depth(max_page_size)` (`page_table_depth_ampere`,
+/// `uvm_ampere_mmu.c:39-48`: depth `3`, UP_TO_PDE0, for 2 MiB). Because PDE caches covering the specified VA range
+/// are invalidated from `depth` down (`uvm_hal.h:118-144`), depth `0` also flushes any stale upper directory entry
+/// above the 2 MiB window; if an upper directory was linked without yet being invalidated (for instance after an
+/// earlier OOM below it), depth `3` could leave the GPU faulting on the window without end.
 pub const INVALIDATE_DEPTH: u32 = 0;
 
 /// Size and alignment of a 2 MiB UVM VA window (PDE0 slot).
 pub const WINDOW_2M: u64 = 2 << 20;
 
-/// The PDB a managed-path invalidate names: the page tree's root page and its true aperture ([`Aperture::Vid`] when in
-/// video memory, [`Aperture::Sys`] when in coherent system memory, matching `SET_PAGE_DIRECTORY` and stock
-/// `uvm_page_tree_pdb_address`, uvm_mmu.h:474-480). `None`: no root (`0`), or one the MEM_OP cannot name (not 4 KiB
+/// The PDB a targeted TLB invalidate names: the page tree's root page and its true aperture ([`Aperture::Vid`] when
+/// in video memory, [`Aperture::Sys`] when in coherent system memory, matching `SET_PAGE_DIRECTORY` and stock
+/// `uvm_page_tree_pdb_address`, `uvm_mmu.h:474-480`). `None`: no root (`0`), or one the MEM_OP cannot name (not 4 KiB
 /// aligned or past its 59 address bits, [`Push::tlb_invalidate_all`]).
 pub const fn invalidate_pdb(root: u64, aperture: Aperture) -> Option<Phys> {
     if root == 0 || !pdb_ok(root) {
@@ -1038,11 +1041,21 @@ pub const fn invalidate_pdb(root: u64, aperture: Aperture) -> Option<Phys> {
     })
 }
 
-/// GPU-side merge of one PDE0 slot from a 4 KiB/64 KiB table into a 2 MiB leaf PTE, matching 580.178.04
+/// GPU-side merge of one PDE0 slot from a 4 KiB/64 KiB table into a 2 MiB leaf PTE, modeled on 580.178.04
 /// `block_gpu_map_to_2m` + `block_gpu_pte_merge_2m` (`uvm_va_block.c:6681-6807`):
 /// optional `wfi_membar(Gpu)` after a preceding copy, `memset_8(slot, 0, 16)`, `wfi_membar(slot_membar)`,
 /// targeted 2 MiB TLB invalidate (`MEMBAR_NONE`), `memset_8(slot, pte, 8)`, `wfi_membar(slot_membar)`,
 /// targeted 2 MiB TLB invalidate (`MEMBAR_NONE`).
+///
+/// Limits:
+/// - **MAP only:** the second TLB invalidate always uses [`Membar::None`] (matching `block_pte_op_membar` for MAP;
+///   REVOKE requires a non-empty membar and must not use `Map2M`).
+/// - **Video-memory copy barrier (`after_copy`):** when `after_copy` is `true`, the preceding copy must target video
+///   memory because `wfi_membar(Membar::Gpu)` orders GPU-local writes only (a copy into sysmem would require
+///   [`Membar::Sys`]). Combining the copy barrier and PDE0 merge in one push is recorded under
+///   stock divergence SD-4855.
+/// - **Valid leaf PTE required:** `pte` must have VALID (bit 0) set (matching stock's `new_prot != UVM_PROT_NONE`
+///   assertion); otherwise [`Map2M::encode`] returns [`PushError::Invalid`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Map2M {
     pub pdb: Phys,
@@ -1058,6 +1071,7 @@ impl Map2M {
             || self.slot.address == 0
             || !is_aligned(self.slot.address, 16)
             || !ce_range_ok(self.slot.address, 16)
+            || self.pte & 1 == 0
         {
             return Err(PushError::Invalid);
         }

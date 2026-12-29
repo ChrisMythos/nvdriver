@@ -738,6 +738,24 @@ fn map_2m_encodes_stock_merge_order_for_vid_and_sys_and_validates() {
             },
             pte,
         },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte: 0,
+        },
+        Map2M {
+            pdb,
+            window,
+            slot: Phys {
+                address: slot_addr,
+                aperture: Aperture::Vid,
+            },
+            pte: pte & !1,
+        },
     ];
     for b in bad {
         let mut p = Push::new(&mut words[..], 128, stock::CE_CLASS);
