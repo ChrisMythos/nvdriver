@@ -279,6 +279,12 @@ const ECC_ACK_RETRIES: u8 = 8;
 /// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
 /// under the RM lock instead of the poll deadline (stock does not retry it at all).
 const GMC_HEAD_READ_RETRIES: u32 = 3;
+/// Maximum records drained in one non-blocking [`Ga10xGsp::drain_for_owed`] batch.
+const OWED_DRAIN_BATCH: usize = 64;
+/// Maximum [`OWED_DRAIN_BATCH`] batches drained by [`Ga10xGsp::advance_owed_ctrl`] on a refused
+/// transport before settling `ENODEV`, covering larger 620+ status rings while bounding refusal
+/// drains to 1024 records.
+const MAX_REFUSAL_DRAIN_BATCHES: usize = 16;
 /// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
 pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// How long a heavy-secure ucode (Booter, FWSEC) may run before it halts. `kgspExecuteHsFalcon_GA102` (`0x20ecd0` in
@@ -4288,9 +4294,9 @@ impl Ga10xGsp {
         OwedStop::BehindPost
     }
 
-    /// Finalizes a [`Self::drain_for_owed`] pass: marks [`OwedStop::Unread`] if the batch limit
-    /// was reached while `ticket` is still waiting, flushes deferred async work, and schedules
-    /// the deferred event worker whenever `stop != OwedStop::BehindPost` and `more_pending(self)`.
+    /// Finalizes a [`Self::drain_for_owed`] pass: marks [`OwedStop::BatchLimit`] if the batch limit
+    /// was reached while `ticket` is still waiting, flushes deferred async work, and schedules the
+    /// deferred event worker whenever `stop != OwedStop::BehindPost` and `more_pending(self)`.
     fn finish_drain_for_owed(
         &mut self,
         ticket: u64,
@@ -4299,9 +4305,10 @@ impl Ga10xGsp {
         more_pending: impl FnOnce(&Self) -> bool,
     ) -> OwedStop {
         if hit_limit
+            && stop == OwedStop::Other
             && matches!(self.owed_ctrl, OwedReply::Waiting { ticket: t, .. } if t == ticket)
         {
-            stop = OwedStop::Unread;
+            stop = OwedStop::BatchLimit;
         }
         self.flush_async_deferred();
         if stop != OwedStop::BehindPost && more_pending(self) {
@@ -4311,19 +4318,19 @@ impl Ga10xGsp {
         stop
     }
 
-    /// Non-blocking drain step for [`Self::advance_owed_ctrl`]: reads up to 64 records, stopping
-    /// immediately once `ticket` is captured into `OwedReply::Done` (leaving unrelated later
-    /// records for the deferred pass). Uses spill-aware [`Self::posted_room`] on both 580 and GMC;
-    /// when blocked on an `EVENT_POST_EVENT` with no room, returns [`OwedStop::BehindPost`] without
-    /// spamming `no_posted_room` logs. After stopping, checks [`Self::has_pending_msgq`] (which
-    /// reads BAR0 on GMC) unless already `BehindPost` so any remaining async events schedule the
-    /// deferred event pass.
+    /// Non-blocking drain step for [`Self::advance_owed_ctrl`]: reads up to [`OWED_DRAIN_BATCH`]
+    /// records, stopping immediately once `ticket` is captured into `OwedReply::Done` (leaving
+    /// unrelated later records for the deferred pass). Uses spill-aware [`Self::posted_room`] on
+    /// both 580 and GMC; when blocked on an `EVENT_POST_EVENT` with no room, returns
+    /// [`OwedStop::BehindPost`] without spamming `no_posted_room` logs. After stopping, checks
+    /// [`Self::has_pending_msgq`] (which reads BAR0 on GMC) unless already `BehindPost` so any
+    /// remaining async events schedule the deferred event pass.
     #[inline(never)]
     fn drain_for_owed(&mut self, ticket: u64) -> OwedStop {
         let mut stop = OwedStop::Other;
         if self.gmc {
             let mut hit_limit = true;
-            for _ in 0..64 {
+            for _ in 0..OWED_DRAIN_BATCH {
                 let OwedReply::Waiting {
                     ticket: t,
                     function,
@@ -4397,7 +4404,7 @@ impl Ga10xGsp {
             );
         }
         let mut hit_limit = true;
-        for _ in 0..64 {
+        for _ in 0..OWED_DRAIN_BATCH {
             if !matches!(self.owed_ctrl, OwedReply::Waiting { ticket: t, .. } if t == ticket) {
                 hit_limit = false;
                 break;
@@ -4485,13 +4492,20 @@ impl Ga10xGsp {
         if let Some(res) = self.take_owed_done(ticket, consume) {
             return (Some(res), OwedStop::Other);
         }
-        let stop = if self.running {
-            self.drain_for_owed(ticket)
-        } else {
-            OwedStop::Other
-        };
-        if let Some(res) = self.take_owed_done(ticket, consume) {
-            return (Some(res), stop);
+        let mut stop = OwedStop::Other;
+        let mut batches = 0usize;
+        while self.running {
+            stop = self.drain_for_owed(ticket);
+            batches += 1;
+            if let Some(res) = self.take_owed_done(ticket, consume) {
+                return (Some(res), stop);
+            }
+            if !self.rpc_refused()
+                || stop != OwedStop::BatchLimit
+                || batches >= MAX_REFUSAL_DRAIN_BATCHES
+            {
+                break;
+            }
         }
         match self.owed_ctrl {
             OwedReply::Waiting {
@@ -4545,7 +4559,7 @@ impl Ga10xGsp {
                 } else if stop == OwedStop::BehindPost {
                     // No timeout of GSP-RM: its reply may sit behind the post that had no room.
                     (self.no_posted_room(function, seq), true)
-                } else if stop == OwedStop::Unread {
+                } else if matches!(stop, OwedStop::Unread | OwedStop::BatchLimit) {
                     // Messages remained unread (batch limit or incomplete head): no firmware timeout.
                     (ETIMEDOUT, true)
                 } else {
@@ -4591,8 +4605,8 @@ impl Ga10xGsp {
 
     /// Handles expiry of an owed `GSP_RM_CONTROL` after `poll_pausing_until` reached its deadline:
     /// consumes a last-instant `Done` if present, else settles the slot according to the final
-    /// drain stop (`BehindPost` -> `ENOMEM`, `Unread` -> `ETIMEDOUT` without timeout accounting,
-    /// `Other` -> diagnostics + `rpc_timed_out()` + `ETIMEDOUT`).
+    /// drain stop (`BehindPost` -> `ENOMEM`, `Unread` / `BatchLimit` -> `ETIMEDOUT` without
+    /// timeout accounting, `Other` -> diagnostics + `rpc_timed_out()` + `ETIMEDOUT`).
     pub(crate) fn timeout_owed_ctrl(&mut self, ticket: u64) -> Result<u32, i32> {
         self.finish_owed_timeout(ticket, true)
     }
@@ -8090,8 +8104,10 @@ enum OwedStop {
     Other,
     /// Stopped before an `EVENT_POST_EVENT` (or GMC stale head) with no room in ring or overflow.
     BehindPost,
-    /// Stopped with messages unread (64-record batch limit or an incomplete head record).
+    /// Stopped at an incomplete head record (no sign GSP-RM failed to answer).
     Unread,
+    /// Exhausted the per-call [`OWED_DRAIN_BATCH`] drain batch while `ticket` is still waiting.
+    BatchLimit,
 }
 
 /// Result of checking whether the next GMC status record may be read when `!posted_room()`.
@@ -10095,6 +10111,38 @@ mod tests {
         }
     }
 
+    struct TestProfileGuard(Option<usize>);
+    impl TestProfileGuard {
+        fn select_620() -> Self {
+            use nv_rs_core::profile::{self, PROFILES};
+            let prev = profile::active()
+                .and_then(|cur| PROFILES.iter().position(|p| core::ptr::eq(*p, cur)));
+            let idx = PROFILES
+                .iter()
+                .position(|p| p.layout.queue.status_queue_bytes >= 0x8_0000)
+                .expect("compiled-in 620+ profile with >= 512 KiB status queue");
+            profile::select(Some(idx));
+            Self(prev)
+        }
+    }
+    impl Drop for TestProfileGuard {
+        fn drop(&mut self) {
+            nv_rs_core::profile::select(self.0);
+        }
+    }
+
+    fn test_gmc_post_record(client: u32, event: u32) -> std::vec::Vec<u8> {
+        use nv_rs_core::gpu::gsp_rpc::RpcHeader;
+        let post = super::test_post_event_payload(client, event);
+        let mut rec = [0u8; 32].to_vec();
+        RpcHeader::request(super::function::EVENT_POST_EVENT, post.len() as u32, 0, 0)
+            .encode(&mut rec)
+            .unwrap();
+        super::fw::wr32(&mut rec, 16, 0).unwrap();
+        rec.extend_from_slice(&post);
+        rec
+    }
+
     #[test]
     fn owed_ctrl_580_captures_across_all_three_receive_sites() {
         use super::{function, with_test_rm_replies, EBUSY, EIO, ENODEV, ETIMEDOUT};
@@ -10276,7 +10324,7 @@ mod tests {
             fixture_ga10x_errors, function, now_ns, test_post_event_payload, with_test_gmc_pci,
             with_test_rm_replies, ENOMEM, POSTED_EVENT_RING,
         };
-        use nv_rs_core::gpu::gsp_rpc::{RpcHeader, NVDM_TYPE_RM_RPC as RM_RPC};
+        use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
         let _regs = TestRegsGuard::enable();
 
         let control = function::GSP_RM_CONTROL;
@@ -10362,12 +10410,7 @@ mod tests {
         }
 
         // Build GMC records: EVENT_POST_EVENT (seq 0) AHEAD of GSP_RM_CONTROL reply (seq 1).
-        let mut gmc_post = [0u8; 32].to_vec();
-        RpcHeader::request(function::EVENT_POST_EVENT, post.len() as u32, 0, 0)
-            .encode(&mut gmc_post)
-            .unwrap();
-        super::fw::wr32(&mut gmc_post, 16, 0).unwrap();
-        gmc_post.extend_from_slice(&post);
+        let gmc_post = test_gmc_post_record(2, 0x100);
         let gmc_reply = test_gmc_rm_ctrl_record(1, 0, 0);
 
         // 3) GMC WITH spill allocation (with_test_gmc_pci pre-fills posted_events ring to full).
@@ -10730,5 +10773,203 @@ mod tests {
             // Advance read ptr so with_test_rm_replies teardown assertion passes cleanly.
             gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 1).unwrap();
         });
+    }
+
+    /// 620 GMC status rings hold >64 records (127 entries). When a transport turns fatal
+    /// (`rpc_refused() == true`, `running == true`) with a matching `GSP_RM_CONTROL` reply sitting
+    /// behind >64 complete buffered records, `poll_owed_ctrl` must continue bounded draining past
+    /// the 64-record batch limit and recover `Ok(0)` instead of prematurely settling `ENODEV`,
+    /// while a healthy transport keeps its 64-record per-poll yield and 0-timeout `BatchLimit`
+    /// expiry accounting.
+    #[test]
+    fn owed_ctrl_gmc_refusal_drains_past_batch_limit_for_buffered_reply() {
+        use super::{function, with_test_gmc_pci, ETIMEDOUT, OWED_DRAIN_BATCH};
+        use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+        let _profile = TestProfileGuard::select_620();
+        let control = function::GSP_RM_CONTROL;
+
+        // 70 distinct complete records (20 EVENT_POST_EVENT + 25 stale/unmatched RM RPC +
+        // 25 ignored NVDM) ahead of the matching seq=0 successful reply.
+        let mut payloads: std::vec::Vec<(u8, std::vec::Vec<u8>)> = std::vec::Vec::new();
+        for ev in 0..20u32 {
+            payloads.push((RM_RPC, test_gmc_post_record(7, ev)));
+        }
+        for i in 0..25u32 {
+            payloads.push((RM_RPC, test_gmc_rm_ctrl_record(100 + i, 0, 0)));
+        }
+        for i in 0..25u8 {
+            payloads.push((0xff, std::vec![i; 8]));
+        }
+        assert!(payloads.len() > OWED_DRAIN_BATCH);
+        payloads.push((RM_RPC, test_gmc_rm_ctrl_record(0, 0, 0)));
+        let records: std::vec::Vec<(u8, &[u8])> = payloads
+            .iter()
+            .map(|(ty, buf)| (*ty, buf.as_slice()))
+            .collect();
+
+        // 1) Fatal refusal while running: poll_owed_ctrl drains past 64 and recovers Ok(0).
+        with_test_gmc_pci(&records, |gsp| {
+            assert!(gsp.mq.rx.msg_count as usize >= records.len());
+            while gsp.take_posted_event().is_some() {}
+            for i in 0..25u32 {
+                gsp.mark_stale(control, 100 + i);
+            }
+            let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+            gsp.fatal = true;
+            assert!(gsp.running && gsp.rpc_refused());
+
+            assert_eq!(gsp.poll_owed_ctrl(t), Some(Ok(0)));
+            assert!(gsp.test_owed_empty());
+            assert_eq!(gsp.rpc_timeouts(), 0);
+            assert!(!gsp.test_take_stale(control, 0));
+            assert!(!gsp.has_pending_msgq());
+            let got: std::vec::Vec<_> =
+                core::iter::from_fn(|| gsp.take_posted_event().map(|e| (e.client, e.event)))
+                    .collect();
+            let want: std::vec::Vec<_> = (0..20u32).map(|ev| (7u32, ev)).collect();
+            assert_eq!(got, want);
+        });
+
+        // 2) Healthy transport keeps the 64-record per-poll cap and still captures on poll #2.
+        with_test_gmc_pci(&records, |gsp| {
+            while gsp.take_posted_event().is_some() {}
+            let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+            assert_eq!(gsp.poll_owed_ctrl(t), None);
+            assert!(gsp.has_pending_msgq());
+            assert_eq!(gsp.poll_owed_ctrl(t), Some(Ok(0)));
+            assert!(gsp.test_owed_empty());
+            assert_eq!(gsp.rpc_timeouts(), 0);
+        });
+
+        // 3) Healthy transport expiring on BatchLimit returns ETIMEDOUT with 0 firmware timeouts.
+        with_test_gmc_pci(&records, |gsp| {
+            while gsp.take_posted_event().is_some() {}
+            let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+            assert_eq!(gsp.timeout_owed_ctrl(t), Err(ETIMEDOUT));
+            assert!(gsp.test_owed_empty());
+            assert_eq!(gsp.rpc_timeouts(), 0);
+            assert!(gsp.test_take_stale(control, 0));
+        });
+    }
+
+    /// Negative boundaries on the 620 GMC fatal-refusal drain path:
+    /// (a) empty queue or absent reply behind >64 complete records promptly settles `ENODEV`,
+    /// (b) incomplete head record (at index 0 or behind 64 complete records) settles `ENODEV`
+    ///     immediately without spinning,
+    /// (c) receive error (at head or behind >64 complete records) propagates `EIO` rather than
+    ///     misclassifying as `ENODEV`,
+    /// (d) `BehindPost` (at head or behind 64 complete records with full ring + OOM) settles
+    ///     `ENODEV` immediately without spinning or spamming `no_posted_room` errors.
+    #[test]
+    fn owed_ctrl_gmc_refusal_negative_boundaries() {
+        use super::{
+            fixture_ga10x_errors, function, msgq_gmc, with_test_gmc_pci, EIO, ENODEV,
+            OWED_DRAIN_BATCH,
+        };
+        use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+        let _profile = TestProfileGuard::select_620();
+        let control = function::GSP_RM_CONTROL;
+
+        let filler: std::vec::Vec<(u8, std::vec::Vec<u8>)> = (0..70u8)
+            .map(|i| (0xff, std::vec![i; 8]))
+            .collect();
+        let filler_refs: std::vec::Vec<(u8, &[u8])> = filler
+            .iter()
+            .map(|(ty, buf)| (*ty, buf.as_slice()))
+            .collect();
+
+        // (a) Empty queue and reply absent behind >64 complete records on fatal refusal ->
+        // bounded drain to empty, then prompt ENODEV.
+        for recs in [&[][..], filler_refs.as_slice()] {
+            with_test_gmc_pci(recs, |gsp| {
+                while gsp.take_posted_event().is_some() {}
+                let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+                gsp.fatal = true;
+                assert!(gsp.running && gsp.rpc_refused());
+                assert_eq!(gsp.poll_owed_ctrl(t), Some(Err(ENODEV)));
+                assert!(gsp.test_owed_empty());
+                assert!(!gsp.has_pending_msgq());
+                assert_eq!(gsp.rpc_timeouts(), 0);
+                assert!(gsp.test_take_stale(control, 0));
+            });
+        }
+
+        // (b) Incomplete head record at index 0 and behind 64 complete records -> prompt ENODEV
+        // without spinning (`gmc_rx_stalls == 1`), leaving the incomplete record queued.
+        for prefix in [0usize, OWED_DRAIN_BATCH] {
+            let mut recs = filler_refs[..prefix].to_vec();
+            let tail = test_gmc_rm_ctrl_record(0, 0, 0);
+            recs.push((RM_RPC, tail.as_slice()));
+            with_test_gmc_pci(&recs, |gsp| {
+                while gsp.take_posted_event().is_some() {}
+                let (_, stat) = super::Ga10xGsp::stat_queue_offset_gmc();
+                let mut regs = super::PciRegIo(gsp.pci, None);
+                let off = gsp.mq.rx_read_buffer(&mut regs, prefix as u32).unwrap();
+                // Declare 2 elements while only 1 element remains available at `prefix`.
+                gsp.shm
+                    .wr32(
+                        &gsp.dma,
+                        stat + u64::from(off) + 4,
+                        2 * msgq_gmc::ELEMENT_SIZE_MIN,
+                    )
+                    .unwrap();
+                let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+                gsp.fatal = true;
+                assert!(gsp.running && gsp.rpc_refused());
+                assert_eq!(gsp.poll_owed_ctrl(t), Some(Err(ENODEV)));
+                assert_eq!(gsp.gmc_rx_stalls, 1, "incomplete head must not spin (prefix={prefix})");
+                assert!(gsp.has_pending_msgq(), "incomplete head left queued");
+                assert!(gsp.test_owed_empty());
+                assert_eq!(gsp.rpc_timeouts(), 0);
+                assert!(gsp.test_take_stale(control, 0));
+            });
+        }
+
+        // (c) Receive error (corrupt MCTP magic -> InvalidData -> EIO) at head and behind >64
+        // complete records during fatal refusal -> propagates EIO rather than ENODEV.
+        for prefix in [0usize, OWED_DRAIN_BATCH + 1] {
+            let mut recs = filler_refs[..prefix].to_vec();
+            let bad = test_gmc_rm_ctrl_record(99, 0, 0);
+            recs.push((RM_RPC, bad.as_slice()));
+            with_test_gmc_pci(&recs, |gsp| {
+                while gsp.take_posted_event().is_some() {}
+                let (_, stat) = super::Ga10xGsp::stat_queue_offset_gmc();
+                let mut regs = super::PciRegIo(gsp.pci, None);
+                let off = gsp.mq.rx_read_buffer(&mut regs, prefix as u32).unwrap();
+                gsp.shm.wr32(&gsp.dma, stat + u64::from(off), 0).unwrap();
+                let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+                gsp.fatal = true;
+                assert!(gsp.running && gsp.rpc_refused());
+                assert_eq!(gsp.poll_owed_ctrl(t), Some(Err(EIO)));
+                assert!(gsp.test_owed_empty());
+                assert_eq!(gsp.rpc_timeouts(), 0);
+                assert!(gsp.test_take_stale(control, 0));
+            });
+        }
+
+        // (d) BehindPost (full posted_events ring + OOM on EVENT_POST_EVENT) at head and behind
+        // 64 complete records on fatal refusal -> settles ENODEV immediately, leaves post queued.
+        let gmc_post = test_gmc_post_record(9, 0x200);
+        for prefix in [0usize, OWED_DRAIN_BATCH] {
+            let mut recs = filler_refs[..prefix].to_vec();
+            recs.push((RM_RPC, gmc_post.as_slice()));
+            with_test_gmc_pci(&recs, |gsp| {
+                let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+                gsp.fatal = true;
+                assert!(gsp.running && gsp.rpc_refused());
+                {
+                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                    // SAFETY: reads test error counter.
+                    let errs0 = unsafe { fixture_ga10x_errors() };
+                    assert_eq!(gsp.poll_owed_ctrl(t), Some(Err(ENODEV)));
+                    // SAFETY: reads test error counter.
+                    assert_eq!(unsafe { fixture_ga10x_errors() }, errs0);
+                }
+                assert!(gsp.has_pending_msgq(), "post left queued behind OOM");
+                assert!(gsp.test_owed_empty());
+                assert_eq!(gsp.rpc_timeouts(), 0);
+                assert!(gsp.test_take_stale(control, 0));
+            });
+        }
     }
 }
