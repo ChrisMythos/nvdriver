@@ -24,7 +24,7 @@ harness covering Stock 580.178.04 parity and every documented SD-4854 divergence
    NV_ERR_INVALID_DATA, NACK with `st=0 reply=1`, zero-byte ACK `st=0 reply=0 sz=0`,
    other RM errors), guarantees at least 40 attempts even when `retry_ms = 20`
    (> 500 ms elapsed), honors full extended wake timeout (`wake_timeout_ms` up to
-   5100 ms) within the 600-try ceiling, and aborts cleanly if `dev->removing` becomes set.
+   5100 ms) within the 6000-try ceiling, and aborts cleanly if `dev->removing` becomes set.
 5. B4 (HIGH): Stock EDID `disableDpcdPowerOff` WAR (AUO 0xAF06 0x109B/0x119B and
    HP 0xF022 0x192F — populated via `kms_get_edid` OR lazy `kms_dp_fetch_edid_war_locked`)
    bypasses `0x00600` AND returns early without `MAIN_LINK_CTRL(POWERDOWN)`. A non-WAR
@@ -48,14 +48,16 @@ harness covering Stock 580.178.04 parity and every documented SD-4854 divergence
    preserves live sink caps (`dsc_ok`, `dsc[]`, `wake_timeout_ms`, `dpcd_rev`);
    physical unplug during D3 clears caps and `dp_link_down_mask`; waking a fake-capped
    connected sink refreshes live caps after D0 before link training runs.
-9. M3 (MEDIUM): Active DSC head wake whose replanned DSC differs (or fails, or
-   unexpectedly engages DSC on a non-DSC head) tears down sink DSC via real
-   `kms_dp_teardown_dsc_locked()`, sets `hs->hw_detach_pending = true` so the next
-   identical-mode commit forces a full modeset, keeps `dp_link_down_mask` set, and
-   rolls back the DPMS attribute.
-10. M4 (MEDIUM): Disabling an active DSC head while the sink is asleep in DPMS D3
-    with an extended wake timeout wakes the sink to D0 across AUX wake defers inside
-    real `kms_dp_teardown_dsc_locked()` BEFORE clearing `0x00160`, GPU FEC, and `0x00120`.
+9. M3 / N1 (MAJOR): Active DSC head wake whose replanned DSC differs, whose DSC
+   link training fails, or where a non-DSC head unexpectedly engages DSC tears down
+   sink DSC via real `kms_dp_teardown_dsc_locked()`, sets `hs->hw_detach_pending = true`,
+   keeps `dp_link_down_mask` set, and rolls back the DPMS attribute; a repeated DPMS ON
+   while `hw_detach_pending` is set continues returning `-EIO` with `dp_link_down_mask`
+   armed and attribute rolled back until a modeset clears `hw_detach_pending`.
+10. M4 / N6 / N9: `kms_dp_teardown_dsc_locked()` wakes a D3 sink to D0 across wake
+    defers (even when `dev->removing` is set) before clearing `0x00160`, GPU FEC,
+    and `0x00120`; and `kms_train_dp_link_gsp()` after eDP DPMS OFF sends
+    `MAIN_LINK_CTRL(POWERUP)` + `0x00600 = D0` before link training.
 11. Non-DP (HDMI) routing, removing/multi-bit guards, and strict per-output
     `dp_aux_lock` + lock release assertions on every return path.
 """
@@ -429,6 +431,16 @@ static void record_ev(u32 cmd, u32 dpy_id, u32 aux_cmd, u32 aux_addr, u8 aux_val
         evs[ev_n].arg = arg;
         ev_n++;
     }
+}
+
+static int find_ev(u32 cmd, u32 dpy_id, u32 aux_cmd, u32 aux_addr, u32 arg) {
+    for (u32 i = 0U; i < ev_n; i++) {
+        if (evs[i].cmd == cmd && evs[i].dpy_id == dpy_id &&
+            evs[i].aux_cmd == aux_cmd && evs[i].aux_addr == aux_addr &&
+            evs[i].arg == arg)
+            return (int)i;
+    }
+    return -1;
 }
 
 static int nv_rs_modeset_plan_dp_dsc(const u8 *caps, u32 caps_len,
@@ -906,7 +918,7 @@ int main(void) {
     assert(mock_dpms_attr == 3);
     assert((dev.dp_link_down_mask & DP) != 0U);
     assert_all_locks_released(&dev, &mf);
-    /* Direct NULL out_plan check on the exact DP 2.1 refusal branch (C:7532): */
+    /* Direct NULL out_plan check on the DP 2.1 refusal branch: */
     mutex_lock(&dev.commit_lock);
     mutex_lock(kms_dp_aux_mutex(&dev, DP));
     assert(!kms_train_dp_link_locked(&dev, DP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
@@ -916,9 +928,7 @@ int main(void) {
     assert_all_locks_released(&dev, &mf);
 
     /* 3. B2 (HIGH): 10-bit framebuffer downgraded to 8 bpc at modeset (hw_10bpc = false)
-     *    on a link that carries 8 bpc uncompressed (24 Gbps < 25.76 Gbps) but NOT 10 bpc
-     *    (30 Gbps > 25.92 Gbps) on a DP 2.1 UHBR-capable GPU: wake MUST retrain at 8 bpc
-     *    and succeed (not hit B1 or fail with 10 bpc!). */
+     *    on BOTH (a) DP 2.1 UHBR-capable GPU and (b) HBR2 sink: wake retrains at 8 bpc! */
     reset_device(&dev, &mf, DP, DP2, EDP);
     reset_mock(&dev);
     dev.dp_uhbr_capable = true;
@@ -940,6 +950,31 @@ int main(void) {
     mock_dp_ctrl_calls = 0U;
     assert(send_dpms(&mf, DP, 0) == 0);
     assert(mock_dp_ctrl_calls == 1U && mock_dp_ctrl_last_bw == 0x1eU && mock_dp_ctrl_last_lanes == 4U);
+    assert((dev.dp_link_down_mask & DP) == 0U);
+    assert_all_locks_released(&dev, &mf);
+
+    /* 3b. HBR2 sink (5.4 Gbps x4 = 17.28 Gbps): 600 MHz 10-bit FB downgraded to 8 bpc
+     *     (14.4 Gbps fits HBR2x4, 18 Gbps would need DSC) retrains uncompressed at 8 bpc: */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    mock_dpcd_bw = 0x14U; /* HBR2 */
+    mock_dpcd_dsc_ok = false;
+    seed_sink(&dev, DP);
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dpy_id = DP;
+    dev.heads[0].hw_sor = 1U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_dsc_enabled = false;
+    dev.heads[0].hw_fb_format = NV_DRM_FMT_ABGR2101010;
+    dev.heads[0].hw_10bpc = false;
+    dev.heads[0].hw_mode.hdisplay = 3840U;
+    dev.heads[0].hw_mode.htotal = 4000U;
+    dev.heads[0].hw_mode.vdisplay = 2160U;
+    dev.heads[0].hw_mode.pixel_clock_khz = 600000U; /* 8bpc=14.4 Gbps fits HBR2x4; 10bpc=18 Gbps does not */
+    assert(send_dpms(&mf, DP, 3) == 0);
+    mock_dp_ctrl_calls = 0U;
+    assert(send_dpms(&mf, DP, 0) == 0);
+    assert(mock_dp_ctrl_calls == 1U && mock_dp_ctrl_last_bw == 0x14U && mock_dp_ctrl_last_lanes == 4U);
     assert((dev.dp_link_down_mask & DP) == 0U);
     assert_all_locks_released(&dev, &mf);
 
@@ -1331,11 +1366,48 @@ int main(void) {
     seed_sink(&dev, DP);
     assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
     assert(dev.dp_sink[11].wake_timeout_ms == 100U);
-    /* Unplug during D3 DOES clear caps & dp_link_down_mask: */
+    /* N3: partial D3 probe failure (0x000e + 16-byte block succeed, but 0x2211/DSC/FEC fail)
+     *     MUST preserve live DSC/FEC/wake-timeout caps while asleep: */
+    mock_dpcd_probe_fail = false;
+    mock_dpcd_dsc_ok = false;
+    mock_dpcd_2211_ok = false;
+    seed_sink(&dev, DP);
+    assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+    assert(dev.dp_sink[11].fec_cap == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
+    mock_dpcd_dsc_ok = true;
+    mock_dpcd_2211_ok = true;
+    /* N2: a stale disconnect observation (old gen) MUST NOT clear dp_link_down_mask or live caps: */
+    {
+        u32 stale_gen = kms_dp_sink_begin_obs(&dev, DP);
+        u32 fresh_gen = kms_dp_sink_begin_obs(&dev, DP);
+        (void)fresh_gen;
+        mutex_lock(kms_dp_aux_mutex(&dev, DP));
+        kms_dp_refresh_sink_caps_locked(&dev, DP, false, stale_gen);
+        mutex_unlock(kms_dp_aux_mutex(&dev, DP));
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].connected == 1U);
+        assert((dev.dp_link_down_mask & DP) != 0U);
+    }
+    /* N4: confirmed-disconnected sink (dsc_disconnected_mask) WITH an active head returns 0
+     *     immediately with zero AUX/RM/Core traffic: */
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dpy_id = DP;
+    dev.heads[0].hw_sor = 0U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_mode.hdisplay = 1920U;
+    dev.heads[0].hw_mode.pixel_clock_khz = 148500U;
+    dev.dsc_disconnected_mask |= DP;
+    ev_n = 0U;
+    mock_core_idle_calls = 0U;
+    assert(send_dpms(&mf, DP, 3) == 0);
+    assert(ev_n == 0U && mock_core_idle_calls == 0U);
+    dev.dsc_disconnected_mask &= ~DP;
+    dev.heads[0].hw_active = false;
+    /* Unplug during D3 with current gen DOES clear caps & dp_link_down_mask: */
     seed_sink_ex(&dev, DP, false);
     assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE && dev.dp_sink[11].connected == 0U);
     assert((dev.dp_link_down_mask & DP) == 0U);
     /* Connected sink whose initial probe fell back to fake refreshes live caps after D0 wake: */
+    mock_dpcd_probe_fail = true;
     seed_sink_ex(&dev, DP, true);
     assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE && dev.dp_sink[11].connected == 1U);
     mock_dpcd_probe_fail = false;
@@ -1344,9 +1416,10 @@ int main(void) {
     assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
     assert_all_locks_released(&dev, &mf);
 
-    /* 9. M3 (MEDIUM): Active DSC head whose wake plan changes tears down sink DSC,
-     *    sets hs->hw_detach_pending = true (forcing full modeset on identical-mode commit),
-     *    keeps dp_link_down_mask armed, and rolls back DPMS attr. */
+    /* 9. M3 / N1 (MAJOR):
+     *    9a. Active DSC head whose wake plan changes tears down sink DSC, sets hw_detach_pending,
+     *        keeps dp_link_down_mask armed, rolls back DPMS attr, AND a second DPMS ON still
+     *        returns -EIO with dp_link_down_mask armed and attr rolled back! */
     reset_device(&dev, &mf, DP, DP2, EDP);
     reset_mock(&dev);
     seed_sink(&dev, DP);
@@ -1379,11 +1452,75 @@ int main(void) {
     assert(dev.heads[0].hw_detach_pending == true);
     assert((dev.dp_link_down_mask & DP) != 0U);
     assert(mock_dpcd_160_last == 0U && mock_fec_off_calls >= 1U);
+    /* N1: Repeated DPMS ON before a modeset MUST still fail -EIO and NOT clear dp_link_down_mask! */
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(mock_dpms_attr == 3);
+    assert(dev.heads[0].hw_detach_pending == true);
+    assert((dev.dp_link_down_mask & DP) != 0U);
     assert_all_locks_released(&dev, &mf);
 
-    /* 10. M4 (MEDIUM): Disabling a DSC head while the sink is asleep in DPMS D3 with an
-     *     extended wake timeout wakes the sink to D0 across AUX wake defers FIRST inside
-     *     real kms_dp_teardown_dsc_locked(), then clears 0x00160, GPU FEC, and 0x00120! */
+    /*    9b. Failed DSC training on wake tears down sink DSC, sets hw_detach_pending, AND
+     *        repeated DPMS ON (even after link training would succeed) still returns -EIO! */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    seed_sink(&dev, DP);
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dpy_id = DP;
+    dev.heads[0].hw_sor = 0U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_dsc_enabled = true;
+    dev.heads[0].hw_10bpc = false;
+    dev.heads[0].hw_mode.hdisplay = 3840U;
+    dev.heads[0].hw_mode.htotal = 4000U;
+    dev.heads[0].hw_mode.vdisplay = 2160U;
+    dev.heads[0].hw_mode.pixel_clock_khz = 1100000U;
+    dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
+    dev.heads[0].hw_dsc_plan.link_bw = 0x1eU;
+    dev.heads[0].hw_dsc_plan.lane_count = 4U;
+    dev.heads[0].hw_dsc_plan.bpp_x16 = 128U;
+    dev.heads[0].hw_dsc_plan.slice_count = 4U;
+    dev.heads[0].hw_dsc_plan.tu_size = 64U;
+    dev.heads[0].hw_dsc_plan.watermark = 20U;
+    dev.heads[0].hw_dsc_plan.hblank_sym = 32U;
+    dev.heads[0].hw_dsc_plan.vblank_sym = 128U;
+    assert(send_dpms(&mf, DP, 3) == 0);
+    mock_dp_ctrl_rc = 0x1fU;
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(mock_dpms_attr == 3 && dev.heads[0].hw_detach_pending == true);
+    assert((dev.dp_link_down_mask & DP) != 0U);
+    mock_dp_ctrl_rc = 0U;
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(mock_dpms_attr == 3 && dev.heads[0].hw_detach_pending == true);
+    assert((dev.dp_link_down_mask & DP) != 0U);
+    assert_all_locks_released(&dev, &mf);
+
+    /*    9c. Non-DSC head unexpectedly engaging DSC on wake tears down sink DSC, sets
+     *        hw_detach_pending, returns -EIO, and repeated DPMS ON still returns -EIO! */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    seed_sink(&dev, DP);
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dpy_id = DP;
+    dev.heads[0].hw_sor = 0U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_dsc_enabled = false;
+    dev.heads[0].hw_10bpc = false;
+    dev.heads[0].hw_mode.hdisplay = 3840U;
+    dev.heads[0].hw_mode.htotal = 4000U;
+    dev.heads[0].hw_mode.vdisplay = 2160U;
+    dev.heads[0].hw_mode.pixel_clock_khz = 1100000U; /* exceeds HBR3x4 -> wake engages DSC! */
+    assert(send_dpms(&mf, DP, 3) == 0);
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(mock_dpms_attr == 3 && dev.heads[0].hw_detach_pending == true);
+    assert((dev.dp_link_down_mask & DP) != 0U);
+    assert(mock_dpcd_160_last == 0U);
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(mock_dpms_attr == 3 && (dev.dp_link_down_mask & DP) != 0U);
+    assert_all_locks_released(&dev, &mf);
+
+    /* 10. M4 / N9 / N6:
+     *     10a. kms_dp_teardown_dsc_locked() wakes a D3 sink across AUX wake defers EVEN when
+     *          dev.removing is true, then clears 0x00160, GPU FEC, and 0x00120. */
     reset_device(&dev, &mf, DP, DP2, EDP);
     reset_mock(&dev);
     mock_dpcd_2211 = 5U; /* 100 ms */
@@ -1392,6 +1529,7 @@ int main(void) {
     assert(send_dpms(&mf, DP, 3) == 0);
     assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
     assert((dev.dp_link_down_mask & DP) != 0U);
+    dev.removing = true;
     mock_dpcd_160_need_d0 = true; /* 0x00160 & 0x00120 fail if sink is still in D3! */
     mock_dpcd_600_wr_attempts = 0U;
     mock_dpcd_600_wr_fail_count = 8U; /* sink needs 8 wake defers before D0 ACK */
@@ -1404,6 +1542,7 @@ int main(void) {
     mutex_lock(kms_dp_aux_mutex(&dev, DP));
     assert(kms_dp_teardown_dsc_locked(&dev, DP) == true);
     mutex_unlock(kms_dp_aux_mutex(&dev, DP));
+    dev.removing = false;
     assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
     assert(mock_dpcd_600_wr_attempts == 9U);
     assert(mock_dpcd_160_writes == 1U && mock_dpcd_160_last == 0U);
@@ -1411,6 +1550,48 @@ int main(void) {
     assert(mock_fec_off_calls == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_mask == 0U &&
            dev.dsc_teardown_fec_ready_mask == 0U);
+    assert_all_locks_released(&dev, &mf);
+
+    /*     10b. N6: eDP DPMS OFF followed directly by modeset training (kms_train_dp_link_gsp)
+     *          powers up eDP main link AND wakes 0x00600 to D0 BEFORE DP_CTRL training! */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    seed_sink(&dev, EDP);
+    assert(send_dpms(&mf, EDP, 3) == 0);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    assert((dev.dp_link_down_mask & EDP) != 0U);
+    ev_n = 0U;
+    {
+        struct nv_rs_kms_mode_timings m = {
+            .pixel_clock_khz = 148500U, .hdisplay = 1920U, .htotal = 2200U,
+            .vdisplay = 1080U, .vtotal = 1125U,
+        };
+        struct nv_rs_dp_dsc_plan plan;
+        memset(&plan, 0, sizeof(plan));
+        mutex_lock(&dev.commit_lock);
+        assert(kms_train_dp_link_gsp(&dev, EDP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                     &m, 148500000ULL, false, false, &plan));
+        mutex_unlock(&dev.commit_lock);
+    }
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+    assert((dev.dp_link_down_mask & EDP) == 0U);
+    {
+        int pu = find_ev(NV0073_CMD_DP_MAIN_LINK_CTRL, EDP, 0U, 0U, 1U);
+        int d0 = -1, tr = -1;
+        for (u32 i = 0U; i < ev_n; i++) {
+            if (d0 < 0 &&
+                evs[i].cmd == NV0073_CMD_DP_AUXCH_CTRL &&
+                evs[i].dpy_id == EDP &&
+                evs[i].aux_cmd == NV0073_DP_AUXCH_CMD_NATIVE_WRITE &&
+                evs[i].aux_addr == NV_DPCD_SET_POWER &&
+                evs[i].aux_val == NV_DPCD_SET_POWER_VAL_D0_NORMAL) {
+                d0 = (int)i;
+            }
+            if (tr < 0 && evs[i].cmd == NV0073_CMD_DP_CTRL && evs[i].dpy_id == EDP)
+                tr = (int)i;
+        }
+        assert(pu >= 0 && d0 > pu && tr > d0);
+    }
     assert_all_locks_released(&dev, &mf);
 
     /* 11. Non-DP (HDMI) routing, DP++ signal-protocol classification, removing device,
@@ -1484,6 +1665,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static bool kms_connector_is_dp_signal("),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             "static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid, u32 len);",
+            extract_function(source, "static int kms_fetch_edid_rm_locked("),
             extract_function(source, "static int kms_get_edid("),
             extract_function(source, "static bool kms_wait_core_idle_gsp("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
@@ -1492,6 +1674,9 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
+            extract_function(source, "static inline bool kms_dp_link_down_test("),
+            extract_function(source, "static inline void kms_dp_link_down_set("),
+            extract_function(source, "static inline void kms_dp_link_down_clear("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static void kms_dp_sink_record_edid_war("),
@@ -1522,6 +1707,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
                 source,
                 "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{",
             ),
+            extract_function(source, "static bool kms_dp_is_disconnected("),
             extract_function(source, "static void kms_dp_clear_disconnected("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
@@ -1530,11 +1716,14 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
+            extract_function(source, "static void kms_dp_prepare_modeset_power_locked("),
+            extract_function(source, "static bool kms_train_dp_link_gsp("),
             "static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id, bool connected, u32 gen);",
             extract_function(source, "static bool kms_dp_sor_shared_with_other_dpy_locked("),
             extract_function(source, "static bool kms_dp_head_active_on_dpy("),
             extract_function(source, "static int kms_dp_set_power_state_gsp("),
             extract_function(source, "static int kms_set_monitor_power_gsp("),
+            extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static long nv_rs_modeset_set_dpy_attribute("),
         ]
@@ -1573,8 +1762,9 @@ class ModesetDpDpmsTests(unittest.TestCase):
         commit_fn = extract_function(
             MODESET_SOURCE.read_text(), "static int kms_hw_commit_head("
         )
-        self.assertIn("hs->hw_10bpc = is_10bpc;", commit_fn)
-        self.assertIn("hs->hw_10bpc = false;", commit_fn)
+        self.assertEqual(commit_fn.count("hs->hw_10bpc = is_10bpc;"), 1)
+        # Disable path + all three rollback paths must clear hs->hw_10bpc.
+        self.assertEqual(commit_fn.count("hs->hw_10bpc = false;"), 4)
 
 
 if __name__ == "__main__":

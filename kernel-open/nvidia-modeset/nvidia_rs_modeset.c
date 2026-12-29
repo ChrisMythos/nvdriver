@@ -1045,7 +1045,7 @@ struct nv_rs_kms_device {
 	bool has_physical_connectors;
 	u32 dp_dpy_mask;                 /* DP/eDP displayIds from the last connector probe */
 	u32 edp_dpy_mask;                /* eDP displayIds from the last connector probe */
-	u32 dp_link_down_mask;           /* DP/eDP displayIds powered down by DPMS (commit_lock) */
+	u32 dp_link_down_mask;           /* DP/eDP displayIds powered down by DPMS (nv_rs_dp_sink_lock) */
 	bool connector_probe_ok;
 	bool dp_manual_enabled;
 	bool dp_uhbr_capable;
@@ -4806,38 +4806,54 @@ static struct mutex *kms_dp_aux_mutex(struct nv_rs_kms_device *dev, u32 dpy_id)
 static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id,
 					const u8 *edid, u32 len);
 
-static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
-			u8 *buf, u32 buf_len, u32 *out_len)
+/* Shared RM EDID v2 fetch under already-held dp_aux_lock (used by kms_get_edid
+ * and kms_dp_fetch_edid_war_locked). Records Stock's EDID disableDpcdPowerOff WAR
+ * whenever >= 12 bytes are returned. */
+static int kms_fetch_edid_rm_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+				    u8 *buf, u32 buf_len, u32 min_len, u32 *out_len)
 {
 	struct nv0073_specific_get_edid_v2_params *edid;
 	u32 st;
+	int rc = -ENODATA;
+
+	edid = kzalloc(sizeof(*edid), GFP_KERNEL);
+	if (!edid)
+		return -ENOMEM;
+	edid->display_id = dpy_id;
+	edid->buffer_size = min_t(u32, buf_len, NV_RS_KMS_EDID_MAX_BYTES);
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_GET_EDID_V2,
+			    edid, sizeof(*edid));
+	if (st == 0U && edid->buffer_size >= min_len &&
+	    edid->buffer_size <= buf_len &&
+	    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES) {
+		if (edid->buffer_size >= 12U)
+			kms_dp_sink_record_edid_war(dev, dpy_id, edid->edid_buffer,
+						    edid->buffer_size);
+		if (buf)
+			memcpy(buf, edid->edid_buffer, edid->buffer_size);
+		if (out_len)
+			*out_len = edid->buffer_size;
+		rc = 0;
+	}
+	kfree(edid);
+	return rc;
+}
+
+static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
+			u8 *buf, u32 buf_len, u32 *out_len)
+{
+	int rc;
 
 	if (!dev || !buf || !out_len || buf_len < 128)
 		return -EINVAL;
 	*out_len = 0;
 
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
-		edid = kzalloc(sizeof(*edid), GFP_KERNEL);
-		if (!edid)
-			return -ENOMEM;
-		edid->display_id = dpy_id;
-		edid->buffer_size = min_t(u32, buf_len, NV_RS_KMS_EDID_MAX_BYTES);
 		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				    NV0073_CMD_SPECIFIC_GET_EDID_V2,
-				    edid, sizeof(*edid));
+		rc = kms_fetch_edid_rm_locked(dev, dpy_id, buf, buf_len, 128U, out_len);
 		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
-		if (st == 0 && edid->buffer_size >= 128 &&
-		    edid->buffer_size <= buf_len) {
-			kms_dp_sink_record_edid_war(dev, dpy_id, edid->edid_buffer,
-						    edid->buffer_size);
-			memcpy(buf, edid->edid_buffer, edid->buffer_size);
-			*out_len = edid->buffer_size;
-			kfree(edid);
-			return 0;
-		}
-		kfree(edid);
-		return -ENODATA;
+		return rc;
 	}
 
 	if (is_power_of_2(dpy_id) && dpy_id < BIT(kms_virtual_connector_count(dev))) {
@@ -6837,6 +6853,30 @@ static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id)
 	return gen;
 }
 
+static inline bool kms_dp_link_down_test(const struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	bool down;
+
+	mutex_lock(&nv_rs_dp_sink_lock);
+	down = (dev->dp_link_down_mask & dpy_id) != 0U;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	return down;
+}
+
+static inline void kms_dp_link_down_set(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	mutex_lock(&nv_rs_dp_sink_lock);
+	dev->dp_link_down_mask |= dpy_id;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+}
+
+static inline void kms_dp_link_down_clear(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	mutex_lock(&nv_rs_dp_sink_lock);
+	dev->dp_link_down_mask &= ~dpy_id;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+}
+
 static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 			      const struct nv_rs_kms_dp_sink *slot, u32 gen)
 {
@@ -6851,6 +6891,9 @@ static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 	mutex_lock(&nv_rs_dp_sink_lock);
 	dev->dp_sink[idx] = *slot;
+	/* Clear dp_link_down_mask on disconnect ONLY when this observation is current. */
+	if (!slot->connected)
+		dev->dp_link_down_mask &= ~dpy_id;
 	mutex_unlock(&nv_rs_dp_sink_lock);
 	mutex_unlock(&dev->conn_probe_lock);
 }
@@ -7055,10 +7098,12 @@ static bool kms_dp_read_power_state_d0_locked(struct nv_rs_kms_device *dev, u32 
  * grants extended DPRX wake timeout (0x00119) before D3 when requested, then writes
  * DPCD 0x00600 (D0=1 / D3=2), retrying EVERY non-ACK result (including NACK, zero-byte
  * ACK, and RM errors such as 0x25) until ACK or both >= 40 retries and the wake timeout
- * have elapsed (stock divergence SD-4854: single-layer loop with a 6000-try runaway-clock
- * guard — above 5100 ms / 1 ms — instead of stock's nested AuxRetry). */
+ * have elapsed (stock divergence SD-4854: honors full u16 wake_timeout_ms up to 5100 ms
+ * instead of stock's NvU8 timeout variable, and uses a single-layer loop with a 6000-try
+ * runaway-clock guard instead of nested AuxRetry). */
 static bool kms_dp_write_power_state_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
-					    bool on, u16 wake_timeout_ms)
+					    bool on, u16 wake_timeout_ms,
+					    bool honor_removing)
 {
 	u16 timeout_ms = kms_dp_power_timeout_ms(on, wake_timeout_ms);
 	u8 data = on ? NV_DPCD_SET_POWER_VAL_D0_NORMAL
@@ -7091,7 +7136,7 @@ static bool kms_dp_write_power_state_locked(struct nv_rs_kms_device *dev, u32 dp
 		if (kms_dp_aux_is_ack(last_st, reply, sz_out))
 			return true;
 		retries++;
-		if (READ_ONCE(dev->removing))
+		if (honor_removing && READ_ONCE(dev->removing))
 			break;
 		now_ns = ktime_get_boottime_ns();
 		if ((retries >= 40U && now_ns >= deadline_ns) || retries >= 6000U)
@@ -7150,33 +7195,21 @@ static bool kms_dp_link_is_lost_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 	return false;
 }
 
-/* Fetches EDID under already-held dp_aux_lock to populate Stock's EDID
- * disableDpcdPowerOff WAR when DPMS OFF runs before any kms_get_edid() call. */
+/* Fetches EDID under already-held dp_aux_lock via kms_fetch_edid_rm_locked() to
+ * populate Stock's EDID disableDpcdPowerOff WAR when DPMS OFF runs before any
+ * kms_get_edid() call. */
 static bool kms_dp_fetch_edid_war_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 {
-	struct nv0073_specific_get_edid_v2_params *edid;
-	bool bypass = false;
-	u32 st;
+	struct nv_rs_kms_dp_sink sink;
 
 	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
 	if (!dev->rm_disp_ready || !dev->has_physical_connectors)
 		return false;
-	edid = kzalloc(sizeof(*edid), GFP_KERNEL);
-	if (!edid)
+	if (kms_fetch_edid_rm_locked(dev, dpy_id, NULL, NV_RS_KMS_EDID_MAX_BYTES,
+				     12U, NULL) != 0)
 		return false;
-	edid->display_id = dpy_id;
-	edid->buffer_size = NV_RS_KMS_EDID_MAX_BYTES;
-	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			    NV0073_CMD_SPECIFIC_GET_EDID_V2, edid, sizeof(*edid));
-	if (st == 0U && edid->buffer_size >= 12U &&
-	    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES) {
-		kms_dp_sink_record_edid_war(dev, dpy_id, edid->edid_buffer,
-					    edid->buffer_size);
-		bypass = kms_dp_edid_bypass_dpcd_power_off(edid->edid_buffer,
-							   edid->buffer_size);
-	}
-	kfree(edid);
-	return bypass;
+	kms_dp_sink_load(dev, dpy_id, &sink);
+	return sink.edid_war_valid && sink.bypass_dpcd_off != 0U;
 }
 
 /* Issues NV0073_CTRL_CMD_DP_CONFIGURE_FEC (0x0073137a, 12 bytes, dp_connectorimpl.cpp:7350). */
@@ -7393,7 +7426,7 @@ static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 	 * timeout of up to 5.1 s), wake it to D0 before issuing the 5-try AUX clears
 	 * for DPCD 0x00160 / 0x00120 so head disable and close do not fail -EBUSY. */
 	if ((need_sink || need_fec_ready) &&
-	    (READ_ONCE(dev->dp_link_down_mask) & dpy_id) != 0U) {
+	    kms_dp_link_down_test(dev, dpy_id)) {
 		struct nv_rs_kms_dp_sink sink;
 
 		kms_dp_sink_load(dev, dpy_id, &sink);
@@ -7401,7 +7434,7 @@ static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 			if (READ_ONCE(dev->edp_dpy_mask) & dpy_id)
 				(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
 			(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
-							      sink.wake_timeout_ms);
+							      sink.wake_timeout_ms, false);
 		}
 	}
 
@@ -7743,8 +7776,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     kms_dp_teardown_dsc_locked(dev, dpy_id)) &&
 			    kms_train_dp2x_uhbr_gsp(dev, dpy_id, sor, head, eff_max_lanes,
 						    req_mbps, eff_uhbr)) {
-				WRITE_ONCE(dev->dp_link_down_mask,
-					   dev->dp_link_down_mask & ~dpy_id);
+				kms_dp_link_down_clear(dev, dpy_id);
 				return true;
 			}
 		}
@@ -7928,7 +7960,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			out_plan->slice_count, out_plan->link_bw, out_plan->lane_count,
 			out_plan->tu_size, out_plan->watermark,
 			out_plan->hblank_sym, out_plan->vblank_sym);
-		WRITE_ONCE(dev->dp_link_down_mask, dev->dp_link_down_mask & ~dpy_id);
+		kms_dp_link_down_clear(dev, dpy_id);
 		return true;
 	}
 
@@ -7958,7 +7990,7 @@ try_uncomp_sst:
 			if (pwr_state == NV_DPCD_SET_POWER_VAL_D3_PWRDWN ||
 			    pwr_state == NV_DPCD_SET_POWER_VAL_D3_AUX_ON) {
 				if (!kms_dp_write_power_state_locked(dev, dpy_id, true,
-								     sink.wake_timeout_ms))
+								     sink.wake_timeout_ms, true))
 					return false;
 				usleep_range(1000, 2000);
 			}
@@ -8067,8 +8099,26 @@ rm_sst:
 					dpy_id, link_bw, eff_max_lanes, st, dp_err, flush_ok);
 		}
 	}
-	WRITE_ONCE(dev->dp_link_down_mask, dev->dp_link_down_mask & ~dpy_id);
+	kms_dp_link_down_clear(dev, dpy_id);
 	return true;
+}
+
+/* Stock dp_connectorimpl.cpp:3420-3422 powers up the eDP main link on every
+ * attach; also wakes any DPMS-powered-down DP/eDP sink to D0 before training
+ * when a modeset follows DPMS OFF directly. */
+static void kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if ((READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U)
+		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
+	if (kms_dp_link_down_test(dev, dpy_id)) {
+		struct nv_rs_kms_dp_sink sink;
+
+		kms_dp_sink_load(dev, dpy_id, &sink);
+		if (kms_dp_supports_power_state(sink.state, sink.dpcd_rev))
+			(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
+							      sink.wake_timeout_ms, true);
+	}
 }
 
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -8081,6 +8131,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	bool ok;
 
 	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	kms_dp_prepare_modeset_power_locked(dev, dpy_id);
 	ok = kms_train_dp_link_locked(dev, dpy_id, sor, head, sor_proto, mode, pclk_hz,
 				      is_10bpc, prev_dsc_enabled, out_plan);
 	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
@@ -8160,7 +8211,7 @@ static bool kms_dp_head_active_on_dpy(const struct nv_rs_kms_head_state *hs, u32
 static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)
 {
 	struct nv_rs_kms_dp_sink sink;
-	bool is_edp, can_dpcd_power, has_active_head = false;
+	bool is_edp, can_dpcd_power, has_active_head = false, has_pending_detach_head = false;
 	bool panel_power_on = true, bypass_dpcd_off = false, dpcd_was_d0 = true;
 	u32 h;
 	int rc = 0;
@@ -8171,18 +8222,23 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	if (kms_dp_sink_index(dpy_id) < 0)
 		return -EINVAL;
 
+	/* Stock nvdp-device.cpp:39-41: a display confirmed disconnected by connector
+	 * probe returns immediately with success and zero AUX/RM traffic, even if a
+	 * head has not been detached yet. */
+	if (kms_dp_is_disconnected(dev, dpy_id))
+		return 0;
+
 	for (h = 0U; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
-		if (kms_dp_head_active_on_dpy(&dev->heads[h], dpy_id)) {
+		if (kms_dp_head_active_on_dpy(&dev->heads[h], dpy_id))
 			has_active_head = true;
-			break;
-		}
+		else if (dev->heads[h].hw_active && dev->heads[h].hw_detach_pending &&
+			 dev->heads[h].hw_dpy_id == dpy_id)
+			has_pending_detach_head = true;
 	}
 
 	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
 	kms_dp_sink_load(dev, dpy_id, &sink);
-	/* Stock nvdp-device.cpp:39-41: when no DPLib device is connected, return
-	 * immediately with success and issue zero AUX or RM traffic. */
-	if (!sink.connected && !has_active_head) {
+	if (!sink.connected && !has_active_head && !has_pending_detach_head) {
 		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 		return 0;
 	}
@@ -8222,7 +8278,7 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 		if (can_dpcd_power) {
 			if (!is_edp || (panel_power_on && dpcd_was_d0)) {
 				if (!kms_dp_write_power_state_locked(dev, dpy_id, false,
-								     sink.wake_timeout_ms)) {
+								     sink.wake_timeout_ms, true)) {
 					/* stock divergence SD-4854: return -EIO and skip
 					 * MAIN_LINK_CTRL(POWERDOWN) so attribute rollback matches HW. */
 					rc = -EIO;
@@ -8232,14 +8288,13 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			}
 		}
 		if (wrote_dpcd)
-			WRITE_ONCE(dev->dp_link_down_mask, dev->dp_link_down_mask | dpy_id);
+			kms_dp_link_down_set(dev, dpy_id);
 		/* stock divergence SD-4854: guard against blanking another active head on a shared SOR. */
 		if (!kms_dp_sor_shared_with_other_dpy_locked(dev, dpy_id)) {
 			u32 st = kms_dp_main_link_ctrl_gsp(dev, dpy_id, false);
 
 			if (st == 0U) {
-				WRITE_ONCE(dev->dp_link_down_mask,
-					   dev->dp_link_down_mask | dpy_id);
+				kms_dp_link_down_set(dev, dpy_id);
 			} else {
 				pr_warn("nvidia_rs_modeset: DP_MAIN_LINK_CTRL dpy 0x%x powerdown: st=0x%x\n",
 					dpy_id, st);
@@ -8260,7 +8315,8 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			}
 		}
 		if (can_dpcd_power &&
-		    !kms_dp_write_power_state_locked(dev, dpy_id, true, sink.wake_timeout_ms)) {
+		    !kms_dp_write_power_state_locked(dev, dpy_id, true,
+						     sink.wake_timeout_ms, true)) {
 			/* stock divergence SD-4854: propagate D0 wake failure as -EIO. */
 			rc = -EIO;
 			goto out_unlock;
@@ -8274,18 +8330,26 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			kms_dp_refresh_sink_caps_locked(dev, dpy_id, true, gen);
 			kms_dp_sink_load(dev, dpy_id, &sink);
 		}
+		/* A head whose earlier DSC wake failed or changed plan still has its sink
+		 * DSC decoder torn down until a full modeset recovers it; keep returning
+		 * -EIO with dp_link_down_mask armed instead of falsely reporting ON. */
+		if (has_pending_detach_head) {
+			kms_dp_link_down_set(dev, dpy_id);
+			rc = -EIO;
+			goto out_unlock;
+		}
 		/* Stock dp_deviceimpl.cpp:1338-1365: when waking a sleeping sink, an
 		 * eDP panel that was off, a link powered down by DPMS, or any link
 		 * reported lost by RM/DPCD lane status while an active DP head drives
 		 * it, retrain the DP link in place. */
 		if (has_active_head &&
 		    (!dpcd_was_d0 || (is_edp && !panel_power_on) ||
-		     (READ_ONCE(dev->dp_link_down_mask) & dpy_id) != 0U ||
+		     kms_dp_link_down_test(dev, dpy_id) ||
 		     kms_dp_link_is_lost_locked(dev, dpy_id))) {
 			/* Latch the retrain obligation before attempting link training so
 			 * an externally sleeping sink whose D0 write succeeds still retrains
 			 * on the next ON request if retraining fails here. */
-			WRITE_ONCE(dev->dp_link_down_mask, dev->dp_link_down_mask | dpy_id);
+			kms_dp_link_down_set(dev, dpy_id);
 			for (h = 0U; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
 				struct nv_rs_kms_head_state *hs = &dev->heads[h];
 				u64 pclk_hz;
@@ -8306,8 +8370,7 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 						kms_dp_teardown_dsc_locked(dev, dpy_id);
 						hs->hw_detach_pending = true;
 					}
-					WRITE_ONCE(dev->dp_link_down_mask,
-						   dev->dp_link_down_mask | dpy_id);
+					kms_dp_link_down_set(dev, dpy_id);
 					rc = -EIO;
 					break;
 				}
@@ -8321,17 +8384,14 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 					    hs->pending_dsc_plan.dsc_enabled != 0U)
 						kms_dp_teardown_dsc_locked(dev, dpy_id);
 					hs->hw_detach_pending = true;
-					WRITE_ONCE(dev->dp_link_down_mask,
-						   dev->dp_link_down_mask | dpy_id);
+					kms_dp_link_down_set(dev, dpy_id);
 					rc = -EIO;
 					break;
 				}
-				if (hs->hw_dsc_enabled)
-					hs->hw_dsc_plan = hs->pending_dsc_plan;
 			}
 		}
 		if (rc == 0)
-			WRITE_ONCE(dev->dp_link_down_mask, dev->dp_link_down_mask & ~dpy_id);
+			kms_dp_link_down_clear(dev, dpy_id);
 	}
 
 out_unlock:
@@ -8853,10 +8913,26 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
  * connection observation is dropped.
  * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
  * dpcdOffline, and notifyHPD(false) reads REV before faking. */
+static bool kms_dp_keep_live_caps_while_asleep(struct nv_rs_kms_device *dev,
+					       u32 dpy_id, u32 gen)
+{
+	struct nv_rs_kms_dp_sink prev;
+
+	if (!kms_dp_link_down_test(dev, dpy_id))
+		return false;
+	kms_dp_sink_load(dev, dpy_id, &prev);
+	if (prev.state != KMS_DP_SINK_LIVE)
+		return false;
+	prev.connected = 1U;
+	kms_dp_sink_store(dev, dpy_id, &prev, gen);
+	return true;
+}
+
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    bool connected, u32 gen)
 {
-	struct nv_rs_kms_dp_sink slot;
+	struct nv_rs_kms_dp_sink slot, prev;
+	bool keep_asleep = false;
 	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
 	bool base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
@@ -8864,8 +8940,6 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 
 	kms_dp_sink_make_fake(&slot);
 	if (!dev || !dev->h_client || dpy_id == 0U || !connected) {
-		if (dev && dpy_id != 0U)
-			WRITE_ONCE(dev->dp_link_down_mask, dev->dp_link_down_mask & ~dpy_id);
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
@@ -8873,16 +8947,8 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 
 	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
 				     &aux_rd, 1U, false)) {
-		if ((READ_ONCE(dev->dp_link_down_mask) & dpy_id) != 0U) {
-			struct nv_rs_kms_dp_sink prev;
-
-			kms_dp_sink_load(dev, dpy_id, &prev);
-			if (prev.state == KMS_DP_SINK_LIVE) {
-				prev.connected = 1U;
-				kms_dp_sink_store(dev, dpy_id, &prev, gen);
-				return;
-			}
-		}
+		if (kms_dp_keep_live_caps_while_asleep(dev, dpy_id, gen))
+			return;
 		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
@@ -8907,16 +8973,8 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 	}
 	slot.ext_block = ext_block ? 1U : 0U;
 	if (!block_ok) {
-		if ((READ_ONCE(dev->dp_link_down_mask) & dpy_id) != 0U) {
-			struct nv_rs_kms_dp_sink prev;
-
-			kms_dp_sink_load(dev, dpy_id, &prev);
-			if (prev.state == KMS_DP_SINK_LIVE) {
-				prev.connected = 1U;
-				kms_dp_sink_store(dev, dpy_id, &prev, gen);
-				return;
-			}
-		}
+		if (kms_dp_keep_live_caps_while_asleep(dev, dpy_id, gen))
+			return;
 		kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
 				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
@@ -8926,6 +8984,15 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		slot.ext_block = ext_block ? 1U : 0U;
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
+	}
+
+	if (kms_dp_link_down_test(dev, dpy_id)) {
+		kms_dp_sink_load(dev, dpy_id, &prev);
+		keep_asleep = (prev.state == KMS_DP_SINK_LIVE);
+	}
+	if (keep_asleep && prev.edid_war_valid) {
+		slot.edid_war_valid = 1U;
+		slot.bypass_dpcd_off = prev.bypass_dpcd_off;
 	}
 
 	bw = kms_dp_exact_link_bw(block[1]);
@@ -8946,6 +9013,8 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 						   &wake_sz, &wake_reply, NULL);
 		if (kms_dp_aux_is_ack(wake_st, wake_reply, wake_sz))
 			slot.wake_timeout_ms = kms_dp_parse_wake_timeout_ms(wake_req);
+		else if (keep_asleep)
+			slot.wake_timeout_ms = prev.wake_timeout_ms;
 	}
 	{
 		u8 fec = 0U;
@@ -8956,6 +9025,10 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 					    &fec, 1U, false)) {
 			slot.dsc_ok = 1U;
 			slot.fec_cap = fec;
+		} else if (keep_asleep && prev.dsc_ok) {
+			memcpy(slot.dsc, prev.dsc, sizeof(slot.dsc));
+			slot.dsc_ok = 1U;
+			slot.fec_cap = prev.fec_cap;
 		}
 	}
 	{
@@ -8964,6 +9037,9 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		if (kms_dp_read_rx_uhbr_mask_gsp(dev, dpy_id, &uhbr) == 0) {
 			slot.uhbr_known = 1U;
 			slot.uhbr_mask = (u8)uhbr;
+		} else if (keep_asleep && prev.uhbr_known) {
+			slot.uhbr_known = 1U;
+			slot.uhbr_mask = prev.uhbr_mask;
 		}
 	}
 	/* Stock resets phyRepeaterCount to 0 and only overwrites it after a

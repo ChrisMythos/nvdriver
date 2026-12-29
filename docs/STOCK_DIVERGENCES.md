@@ -2545,47 +2545,60 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.
 
-### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, bounds retries in one layer, and omits post-wake Adaptive-Sync
+### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, honors full u16 wake timeout in one retry layer, skips DP 1.0 ON reads, and omits post-wake Adaptive-Sync
 
 - **Stock:** `nvRmSetDpmsEvo` (580.178.04 `src/nvidia-modeset/src/nvkms-rm.c:2333-2342`) calls
   `nvDPDeviceSetPowerState` (`src/nvidia-modeset/src/dp/nvdp-device.cpp:34-74`) and unconditionally returns
-  `TRUE`. `DeviceImpl::setPanelPowerParams` (`src/common/displayport/src/dp_deviceimpl.cpp:1240-1370`) still
-  calls `configurePowerState(false)` (`MAIN_LINK_CTRL(POWERDOWN)`) even when `setPowerState(PowerStateD3)` fails
-  (skipping it only when `isMultistream()` is set), continues to `setPowerState(PowerStateD0)` after an assertion
-  if eDP `configurePowerState(true)` fails, and relies on `DPCDHALImpl::setPowerState`
-  (`dp_configcaps.cpp:1822-1895`) looping `while (timeout.valid() || retries < 40)` over nested `AuxRetry`
-  (up to 7 defer retries × 3 RM attempts per outer try). `nvDPDeviceSetPowerState` also re-enables Adaptive-Sync
-  (`DPCD 0x107`, Bug 200488547) after powering on a VRR head.
+  `TRUE`. `DeviceImpl::setPanelPowerParams` (`src/common/displayport/src/dp_deviceimpl.cpp:1240-1370`) reads
+  `0x00600` on ON without a DP version check (`dp_deviceimpl.cpp:1258-1262`, `dp_configcaps.cpp:2096-2120`),
+  still calls `configurePowerState(false)` (`MAIN_LINK_CTRL(POWERDOWN)`) even when `setPowerState(PowerStateD3)`
+  fails (skipping it only when `isMultistream()` is set) and ignores `configurePowerState(false)` failures,
+  continues to `setPowerState(PowerStateD0)` after an assertion if eDP `configurePowerState(true)` fails, and
+  relies on `DPCDHALImpl::setPowerState` (`dp_configcaps.cpp:1822-1895`) looping
+  `while (timeout.valid() || retries < 40)` over nested `AuxRetry` (up to 7 defer retries × 3 RM attempts per
+  outer try) while storing the wake timeout in an `NvU8` (`dp_configcaps.cpp:1824-1827`, truncating values above
+  255 ms such as `0xff -> 5100 ms` to `236 ms`; defined DP 1.4 values end at 100 ms, `dpcd14.h:453-458`).
+  `nvDPDeviceSetPowerState` also re-enables Adaptive-Sync (`DPCD 0x107`, Bug 200488547) after powering on a VRR
+  head.
 - **nvdriver:** `kms_dp_set_power_state_gsp` / `kms_dp_write_power_state_locked` match stock on DP 1.0 OFF
   (skipping `0x00600` and powering down the main link), disconnected sinks (immediate success with zero AUX
-  traffic), unconditional `0x02211` extended-wake reads, EDID `disableDpcdPowerOff` WAR early return
-  (AUO `0xAF06` `0x109B`/`0x119B`, HP `0xF022` `0x192F`), lost-link detection (`0x00731360` + DPCD
-  `0x00202..0x00204`), and retrying every non-ACK result on `0x00600` with a >= 40-try floor and full
-  `wake_timeout_ms` deadline, with four deliberate divergences:
+  traffic, including confirmed-disconnected sinks with an active head), unconditional `0x02211` extended-wake
+  reads, EDID `disableDpcdPowerOff` WAR early return (AUO `0xAF06` `0x109B`/`0x119B`, HP `0xF022` `0x192F`),
+  eDP attach power-up (`kms_dp_prepare_modeset_power_locked`), lost-link detection (`0x00731360` + DPCD
+  `0x00202..0x00204`), and retrying every non-ACK result on `0x00600` with a >= 40-try floor, with five
+  deliberate divergences:
   1. **Error propagation and attribute rollback:** failed `0x00600` writes, failed eDP `MAIN_LINK_CTRL(POWERUP)`,
-     and failed wake retrains / DSC plan mismatches return `-EIO` so `nv_rs_modeset_set_dpy_attribute` rolls the
-     DPMS attribute back to its previous value; when D3 `0x00600` fails, `MAIN_LINK_CTRL(POWERDOWN)` is skipped
-     so the link stays consistent with the rolled-back ON attribute.
+     failed `MAIN_LINK_CTRL(POWERDOWN)` (when `0x00600` was not written on DP 1.0 or eDP with panel power on),
+     and failed wake retrains / DSC plan mismatches (including repeated DPMS ON while `hw_detach_pending` awaits
+     a full modeset) return `-EIO` so `nv_rs_modeset_set_dpy_attribute` rolls the DPMS attribute back to its
+     previous value; when D3 `0x00600` fails, `MAIN_LINK_CTRL(POWERDOWN)` is skipped so the link stays consistent
+     with the rolled-back ON attribute.
   2. **Shared-SOR guard:** `kms_dp_sor_shared_with_other_dpy_locked` skips `MAIN_LINK_CTRL(POWERDOWN)` when
      another active head shares the same SOR (nvdriver does not implement MST `isMultistream()` groups yet).
-  3. **Single-layer retry ceiling:** `kms_dp_write_power_state_locked` retries directly via
-     `kms_dp_aux_xfer_once_gsp` with a 40-try floor, full `wake_timeout_ms` deadline (up to 5.1 s), and a
-     6000-try runaway-clock guard (exceeding 5100 ms even at 1 ms defers) rather than nesting 7×3 retries per
-     outer try.
-  4. **Adaptive-Sync post-wake re-enable omitted:** nvdriver does not program VRR or DPCD `0x107` yet, so
+  3. **Full `u16` wake timeout & single-layer retry ceiling:** `kms_dp_write_power_state_locked` keeps the full
+     `u16` `wake_timeout_ms` up to 5100 ms (without stock's `NvU8` truncation) and retries directly via
+     `kms_dp_aux_xfer_once_gsp` with a 40-try floor and a 6000-try runaway-clock guard rather than nesting 7×3
+     retries per outer try. Note: a non-standard sink advertising `0xff` (5100 ms) can hold `commit_lock` and
+     `dp_aux_lock` for up to 5.1 s on a dead wake.
+  4. **DP 1.0 ON skips `0x00600` read:** when `!can_dpcd_power` (DP 1.0 sink), DPMS ON skips reading `0x00600`
+     and relies on `dp_link_down_mask` and `kms_dp_link_is_lost_locked()` to decide whether to retrain.
+  5. **Adaptive-Sync post-wake re-enable omitted:** nvdriver does not program VRR or DPCD `0x107` yet, so
      `nvDPLibSetAdaptiveSync` is not called after D0 wake.
 - **Why:** returning `-EIO` prevents userspace from believing DPMS succeeded when the sink stayed off or DSC
   retraining failed (and keeps attribute state aligned with hardware); the shared-SOR guard prevents blanking a
-  second active output on the same SOR; bounding the single-layer retry loop avoids multi-second lock holds on
-  dead sinks while preserving stock's 40-retry floor and extended wake timeout; VRR/DPCD `0x107` is not yet
-  implemented.
-- **Stock's likely reason:** NVKMS treats DPLib DPMS as fire-and-forget (`void nvDPDeviceSetPowerState`) and
-  relies on MST group tracking and nested `AuxRetry` layers inside DPLib.
-- **Suspect it when:** a client expects `NV_KMS_DPY_ATTRIBUTE_DPMS` on DP to succeed despite AUX/retrain failure,
-  a panel requires more than 6000 single-layer `0x00600` retries to wake, or a VRR monitor loses
-  `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a DPMS cycle once VRR is implemented.
+  second active output on the same SOR; keeping `u16` avoids truncating valid extended wake-timeout encodings and
+  the 6000-try guard bounds a stalled clock without cutting off a 5.1 s wake; DP 1.0 sinks do not implement
+  `0x00600`; VRR/DPCD `0x107` is not yet implemented.
+- **Stock's likely reason:** guess: NVKMS treats DPLib DPMS as fire-and-forget (`void nvDPDeviceSetPowerState`),
+  relies on MST group tracking and nested `AuxRetry` layers inside DPLib, and `NvU8` timeout truncation in
+  `dp_configcaps.cpp:1824` was unintentional since DP 1.4 defined values stop at 100 ms.
+- **Suspect it when:** a client expects `NV_KMS_DPY_ATTRIBUTE_DPMS` on DP to succeed despite AUX/powerdown/retrain
+  failure, a sink reporting `0x2211 > 12` holds `commit_lock` for up to 5.1 s during a failing wake, a panel
+  requires more than 6000 single-layer `0x00600` retries to wake, a DP 1.0 sink expects a `0x00600` read on ON,
+  or a VRR monitor loses `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a DPMS cycle once VRR is implemented.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_write_power_state_locked`,
-  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`, comment `stock divergence SD-4854`),
+  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`,
+  `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),
   `kernel-open/nvidia-modeset/dp_sink_caps.h`.
 - **Status:** open.
 

@@ -102,6 +102,9 @@ static bool sequence_ok = true;
 static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *d, u32 dpy) {
     (void)d; in_sequence(dpy); return sequence_ok;
 }
+static void kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *d, u32 dpy) {
+    (void)d; (void)dpy;
+}
 static bool kms_train_dp_link_locked(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 head, u32 proto,
                                      const struct nv_rs_kms_mode_timings *mode, u64 pclk, bool bpc10,
                                      bool prev_dsc, struct nv_rs_dp_dsc_plan *plan) {
@@ -200,6 +203,7 @@ class DpAuxLockTests(unittest.TestCase):
         source = MODESET_SOURCE.read_text()
         funcs = [extract_function(source, signature) for signature in (
             "static struct mutex *kms_dp_aux_mutex(",
+            "static int kms_fetch_edid_rm_locked(",
             "static int kms_get_edid(",
             "static bool kms_dp_teardown_dsc_gsp(",
             "static bool kms_train_dp_link_gsp(",
