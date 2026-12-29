@@ -146,6 +146,8 @@ pub mod kernel_client {
     pub const KERNEL_SPILL: u32 = 0xc1e0_f005;
     /// The client that stops other clients' channels (`ga10x_scrub::STOP_CLIENT`).
     pub const STOP: u32 = 0xc1e0_f006;
+    /// Dedicated UVM D2H (`GPU_TO_CPU`) kernel copy-engine channel client.
+    pub const UVM_D2H: u32 = 0xc1e0_f007;
 
     /// Whether `handle` lies in the kernel-client handle range.
     pub const fn contains(handle: u32) -> bool {
