@@ -13964,12 +13964,9 @@ static long nv_rs_modeset_validate_begin(struct nv_rs_modeset_file *f,
 	else
 		rc = nv_rs_nvkms_validate_mode(p->address, p->size, abi,
 					       dev_h, disp_h, dpy_id);
-	if (rc) {
-		kfree(ctx->req_buf);
-		ctx->req_buf = NULL;
-		return rc;
-	}
-	rc = nvkms_parse_info_string_req(ctx->req_buf, req_len, &ctx->info_size, &ctx->p_info);
+	if (!rc)
+		rc = nvkms_parse_info_string_req(ctx->req_buf, req_len,
+						 &ctx->info_size, &ctx->p_info);
 	if (rc) {
 		kfree(ctx->req_buf);
 		ctx->req_buf = NULL;
