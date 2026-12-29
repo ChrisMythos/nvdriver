@@ -60,3 +60,13 @@ def extract_block(source: str, start_marker: str, end_marker: str) -> str:
     start = source.index(start_marker)
     end = source.index(end_marker, start) + len(end_marker)
     return source[start:end]
+
+
+KMS_HW_DETACH_HEAD_CORE_STUB = (
+    "static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool a) "
+    "{ (void)d; (void)h; (void)a; return 0; }"
+)
+KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB = (
+    "static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool a) "
+    "{ (void)d; (void)h; (void)dpy; (void)a; return 0; }"
+)

@@ -8,9 +8,19 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .cc_helper import cc_cmd, extract_block
+    from .cc_helper import (
+        KMS_HW_DETACH_HEAD_CORE_STUB,
+        KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
+        cc_cmd,
+        extract_block,
+    )
 else:
-    from cc_helper import cc_cmd, extract_block
+    from cc_helper import (
+        KMS_HW_DETACH_HEAD_CORE_STUB,
+        KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
+        cc_cmd,
+        extract_block,
+    )
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -3843,7 +3853,7 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ retu
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool a) {{ (void)d; (void)h; (void)a; return 0; }}
+{KMS_HW_DETACH_HEAD_CORE_STUB}
 static u32 mock_free_client_st = 0U;
 static u32 mock_pause_free_client = 0U;
 static bool entered_retire_free = false;
@@ -7454,8 +7464,8 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv
     (void)d; (void)hs; (void)skip; return true;
 }}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool a) {{ (void)d; (void)h; (void)a; return 0; }}
-static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool a) {{ (void)d; (void)h; (void)dpy; (void)a; return 0; }}
+{KMS_HW_DETACH_HEAD_CORE_STUB}
+{KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
