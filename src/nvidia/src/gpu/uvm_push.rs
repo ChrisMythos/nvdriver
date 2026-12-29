@@ -406,7 +406,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `f` pushes all of its methods or, on an error, the push keeps its length and flags.
-    fn atomic(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+    pub(crate) fn atomic(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let (next, flags) = (self.next, self.flags);
         let r = f(self);
         if r.is_err() {
@@ -732,13 +732,15 @@ impl<S: Sink> Push<S> {
     }
 
     /// `uvm_hal_wfi_membar` (uvm_hal.h:825-830) through `uvm_hal_membar` (:811-823).
-    fn wfi_membar(&mut self, membar: Membar) -> Result<()> {
-        self.methods(SUBCHANNEL_HOST, host::WFI, &[0])?;
-        match membar {
-            Membar::Sys => self.membar(0),
-            Membar::Gpu => self.membar(host::MEM_OP_C_MEMBAR_TYPE_MEMBAR),
-            Membar::None => Ok(()),
-        }
+    pub(crate) fn wfi_membar(&mut self, membar: Membar) -> Result<()> {
+        self.atomic(|p| {
+            p.methods(SUBCHANNEL_HOST, host::WFI, &[0])?;
+            match membar {
+                Membar::Sys => p.membar(0),
+                Membar::Gpu => p.membar(host::MEM_OP_C_MEMBAR_TYPE_MEMBAR),
+                Membar::None => Ok(()),
+            }
+        })
     }
 
     /// `uvm_hal_turing_host_noop` (uvm_turing_host.c:58-78): `size` bytes (a multiple of 4) of NOPs, each a
@@ -1004,6 +1006,85 @@ impl<S: Sink> Push<S> {
                     host::MEM_OP_D_OPERATION_MMU_TLB_INVALIDATE_TARGETED | pdb_hi,
                 ],
             )
+        })
+    }
+}
+
+// ---- managed-path TLB invalidation and 2 MiB PDE0 merge ----
+
+/// The depth of every managed-path invalidate: 0, `TLB_INVALIDATE_PAGE_TABLE_LEVEL` UP_TO_PDE3, every level of the
+/// tree (uvm_ampere_host.c:234-237), the depth stock's page-tree teardown passes (uvm_mmu.c:1225). Deviation: stock's
+/// batch passes the depth of the biggest page size it changed (`tlb_batch_flush_invalidate_all`, uvm_tlb_batch.c:
+/// 80-87; `page_table_depth_ampere`, uvm_ampere_mmu.c:39-48: 3 for 2 MiB, 4 for 4 KiB and 64 KiB), which never names
+/// a higher level than this; the managed path does not record which levels a change touched (PDE0 splits and merges,
+/// new directories), so the widest is invalidated, as the worker's VF invalidate does (no level field). In a targeted
+/// invalidate of one window it takes the directory entries above that window along.
+pub const INVALIDATE_DEPTH: u32 = 0;
+
+/// Size and alignment of a 2 MiB UVM VA window (PDE0 slot).
+pub const WINDOW_2M: u64 = 2 << 20;
+
+/// The PDB a managed-path invalidate names: the page tree's root page and its true aperture ([`Aperture::Vid`] when in
+/// video memory, [`Aperture::Sys`] when in coherent system memory, matching `SET_PAGE_DIRECTORY` and stock
+/// `uvm_page_tree_pdb_address`, uvm_mmu.h:474-480). `None`: no root (`0`), or one the MEM_OP cannot name (not 4 KiB
+/// aligned or past its 59 address bits, [`Push::tlb_invalidate_all`]).
+pub const fn invalidate_pdb(root: u64, aperture: Aperture) -> Option<Phys> {
+    if root == 0 || !pdb_ok(root) {
+        return None;
+    }
+    Some(Phys {
+        address: root,
+        aperture,
+    })
+}
+
+/// GPU-side merge of one PDE0 slot from a 4 KiB/64 KiB table into a 2 MiB leaf PTE, matching 580.178.04
+/// `block_gpu_map_to_2m` + `block_gpu_pte_merge_2m` (`uvm_va_block.c:6681-6807`):
+/// optional `wfi_membar(Gpu)` after a preceding copy, `memset_8(slot, 0, 16)`, `wfi_membar(slot_membar)`,
+/// targeted 2 MiB TLB invalidate (`MEMBAR_NONE`), `memset_8(slot, pte, 8)`, `wfi_membar(slot_membar)`,
+/// targeted 2 MiB TLB invalidate (`MEMBAR_NONE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Map2M {
+    pub pdb: Phys,
+    pub window: u64,
+    pub slot: Phys,
+    pub pte: u64,
+}
+
+impl Map2M {
+    pub fn encode<S: Sink>(&self, p: &mut Push<S>, after_copy: bool) -> Result<()> {
+        let pdb = invalidate_pdb(self.pdb.address, self.pdb.aperture).ok_or(PushError::Invalid)?;
+        if !is_aligned(self.window, WINDOW_2M)
+            || self.slot.address == 0
+            || !is_aligned(self.slot.address, 16)
+            || !ce_range_ok(self.slot.address, 16)
+        {
+            return Err(PushError::Invalid);
+        }
+        let slot_membar = match self.slot.aperture {
+            Aperture::Vid => Membar::Gpu,
+            Aperture::Sys => Membar::Sys,
+        };
+        let slot_addr = Address::Physical(self.slot.aperture, self.slot.address);
+        p.atomic(|p| {
+            if after_copy {
+                p.wfi_membar(Membar::Gpu)?;
+            }
+            for (value, bytes) in [(0, 16), (self.pte, 8)] {
+                p.set_flag(flag::CE_NEXT_PIPELINED);
+                p.set_membar(Membar::None);
+                p.memset_8(slot_addr, value, bytes)?;
+                p.wfi_membar(slot_membar)?;
+                p.tlb_invalidate_va(
+                    pdb,
+                    INVALIDATE_DEPTH,
+                    self.window,
+                    WINDOW_2M,
+                    WINDOW_2M,
+                    Membar::None,
+                )?;
+            }
+            Ok(())
         })
     }
 }
