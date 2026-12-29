@@ -86,6 +86,10 @@ static void in_sequence(u32 dpy) {
     sequences++;
     seen_mask |= dpy;
 }
+static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *d, u32 dpy,
+                                        const u8 *edid, u32 len) {
+    (void)d; (void)dpy; (void)edid; (void)len;
+}
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size) {
     struct nv0073_specific_get_edid_v2_params *edid = params;
     assert(client && object == NV_KMS_H_DISP_COMMON && cmd == NV0073_CMD_SPECIFIC_GET_EDID_V2);

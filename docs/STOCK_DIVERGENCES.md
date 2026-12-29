@@ -2533,8 +2533,8 @@ Existing entries keep their original numbers.
   slot. A failed DSC, FEC, UHBR or LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink
   counts as having no DSC. A disconnected DP display is stored as fake without an AUX read. Validation and training
   use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
-  and `0x119` (extended wake-timeout grant) on DPMS and the switch away from the firmware's SST mode, and the DSC
-  and FEC enables.
+  on DPMS and the switch away from the firmware's SST mode, DPCD `0x119` (extended wake-timeout grant) on DPMS OFF,
+  DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
 - **Why:** the live failure is an AUX read that already succeeded at probe and then returns 0x25 during
   atomic_check. Re-reading there is what admitted the GPU maximum. A second or third read on the hotplug path
   can be added if the single attempt proves too eager.
@@ -2543,6 +2543,50 @@ Existing entries keep their original numbers.
   rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
+- **Status:** open.
+
+### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, bounds retries in one layer, and omits post-wake Adaptive-Sync
+
+- **Stock:** `nvRmSetDpmsEvo` (580.178.04 `src/nvidia-modeset/src/nvkms-rm.c:2333-2342`) calls
+  `nvDPDeviceSetPowerState` (`src/nvidia-modeset/src/dp/nvdp-device.cpp:34-74`) and unconditionally returns
+  `TRUE`. `DeviceImpl::setPanelPowerParams` (`src/common/displayport/src/dp_deviceimpl.cpp:1240-1370`) still
+  calls `configurePowerState(false)` (`MAIN_LINK_CTRL(POWERDOWN)`) even when `setPowerState(PowerStateD3)` fails
+  (skipping it only when `isMultistream()` is set), continues to `setPowerState(PowerStateD0)` after an assertion
+  if eDP `configurePowerState(true)` fails, and relies on `DPCDHALImpl::setPowerState`
+  (`dp_configcaps.cpp:1822-1895`) looping `while (timeout.valid() || retries < 40)` over nested `AuxRetry`
+  (up to 7 defer retries × 3 RM attempts per outer try). `nvDPDeviceSetPowerState` also re-enables Adaptive-Sync
+  (`DPCD 0x107`, Bug 200488547) after powering on a VRR head.
+- **nvdriver:** `kms_dp_set_power_state_gsp` / `kms_dp_write_power_state_locked` match stock on DP 1.0 OFF
+  (skipping `0x00600` and powering down the main link), disconnected sinks (immediate success with zero AUX
+  traffic), unconditional `0x02211` extended-wake reads, EDID `disableDpcdPowerOff` WAR early return
+  (AUO `0xAF06` `0x109B`/`0x119B`, HP `0xF022` `0x192F`), lost-link detection (`0x00731360` + DPCD
+  `0x00202..0x00204`), and retrying every non-ACK result on `0x00600` with a >= 40-try floor and full
+  `wake_timeout_ms` deadline, with four deliberate divergences:
+  1. **Error propagation and attribute rollback:** failed `0x00600` writes, failed eDP `MAIN_LINK_CTRL(POWERUP)`,
+     and failed wake retrains / DSC plan mismatches return `-EIO` so `nv_rs_modeset_set_dpy_attribute` rolls the
+     DPMS attribute back to its previous value; when D3 `0x00600` fails, `MAIN_LINK_CTRL(POWERDOWN)` is skipped
+     so the link stays consistent with the rolled-back ON attribute.
+  2. **Shared-SOR guard:** `kms_dp_sor_shared_with_other_dpy_locked` skips `MAIN_LINK_CTRL(POWERDOWN)` when
+     another active head shares the same SOR (nvdriver does not implement MST `isMultistream()` groups yet).
+  3. **Single-layer retry ceiling:** `kms_dp_write_power_state_locked` retries directly via
+     `kms_dp_aux_xfer_once_gsp` with a 40-try floor, full `wake_timeout_ms` deadline (up to 5.1 s), and a
+     6000-try runaway-clock guard (exceeding 5100 ms even at 1 ms defers) rather than nesting 7×3 retries per
+     outer try.
+  4. **Adaptive-Sync post-wake re-enable omitted:** nvdriver does not program VRR or DPCD `0x107` yet, so
+     `nvDPLibSetAdaptiveSync` is not called after D0 wake.
+- **Why:** returning `-EIO` prevents userspace from believing DPMS succeeded when the sink stayed off or DSC
+  retraining failed (and keeps attribute state aligned with hardware); the shared-SOR guard prevents blanking a
+  second active output on the same SOR; bounding the single-layer retry loop avoids multi-second lock holds on
+  dead sinks while preserving stock's 40-retry floor and extended wake timeout; VRR/DPCD `0x107` is not yet
+  implemented.
+- **Stock's likely reason:** NVKMS treats DPLib DPMS as fire-and-forget (`void nvDPDeviceSetPowerState`) and
+  relies on MST group tracking and nested `AuxRetry` layers inside DPLib.
+- **Suspect it when:** a client expects `NV_KMS_DPY_ATTRIBUTE_DPMS` on DP to succeed despite AUX/retrain failure,
+  a panel requires more than 6000 single-layer `0x00600` retries to wake, or a VRR monitor loses
+  `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a DPMS cycle once VRR is implemented.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_write_power_state_locked`,
+  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`, comment `stock divergence SD-4854`),
+  `kernel-open/nvidia-modeset/dp_sink_caps.h`.
 - **Status:** open.
 
 ### SD-44: AUX sequences are serialized per output, not under one global lock

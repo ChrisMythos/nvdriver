@@ -197,7 +197,10 @@ class ConnectorNamesTests(unittest.TestCase):
         helper = code.find("struct nv_rs_connector_class {")
         dynamic_query = code.index("static long nv_rs_modeset_query_dpy_dynamic_data(")
         lookup = code.index("static int nv_rs_modeset_dpy_index_locked(")
-        releases = "\n".join(line for line in code.splitlines() if line.startswith("#define NV_RS_KMS_CLIENT_"))
+        releases = "\n".join(
+            line for line in code.splitlines()
+            if line.startswith(("#define NV_RS_KMS_CLIENT_", "#define NV_RS_OR_TYPE_", "#define NV_RS_OR_PROTO_"))
+        )
         since_615 = code.index("static bool nv_rs_kms_client_since_615(")
         client_disp = code.index("static u32 nv_rs_kms_client_disp(")
         modes = code.index("struct nv_rs_nvkms_mode_timing {")

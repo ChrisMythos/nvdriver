@@ -33,6 +33,7 @@
  * dpcd.h:533,984 & dpcd14.h:451). */
 #define NV_DPCD_EXTENDED_DPRX_WAKE_TIMEOUT                 0x00119U
 #define NV_DPCD_EXTENDED_DPRX_WAKE_TIMEOUT_PERIOD_GRANTED  0x01U
+#define NV_DPCD_LANE0_1_STATUS                             0x00202U
 #define NV_DPCD_SET_POWER                                  0x00600U
 #define NV_DPCD_SET_POWER_VAL_MASK                         0x07U
 #define NV_DPCD_SET_POWER_VAL_D0_NORMAL                    0x01U
@@ -43,6 +44,7 @@
 /* One display's cached sink. Production stores 32 of these on the device. */
 struct nv_rs_kms_dp_sink {
 	uint8_t state;
+	uint8_t connected;
 	uint8_t bw;
 	uint8_t lanes;
 	uint8_t dpcd_rev;
@@ -63,6 +65,8 @@ struct nv_rs_kms_dp_sink {
 	uint8_t phy_dpcd_ok;
 	uint8_t phy_rm;
 	uint8_t phy_rm_ok;
+	uint8_t edid_war_valid;
+	uint8_t bypass_dpcd_off;
 	uint16_t wake_timeout_ms;
 };
 
@@ -196,6 +200,27 @@ static inline uint16_t kms_dp_power_timeout_ms(bool on, uint16_t wake_timeout_ms
 	uint16_t ms = on ? wake_timeout_ms : 0U;
 
 	return ms < 2U ? 2U : ms;
+}
+
+/* Stock dp_edid.h:129-143 & dp_wardatabase.cpp:250,273,395,401:
+ * ManufID = (edid[9] << 8) | edid[8], ProductID = (edid[11] << 8) | edid[10].
+ * AUO 0x109B/0x119B (Bug 1792962) and HP Z1 G2 0x192F (Bug 1643712) set
+ * WARFlags.disableDpcdPowerOff so DPMS OFF returns early without writing
+ * DPCD 0x00600 or powering down the main link. */
+static inline bool kms_dp_edid_bypass_dpcd_power_off(const uint8_t *edid,
+						     uint32_t len)
+{
+	uint16_t manuf_id, product_id;
+
+	if (!edid || len < 12U)
+		return false;
+	manuf_id = (uint16_t)(((uint16_t)edid[9] << 8) | (uint16_t)edid[8]);
+	product_id = (uint16_t)(((uint16_t)edid[11] << 8) | (uint16_t)edid[10]);
+	if (manuf_id == 0xAF06U && (product_id == 0x109BU || product_id == 0x119BU))
+		return true;
+	if (manuf_id == 0xF022U && product_id == 0x192FU)
+		return true;
+	return false;
 }
 
 #endif

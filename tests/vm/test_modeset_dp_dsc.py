@@ -46,6 +46,9 @@ static void pr_info(const char *fmt, ...) {
 static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define pr_warn_ratelimited pr_info
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
+#define usleep_range(lo, hi) ((void)(lo), (void)(hi))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define ktime_get_boottime_ns() 0ULL
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
 struct mutex { bool held; };
@@ -89,8 +92,10 @@ struct nv_rs_modeset_dma_buf {
 
 struct nv_rs_kms_device {
     u32 h_client;
+    bool removing;
     bool dp_manual_enabled;
     bool dp_uhbr_capable;
+    u32 edp_dpy_mask;
     struct {
         u32 core_channel_class;
         u32 rm_abi_flags;
@@ -2110,6 +2115,7 @@ struct nv_rs_kms_head_state {
     u64  hw_cursor_handle_id;
     u32  hw_cursor_w;
     u32  hw_fb_format;
+    bool hw_10bpc;
     struct nv_rs_kms_mode_timings hw_mode;
     bool hw_win_off;
     bool crc_notifier_ready;
@@ -2389,8 +2395,12 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
+            extract_function(source, "static inline bool kms_dp_aux_is_ack("),
+            extract_function(source, "static inline bool kms_dp_aux_status_retryable("),
             extract_function(source, "static u32 kms_dp_aux_xfer_once_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
+            extract_function(source, "static u32 kms_dp_main_link_ctrl_gsp("),
+            extract_function(source, "static bool kms_dp_write_power_state_locked("),
             extract_function(source, "static bool kms_dp_configure_fec_gsp("),
             extract_function(source, "static bool kms_dp_set_sink_dsc_enable_gsp("),
             extract_function(source, "static bool kms_dp_clear_sink_fec_ready_gsp("),
@@ -3193,6 +3203,7 @@ int main(void) {{
         pending_fn = extract_function(
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
+        is_dp_sig_fn = extract_function(source, "static bool kms_connector_is_dp_signal(")
         query_fn = extract_function(source, "static int kms_query_connectors(")
         harness = f"""
 #include <assert.h>
@@ -3218,6 +3229,9 @@ typedef uint64_t u64;
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
 #define NV_RS_KMS_CONN_EDP                  3U
+#define NV_RS_OR_TYPE_SOR                   2U
+#define NVDISP_SOR_PROTO_DP_A               0x8U
+#define NVDISP_SOR_PROTO_DP_B               0x9U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3370,6 +3384,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     assert(cmd != NV0073_CMD_SYSTEM_GET_SUPPORTED && cmd != NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
     return 0U;
 }}
+
+{is_dp_sig_fn}
 
 {query_fn}
 
@@ -4392,7 +4408,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_head_state {{
     u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     int vblank_irq_slot;
@@ -5290,6 +5306,8 @@ int main(void) {{
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
+            extract_function(source, "static inline bool kms_dp_aux_is_ack("),
+            extract_function(source, "static inline bool kms_dp_aux_status_retryable("),
             extract_function(source, "static u32 kms_dp_aux_xfer_once_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
@@ -5332,6 +5350,8 @@ static struct mutex nv_rs_dp_sink_lock;
 #define NV_RS_KMS_CONN_DP    1U
 #define NV_RS_KMS_CONN_EDP   3U
 #define msleep(ms) ((void)(ms))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #include "dp_sink_caps.h"
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -5347,6 +5367,7 @@ struct nv_rs_kms_mode_timings {{
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
+    u32 dp_link_down_mask;
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
@@ -7161,7 +7182,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u32 cursor_surface_handle, lut_seq;

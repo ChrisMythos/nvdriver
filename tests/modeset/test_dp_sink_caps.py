@@ -19,7 +19,9 @@ HEADER = ROOT / "kernel-open/nvidia-modeset/dp_sink_caps.h"
 
 C_MAIN = r"""
 #include <assert.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "dp_sink_caps.h"
 
 int main(void) {
@@ -101,6 +103,31 @@ int main(void) {
     assert(kms_dp_power_timeout_ms(true, 1U) == 2U);
     assert(kms_dp_power_timeout_ms(true, 60U) == 60U);
     assert(kms_dp_power_timeout_ms(false, 60U) == 2U);
+
+    /* Stock EDID disableDpcdPowerOff WAR (dp_wardatabase.cpp:250,273,395,401). */
+    {
+        uint8_t edid[16];
+        memset(edid, 0, sizeof(edid));
+        assert(!kms_dp_edid_bypass_dpcd_power_off(NULL, 16U));
+        assert(!kms_dp_edid_bypass_dpcd_power_off(edid, 11U));
+        assert(!kms_dp_edid_bypass_dpcd_power_off(edid, 16U));
+
+        /* AUO (0xAF06): ManufID = (edid[9] << 8) | edid[8] */
+        edid[8] = 0x06U; edid[9] = 0xAFU;
+        edid[10] = 0x9BU; edid[11] = 0x10U; /* 0x109B */
+        assert(kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
+        edid[10] = 0x9BU; edid[11] = 0x11U; /* 0x119B */
+        assert(kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
+        edid[10] = 0x3CU; edid[11] = 0x10U; /* AUO 0x103C: unrelated WAR */
+        assert(!kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
+
+        /* HP (0xF022): ProductID 0x192F */
+        edid[8] = 0x22U; edid[9] = 0xF0U;
+        edid[10] = 0x2FU; edid[11] = 0x19U;
+        assert(kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
+        edid[10] = 0x30U; edid[11] = 0x19U;
+        assert(!kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
+    }
     return 0;
 }
 """
