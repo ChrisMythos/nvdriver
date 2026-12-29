@@ -2783,8 +2783,8 @@ Existing entries keep their original numbers.
   `CLIENT_AFTER_EDID` when it wins priority) and defers enforcing `EDID` and `CONSERVATIVE_DEFAULTS`.
   `nvkms_format_mode_info_string()` formats the canonical 48-byte `NvModeTimings` wire struct with stock clock rounding
   and scan flags, but widens refresh rounding to 64-bit arithmetic so extreme `RRx1k` inputs near `UINT32_MAX` do not
-  wrap, emits two concise rejection reasons instead of per-check stock messages, and omits IMP/viewport/DSC detail
-  lines. `nvkms_parse_info_string_req()` additionally rejects `u64` pointer+size wraparound at prep time (`-EPERM`),
+  wrap, emits concise rejection reasons (plus stock's interlaced HDMI 3D rejection) instead of all per-check stock
+  messages, and omits IMP/viewport/DSC detail lines. `nvkms_parse_info_string_req()` additionally rejects `u64` pointer+size wraparound at prep time (`-EPERM`),
   while pre-existing request-envelope validation (`nv_rs_nvkms_validate_mode*`), `copy_from_user`, and `kzalloc` return
   `-EINVAL` / `-EFAULT` / `-ENOMEM`.
 - **Why:** Standalone `nvidia_rs_modeset` does not yet allocate `NVC*73_DISP_CAPABILITIES` or invoke RM IMP; enforcing
@@ -2801,6 +2801,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvkms_mode_reply.h` (`nvkms_parse_info_string_req`, `nvkms_fill_mode_usage`,
   `nvkms_format_mode_info_string`, comment `stock divergence SD-4863`),
   `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_check_mode_validation`,
+  `nv_rs_modeset_validate_begin`, `nv_rs_modeset_validate_alloc_info`,
   `nv_rs_modeset_validate_mode_index`, `nv_rs_modeset_validate_mode`, comment `stock divergence SD-4863`),
   `src/nvidia/src/nvkms/modes.rs` (`extract_edid_sync_limits`).
 - **Status:** open.

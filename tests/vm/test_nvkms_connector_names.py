@@ -210,6 +210,7 @@ class ConnectorNamesTests(unittest.TestCase):
         val_ctx = code.index("struct nv_rs_modeset_validate_ctx {")
         copy_reply = code.index("static long nv_rs_modeset_copy_validate_reply(")
         val_begin = code.index("static long nv_rs_modeset_validate_begin(")
+        val_alloc = code.index("static int nv_rs_modeset_validate_alloc_info(")
         val_finish = code.index("static long nv_rs_modeset_validate_finish(")
         index_query = code.index("static long nv_rs_modeset_validate_mode_index(")
         parts = [MOCK, abi[start:end], releases, FIXTURE, code[helper:static_query],
@@ -221,6 +222,7 @@ class ConnectorNamesTests(unittest.TestCase):
                  code[val_ctx:code.index("\n};", val_ctx) + 3],
                  code[copy_reply:code.index("\n}", copy_reply) + 2],
                  code[val_begin:code.index("\n}", val_begin) + 2],
+                 code[val_alloc:code.index("\n}", val_alloc) + 2],
                  code[val_finish:code.index("\n}", val_finish) + 2],
                  code[index_query:code.index("\n}", index_query) + 2],
                  code[static_query:code.index("\n}", static_query) + 2],

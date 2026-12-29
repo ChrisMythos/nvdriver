@@ -13732,13 +13732,18 @@ static bool nv_rs_frequency_in_ranges(const u8 *ranges, u64 frequency)
 static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 						const u8 *resolved_syncs,
 						const struct nv_rs_nvkms_mode_timing *mt,
-						u64 pclk_hz, u32 refresh_mhz)
+						u64 pclk_hz, u32 refresh_mhz,
+						bool hdmi3d)
 {
 	u32 stereo_mode, dsc_mode, dsc_bpp, overrides;
 	u64 hsync_hz;
 	bool h_ok, v_ok;
 
 	if (!mv || !resolved_syncs || !mt || mt->htotal == 0 || mt->vtotal == 0)
+		return false;
+	/* Stock ValidateModeTimings (nvkms-modepool.c:1535-1539): unconditionally
+	 * reject interlaced frame-packed HDMI 3D modes. */
+	if (hdmi3d && (mt->flags & 0x10u))
 		return false;
 	if (nv_rs_nvkms_mode_validate(mt, 16384u, 16384u, 2400000u) != 0)
 		return false;
@@ -13917,6 +13922,9 @@ static long nv_rs_modeset_copy_validate_reply(u64 req_addr, u32 req_len,
 	return ok ? 0 : -EPERM;
 }
 
+/* Shared prep for VALIDATE_MODE_INDEX (cmd 7) and VALIDATE_MODE (cmd 8): preserves
+ * pre-existing -EINVAL/-EFAULT/-ENOMEM returns on envelope validation, request copy,
+ * and kernel allocations (stock divergence SD-4863). */
 static long nv_rs_modeset_validate_begin(struct nv_rs_modeset_file *f,
 					 const struct nv_rs_kms_ioctl_params *p,
 					 bool is_index, u32 abi,
@@ -13986,6 +13994,29 @@ static long nv_rs_modeset_validate_begin(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* Allocates the optional pInfoString staging buffer for both VALIDATE_MODE handlers,
+ * releasing all ctx resources (including a live kms_dev ref in cmd 8) on OOM
+ * (stock divergence SD-4863: returns -ENOMEM instead of stock -EPERM). */
+static int nv_rs_modeset_validate_alloc_info(struct nv_rs_modeset_validate_ctx *ctx)
+{
+	if (ctx->info_size == 0u)
+		return 0;
+	ctx->info_buf = kzalloc(ctx->info_size, GFP_KERNEL);
+	if (ctx->info_buf)
+		return 0;
+	if (ctx->kms_dev) {
+		kms_close_device(ctx->kms_dev);
+		ctx->kms_dev = NULL;
+	}
+	kfree(ctx->edid_buf);
+	ctx->edid_buf = NULL;
+	kfree(ctx->req_buf);
+	ctx->req_buf = NULL;
+	kfree(ctx->reply);
+	ctx->reply = NULL;
+	return -ENOMEM;
+}
+
 static long nv_rs_modeset_validate_finish(const struct nv_rs_kms_ioctl_params *p,
 					  u32 req_len, u32 reply_len, u32 info_len_off,
 					  struct nv_rs_modeset_validate_ctx *ctx,
@@ -14051,15 +14082,8 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		u32 wire_refresh_mhz = 0;
 		bool valid;
 
-		if (ctx.info_size > 0u) {
-			ctx.info_buf = kzalloc(ctx.info_size, GFP_KERNEL);
-			if (!ctx.info_buf) {
-				kfree(ctx.edid_buf);
-				kfree(ctx.req_buf);
-				kfree(ctx.reply);
-				return -ENOMEM;
-			}
-		}
+		if (nv_rs_modeset_validate_alloc_info(&ctx))
+			return -ENOMEM;
 		nv_rs_modeset_encode_nv_mode_timings(wire_timings, &mt);
 		memcpy(&wire_pclk_hz, wire_timings + 0u, sizeof(wire_pclk_hz));
 		memcpy(&wire_refresh_mhz, wire_timings + 8u, sizeof(wire_refresh_mhz));
@@ -14069,7 +14093,8 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		valid = color_ok &&
 			nv_rs_modeset_check_mode_validation(ctx.req_buf + 12u,
 							    ctx.reply + NVKMS_VAL_IDX_REP_VALID_SYNCS,
-							    &mt, wire_pclk_hz, wire_refresh_mhz);
+							    &mt, wire_pclk_hz, wire_refresh_mhz,
+							    false);
 		ctx.reply[0] = 0u; /* end = FALSE */
 		ctx.reply[1] = valid ? 1u : 0u;
 		ctx.reply[236] = mt.preferred ? 1u : 0u;
@@ -14121,17 +14146,8 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 		return nv_rs_modeset_validate_finish(p, req_len, reply_len,
 						     NVKMS_VAL_MODE_REP_INFO_LEN, &ctx, false);
 
-	if (ctx.info_size > 0u) {
-		ctx.info_buf = kzalloc(ctx.info_size, GFP_KERNEL);
-		if (!ctx.info_buf) {
-			kms_close_device(ctx.kms_dev);
-			ctx.kms_dev = NULL;
-			kfree(ctx.edid_buf);
-			kfree(ctx.req_buf);
-			kfree(ctx.reply);
-			return -ENOMEM;
-		}
-	}
+	if (nv_rs_modeset_validate_alloc_info(&ctx))
+		return -ENOMEM;
 
 	/* Stock NvKmsValidateModeRequest: modeValidation at +12 (176 B), mode (NvKmsMode: 48 B
 	 * NvModeTimings + 32 B name) at mode_at, infoStringSize and pInfoString after it. */
@@ -14147,9 +14163,7 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	memcpy(&vse, ctx.req_buf + mode_at + 26u, 2);
 	memcpy(&vt, ctx.req_buf + mode_at + 28u, 2);
 	{
-		u64 pclk_khz = (pclk_hz <= (~(u64)0) - 500ULL) ?
-			       div_u64(pclk_hz + 500ULL, 1000u) :
-			       div_u64(pclk_hz, 1000u);
+		u64 pclk_khz = nvkms_hz_to_khz(pclk_hz);
 
 		mt.pixel_clock_khz = (pclk_khz > 2400000ULL) ? 0u : (u32)pclk_khz;
 	}
@@ -14172,35 +14186,42 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	if (ctx.req_buf[mode_at + 39u])
 		mt.flags |= 0x08u;
 
-	nvkms_fill_valid_syncs(ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
-			       ctx.req_buf + 12u + NVKMS_MV_VALID_SYNCS_OFF,
-			       ctx.edid_limits);
-	timings_valid = (mt.pixel_clock_khz != 0u) &&
-			nv_rs_modeset_check_mode_validation(ctx.req_buf + 12u,
-							    ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
-							    &mt, pclk_hz, mt.refresh_mhz);
-	color_valid = true;
-	if (timings_valid && abi != NV_RS_KMS_CLIENT_580 &&
-	    (ctx.req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 4u] ||
-	     ctx.req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 12u]))
-		color_valid = nv_rs_modeset_output_color_valid(
-			ctx.kms_dev, &ctx.ci, ctx.edid_buf, ctx.edid_len,
-			ctx.req_buf + NV_RS_KMS_OUTPUT_COLOR_AT, &mt);
-	kms_close_device(ctx.kms_dev);
-	ctx.kms_dev = NULL;
+	{
+		const bool hdmi3d = ctx.req_buf[mode_at + 40u] != 0u;
+		const bool interlaced_hdmi3d = hdmi3d && ((mt.flags & 0x10u) != 0u);
 
-	/* Exact 580/615/620 NvKmsValidateModeReply:
-	 * +0 valid(u8), +4 validSyncs(148 B), +152 infoStringLenWritten(u32),
-	 * +160 modeUsage(192 B). */
-	valid = timings_valid && color_valid;
-	ctx.reply[0] = valid ? 1u : 0u;
-	nvkms_fill_validate_reply_tail(
-		ctx.reply, NVKMS_VAL_MODE_REP_INFO_LEN, NVKMS_VAL_MODE_REP_MODE_USAGE,
-		ctx.req_buf + 12u, ctx.core_class, valid, ctx.req_buf + mode_at,
-		ctx.info_buf, ctx.info_size, false,
-		!timings_valid ? "Mode validation constraints failed" :
-				 "Requested output color is unsupported",
-		&ctx.info_len_written);
+		nvkms_fill_valid_syncs(ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
+				       ctx.req_buf + 12u + NVKMS_MV_VALID_SYNCS_OFF,
+				       ctx.edid_limits);
+		timings_valid = (mt.pixel_clock_khz != 0u) &&
+				nv_rs_modeset_check_mode_validation(ctx.req_buf + 12u,
+								    ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
+								    &mt, pclk_hz, mt.refresh_mhz,
+								    hdmi3d);
+		color_valid = true;
+		if (timings_valid && abi != NV_RS_KMS_CLIENT_580 &&
+		    (ctx.req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 4u] ||
+		     ctx.req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 12u]))
+			color_valid = nv_rs_modeset_output_color_valid(
+				ctx.kms_dev, &ctx.ci, ctx.edid_buf, ctx.edid_len,
+				ctx.req_buf + NV_RS_KMS_OUTPUT_COLOR_AT, &mt);
+		kms_close_device(ctx.kms_dev);
+		ctx.kms_dev = NULL;
+
+		/* Exact 580/615/620 NvKmsValidateModeReply:
+		 * +0 valid(u8), +4 validSyncs(148 B), +152 infoStringLenWritten(u32),
+		 * +160 modeUsage(192 B). */
+		valid = timings_valid && color_valid;
+		ctx.reply[0] = valid ? 1u : 0u;
+		nvkms_fill_validate_reply_tail(
+			ctx.reply, NVKMS_VAL_MODE_REP_INFO_LEN, NVKMS_VAL_MODE_REP_MODE_USAGE,
+			ctx.req_buf + 12u, ctx.core_class, valid, ctx.req_buf + mode_at,
+			ctx.info_buf, ctx.info_size, false,
+			interlaced_hdmi3d ? "Interlaced frame packed HDMI 3D modes are not supported" :
+			!timings_valid ? "Mode validation constraints failed" :
+					 "Requested output color is unsupported",
+			&ctx.info_len_written);
+	}
 
 	return nv_rs_modeset_validate_finish(p, req_len, reply_len,
 					     NVKMS_VAL_MODE_REP_INFO_LEN, &ctx, true);

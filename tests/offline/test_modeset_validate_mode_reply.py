@@ -522,8 +522,10 @@ int main(void)
         check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 151985U, 151985U);
         check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 99990U, 99990U);
 
-        /* Interlaced 1920x1080i @ 60.000 Hz: cmd 7 & cmd 8 agree on 33750 Hz / 60000 mHz,
-         * and cmd 7 logs wire vTotal=1124 (not 1125) and "Extra            : Interlace". */
+        /* Interlaced 1920x1080i @ 60.000 Hz on HDMI (isolated from DP interlaced transport
+         * eligibility): cmd 7 & cmd 8 agree on 33750 Hz / 60000 mHz, and cmd 7 logs wire
+         * vTotal=1124 (not 1125) and "Extra            : Interlace". */
+        file.dev.conns[1].type = NV_RS_KMS_CONN_HDMI;
         set_interlaced_1080i_fixture();
         memset(buf, 0, sizeof(buf));
         memset(info_str, 0x5a, sizeof(info_str));
@@ -545,6 +547,56 @@ int main(void)
         assert(vbuf[0x120U] == 1U);
         check_sync_range(vbuf + 0x120U + 4U + 4U, 2U, 1U, 33750U, 33750U);
         check_sync_range(vbuf + 0x120U + 4U + 76U, 2U, 1U, 60000U, 60000U);
+
+        /* MAJOR 1: Rejected whole EDID (mock limits all 0) lets CLIENT_AFTER_EDID win and
+         * reject a 60 Hz mode outside V 70-80 Hz (valid=0, all 192 usage bytes 0) on both
+         * cmd 7 and cmd 8; whereas an eligible EDID 1.4 (continuous-freq bit clear) with
+         * inverted nonzero endpoints [30000, 80000, 120000, 50000] still selects EDID without
+         * imposing an extra min <= max rejection (nvkms-dpy.c:1083-1091). */
+        mock_edid_limits[0] = 0U; mock_edid_limits[1] = 0U;
+        mock_edid_limits[2] = 0U; mock_edid_limits[3] = 0U;
+        memset(buf, 0, sizeof(buf));
+        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
+        wr32(buf + 12U + 12U + 76U + 0U, 3U); /* CLIENT_AFTER_EDID */
+        wr32(buf + 12U + 12U + 76U + 4U, 1U);
+        wr32(buf + 12U + 12U + 76U + 8U, 80000U);
+        wr32(buf + 12U + 12U + 76U + 12U, 70000U);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+        assert(buf[0xd0U + 1U] == 0U);
+        check_sync_range(buf + 0xd0U + 88U + 76U, 3U, 1U, 70000U, 80000U);
+        for (u32 j = 0U; j < 192U; j++)
+            assert(buf[0xd0U + 312U + j] == 0U);
+
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        wr32(vbuf + 12U + 12U + 76U + 0U, 3U);
+        wr32(vbuf + 12U + 12U + 76U + 4U, 1U);
+        wr32(vbuf + 12U + 12U + 76U + 8U, 80000U);
+        wr32(vbuf + 12U + 12U + 76U + 12U, 70000U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 60000U,
+                                1920U, 2008U, 2052U, 2200U,
+                                1080U, 1084U, 1089U, 1125U,
+                                0U, 0U, 1U, 0U, 1U, 0U, 0U);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 0U);
+        check_sync_range(vbuf + 0x120U + 4U + 76U, 3U, 1U, 70000U, 80000U);
+        for (u32 j = 0U; j < 192U; j++)
+            assert(vbuf[0x120U + 160U + j] == 0U);
+
+        mock_edid_limits[0] = 30000U; mock_edid_limits[1] = 80000U;
+        mock_edid_limits[2] = 120000U; mock_edid_limits[3] = 50000U;
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+        assert(buf[0xd0U + 1U] == 1U);
+        check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 30000U, 80000U);
+        check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 120000U, 50000U);
+        check_usage_layer(buf + 0xd0U + 312U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 1U);
+        check_sync_range(vbuf + 0x120U + 4U + 4U, 2U, 1U, 30000U, 80000U);
+        check_sync_range(vbuf + 0x120U + 4U + 76U, 2U, 1U, 120000U, 50000U);
+        check_usage_layer(vbuf + 0x120U + 160U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+        file.dev.conns[1].type = NV_RS_KMS_CONN_DP;
     }
 
     /* 4. validSyncs resolution before enforcement (MAJOR 2) & tail preservation (MINOR 5). */
@@ -848,20 +900,47 @@ int main(void)
         assert(strstr(info_str, "  Pixel Clock      : 148.51 MHz\n") != NULL);
         assert(strstr(info_str, "  Extra            : DoubleScan\n") != NULL);
 
-        /* Interlace + DoubleScan + HDMI 3D (clock halved to 74.25 MHz (HDMI 3D)). */
+        /* MAJOR 2: Interlaced frame-packed HDMI 3D is unconditionally rejected (both with
+         * DoubleScan set and clear): ioctl succeeds, valid=0, all 192 usage bytes 0, timing
+         * summary retained, and stock rejection line logged (nvkms-modepool.c:1535-1539). */
+        for (u8 dscan = 0U; dscan <= 1U; dscan++) {
+            memset(vbuf, 0, sizeof(vbuf));
+            memset(info_str, 0x5a, sizeof(info_str));
+            wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+            seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 47952U,
+                                    1920U, 2008U, 2052U, 2200U,
+                                    1080U, 1084U, 1089U, 1125U,
+                                    1U, dscan, 1U, 0U, 1U, 0U, 1U);
+            wr32(vbuf + 0x120U - 16U, (u32)sizeof(info_str));
+            wr64(vbuf + 0x120U - 8U, (u64)(uintptr_t)info_str);
+            assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+            assert(vbuf[0x120U] == 0U);
+            for (u32 j = 0U; j < 192U; j++)
+                assert(vbuf[0x120U + 160U + j] == 0U);
+            assert(strstr(info_str, "1920 x 1080 @ 48 Hz (HDMI 3D)\n") != NULL);
+            assert(strstr(info_str, "  Pixel Clock      : 74.25 MHz (HDMI 3D)\n") != NULL);
+            assert(strstr(info_str, dscan ? "  Extra            : Interlace DoubleScan\n"
+                                          : "  Extra            : Interlace\n") != NULL);
+            assert(strstr(info_str, "Mode is rejected: Interlaced frame packed HDMI 3D modes are not supported.\n") != NULL);
+        }
+
+        /* Progressive HDMI 3D: valid=1, layers populated, pixel clock halved to 74.25 MHz (HDMI 3D). */
         memset(vbuf, 0, sizeof(vbuf));
         memset(info_str, 0x5a, sizeof(info_str));
         wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
-        seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 47952U,
+        seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 24000U,
                                 1920U, 2008U, 2052U, 2200U,
                                 1080U, 1084U, 1089U, 1125U,
-                                1U, 1U, 1U, 0U, 1U, 0U, 1U);
+                                0U, 0U, 1U, 0U, 1U, 0U, 1U);
         wr32(vbuf + 0x120U - 16U, (u32)sizeof(info_str));
         wr64(vbuf + 0x120U - 8U, (u64)(uintptr_t)info_str);
         assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-        assert(strstr(info_str, "1920 x 1080 @ 48 Hz (HDMI 3D)\n") != NULL);
+        assert(vbuf[0x120U] == 1U);
+        for (u32 layer = 0U; layer < 8U; layer++)
+            check_usage_layer(vbuf + 0x120U + 160U, layer, 1U, 1024U, 1U, 0x9ffffefffULL);
+        assert(strstr(info_str, "1920 x 1080 @ 24 Hz (HDMI 3D)\n") != NULL);
         assert(strstr(info_str, "  Pixel Clock      : 74.25 MHz (HDMI 3D)\n") != NULL);
-        assert(strstr(info_str, "  Extra            : Interlace DoubleScan\n") != NULL);
+        assert(strstr(info_str, "Mode is rejected") == NULL);
 
         /* 615 ABI rejected output color: valid=0, modeUsage zeroed, infoString explains rejection. */
         {
@@ -919,6 +998,7 @@ class ValidateModeReplyTests(unittest.TestCase):
             "static bool nv_rs_modeset_output_color_valid(",
             "static long nv_rs_modeset_copy_validate_reply(",
             "static long nv_rs_modeset_validate_begin(",
+            "static int nv_rs_modeset_validate_alloc_info(",
             "static long nv_rs_modeset_validate_finish(",
             "static long nv_rs_modeset_validate_mode_index(",
             "static long nv_rs_modeset_validate_mode(",

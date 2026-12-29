@@ -181,6 +181,7 @@ class OutputColorTests(unittest.TestCase):
             "static bool nv_rs_modeset_output_color_valid(",
             "static long nv_rs_modeset_copy_validate_reply(",
             "static long nv_rs_modeset_validate_begin(",
+            "static int nv_rs_modeset_validate_alloc_info(",
             "static long nv_rs_modeset_validate_finish(",
             "static long nv_rs_modeset_validate_mode(",
         ))

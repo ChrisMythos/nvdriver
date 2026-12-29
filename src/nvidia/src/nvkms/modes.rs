@@ -208,6 +208,19 @@ const ESTABLISHED_DMT: [(u16, NvkmsModeTiming); 12] = {
     ]
 };
 
+fn edid_block_checksum_valid(block: &[u8]) -> bool {
+    if block.len() < 128 {
+        return false;
+    }
+    let mut sum: u8 = 0;
+    let mut i = 0;
+    while i < 128 {
+        sum = sum.wrapping_add(block[i]);
+        i += 1;
+    }
+    sum == 0
+}
+
 /// Validates a 128-byte EDID base block header and checksum.
 pub fn edid_base_block_valid(edid: &[u8]) -> bool {
     if edid.len() < 128 {
@@ -221,13 +234,7 @@ pub fn edid_base_block_valid(edid: &[u8]) -> bool {
         }
         i += 1;
     }
-    let mut sum: u8 = 0;
-    i = 0;
-    while i < 128 {
-        sum = sum.wrapping_add(edid[i]);
-        i += 1;
-    }
-    sum == 0
+    edid_block_checksum_valid(edid)
 }
 
 /// Rounds the refresh rate to the nearest milli-Hz from the pixel clock (kHz) and raster totals.
@@ -287,6 +294,27 @@ fn detailed_raster(
     edid_raster(clock, horizontal, vertical, flags)
 }
 
+/// Decodes addressable `(hactive, vactive)` from an 18-byte DTD after subtracting
+/// borders, returning `None` for zero-clock, `0x01`-filled empty blocks, or non-positive
+/// visible dimensions (stock `parseEdidDetailedTimingDescriptor`, `nvt_edid.c:530-548`).
+fn dtd_visible_dimensions(dtd: &[u8]) -> Option<(u32, u32)> {
+    if dtd.len() < 18 {
+        return None;
+    }
+    let pclk_10khz = crate::le::idx::u16(dtd, 0);
+    if pclk_10khz == 0 || (pclk_10khz == 0x0101 && dtd[2] == 1 && dtd[3] == 1 && dtd[4] == 1) {
+        return None;
+    }
+    let raw_hactive = (dtd[2] as u32) | (((dtd[4] as u32) & 0xf0) << 4);
+    let raw_vactive = (dtd[5] as u32) | (((dtd[7] as u32) & 0xf0) << 4);
+    let hactive = raw_hactive.checked_sub(2 * (dtd[15] as u32))?;
+    let vactive = raw_vactive.checked_sub(2 * (dtd[16] as u32))?;
+    if hactive == 0 || vactive == 0 {
+        return None;
+    }
+    Some((hactive, vactive))
+}
+
 /// Decodes an 18-byte EDID Detailed Timing Descriptor (DTD) into `NvkmsModeTiming`.
 pub fn parse_dtd(
     dtd: &[u8],
@@ -294,27 +322,12 @@ pub fn parse_dtd(
     fallback_h_mm: u32,
     preferred: bool,
 ) -> Option<NvkmsModeTiming> {
-    if dtd.len() < 18 {
-        return None;
-    }
-    let pclk_10khz = crate::le::idx::u16(dtd, 0) as u32;
-    if pclk_10khz == 0 || (pclk_10khz == 0x0101 && dtd[2] == 1 && dtd[3] == 1 && dtd[4] == 1) {
-        return None;
-    }
-    let pixel_clock_khz = pclk_10khz * 10;
-    let raw_hactive = (dtd[2] as u32) | (((dtd[4] as u32) & 0xf0) << 4);
+    let (hactive, vactive) = dtd_visible_dimensions(dtd)?;
+    let pixel_clock_khz = (crate::le::idx::u16(dtd, 0) as u32) * 10;
     let hblank = (dtd[3] as u32) | (((dtd[4] as u32) & 0x0f) << 8);
-    let raw_vactive = (dtd[5] as u32) | (((dtd[7] as u32) & 0xf0) << 4);
     let vblank = (dtd[6] as u32) | (((dtd[7] as u32) & 0x0f) << 8);
-    let hborder = dtd[15] as u32;
-    let vborder = dtd[16] as u32;
-    let hactive = raw_hactive.checked_sub(2 * hborder)?;
-    let vactive = raw_vactive.checked_sub(2 * vborder)?;
-    if hactive == 0 || vactive == 0 {
-        return None;
-    }
-    let htotal = raw_hactive + hblank;
-    let vtotal = raw_vactive + vblank;
+    let htotal = hactive + 2 * (dtd[15] as u32) + hblank;
+    let vtotal = vactive + 2 * (dtd[16] as u32) + vblank;
     let hsync_off = (dtd[8] as u32) | (((dtd[11] as u32) & 0xc0) << 2);
     let hsync_width = (dtd[9] as u32) | (((dtd[11] as u32) & 0x30) << 4);
     let vsync_off = (((dtd[10] as u32) & 0xf0) >> 4) | (((dtd[11] as u32) & 0x0c) << 2);
@@ -341,7 +354,7 @@ pub fn parse_dtd(
 
     let hsync_start = hactive + hsync_off;
     let vsync_start = vactive + vsync_off;
-    let timing = NvkmsModeTiming {
+    let mut timing = NvkmsModeTiming {
         preferred: u8::from(preferred),
         width_mm: if w_mm != 0 { w_mm } else { fallback_w_mm },
         height_mm: if h_mm != 0 { h_mm } else { fallback_h_mm },
@@ -361,6 +374,14 @@ pub fn parse_dtd(
             flags,
         )
     };
+    if (flags & MODE_FLAG_INTERLACE) != 0 && htotal != 0 && vtotal != 0 {
+        // Stock parseEdidDetailedTimingDescriptor (nvt_edid.c:599-614) truncates the
+        // average field pixel count to an integer before rounding via axb_div_c.
+        let field_pixels =
+            ((htotal as u64) * (vtotal as u64) + (htotal as u64) * ((vtotal as u64) + 1)) / 2;
+        let num = (pixel_clock_khz as u64) * 1_000_000u64;
+        timing.refresh_mhz = ((num + field_pixels / 2) / field_pixels) as u32;
+    }
     if validate_mode_timing(
         &timing,
         MAX_DISPLAY_WIDTH,
@@ -1500,17 +1521,91 @@ impl<'a> EdidTimings<'a> {
     }
 }
 
+/// Checks whole-EDID eligibility matching stock 580.178.04 `ValidateEdid()`
+/// (`nvkms-dpy.c:1299-1412`) and `NvTiming_EDIDValidationMask(..., TRUE)`
+/// (`nvt_edid.c:2088-2244`), masking off `NVT_EDID_VALIDATION_ERR_EXT_DTD`.
+fn edid_eligible_for_limits(edid: &[u8]) -> bool {
+    if !edid_base_block_valid(edid) || edid[18] != 1 {
+        return false;
+    }
+    let version = ((edid[18] as u16) << 8) | (edid[19] as u16);
+    if version == 0x0103 || (version == 0x0104 && (edid[24] & 1) != 0) {
+        let mut slot = 0usize;
+        while slot < 4 {
+            let off = 54 + slot * 18;
+            if edid[off] == 0 && edid[off + 1] == 0 && edid[off + 2] == 0 && edid[off + 3] == 0xfd {
+                let rsvd2 = edid[off + 4];
+                let min_v_off = if (rsvd2 & 0x01) != 0 { 255u32 } else { 0u32 };
+                let max_v_off = if (rsvd2 & 0x02) != 0 { 255u32 } else { 0u32 };
+                let min_h_off = if (rsvd2 & 0x04) != 0 { 255u32 } else { 0u32 };
+                let max_h_off = if (rsvd2 & 0x08) != 0 { 255u32 } else { 0u32 };
+                let min_v_raw = edid[off + 5] as u32;
+                let max_v_raw = edid[off + 6] as u32;
+                let min_h_raw = edid[off + 7] as u32;
+                let max_h_raw = edid[off + 8] as u32;
+                if min_v_raw + min_v_off > max_v_raw + max_v_off
+                    || min_h_raw + min_h_off > max_h_raw + max_h_off
+                    || max_v_raw == 0
+                    || max_h_raw == 0
+                {
+                    return false;
+                }
+                break;
+            }
+            slot += 1;
+        }
+    }
+
+    let ext_count = edid[126] as usize;
+    if (ext_count + 1) * 128 > edid.len() {
+        return false;
+    }
+
+    let mut slot = 0usize;
+    while slot < 4 {
+        let dtd = &edid[54 + slot * 18..54 + (slot + 1) * 18];
+        if crate::le::idx::u16(dtd, 0) != 0 {
+            if dtd_visible_dimensions(dtd).is_none() {
+                return false;
+            }
+        } else if dtd[2] != 0 {
+            return false;
+        }
+        slot += 1;
+    }
+
+    let mut ext_idx = 1usize;
+    while ext_idx <= ext_count {
+        let ext = &edid[ext_idx * 128..(ext_idx + 1) * 128];
+        match ext[0] {
+            // get861ExtInfo(ext, 128, NULL) + CTA checksum; invalid ext DTDs are masked.
+            0x02 if ext[1] < 1
+                || (ext[2] >= 1 && ext[2] <= 3)
+                || !edid_block_checksum_valid(ext) =>
+            {
+                return false;
+            }
+            0x10 | 0x70 if !edid_block_checksum_valid(ext) => return false,
+            _ => {}
+        }
+        ext_idx += 1;
+    }
+    true
+}
+
 /// Extracts EDID HSync (Hz) and VRefresh (1/1000 Hz) limits `[min_h, max_h, min_v, max_v]`
-/// matching stock 580.178.04 `NvTiming_CalculateEDIDLimits` (`nvt_edid.c:3005-3077`) and
+/// matching stock 580.178.04 `ValidateEdid` (`nvkms-dpy.c:1299-1412`),
+/// `NvTiming_CalculateEDIDLimits` (`nvt_edid.c:3005-3077`), and
 /// `parseEdidLongDisplayDescriptor` (`nvt_edid.c:707-740`).
 ///
-/// Reuses [`EdidTimings`] so interlaced DTD half-lines, border checks, empty `0x01` skips,
-/// and extension-block timings match `validate_mode_index_from_edid` exactly.
+/// Whole-EDID eligibility runs before endpoint extraction so invalid EDIDs cannot displace
+/// a `CLIENT_AFTER_EDID` fallback; once an EDID is eligible, individual nonzero endpoints
+/// are returned without an extra `min <= max` rejection (`nvkms-dpy.c:1083-1091`).
 pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
-    let timings = EdidTimings::from_edid(edid)?;
-    if edid[18] != 1 {
+    if !edid_eligible_for_limits(edid) {
         return None;
     }
+    let timings = EdidTimings::from_edid(edid)?;
     let mut min_h = u32::MAX;
     let mut max_h = 0u32;
     let mut min_v = u32::MAX;
@@ -1579,12 +1674,12 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
         slot += 1;
     }
 
-    let (out_min_h, out_max_h) = if min_h != u32::MAX && max_h != 0 && min_h <= max_h {
+    let (out_min_h, out_max_h) = if min_h != u32::MAX && min_h != 0 && max_h != 0 {
         (min_h, max_h)
     } else {
         (0, 0)
     };
-    let (out_min_v, out_max_v) = if min_v != u32::MAX && max_v != 0 && min_v <= max_v {
+    let (out_min_v, out_max_v) = if min_v != u32::MAX && min_v != 0 && max_v != 0 {
         (min_v, max_v)
     } else {
         (0, 0)
@@ -3437,7 +3532,7 @@ mod tests {
             dst[17] = flags;
         }
 
-        // 1. Single interlaced 1920x1080i DTD (74.25 MHz, 2200 x 562 field lines -> 60000 mHz).
+        // 1. Clean single interlaced 1920x1080i DTD (74.25 MHz, 2200 x 562 field -> 60000 mHz).
         let mut edid = [0u8; 128];
         edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
         edid[18] = 1;
@@ -3455,11 +3550,52 @@ mod tests {
             5,
             0x9e,
         );
-        // Empty 0x01 descriptor in slot 1 is skipped (nvt_edid.c:531-533).
-        edid[72..90].fill(1);
-        // Excessive border DTD in slot 2 is rejected (nvt_edid.c:537-545).
+        // Valid dummy display descriptors (tag 0x10) in unused slots.
+        edid[72..76].copy_from_slice(&[0, 0, 0, 0x10]);
+        edid[90..94].copy_from_slice(&[0, 0, 0, 0x10]);
+        edid[108..112].copy_from_slice(&[0, 0, 0, 0x10]);
+        update_block_checksum(&mut edid);
+
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        assert_eq!(mode.refresh_mhz, 60_000);
+        assert_eq!(
+            extract_edid_sync_limits(&edid),
+            Some([33_750, 33_750, 60_000, 60_000])
+        );
+
+        // 1b. Odd HTotal interlaced DTD (73.70 MHz, 2201 x 562 field) truncates average field
+        //     pixels to 1,238,062 before rounding -> 59,529 mHz (nvt_edid.c:598-614).
+        let mut odd_edid = edid;
         encode_dtd(
-            &mut edid[90..108],
+            &mut odd_edid[54..72],
+            7370,
+            1920,
+            281,
+            540,
+            22,
+            88,
+            44,
+            2,
+            5,
+            0x9e,
+        );
+        update_block_checksum(&mut odd_edid);
+        assert_eq!(validate_mode_index_from_edid(&odd_edid, 0, &mut mode), 0);
+        assert_eq!(mode.refresh_mhz, 59_529);
+        assert_eq!(
+            extract_edid_sync_limits(&odd_edid),
+            Some([33_485, 33_485, 59_529, 59_529])
+        );
+
+        // 1c. Separate malformed base-block fixture: low-level parse_dtd / mode enumeration skips
+        //     0x01 empty blocks and excessive borders, but whole-EDID eligibility rejects them
+        //     (nvt_edid.c:531-545, 2148-2169).
+        let mut bad_base = edid;
+        bad_base[72..90].fill(1); // empty 0x01 descriptor
+        encode_dtd(
+            &mut bad_base[90..108],
             14850,
             100,
             100,
@@ -3471,17 +3607,17 @@ mod tests {
             2,
             0x1e,
         );
-        edid[90 + 15] = 50; // 2 * hborder == raw_hactive -> hvisible == 0
-        update_block_checksum(&mut edid);
+        bad_base[90 + 15] = 50; // 2 * hborder == raw_hactive -> hvisible == 0
+        update_block_checksum(&mut bad_base);
+        assert_eq!(validate_mode_index_from_edid(&bad_base, 0, &mut mode), 0);
+        assert_eq!(validate_mode_index_from_edid(&bad_base, 1, &mut mode), 1);
+        assert_eq!(extract_edid_sync_limits(&bad_base), None);
 
-        let mut mode = NvkmsModeTiming::default();
-        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
-        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
-        assert_eq!(mode.refresh_mhz, 60_000);
-        assert_eq!(
-            extract_edid_sync_limits(&edid),
-            Some([33_750, 33_750, 60_000, 60_000])
-        );
+        // Display descriptor with nonzero rsvd byte (byte 2) fails strong base validation.
+        let mut bad_rsvd = edid;
+        bad_rsvd[74] = 1;
+        update_block_checksum(&mut bad_rsvd);
+        assert_eq!(extract_edid_sync_limits(&bad_rsvd), None);
 
         // 2. EDID 1.4 0xFD with upper nibble set (0x1e): stock still applies low 4 bits.
         edid[72..90].fill(0);
@@ -3505,8 +3641,12 @@ mod tests {
             Some([152_000, 152_000, 48_000, 100_000])
         );
 
-        // 4. One-axis 0xFD descriptor (zero H endpoints, valid V endpoints) overrides V independently
-        //    and keeps DTD H limits (nvt_edid.c:3051-3074).
+        // 4. Same 0xFD (V 50-120, H 0-0, no offsets) across EDID 1.4 bit-0 clear vs set vs EDID 1.3:
+        //    - EDID 1.4 bit 0 clear: strong range check skipped, V overridden & DTD H kept.
+        //    - EDID 1.4 bit 0 set (continuous frequency): strong check rejects whole EDID (None).
+        //    - EDID 1.3: strong check rejects whole EDID (None).
+        edid[19] = 4;
+        edid[24] = 0x00;
         edid[76] = 0x00;
         edid[77] = 50;
         edid[78] = 120;
@@ -3517,5 +3657,77 @@ mod tests {
             extract_edid_sync_limits(&edid),
             Some([33_750, 33_750, 50_000, 120_000])
         );
+
+        let mut edid_14_cont = edid;
+        edid_14_cont[24] = 0x01;
+        update_block_checksum(&mut edid_14_cont);
+        assert_eq!(extract_edid_sync_limits(&edid_14_cont), None);
+
+        let mut edid_13 = edid;
+        edid_13[19] = 3;
+        edid_13[24] = 0x00;
+        update_block_checksum(&mut edid_13);
+        assert_eq!(extract_edid_sync_limits(&edid_13), None);
+
+        // 5. Inverted nonzero 0xFD (V 120-50, H 30-80):
+        //    - EDID 1.4 bit 0 clear: accepted & published verbatim without extra min <= max reject.
+        //    - EDID 1.4 bit 0 set / EDID 1.3: rejected by strong DRL check.
+        edid[77] = 120;
+        edid[78] = 50;
+        edid[79] = 30;
+        edid[80] = 80;
+        update_block_checksum(&mut edid);
+        assert_eq!(
+            extract_edid_sync_limits(&edid),
+            Some([30_000, 80_000, 120_000, 50_000])
+        );
+        let mut inv_14_cont = edid;
+        inv_14_cont[24] = 0x01;
+        update_block_checksum(&mut inv_14_cont);
+        assert_eq!(extract_edid_sync_limits(&inv_14_cont), None);
+        let mut inv_13 = edid;
+        inv_13[19] = 3;
+        update_block_checksum(&mut inv_13);
+        assert_eq!(extract_edid_sync_limits(&inv_13), None);
+
+        // 6. Extension checks: invalid extension DTD alone is masked (ValidateEdid accepts),
+        //    whereas truncated extension count or bad CTA checksum / offset rejects.
+        let mut ext_edid = [0u8; 256];
+        ext_edid[..128].copy_from_slice(&edid);
+        ext_edid[77] = 50;
+        ext_edid[78] = 120;
+        ext_edid[126] = 1;
+        update_block_checksum((&mut ext_edid[..128]).try_into().unwrap());
+        assert_eq!(extract_edid_sync_limits(&ext_edid[..128]), None); // truncated
+        ext_edid[128] = 0x02; // CTA-861
+        ext_edid[129] = 0x03; // rev 3
+        ext_edid[130] = 4; // DTD offset 4
+
+        // Excessive-border DTD inside CTA extension block -> ERR_EXT_DTD is masked.
+        encode_dtd(
+            &mut ext_edid[132..150],
+            14850,
+            100,
+            100,
+            100,
+            20,
+            10,
+            10,
+            2,
+            2,
+            0x1e,
+        );
+        ext_edid[132 + 15] = 50;
+        update_block_checksum((&mut ext_edid[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&ext_edid),
+            Some([30_000, 80_000, 50_000, 120_000])
+        );
+        ext_edid[130] = 2; // invalid CTA DTD offset (1..=3)
+        update_block_checksum((&mut ext_edid[128..256]).try_into().unwrap());
+        assert_eq!(extract_edid_sync_limits(&ext_edid), None);
+        ext_edid[130] = 4;
+        ext_edid[255] = ext_edid[255].wrapping_add(1); // bad CTA checksum
+        assert_eq!(extract_edid_sync_limits(&ext_edid), None);
     }
 }

@@ -274,13 +274,25 @@ static inline bool nvkms_freq_ranges_valid(const uint8_t ranges[NVKMS_MODE_VAL_F
 	return true;
 }
 
+static inline uint64_t nvkms_hz_to_khz(uint64_t hz)
+{
+	return (hz <= (~(uint64_t)0) - 500ULL) ?
+	       nvkms_reply_div_u64(hz + 500ULL, 1000U) :
+	       nvkms_reply_div_u64(hz, 1000U);
+}
+
+static inline bool nvkms_sync_source_val_is_client(uint32_t source)
+{
+	return source == NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID ||
+	       source == NVKMS_SYNC_SOURCE_CLIENT_AFTER_EDID;
+}
+
 static inline bool nvkms_sync_source_is_client(const uint8_t ranges[NVKMS_MODE_VAL_FREQ_RANGES_SIZE])
 {
 	uint32_t source = 0U;
 
 	memcpy(&source, ranges, sizeof(source));
-	return source == NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID ||
-	       source == NVKMS_SYNC_SOURCE_CLIENT_AFTER_EDID;
+	return nvkms_sync_source_val_is_client(source);
 }
 
 /*
@@ -308,8 +320,7 @@ static inline void nvkms_resolve_freq_ranges(uint8_t ranges[NVKMS_MODE_VAL_FREQ_
 	uint32_t source = 0U;
 
 	memcpy(&source, ranges, sizeof(source));
-	if (source == NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID ||
-	    source == NVKMS_SYNC_SOURCE_CLIENT_AFTER_EDID) {
+	if (nvkms_sync_source_val_is_client(source)) {
 		if (!nvkms_freq_ranges_valid(ranges)) {
 			memset(ranges, 0, NVKMS_MODE_VAL_FREQ_RANGES_SIZE);
 			source = NVKMS_SYNC_SOURCE_NONE;
@@ -319,7 +330,9 @@ static inline void nvkms_resolve_freq_ranges(uint8_t ranges[NVKMS_MODE_VAL_FREQ_
 	if (source == NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID)
 		return;
 
-	if (!ignore_edid && edid_min != 0U && edid_max != 0U && edid_min <= edid_max) {
+	/* Stock DpySetValidSyncsHelper (nvkms-dpy.c:1083-1091) tests only nonzero
+	 * endpoints here; whole-EDID strong range validation runs earlier in Rust. */
+	if (!ignore_edid && edid_min != 0U && edid_max != 0U) {
 		nvkms_write_first_sync_range(ranges, NVKMS_SYNC_SOURCE_EDID,
 					     edid_min, edid_max);
 		return;
@@ -394,9 +407,7 @@ static inline uint32_t nvkms_format_mode_info_string(char *buf, uint32_t buf_siz
 	hdmi3d = wire[40] != 0U;
 
 	/* Stock HzToKHz ((hz + 500) / 1000) + NV_VA_DIV_1000_POINT_2 ((khz + 4) / 1000, ((khz + 4) % 1000) / 10). */
-	pclk_khz = (pclk_hz <= (~(uint64_t)0) - 500ULL) ?
-		   nvkms_reply_div_u64(pclk_hz + 500ULL, 1000U) :
-		   nvkms_reply_div_u64(pclk_hz, 1000U);
+	pclk_khz = nvkms_hz_to_khz(pclk_hz);
 	if (hdmi3d)
 		pclk_khz >>= 1;
 	pclk_adj = (pclk_khz <= (~(uint64_t)0) - 4ULL) ? (pclk_khz + 4ULL) : pclk_khz;
