@@ -10198,16 +10198,21 @@ mod tests {
         stat + u64::from(off)
     }
 
-    fn assert_owed_ctrl_failed_stale(gsp: &mut super::Ga10xGsp, seq: u32) {
+    fn assert_owed_ctrl_settled(gsp: &mut super::Ga10xGsp, seq: u32, expect_stale: bool) {
         assert!(gsp.test_owed_empty());
         assert_eq!(gsp.rpc_timeouts(), 0);
-        assert!(gsp.test_take_stale(super::function::GSP_RM_CONTROL, seq));
+        assert_eq!(
+            gsp.test_take_stale(super::function::GSP_RM_CONTROL, seq),
+            expect_stale
+        );
+    }
+
+    fn assert_owed_ctrl_failed_stale(gsp: &mut super::Ga10xGsp, seq: u32) {
+        assert_owed_ctrl_settled(gsp, seq, true);
     }
 
     fn assert_owed_ctrl_recovered_drained(gsp: &mut super::Ga10xGsp, seq: u32) {
-        assert!(gsp.test_owed_empty());
-        assert_eq!(gsp.rpc_timeouts(), 0);
-        assert!(!gsp.test_take_stale(super::function::GSP_RM_CONTROL, seq));
+        assert_owed_ctrl_settled(gsp, seq, false);
         assert!(!gsp.has_pending_msgq());
     }
 
@@ -10353,8 +10358,7 @@ mod tests {
 
         // Site 3 (explicit drain_events on empty ring).
         with_test_gmc_pci(&[(RM_RPC, &rec0)], |gsp| {
-            while gsp.take_posted_event().is_some() {}
-            let (t0, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+            let t0 = start_drained_owed_ctrl(gsp);
             assert!(gsp.has_pending_msgq());
             let _ = gsp.drain_events();
             assert_eq!(gsp.test_owed_done(), Some((t0, 0, Ok(0))));
@@ -10388,8 +10392,7 @@ mod tests {
         super::fw::wr32(&mut short_rec, 12, control).unwrap();
         super::fw::wr32(&mut short_rec, 24, 0).unwrap();
         with_test_gmc_pci(&[(RM_RPC, &short_rec)], |gsp| {
-            while gsp.take_posted_event().is_some() {}
-            let (t0, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+            let t0 = start_drained_owed_ctrl(gsp);
             assert_eq!(gsp.poll_owed_ctrl(t0), Some(Err(EIO)));
             assert!(gsp.test_owed_empty());
         });
@@ -10657,9 +10660,7 @@ mod tests {
                     }
                 }
                 gsp.shm_bytes = mapped;
-                assert!(gsp.test_owed_empty());
-                assert_eq!(gsp.rpc_timeouts(), 0);
-                assert!(gsp.test_take_stale(control, 0));
+                assert_owed_ctrl_failed_stale(gsp, 0);
                 assert_eq!(gsp.drain_events(), 0);
             });
         }
@@ -10696,9 +10697,7 @@ mod tests {
                         assert_eq!(gsp.poll_owed_ctrl(t), Some(Err(EIO)));
                     }
                 }
-                assert!(gsp.test_owed_empty());
-                assert_eq!(gsp.rpc_timeouts(), 0);
-                assert!(gsp.test_take_stale(control, 0));
+                assert_owed_ctrl_failed_stale(gsp, 0);
             });
         }
 
@@ -10724,8 +10723,7 @@ mod tests {
         for bad in [&trunc_rec, &oversized_rec] {
             // Background drain_events settles EIO before poll_owed_ctrl.
             with_test_gmc_pci(&[(RM_RPC, bad.as_slice())], |gsp| {
-                while gsp.take_posted_event().is_some() {}
-                let (t, _) = gsp.start_owed_rm_control(1, 2, 0x0080_2009, &[1]).unwrap();
+                let t = start_drained_owed_ctrl(gsp);
                 assert_eq!(gsp.drain_events(), 0);
                 assert_eq!(gsp.test_owed_done(), Some((t, 0, Err(EIO))));
                 assert_eq!(gsp.poll_owed_ctrl(t), Some(Err(EIO)));
