@@ -2597,22 +2597,31 @@ Existing entries keep their original numbers.
   DPMS-OFF sink to clear DPCD `0x00160`/`0x00120`, `kms_dp_restore_sleep_locked()` restores DPCD `0x00600` D3
   and eDP `MAIN_LINK_CTRL(POWERDOWN)`. Because the DPMS attribute is already OFF and the head is already detached,
   `kms_dp_restore_sleep_locked()` still sends eDP `POWERDOWN` even if the D3 write fails (matching stock
-  `dp_deviceimpl.cpp:1240-1370`) without requiring an active-head shared-SOR guard.
+  `dp_deviceimpl.cpp:1240-1370`) without requiring an active-head shared-SOR guard. Unlike stock, which ignores
+  sleep-restore failures, `kms_dp_teardown_dsc_gsp()` records any failed D3 or eDP `POWERDOWN` restore in
+  `dsc_teardown_sleep_mask` and returns `false` so subsequent cleanup retries finish sleep restoration without
+  repeating DPCD `0x00160`/`0x00120`; on head disable, that causes the disable path to return `-EBUSY` (DRM
+  retries up to 3 times and logs a failed disable if still failing; the next modeset clears
+  `dsc_teardown_sleep_mask` and recovers cleanly without affecting active display output).
 - **Why:** returning `-EIO` prevents userspace from believing DPMS succeeded when the sink stayed off or DSC
-  retraining failed (and keeps attribute state aligned with hardware); the shared-SOR guard prevents blanking a
-  second active output on the same SOR; keeping `u16` avoids truncating valid extended wake-timeout encodings and
-  the 6000-try guard bounds a stalled clock without cutting off a 5.1 s wake; DP 1.0 sinks do not implement
-  `0x00600`; VRR/DPCD `0x107` is not yet implemented.
+  retraining failed (and keeps attribute state aligned with hardware); tracking failed post-detach sleep restores
+  in `dsc_teardown_sleep_mask` avoids silently leaving a DPMS-OFF sink awake in D0 after DSC cleanup; the
+  shared-SOR guard prevents blanking a second active output on the same SOR; keeping `u16` avoids truncating
+  valid extended wake-timeout encodings and the 6000-try guard bounds a stalled clock without cutting off a
+  5.1 s wake; DP 1.0 sinks do not implement `0x00600`; VRR/DPCD `0x107` is not yet implemented.
 - **Stock's likely reason:** guess: NVKMS treats DPLib DPMS as fire-and-forget (`void nvDPDeviceSetPowerState`),
   relies on MST group tracking and nested `AuxRetry` layers inside DPLib, and `NvU8` timeout truncation in
   `dp_configcaps.cpp:1824` was unintentional since DP 1.4 defined values stop at 100 ms.
 - **Suspect it when:** a client expects `NV_KMS_DPY_ATTRIBUTE_DPMS` on DP to succeed despite AUX/powerdown/retrain
-  failure, a sink reporting `0x2211 > 12` holds `commit_lock` for up to 5.1 s during a failing wake, a panel
-  requires more than 6000 single-layer `0x00600` retries to wake, a DP 1.0 sink expects a `0x00600` read on ON,
-  or a VRR monitor loses `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a DPMS cycle once VRR is implemented.
+  failure, a head disable on a DPMS-OFF DSC sink returns `-EBUSY` because post-detach D3 or eDP `POWERDOWN`
+  restoration failed (`dsc_teardown_sleep_mask`), a sink reporting `0x2211 > 12` holds `commit_lock` for up to
+  5.1 s during a failing wake, a panel requires more than 6000 single-layer `0x00600` retries to wake, a DP 1.0
+  sink expects a `0x00600` read on ON, or a VRR monitor loses `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a
+  DPMS cycle once VRR is implemented.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_write_power_state_locked`,
-  `kms_dp_wake_if_down_locked`, `kms_dp_restore_sleep_locked`, `kms_dp_sor_shared_with_other_dpy_locked`,
-  `kms_dp_set_power_state_gsp`, `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),
+  `kms_dp_wake_if_down_locked`, `kms_dp_restore_sleep_locked`, `kms_dp_teardown_dsc_locked_ex`,
+  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`,
+  `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),
   `kernel-open/nvidia-modeset/dp_sink_caps.h`.
 - **Status:** open.
 

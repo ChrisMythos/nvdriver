@@ -1915,8 +1915,9 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 	pr_info("nvidia_rs_modeset: hotplug/IRQ_HPD gpu=%u dpy_mask=0x%x boot_ns=%llu\n",
 		dev->gpu_id, dpy_mask,
 		(unsigned long long)ktime_get_boottime_ns());
-	/* The callback only carries the plug mask; disconnected sinks are faked
-	 * from probe. */
+	/* The work item only carries the plug mask (unplug bits are consumed
+	 * directly in kms_hotplug_irq_trampoline()); disconnected sinks are
+	 * faked from probe. */
 	if (dev->h_client && dev->rm_disp_ready && dpy_mask != 0U) {
 		mutex_lock(&dev->conn_probe_lock);
 		dp_mask = dev->dp_dpy_mask;
