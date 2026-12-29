@@ -13388,7 +13388,7 @@ fn dispatch_fired_fast_waiters(
 /// Evaluates pending lock-decoupled `0x00da` waiters matching `(gpu_filter, sid_filter)`
 /// without acquiring `nv_rs_rm_api_lock` or `nv_rs_rmapi_lock`.
 /// Returns `(fired_any, wrote_any, need_retry)`:
-/// - `fired_any`: at least one waiter completed and queued/invoked its notification;
+/// - `fired_any`: at least one waiter completed (including a value-only waiter with no notification);
 /// - `wrote_any`: at least one waiter raised backing semaphore memory (which can precede
 ///   callback delivery, e.g. when KCB-ring backpressure retains the waiter for retry);
 /// - `need_retry`: `true` only if transient contention, KCB-ring backpressure, or
