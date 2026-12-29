@@ -18,6 +18,7 @@ from check_drm_ioctl_abi import extract_rs_drm_uapi_section, rs_drm_table_suffix
 from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe  # noqa: E402
 
 FUNCTIONS = (
+    "static inline bool nv_rs_drm_modeset_ready(",
     "static int nv_rs_create_sync_file_fd(",
     "static int nv_rs_ioctl_semsurf_export_to_syncobj_point(",
     "static int nv_rs_ioctl_syncobj_get_syncfd(",

@@ -470,6 +470,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
+                extract_function(source, "static inline bool nv_rs_drm_modeset_ready("),
                 extract_function(source, "static int nv_rs_ioctl_semsurf_fence_wait("),
             ]
         )
@@ -628,11 +629,15 @@ struct drm_gem_object {
 };
 /* The section a reader of the KMS device runs in (nv_rs_kms_enter): the device stays there in this harness until
  * mock_kms_gone models the GPU's removal (nv_rs_drm_detach_kms). */
-struct nv_rs_drm_device { struct mutex gem_lock; };
-static struct nv_rs_drm_device mock_drm_dev;
 struct nv_rs_kms_device { int dummy; };
 static struct nv_rs_kms_device mock_kms_dev;
+struct nv_rs_drm_device { struct mutex gem_lock; struct nv_rs_kms_device *kms_dev; };
+static struct nv_rs_drm_device mock_drm_dev = { .kms_dev = &mock_kms_dev };
+static bool modeset = true;
 static bool mock_kms_gone;
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
+    return (struct nv_rs_drm_device *)d->dev_private;
+}
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
     (void)nv_dev;
     *idx = 0;
@@ -999,7 +1004,7 @@ static void init_foreign_fence(struct dma_fence *f, bool signaled) {
 }
 
 int main(void) {
-    struct drm_device dev = { .dev_private = (void *)1 };
+    struct drm_device dev = { .dev_private = &mock_drm_dev };
     struct drm_file fp = { 0 };
     struct nv_rs_kms_semsurf ss = { .id = 42 };
     struct nv_rs_gem_object gem, gem2;
@@ -1045,6 +1050,18 @@ int main(void) {
     dma_fence_put(&foreign);
     assert(foreign.refs == 0 && list_empty(&foreign.cb_list) && list_empty(&nv_rs_pending_waits));
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
+
+    /* Stock 580 nvidia-drm-fence.c:1648: !modeset / !kms_dev returns -EOPNOTSUPP
+     * BEFORE the non-monotonic check and BEFORE GEM handle lookup. */
+    modeset = false;
+    wp.pre_wait_value = 2;
+    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == -EOPNOTSUPP);
+    wp.pre_wait_value = 1;
+    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == -EOPNOTSUPP);
+    modeset = true;
+    mock_drm_dev.kms_dev = NULL;
+    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == -EOPNOTSUPP);
+    mock_drm_dev.kms_dev = &mock_kms_dev;
 
     /* Values that do not increase: success without waiting, as stock; no reference is taken. */
     wp.pre_wait_value = 2;
@@ -1460,6 +1477,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_drain_pending("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_work("),
                 extract_function(source, "static void nv_rs_semsurf_wait_cb_fn("),
+                extract_function(source, "static inline bool nv_rs_drm_modeset_ready("),
                 extract_function(source, "static int nv_rs_ioctl_semsurf_fence_wait("),
             ]
         )
@@ -1633,6 +1651,14 @@ struct delayed_work {
 struct workqueue_struct { int dummy; };
 struct drm_device { void *dev_private; };
 struct drm_file { int unused; };
+struct nv_rs_kms_device { int dummy; };
+static struct nv_rs_kms_device mock_kms_dev;
+struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; };
+static struct nv_rs_drm_device mock_drm_dev = { .kms_dev = &mock_kms_dev };
+static bool modeset = true;
+static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
+    return (struct nv_rs_drm_device *)d->dev_private;
+}
 struct nv_rs_kms_semsurf { int id; };
 struct nv_rs_kms_semsurf_waiter { int id; };
 struct drm_gem_object {
@@ -2114,7 +2140,7 @@ static void spawn_delayed_cb(struct dma_fence *f, struct dma_fence_cb *cb) {
 }
 
 int main(void) {
-    struct drm_device dev = { .dev_private = (void *)1 };
+    struct drm_device dev = { .dev_private = &mock_drm_dev };
     struct drm_file fp = { 0 };
     struct nv_rs_kms_semsurf ss = { .id = 9 };
     struct nv_rs_gem_object gem;
