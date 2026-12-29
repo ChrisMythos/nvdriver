@@ -8999,6 +8999,7 @@ mod policy_tests {
         let mut policy = ManagedPolicy {
             read_duplication: ReadDuplicationPolicy::Enabled,
             preferred_location: Some(ProcessorId::Gpu(1)),
+            // Never stored for a GPU by the ioctl path; non-default here so the reset to -1 is visible.
             preferred_nid: 3,
             accessed_by_cpu: true,
             accessed_by_gpus: 0,

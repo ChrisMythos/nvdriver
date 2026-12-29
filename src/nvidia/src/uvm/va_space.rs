@@ -990,14 +990,16 @@ impl ManagedPolicy {
     pub const fn is_accessed_by(&self, processor: ProcessorId) -> bool {
         match processor {
             ProcessorId::Cpu => self.accessed_by_cpu,
-            ProcessorId::Gpu(id) => (self.accessed_by_gpus >> id) & 1 != 0,
+            ProcessorId::Gpu(id) => {
+                (id as usize) < MAX_GPUS && (self.accessed_by_gpus >> id) & 1 != 0
+            }
         }
     }
 
     pub fn set_accessed_by(&mut self, processor: ProcessorId, set: bool) {
         match processor {
             ProcessorId::Cpu => self.accessed_by_cpu = set,
-            ProcessorId::Gpu(id) => {
+            ProcessorId::Gpu(id) if (id as usize) < MAX_GPUS => {
                 let bit = 1u32 << id;
                 if set {
                     self.accessed_by_gpus |= bit;
@@ -1005,10 +1007,15 @@ impl ManagedPolicy {
                     self.accessed_by_gpus &= !bit;
                 }
             }
+            ProcessorId::Gpu(_) => {}
         }
     }
 
     /// The GPU leaves the VA space: no advice names it any more.
+    ///
+    /// The policy half of stock's `va_range_unregister_gpu_managed` (`uvm_va_range.c:1136-1146`);
+    /// the block half (`uvm_va_block_unregister_gpu`) is not done here. `last_prefetch` is this
+    /// driver's own field.
     ///
     /// `id` is a GPU slot index (`0..MAX_GPUS`).
     pub fn forget_gpu(&mut self, id: u8) {
@@ -1017,9 +1024,7 @@ impl ManagedPolicy {
             self.preferred_location = None;
             self.preferred_nid = -1;
         }
-        if usize::from(id) < MAX_GPUS {
-            self.set_accessed_by(gpu, false);
-        }
+        self.set_accessed_by(gpu, false);
         if self.last_prefetch == Some(gpu) {
             self.last_prefetch = None;
         }
