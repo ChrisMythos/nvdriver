@@ -205,6 +205,8 @@ static inline uint64_t nvkms_filter_formats_by_depth(uint64_t formats, uint8_t m
 /*
  * Populates struct NvKmsUsageBounds (192 B = 8 * 24 B) matching stock
  * nvAssignDefaultUsageBounds() on discrete EVO2 / NVDisplay GPUs.
+ * Derives static per-class discrete caps without mapping NVC*73_DISP_CAPABILITIES
+ * or invoking RM IMP (stock divergence SD-4863).
  */
 static inline void nvkms_fill_mode_usage(uint8_t dst[NVKMS_MODE_VAL_USAGE_BOUNDS_SIZE],
 					 uint32_t core_class,
@@ -437,7 +439,11 @@ static inline void nvkms_resolve_freq_ranges(uint8_t ranges[NVKMS_MODE_VAL_FREQ_
 	}
 }
 
-/* Stock nvDpySetValidSyncsEvo (nvkms-dpy.c:1147-1161). */
+/*
+ * Stock nvDpySetValidSyncsEvo (nvkms-dpy.c:1147-1161); populates reply.validSyncs
+ * from base-block DTDs and 0xFD without enforcing conservative defaults on
+ * client-supplied custom modes (stock divergence SD-4863).
+ */
 static inline void nvkms_fill_valid_syncs(uint8_t dst[NVKMS_MODE_VAL_VALID_SYNCS_SIZE],
 					  const uint8_t req_valid_syncs[NVKMS_MODE_VAL_VALID_SYNCS_SIZE],
 					  const uint8_t *edid, uint32_t edid_len,
@@ -456,7 +462,8 @@ static inline void nvkms_fill_valid_syncs(uint8_t dst[NVKMS_MODE_VAL_VALID_SYNCS
 
 /*
  * Formats stock LogModeValidationBegin + nvEvoLogModeValidationModeTimings +
- * LogModeValidationEnd (nvkms-modepool.c:901-975) into buf[0..buf_size-1].
+ * LogModeValidationEnd (nvkms-modepool.c:901-975) into buf[0..buf_size-1]
+ * without IMP/viewport lines (stock divergence SD-4863).
  * Returns bytes written including terminating '\0' (0 when buf_size == 0).
  */
 static inline uint32_t nvkms_format_mode_info_string(char *buf, uint32_t buf_size,
