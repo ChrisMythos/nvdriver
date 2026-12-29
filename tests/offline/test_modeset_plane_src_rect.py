@@ -18,18 +18,15 @@ Verifies:
    and NVDISP_WIN_SET_SIZE_OUT with crop_xy / crop_wh rather than full fb_width/fb_height.
 """
 
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _modeset_source import (
-    MODESET_INCLUDE_DIR,
     REPO_ROOT,
-    cc_cmd,
+    compile_and_run_c,
     extract_function,
 )
 
@@ -51,11 +48,8 @@ typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
 
-#include "nv_rs_surface_valid.h"
-
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
-#define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
 #define DRM_FORMAT_MOD_NV_BL 0x0300000000606014ULL
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
@@ -109,6 +103,8 @@ struct nv_rs_kms_memory {
     u32 log2_gobs_per_block_y;
     u32 pitch_in_blocks;
 };
+#include "nv_rs_surface_valid.h"
+#define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
@@ -154,11 +150,27 @@ static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms = { .prepare_scanout = NULL };
 static const int nv_rs_fb_funcs = 0;
+static struct nv_rs_kms_device live_kms_dev = { 1 };
+static int kms_enter_calls = 0;
+static int kms_exit_calls = 0;
+static int kms_depth = 0;
+static void reset_kms_counters(void) {
+    assert(kms_depth == 0);
+    kms_enter_calls = 0;
+    kms_exit_calls = 0;
+}
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
-    *idx = 0;
+    assert(kms_depth == 0);
+    kms_depth++;
+    kms_enter_calls++;
+    *idx = kms_enter_calls;
     return nv_dev->kms_dev;
 }
-static void nv_rs_kms_exit(int idx) { (void)idx; }
+static void nv_rs_kms_exit(int idx) {
+    assert(kms_depth == 1 && idx == kms_enter_calls);
+    kms_depth--;
+    kms_exit_calls++;
+}
 static void drm_helper_mode_fill_fb_struct(struct drm_device *dev,
                                            struct drm_framebuffer *fb,
                                            const struct drm_format_info *info,
@@ -225,6 +237,7 @@ HARNESS_MAIN = r"""
 static struct drm_device make_turing_plus_dev(u32 win_cls) {
     struct drm_device dev;
     memset(&dev, 0, sizeof(dev));
+    dev.nv.kms_dev = &live_kms_dev;
     dev.nv.modifiers[0] = 0ULL;
     dev.nv.modifiers[1] = DRM_FORMAT_MOD_NV_BL;
     dev.nv.modifiers[2] = DRM_FORMAT_MOD_INVALID;
@@ -578,6 +591,114 @@ int main(void) {
         imp_bl.surface_layout = 0x100U;
         check_fb_create_ext(1920U, 1080U, 7680U, 0U, 16ULL * 1024ULL * 1024ULL,
                             0U, 0ULL, &imp_bl, -EINVAL, 0, 0);
+
+        /* Reverse-pitch implicit BL (caller_pitch > imported pitch_in_blocks * 64):
+         * 1920x1080 XRGB8888, 120 blocks/row (7680 B), DRM caller pitch 7744 B.
+         * Exact fit 1080 * 7680 = 8,294,400 B MUST succeed (stock nvkms-kapi.c:2319);
+         * 1 byte short (8,294,399 B) MUST fail with GEM refcount dropped to 0. */
+        imp_bl.surface_layout = NV_RS_SURFACE_LAYOUT_BLOCK_LINEAR;
+        imp_bl.log2_gobs_per_block_y = 2U;
+        imp_bl.pitch_in_blocks = 120U; /* 7680 B < DRM pitch 7744 B */
+        check_fb_create_ext(1920U, 1080U, 7744U, 0U, 1080ULL * 7680ULL,
+                            0U, 0ULL, &imp_bl, 0, 0, -EINVAL);
+        check_fb_create_ext(1920U, 1080U, 7744U, 0U, 1080ULL * 7680ULL - 1ULL,
+                            0U, 0ULL, &imp_bl, -EINVAL, 0, 0);
+        check_fb_create_ext(1920U, 1080U, 7744U, 4096U, 1080ULL * 7680ULL + 4096ULL,
+                            0U, 0ULL, &imp_bl, 0, 0, -EINVAL);
+        check_fb_create_ext(1920U, 1080U, 7744U, 4096U, 1080ULL * 7680ULL + 4095ULL,
+                            0U, 0ULL, &imp_bl, -EINVAL, 0, 0);
+    }
+
+    /* Detached KMS device SRCU-lifetime check (poisoned kms_mem must never be read). */
+    {
+        struct nv_rs_kms_memory *poison_mem = (struct nv_rs_kms_memory *)(uintptr_t)0xdeadbeefULL;
+        struct drm_device detached_dev = make_turing_plus_dev(0xc97eU);
+        struct drm_format_info fmt = { .num_planes = 1, .hsub = 1, .vsub = 1, .cpp = 4 };
+        struct nv_rs_gem_object nvkms = {
+            .base = { .size = 16ULL * 1024ULL * 1024ULL },
+            .kind = NV_RS_GEM_NVKMS,
+            .kms_mem = poison_mem,
+        };
+        struct scatterlist sg = { .len = 16ULL * 1024ULL * 1024ULL };
+        struct sg_table sgt = { .nents = 1U, .sgl = &sg };
+        struct nv_rs_gem_object dmabuf = {
+            .base = { .size = 16ULL * 1024ULL * 1024ULL },
+            .kind = NV_RS_GEM_DMABUF,
+            .kms_mem = poison_mem,
+            .import_sgt = &sgt,
+        };
+        struct drm_file file = { .objects = { &nvkms, &dmabuf } };
+        struct drm_mode_fb_cmd2 cmd = {
+            .width = 1920U, .height = 1080U, .flags = 0U,
+            .handles = { 1U }, .pitches = { 7680U },
+        };
+        struct drm_plane det_primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &detached_dev };
+        struct nv_rs_drm_fb det_implicit_fb = {
+            .base = { .width = 1920U, .height = 1080U, .pitches = { 7680U }, .format = &fmt },
+            .nv_gem = &nvkms,
+            .has_modifier = false,
+        };
+        struct nv_rs_drm_fb det_explicit_fb = {
+            .base = {
+                .width = 1920U, .height = 1080U, .pitches = { 7744U },
+                .modifier = DRM_FORMAT_MOD_NV_BL, .format = &fmt,
+            },
+            .nv_gem = &nvkms,
+            .has_modifier = true,
+        };
+        struct drm_plane_state det_ps = {
+            .crtc = &crtc, .fb = &det_implicit_fb.base,
+            .src_w = 1920U << 16, .src_h = 1080U << 16,
+            .crtc_w = 1920U, .crtc_h = 1080U,
+        };
+        nv_rs_drm_atomic_state_t det_st = { .ps = &det_ps, .cs = &cs };
+        struct drm_framebuffer *dfb;
+
+        detached_dev.nv.kms_dev = NULL;
+
+        /* Implicit NV_RS_GEM_NVKMS on detached device: -ENODEV, balanced enter/exit, ref=0. */
+        reset_kms_counters();
+        dfb = nv_rs_fb_create(&detached_dev, &file, &fmt, &cmd);
+        assert(IS_ERR(dfb) && PTR_ERR(dfb) == -ENODEV);
+        assert(nvkms.base.refs == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+
+        reset_kms_counters();
+        assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == -ENODEV);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+
+        /* Explicit modifier never enters SRCU in layout resolution or touches poisoned kms_mem. */
+        cmd.flags = DRM_MODE_FB_MODIFIERS;
+        cmd.modifier[0] = DRM_FORMAT_MOD_NV_BL;
+        cmd.pitches[0] = 7744U;
+        reset_kms_counters();
+        dfb = nv_rs_fb_create(&detached_dev, &file, &fmt, &cmd);
+        assert(!IS_ERR(dfb));
+        /* Only the pre-existing prepare_scanout section enters/exits once and skips kms_mem on !kms. */
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+        drm_gem_object_put(dfb->obj[0]);
+        free(dfb);
+        assert(nvkms.base.refs == 0);
+        cmd.flags = 0U;
+        cmd.modifier[0] = 0ULL;
+        cmd.pitches[0] = 7680U;
+
+        det_ps.fb = &det_explicit_fb.base;
+        reset_kms_counters();
+        assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+
+        /* Foreign scannable dma-buf stays separate: no SRCU enter, succeeds cleanly. */
+        cmd.handles[0] = 2U;
+        reset_kms_counters();
+        dfb = nv_rs_fb_create(&detached_dev, &file, &fmt, &cmd);
+        assert(!IS_ERR(dfb));
+        det_ps.fb = dfb;
+        assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+        drm_gem_object_put(dfb->obj[0]);
+        free(dfb);
+        assert(dmabuf.base.refs == 0);
     }
 
     /* Registration accepts a small linear FB. Its pitch is too short
@@ -753,6 +874,7 @@ int main(void) {
         fb.base.width = 1920U; fb.base.height = 0x10000U; fb.base.pitches[0] = 3840U;
         assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
     }
+    assert(kms_depth == 0 && kms_enter_calls == kms_exit_calls);
     return 0;
 }
 """
@@ -767,46 +889,16 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(modeset_src, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(drm_src, "static bool nv_rs_has_window("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
-                extract_function(drm_src, "static void nv_rs_drm_fill_backing_meta("),
-                extract_function(drm_src, "static bool nv_rs_drm_resolve_fb_layout("),
+                extract_function(drm_src, "static int nv_rs_drm_resolve_fb_layout("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),
             ]
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src_path = Path(tmpdir) / "test_src_rect.c"
-            bin_path = Path(tmpdir) / "test_src_rect"
-            src_path.write_text(
-                HARNESS_PREFIX + "\n" + funcs + "\n" + HARNESS_MAIN,
-                encoding="utf-8",
-            )
-            compile_res = subprocess.run(
-                [
-                    *cc_cmd(),
-                    "-std=gnu11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    f"-I{MODESET_INCLUDE_DIR}",
-                    str(src_path),
-                    "-o",
-                    str(bin_path),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(
-                compile_res.returncode,
-                0,
-                f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
-            )
-            run_res = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
-            )
+        compile_and_run_c(
+            self,
+            "test_src_rect",
+            HARNESS_PREFIX + "\n" + funcs + "\n" + HARNESS_MAIN,
+        )
 
     def test_window_channel_programs_point_in_and_cropped_size(self) -> None:
         modeset_src = MODESET_SOURCE.read_text(encoding="utf-8")

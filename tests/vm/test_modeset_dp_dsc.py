@@ -4306,7 +4306,6 @@ typedef uint64_t u64;
 typedef int32_t s32;
 
 #define __KERNEL__
-#include "nv_rs_surface_valid.h"
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_CONN_DP   1U
@@ -4376,6 +4375,7 @@ struct nv_rs_kms_memory {{
     u64 vram_offset;
     u32 rm_ctxdma_handle;
 }};
+#include "nv_rs_surface_valid.h"
 {extract_block(source, "struct nv_rs_dp_dsc_plan {", "};")}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -7101,7 +7101,6 @@ typedef uint64_t u64;
 typedef int32_t s32;
 
 #define __KERNEL__
-#include "nv_rs_surface_valid.h"
 #define __iomem
 #define __user
 #define NV_RS_KMS_MAX_HEADS 4U
@@ -7159,6 +7158,7 @@ struct nv_rs_kms_memory {{
     u64 vram_offset;
     u32 rm_ctxdma_handle;
 }};
+#include "nv_rs_surface_valid.h"
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U

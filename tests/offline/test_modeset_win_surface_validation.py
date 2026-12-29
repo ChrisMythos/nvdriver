@@ -20,18 +20,15 @@ Turing NVC57E, Ampere/Ada NVC67E, Blackwell NVC97E..NVCC7E):
 4. NVDISP_WIN_SET_SIZE preserves all 16 width/height bits on NVC57E..NVCC7E.
 """
 
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _modeset_source import (
-    MODESET_INCLUDE_DIR,
     REPO_ROOT,
-    cc_cmd,
+    compile_and_run_c,
     extract_block,
     extract_function,
 )
@@ -56,8 +53,6 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
-
-#include "nv_rs_surface_valid.h"
 
 #define __iomem
 #define BIT(n) (1U << (n))
@@ -104,6 +99,8 @@ struct nv_rs_kms_memory {
     u64 vram_offset;
     u32 rm_ctxdma_handle;
 };
+
+#include "nv_rs_surface_valid.h"
 
 struct nv_rs_kms_mem_entry {
     u32 pad;
@@ -420,10 +417,13 @@ int main(void) {
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_DRM_FMT_ABGR16161616F) == 0xcaU);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_DRM_FMT_XBGR16161616F) == 0xcaU);
 
-        /* Genuinely unknown / universally invalid fourccs return 0 (never silent 0xe6). */
+        /* Genuinely unknown / invalid fourccs return 0 (never silent 0xe6). */
         assert(nvdisp_fourcc_to_hw_fmt(wcls, 0U) == 0U);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, 0xffffffffU) == 0U);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('B', 'A', 'D', '!')) == 0U);
+
+        /* Valid DRM fourccs unmapped by both stock 580 and this driver (stock
+         * maps AB30/XB30 rather than AR30/XR30, and has no C8 DRM mapping). */
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('C', '8', ' ', ' ')) == 0U);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('A', 'R', '3', '0')) == 0U);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('X', 'R', '3', '0')) == 0U);
@@ -531,15 +531,15 @@ int main(void) {
         c.fb_height = 0U;
         assert_rejected_atomically(&dev, &c);
 
-        /* 3b. Unknown fourccs and unimplemented local-subset formats (SD-4866)
-         *     fail atomically even on a mode change. */
+        /* 3b. Unknown fourccs, unmapped DRM fourccs (AR30), and local-subset
+         *     omissions (NV12, SD-4866) fail atomically even on a mode change. */
         c = make_commit(&fb_entry.mem);
         c.mode.hdisplay = 2560U;
         c.fb_format = 0U;
         assert_rejected_atomically(&dev, &c);
         c.fb_format = NV_FOURCC('B', 'A', 'D', '!');
         assert_rejected_atomically(&dev, &c);
-        c.fb_format = NV_FOURCC('A', 'R', '3', '0');
+        c.fb_format = NV_FOURCC('A', 'R', '3', '0'); /* valid DRM format unmapped by stock 580 */
         assert_rejected_atomically(&dev, &c);
         c.fb_format = NV_FOURCC('N', 'V', '1', '2'); /* local-subset SD-4866 */
         assert_rejected_atomically(&dev, &c);
@@ -685,6 +685,21 @@ int main(void) {
             /* Backing sized only for DRM's 7680 pitch is too small for imported 7744 pitch. */
             imp.mem.size = 1080ULL * 7680ULL;
             assert_rejected_atomically(&dev, &c);
+
+            /* Reverse pitch: caller fb_pitch (7744) > imported pitch_in_blocks * 64 (120 * 64 = 7680).
+             * Exact fit 1080 * 7680 = 8,294,400 passes and encodes 120; 1B short fails. */
+            imp.mem.pitch_in_blocks = 120U;
+            c.fb_pitch = 7744U;
+            imp.mem.size = 1080ULL * 7680ULL;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_find(NVDISP_WIN_SET_STORAGE, &val) && val == 2U);
+            assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == 120U);
+            imp.mem.size = 1080ULL * 7680ULL - 1ULL;
+            assert_rejected_atomically(&dev, &c);
+
+            c.fb_pitch = 7680U;
+            imp.mem.pitch_in_blocks = 121U;
             imp.mem.size = 16ULL * 1024ULL * 1024ULL;
 
             /* Invalid imported parameters reject atomically. */
@@ -894,40 +909,11 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
                 extract_function(source, "static int kms_hw_commit_head("),
             ]
         )
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src_path = Path(tmpdir) / "test_win_surface_validation.c"
-            bin_path = Path(tmpdir) / "test_win_surface_validation"
-            src_path.write_text(
-                prefix + "\n" + funcs + "\n" + HARNESS_MAIN,
-                encoding="utf-8",
-            )
-            compile_res = subprocess.run(
-                [
-                    *cc_cmd(),
-                    "-std=gnu11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    f"-I{MODESET_INCLUDE_DIR}",
-                    str(src_path),
-                    "-o",
-                    str(bin_path),
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(
-                compile_res.returncode,
-                0,
-                f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
-            )
-            run_res = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True)
-            self.assertEqual(
-                run_res.returncode,
-                0,
-                f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
-            )
+        compile_and_run_c(
+            self,
+            "test_win_surface_validation",
+            prefix + "\n" + funcs + "\n" + HARNESS_MAIN,
+        )
 
 
 if __name__ == "__main__":

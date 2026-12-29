@@ -4964,37 +4964,39 @@ static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
 	return !nv_rs_has_window(nv_dev);
 }
 
-static void nv_rs_drm_fill_backing_meta(const struct nv_rs_gem_object *nv_gem,
-					struct nv_rs_surface_backing_meta *meta)
+static int nv_rs_drm_resolve_fb_layout(struct nv_rs_drm_device *nv_dev,
+				       const struct nv_rs_gem_object *nv_gem,
+				       bool has_modifier, u64 modifier,
+				       u32 plane_index, u32 width, u32 height,
+				       u32 caller_pitch,
+				       struct nv_rs_surface_resolved *out)
 {
-	memset(meta, 0, sizeof(*meta));
-	if (nv_gem && nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
-		meta->present = true;
-		meta->block_linear = nv_gem->kms_mem->block_linear;
-		meta->has_surface_params = nv_gem->kms_mem->has_surface_params;
-		meta->surface_layout = nv_gem->kms_mem->surface_layout;
-		meta->log2_gobs_per_block_y = nv_gem->kms_mem->log2_gobs_per_block_y;
-		meta->pitch_in_blocks = nv_gem->kms_mem->pitch_in_blocks;
+	struct nv_rs_surface_backing_meta meta = { 0 };
+	const struct nv_rs_surface_backing_meta *meta_ptr = NULL;
+
+	if (!has_modifier && nv_gem && nv_gem->kind == NV_RS_GEM_NVKMS) {
+		struct nv_rs_kms_device *kms;
+		int idx;
+
+		/* Read kms_mem only inside an SRCU section that GPU removal waits for
+		 * (nv_rs_drm_detach_kms). Explicit layouts and foreign DMA/usermemory
+		 * GEM objects never dereference kms_mem. */
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		if (!kms) {
+			nv_rs_kms_exit(idx);
+			return -ENODEV;
+		}
+		nv_rs_surface_fill_backing_meta(nv_gem->kms_mem, &meta);
+		nv_rs_kms_exit(idx);
+		meta_ptr = &meta;
 	}
-}
-
-static bool nv_rs_drm_resolve_fb_layout(const struct nv_rs_drm_device *nv_dev,
-					const struct nv_rs_gem_object *nv_gem,
-					bool has_modifier, u64 modifier,
-					u32 plane_index, u32 width, u32 height,
-					u32 caller_pitch,
-					struct nv_rs_surface_resolved *out)
-{
-	struct nv_rs_surface_backing_meta meta;
-
-	nv_rs_drm_fill_backing_meta(nv_gem, &meta);
 	return nv_rs_surface_resolve_layout(
 		has_modifier ? modifier : NV_RS_DRM_MOD_INVALID,
 		plane_index, width, height, caller_pitch,
 		(u8)nv_dev->caps.sector_layout,
 		(u8)nv_dev->caps.page_kind_generation,
 		(u8)nv_dev->caps.generic_page_kind,
-		&meta, out);
+		meta_ptr, out) ? 0 : -EINVAL;
 }
 
 static struct drm_framebuffer *nv_rs_fb_create(
@@ -5010,6 +5012,11 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	const struct drm_format_info *fmt_info = drm_get_format_info(dev, mode_cmd);
 #endif
 	struct drm_gem_object *objs[4] = { NULL, NULL, NULL, NULL };
+	struct {
+		unsigned int width;
+		unsigned int height;
+		u64 min_pitch;
+	} planes[4];
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
@@ -5043,16 +5050,16 @@ static struct drm_framebuffer *nv_rs_fb_create(
 
 	num_planes = fmt_info->num_planes;
 	for (i = 0; i < num_planes; i++) {
-		unsigned int width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
-		unsigned int height = mode_cmd->height / (i ? fmt_info->vsub : 1U);
-		u64 min_pitch, min_size;
+		planes[i].width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
+		planes[i].height = mode_cmd->height / (i ? fmt_info->vsub : 1U);
 
-		if (width == 0 || height == 0) {
+		if (planes[i].width == 0 || planes[i].height == 0) {
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
-		min_pitch = drm_format_info_min_pitch(fmt_info, i, width);
-		if (min_pitch == 0 || (u64)mode_cmd->pitches[i] < min_pitch) {
+		planes[i].min_pitch = drm_format_info_min_pitch(fmt_info, i, planes[i].width);
+		if (planes[i].min_pitch == 0 ||
+		    (u64)mode_cmd->pitches[i] < planes[i].min_pitch) {
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
@@ -5061,19 +5068,10 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -ENOENT;
 			goto err_put_objs;
 		}
-		if (check_mul_overflow((u64)(height - 1U),
-				       (u64)mode_cmd->pitches[i], &min_size) ||
-		    check_add_overflow(min_size, min_pitch, &min_size) ||
-		    check_add_overflow(min_size, (u64)mode_cmd->offsets[i], &min_size) ||
-		    min_size > objs[i]->size) {
-			ret = -EINVAL;
-			goto err_put_objs;
-		}
 		if (to_nv_gem(objs[i])->kind == NV_RS_GEM_DMABUF) {
 			struct sg_table *sgt = to_nv_gem(objs[i])->import_sgt;
 
-			if (!sgt || !sgt->nents || !sgt->sgl ||
-			    (sgt->nents == 1 && (u64)sg_dma_len(sgt->sgl) < min_size)) {
+			if (!sgt || !sgt->nents || !sgt->sgl) {
 				ret = -EINVAL;
 				goto err_put_objs;
 			}
@@ -5086,33 +5084,53 @@ static struct drm_framebuffer *nv_rs_fb_create(
 
 	/*
 	 * Match stock 580.178.04 (nvidia-drm-fb.c:158-251, nvkms-kapi.c:2231-2395,
-	 * nvkms-surface.c:200-310): for scannable framebuffers, enforce 1 KiB
-	 * offset alignment, resolve effective layout/pitch (preserving imported
-	 * implicit BL params and 32x32 pitch=128->256 cursor normalization),
-	 * reject non-64B explicit BL pitches and multi-plane implicit mismatches,
-	 * and verify full pitched plane extent (height * pitch) fits within the
-	 * backing object (and single-segment dma-buf extent per SD-88).
+	 * nvkms-surface.c:200-310):
+	 * - Non-scanout import FBs keep generic DRM last-row bounds using the caller stride.
+	 * - Scannable FBs resolve effective layout/pitch first (so imported implicit BL
+	 *   pitchInBlocks overrides an oversized DRM caller pitch), enforce 1 KiB offset
+	 *   alignment, explicit-BL 64B pitch alignment, multi-plane implicit consistency,
+	 *   and full pitched plane extent (height * effective_pitch) within the backing
+	 *   object (and single-segment dma-buf extent per SD-88).
 	 */
-	if (!has_unscannable_import) {
+	if (has_unscannable_import) {
+		for (i = 0; i < num_planes; i++) {
+			u64 min_size;
+
+			if (check_mul_overflow((u64)(planes[i].height - 1U),
+					       (u64)mode_cmd->pitches[i], &min_size) ||
+			    check_add_overflow(min_size, planes[i].min_pitch, &min_size) ||
+			    check_add_overflow(min_size, (u64)mode_cmd->offsets[i], &min_size) ||
+			    min_size > objs[i]->size) {
+				ret = -EINVAL;
+				goto err_put_objs;
+			}
+			if (to_nv_gem(objs[i])->kind == NV_RS_GEM_DMABUF) {
+				struct sg_table *sgt = to_nv_gem(objs[i])->import_sgt;
+
+				if (sgt->nents == 1 && (u64)sg_dma_len(sgt->sgl) < min_size) {
+					ret = -EINVAL;
+					goto err_put_objs;
+				}
+			}
+		}
+	} else {
 		bool has_mod = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 		u64 fb_mod = has_mod ? mode_cmd->modifier[0] : NV_RS_DRM_MOD_INVALID;
 		struct nv_rs_surface_resolved plane0 = { 0 };
 
 		for (i = 0; i < num_planes; i++) {
-			unsigned int width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
-			unsigned int height = mode_cmd->height / (i ? fmt_info->vsub : 1U);
-			u64 min_pitch = drm_format_info_min_pitch(fmt_info, i, width);
 			struct nv_rs_gem_object *nv_gem = to_nv_gem(objs[i]);
 			struct nv_rs_surface_resolved resolved;
 
-			if (!nv_rs_surface_offset_aligned((u64)mode_cmd->offsets[i]) ||
-			    !nv_rs_drm_resolve_fb_layout(nv_dev, nv_gem, has_mod, fb_mod,
-							 i, width, height,
-							 mode_cmd->pitches[i],
-							 &resolved)) {
+			if (!nv_rs_surface_offset_aligned((u64)mode_cmd->offsets[i])) {
 				ret = -EINVAL;
 				goto err_put_objs;
 			}
+			ret = nv_rs_drm_resolve_fb_layout(nv_dev, nv_gem, has_mod, fb_mod,
+							  i, planes[i].width, planes[i].height,
+							  mode_cmd->pitches[i], &resolved);
+			if (ret)
+				goto err_put_objs;
 			if (i == 0) {
 				plane0 = resolved;
 			} else if (!resolved.explicit_modifier &&
@@ -5128,8 +5146,8 @@ static struct drm_framebuffer *nv_rs_fb_create(
 				ret = -EINVAL;
 				goto err_put_objs;
 			}
-			if ((u64)resolved.pitch_bytes < min_pitch ||
-			    !nv_rs_surface_extent_fits(height, resolved.pitch_bytes,
+			if ((u64)resolved.pitch_bytes < planes[i].min_pitch ||
+			    !nv_rs_surface_extent_fits(planes[i].height, resolved.pitch_bytes,
 						       (u64)mode_cmd->offsets[i],
 						       objs[i]->size)) {
 				ret = -EINVAL;
@@ -5137,7 +5155,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			}
 			if (nv_gem->kind == NV_RS_GEM_DMABUF &&
 			    nv_gem->import_sgt->nents == 1 &&
-			    !nv_rs_surface_extent_fits(height, resolved.pitch_bytes,
+			    !nv_rs_surface_extent_fits(planes[i].height, resolved.pitch_bytes,
 						       (u64)mode_cmd->offsets[i],
 						       (u64)sg_dma_len(nv_gem->import_sgt->sgl))) {
 				ret = -EINVAL;
@@ -5605,6 +5623,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 					drm_format_info_min_pitch(fb->format, 0, fb->width) :
 					0ULL;
 			struct nv_rs_surface_resolved surf;
+			int ret;
 
 			/* R580 ValidateSurfaceSize + nvEvoGetHeadSetStoragePitchValue +
 			 * ValidatePlaneProperties: resolve layout/pitch once (preserving
@@ -5613,12 +5632,15 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 			 * 1 KiB offset alignment, and full pitched backing extent. */
 			if (fb->width == 0U || fb->height == 0U ||
 			    fb->width > max_dim || fb->height > max_dim ||
-			    !nv_rs_surface_offset_aligned((u64)fb->offsets[0]) ||
-			    !nv_rs_drm_resolve_fb_layout(nv_dev, nv_fb->nv_gem,
-							 nv_fb->has_modifier, fb->modifier,
-							 0U, fb->width, fb->height,
-							 fb->pitches[0], &surf) ||
-			    !nv_rs_surface_pitch_valid_for_layer(surf.is_block_linear,
+			    !nv_rs_surface_offset_aligned((u64)fb->offsets[0]))
+				return -EINVAL;
+			ret = nv_rs_drm_resolve_fb_layout(nv_dev, nv_fb->nv_gem,
+							  nv_fb->has_modifier, fb->modifier,
+							  0U, fb->width, fb->height,
+							  fb->pitches[0], &surf);
+			if (ret)
+				return ret;
+			if (!nv_rs_surface_pitch_valid_for_layer(surf.is_block_linear,
 								 surf.pitch_bytes,
 								 min_pitch))
 				return -EINVAL;

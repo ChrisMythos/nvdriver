@@ -53,6 +53,32 @@ struct nv_rs_surface_resolved {
 	u32  hw_pitch_units;
 };
 
+/* Snapshot immutable surface-layout metadata from a live KMS memory object.
+ * Callers in nvidia_rs_drm must hold an nv_rs_kms_enter() SRCU section while
+ * dereferencing mem. */
+static inline void nv_rs_surface_fill_backing_meta(
+	const struct nv_rs_kms_memory *mem,
+	struct nv_rs_surface_backing_meta *meta)
+{
+	if (!meta)
+		return;
+	if (!mem) {
+		meta->present = false;
+		meta->block_linear = 0U;
+		meta->has_surface_params = 0U;
+		meta->surface_layout = 0U;
+		meta->log2_gobs_per_block_y = 0U;
+		meta->pitch_in_blocks = 0U;
+		return;
+	}
+	meta->present = true;
+	meta->block_linear = mem->block_linear;
+	meta->has_surface_params = mem->has_surface_params;
+	meta->surface_layout = mem->surface_layout;
+	meta->log2_gobs_per_block_y = mem->log2_gobs_per_block_y;
+	meta->pitch_in_blocks = mem->pitch_in_blocks;
+}
+
 /* Per-class maxWidthInPixels / maxHeight (stock nvkms-hal.c ENTRY_EVO / ENTRY_NVD). */
 static inline u32 nv_rs_surface_max_dim(u32 window_channel_class)
 {
@@ -116,12 +142,8 @@ static inline bool nv_rs_surface_resolve_layout(
 		     caller_pitch;
 
 	if (modifier == NV_RS_DRM_MOD_LINEAR) {
-		out->is_block_linear = false;
 		out->explicit_modifier = true;
-		out->log2_gobs_y = 0U;
-		out->pitch_bytes = norm_pitch;
-		out->hw_pitch_units = out->pitch_bytes >> 6;
-		return true;
+		goto out_linear;
 	}
 
 	if (modifier == NV_RS_DRM_MOD_INVALID) {
@@ -138,13 +160,8 @@ static inline bool nv_rs_surface_resolve_layout(
 				out->hw_pitch_units = meta->pitch_in_blocks;
 				return true;
 			}
-			if (meta->surface_layout == NV_RS_SURFACE_LAYOUT_PITCH) {
-				out->is_block_linear = false;
-				out->log2_gobs_y = 0U;
-				out->pitch_bytes = norm_pitch;
-				out->hw_pitch_units = out->pitch_bytes >> 6;
-				return true;
-			}
+			if (meta->surface_layout == NV_RS_SURFACE_LAYOUT_PITCH)
+				goto out_linear;
 			return false;
 		}
 		if (meta && meta->present && meta->block_linear != 0U) {
@@ -156,11 +173,7 @@ static inline bool nv_rs_surface_resolve_layout(
 			out->hw_pitch_units = out->pitch_bytes >> 6;
 			return true;
 		}
-		out->is_block_linear = false;
-		out->log2_gobs_y = 0U;
-		out->pitch_bytes = norm_pitch;
-		out->hw_pitch_units = out->pitch_bytes >> 6;
-		return true;
+		goto out_linear;
 	}
 
 	/* Explicit non-linear modifier: match exact advertised non-compressible NVIDIA BL 2D
@@ -178,6 +191,13 @@ static inline bool nv_rs_surface_resolve_layout(
 		out->hw_pitch_units = out->pitch_bytes >> 6;
 		return true;
 	}
+
+out_linear:
+	out->is_block_linear = false;
+	out->log2_gobs_y = 0U;
+	out->pitch_bytes = norm_pitch;
+	out->hw_pitch_units = out->pitch_bytes >> 6;
+	return true;
 }
 
 /* Layer/window channel pitch validation (stock nvkms-evo1.c:455-474 + nvkms-hw-flip.c:1460):

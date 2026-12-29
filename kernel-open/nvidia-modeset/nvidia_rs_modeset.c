@@ -8894,14 +8894,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh) != 0 ||
 		    !nv_rs_surface_offset_aligned((u64)commit->fb_offset))
 			return -EINVAL;
-		if (commit->primary_mem) {
-			meta.present = true;
-			meta.block_linear = commit->primary_mem->block_linear;
-			meta.has_surface_params = commit->primary_mem->has_surface_params;
-			meta.surface_layout = commit->primary_mem->surface_layout;
-			meta.log2_gobs_per_block_y = commit->primary_mem->log2_gobs_per_block_y;
-			meta.pitch_in_blocks = commit->primary_mem->pitch_in_blocks;
-		}
+		nv_rs_surface_fill_backing_meta(commit->primary_mem, &meta);
 		bpp = (hw_fmt == 0xe8U) ? 2U : ((hw_fmt == 0xcaU) ? 8U : 4U);
 		min_row_bytes = (u64)commit->fb_width * (u64)bpp;
 		if (!nv_rs_surface_resolve_layout(commit->fb_modifier, 0U,

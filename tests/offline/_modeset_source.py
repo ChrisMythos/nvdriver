@@ -1,7 +1,11 @@
-"""Shared source-extraction helpers for offline modeset/DRM tests."""
+"""Shared source-extraction and host-C test helpers for offline modeset/DRM tests."""
 
 import re
+import subprocess
 import sys
+import tempfile
+import unittest
+from collections.abc import Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,3 +53,44 @@ def extract_block(source: str, start_marker: str, end_marker: str) -> str:
     start = source.index(start_marker)
     end = source.index(end_marker, start) + len(end_marker)
     return source[start:end]
+
+
+def compile_and_run_c(
+    case: unittest.TestCase,
+    name: str,
+    source: str,
+    extra_cflags: Sequence[str] = (),
+) -> None:
+    """Compile a host-C test harness with strict warnings and run it."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src_path = Path(tmpdir) / f"{name}.c"
+        bin_path = Path(tmpdir) / name
+        src_path.write_text(source, encoding="utf-8")
+        compile_res = subprocess.run(
+            [
+                *cc_cmd(),
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{MODESET_INCLUDE_DIR}",
+                *extra_cflags,
+                str(src_path),
+                "-o",
+                str(bin_path),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        case.assertEqual(
+            compile_res.returncode,
+            0,
+            f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
+        )
+        run_res = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True)
+        case.assertEqual(
+            run_res.returncode,
+            0,
+            f"test binary failed:\nSTDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}",
+        )

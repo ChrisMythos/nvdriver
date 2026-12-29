@@ -23,10 +23,8 @@ MOCK = r'''
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
-#include "nv_rs_surface_valid.h"
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
-#define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
 #define check_mul_overflow __builtin_mul_overflow
@@ -59,6 +57,8 @@ struct nv_rs_kms_memory {
     u32 log2_gobs_per_block_y;
     u32 pitch_in_blocks;
 };
+#include "nv_rs_surface_valid.h"
+#define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
@@ -91,11 +91,26 @@ static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms = { .prepare_scanout = mock_prepare_scanout };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
+static int kms_enter_calls = 0;
+static int kms_exit_calls = 0;
+static int kms_depth = 0;
+static void reset_kms_counters(void) {
+    assert(kms_depth == 0);
+    kms_enter_calls = 0;
+    kms_exit_calls = 0;
+}
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
-    *idx = 0;
+    assert(kms_depth == 0);
+    kms_depth++;
+    kms_enter_calls++;
+    *idx = kms_enter_calls;
     return nv_dev->kms_dev;
 }
-static void nv_rs_kms_exit(int idx) { (void)idx; }
+static void nv_rs_kms_exit(int idx) {
+    assert(kms_depth == 1 && idx == kms_enter_calls);
+    kms_depth--;
+    kms_exit_calls++;
+}
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
@@ -151,7 +166,8 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
 }
 static void check_window(int kind, unsigned int segments, uint8_t display_present, u32 window_class,
                          int primary_error, int cursor_error) {
-    struct drm_device dev = { .nv = { .modifiers = {0, DRM_FORMAT_MOD_INVALID},
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID},
                                       .caps = {display_present, window_class, 0x06U, 2U, 1U} } };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = 8192};
@@ -348,6 +364,90 @@ int main(void) {
         free(fb);
         assert(nvkms.base.refs == 0);
     }
+    /* Detached KMS device (kms_dev == NULL) with poisoned kms_mem pointer:
+     * implicit NV_RS_GEM_NVKMS must return -ENODEV with balanced SRCU enter/exit
+     * without dereferencing kms_mem; explicit modifiers and foreign DMA-BUF
+     * must not enter KMS SRCU for layout resolution or touch kms_mem. */
+    {
+        struct nv_rs_kms_memory *poison_mem = (struct nv_rs_kms_memory *)(uintptr_t)0xdeadbeefULL;
+        struct drm_device detached_dev = {
+            .nv = {
+                .kms_dev = NULL,
+                .modifiers = { 0ULL, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID },
+                .caps = { 1U, 0xc97eU, 0x06U, 2U, 1U },
+            },
+        };
+        struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+        struct nv_rs_gem_object nvkms = {
+            .base.size = 16384ULL,
+            .kind = NV_RS_GEM_NVKMS,
+            .kms_mem = poison_mem,
+        };
+        struct scatterlist sg = { .len = 16384ULL };
+        struct sg_table sgt = { .nents = 1U, .sgl = &sg };
+        struct nv_rs_gem_object dmabuf = {
+            .base.size = 16384ULL,
+            .kind = NV_RS_GEM_DMABUF,
+            .kms_mem = poison_mem,
+            .import_sgt = &sgt,
+        };
+        struct drm_file file = { .objects = { &nvkms, &dmabuf } };
+        struct drm_mode_fb_cmd2 cmd = {
+            .width = 64U, .height = 32U, .flags = 0U,
+            .handles = { 1U }, .pitches = { 256U },
+        };
+        struct drm_framebuffer *fb;
+        struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &detached_dev };
+        struct nv_rs_drm_fb implicit_fb = {
+            .base = { .width = 64U, .height = 32U, .pitches = { 256U }, .format = &format },
+            .nv_gem = &nvkms,
+            .has_modifier = false,
+        };
+        struct nv_rs_drm_fb explicit_fb = {
+            .base = {
+                .width = 64U, .height = 32U, .pitches = { 256U },
+                .modifier = 0x0300000000606014ULL, .format = &format,
+            },
+            .nv_gem = &nvkms,
+            .has_modifier = true,
+        };
+        nv_rs_drm_atomic_state_t state = {
+            .plane = {
+                .crtc = &state.crtc, .fb = &implicit_fb.base,
+                .src_w = 64U << 16, .src_h = 32U << 16, .crtc_w = 64U, .crtc_h = 32U,
+            },
+        };
+
+        /* Implicit NV_RS_GEM_NVKMS on detached device: -ENODEV, balanced enter/exit, ref=0. */
+        reset_kms_counters();
+        fb = nv_rs_fb_create(&detached_dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-ENODEV));
+        assert(nvkms.base.refs == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+
+        reset_kms_counters();
+        assert(nv_rs_plane_atomic_check(&primary, &state) == -ENODEV);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+
+        /* Explicit BL modifier on detached device: no SRCU enter and no kms_mem read. */
+        state.plane.fb = &explicit_fb.base;
+        reset_kms_counters();
+        assert(nv_rs_plane_atomic_check(&primary, &state) == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+
+        /* Foreign scannable dma-buf (implicit modifier): kept separate, no SRCU enter. */
+        cmd.handles[0] = 2U;
+        reset_kms_counters();
+        fb = nv_rs_fb_create(&detached_dev, &file, &format, &cmd);
+        assert((intptr_t)fb > 0);
+        state.plane.fb = fb;
+        assert(nv_rs_plane_atomic_check(&primary, &state) == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
+        drm_gem_object_put(fb->obj[0]);
+        free(fb);
+        assert(dmabuf.base.refs == 0);
+    }
+    assert(kms_depth == 0 && kms_enter_calls == kms_exit_calls);
 }
 '''
 
@@ -363,8 +463,7 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static bool nv_rs_has_window(", "\n}"),
                      definition(source, "static bool nv_rs_import_scannable(", "\n}"),
-                     definition(source, "static void nv_rs_drm_fill_backing_meta(", "\n}"),
-                     definition(source, "static bool nv_rs_drm_resolve_fb_layout(", "\n}"),
+                     definition(source, "static int nv_rs_drm_resolve_fb_layout(", "\n}"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
