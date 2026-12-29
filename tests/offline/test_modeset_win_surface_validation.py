@@ -244,7 +244,9 @@ static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *c
     nvdisp_pb_push1(&d->win_pb[h], &d->win_put[h], NVDISP_WIN_UPDATE, 1U);
     nvdisp_pb_kickoff(ctrl, d->win_put[h]);
 }
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; return 0; }
+static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool a) {
+    (void)d; (void)h; (void)a; return 0;
+}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {
     (void)d; (void)hs; (void)pre;
 }
@@ -287,8 +289,8 @@ static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_b
     (void)d; (void)h; (void)b;
 }
 static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
-static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {
-    (void)d; (void)h; (void)dpy; return 0;
+static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool a) {
+    (void)d; (void)h; (void)dpy; (void)a; return 0;
 }
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d,
@@ -906,6 +908,7 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
                 extract_function(source, "static bool nvdisp_fourcc_is_10bpc("),
                 extract_function(source, "static u32 nvdisp_fourcc_to_hw_fmt("),
                 extract_function(source, "static int nvdisp_win_resolve_src_rect("),
+                extract_function(source, "static bool kms_audio_returns("),
                 extract_function(source, "static int kms_hw_commit_head("),
             ]
         )
