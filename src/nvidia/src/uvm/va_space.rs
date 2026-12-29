@@ -1008,6 +1008,23 @@ impl ManagedPolicy {
         }
     }
 
+    /// The GPU leaves the VA space: no advice names it any more.
+    ///
+    /// `id` is a GPU slot index (`0..MAX_GPUS`).
+    pub fn forget_gpu(&mut self, id: u8) {
+        let gpu = ProcessorId::Gpu(id);
+        if self.preferred_location == Some(gpu) {
+            self.preferred_location = None;
+            self.preferred_nid = -1;
+        }
+        if usize::from(id) < MAX_GPUS {
+            self.set_accessed_by(gpu, false);
+        }
+        if self.last_prefetch == Some(gpu) {
+            self.last_prefetch = None;
+        }
+    }
+
     pub const fn accessed_by_mask(&self) -> super::managed::ProcessorMask {
         let cpu = if self.accessed_by_cpu { 1u64 } else { 0u64 };
         let gpus = (self.accessed_by_gpus as u64) << 1;
@@ -2257,14 +2274,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 }
                 RangeKind::Managed { policy, .. } => {
-                    if policy.preferred_location == Some(ProcessorId::Gpu(id)) {
-                        policy.preferred_location = None;
-                        policy.preferred_nid = -1;
-                    }
-                    policy.accessed_by_gpus &= !(1 << id);
-                    if policy.last_prefetch == Some(ProcessorId::Gpu(id)) {
-                        policy.last_prefetch = None;
-                    }
+                    policy.forget_gpu(id);
                 }
                 _ => {}
             }
