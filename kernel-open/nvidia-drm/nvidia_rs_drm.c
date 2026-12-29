@@ -3555,14 +3555,7 @@ static int nv_rs_ioctl_dmabuf_supported(struct drm_device *dev, void *data,
 static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
 				       struct drm_file *file_priv)
 {
-	int idx, ret;
-
-	(void)data;
-	(void)file_priv;
-	ret = nv_rs_drm_enter_modeset_err(dev, &idx, -EINVAL);
-	if (!ret)
-		drm_dev_exit(idx);
-	return ret;
+	return nv_rs_ioctl_dmabuf_supported(dev, data, file_priv);
 }
 
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,

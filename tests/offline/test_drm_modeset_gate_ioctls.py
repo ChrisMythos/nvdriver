@@ -35,6 +35,7 @@ from check_drm_ioctl_abi import extract_rs_drm_uapi_section
 from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe
 
 FUNCTIONS = (
+    "static inline struct nv_rs_drm_device *to_nv_drm_dev(",
     "static inline bool nv_rs_drm_modeset_ready(",
     "static inline int nv_rs_drm_enter_modeset_err(",
     "static inline int nv_rs_drm_enter_modeset(",
@@ -208,7 +209,6 @@ struct nv_rs_kms_connector_info { u32 dpy_id; };
 struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
 struct drm_connector_list_iter { int pos; };
 
-#define to_nv_drm_dev(d) ((struct nv_rs_drm_device *)(d)->dev_private)
 #define to_nv_gem(o) ((struct nv_rs_gem_object *)(o))
 #define to_nv_crtc(c) ((struct nv_rs_drm_crtc *)(c))
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
