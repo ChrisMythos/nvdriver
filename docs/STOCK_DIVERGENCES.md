@@ -1686,12 +1686,15 @@ Existing entries keep their original numbers.
   `mark_lost_on_session_stop`, `apply_teardown_complete`, and `init_in_place`, and checked in
   `check_invariants`. No kernel executor consumes `CePopulateAndWait` on `master` yet; any future executor
   wiring `CePopulateAndWait` must call `clear_vram_zero` on all potentially written destination pages before
-  submission (or quarantine/detach the chunk on ambiguous completion) and must never drop CPU residency while
-  leaving potentially dirty VRAM pages marked clean.
+  submission, must never drop CPU residency while leaving potentially dirty VRAM pages marked clean, and on
+  ambiguous completion must keep the block quarantined without calling `apply_detach_vram_chunk` unless GPU
+  mappings have first been revoked and any other live GPU-resident pages on that chunk have been preserved
+  (or no other GPU-resident pages exist on the chunk).
 - **Why:** avoiding redundant CE `memset` passes on already-scrubbed 2 MiB VRAM chunks cuts GPU migration
   latency and CE bandwidth once the managed-memory executor is wired.
-- **Stock's likely reason:** stock resolves zero-chunk eligibility at chunk population time in `uvm_va_block.c`
-  rather than through a pure planner/state split with persistent per-page clean bits.
+- **Stock's likely reason:** guess: stock resolves zero-chunk eligibility at chunk population time in
+  `uvm_va_block.c:2802-2846` rather than through a pure planner/state split with persistent per-page clean
+  bits.
 - **Suspect it when:** a future managed-memory CE executor skips zeroing a VRAM page that received partial
   writes before a failed copy, or `BlockResidency::check_invariants` returns `InvalidVramZeroPages`.
 - **Code:** `src/nvidia/src/uvm/managed.rs` (`UvmPmmPool::free_zero`, `BlockResidency::vram_zero_pages`,
