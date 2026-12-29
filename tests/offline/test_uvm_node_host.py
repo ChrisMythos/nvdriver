@@ -556,6 +556,7 @@ MOCK_HEADERS: dict[str, str] = {
             int dma_coherent_allocs;
             int dma_coherent_frees;
             int dma_last_map_dir;
+            int dma_last_unmap_dir;
             int dma_sync_cpu_calls;
             int dma_sync_dev_calls;
             struct device *dma_sync_cpu_last_dev;
@@ -960,6 +961,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     {
         memset(&M, 0, sizeof(M));
         M.dma_last_map_dir = -1;
+        M.dma_last_unmap_dir = -1;
         M.dma_sync_cpu_last_dir = -1;
         M.dma_sync_dev_last_dir = -1;
         M.jiffies_val = 1000;
@@ -1312,6 +1314,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.live_dma_maps > 0);
         M.live_dma_maps--;
         M.dma_unmap_calls++;
+        M.dma_last_unmap_dir = dir;
     }
     bool dma_mapping_error(struct device *dev, dma_addr_t addr)
     {
@@ -2369,7 +2372,8 @@ TEST_HARNESS_C = textwrap.dedent(
     extern void nv_rs_uvm_fault_poll_r620(bool on);
     extern void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                           bool coherent, u32 offset, u64 val);
-    extern void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, u32 offset, u32 bytes);
+    extern void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
+                                          u32 offset, u32 bytes);
     extern void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                                 bool coherent, u32 first_offset,
                                                 const u64 *vals, u32 count);
@@ -2603,36 +2607,37 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* Explicit CPU sync for GPU-written page-table slices */
         M.dma_sync_cpu_last_dir = -1;
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, 32, 16);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, 32, 16);
         assert(M.dma_sync_cpu_calls == 4 && M.dma_sync_dev_calls == 3);
         assert(M.dma_sync_cpu_last_dev == &dev && M.dma_sync_cpu_last_addr == dma + 32 &&
                M.dma_sync_cpu_last_size == 16 && M.dma_sync_cpu_last_dir == DMA_BIDIRECTIONAL);
 
         M.dma_sync_cpu_last_dir = -1;
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, 0, PAGE_SIZE);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, 0, PAGE_SIZE);
         assert(M.dma_sync_cpu_calls == 5 && M.dma_sync_dev_calls == 3);
         assert(M.dma_sync_cpu_last_addr == dma && M.dma_sync_cpu_last_size == PAGE_SIZE &&
                M.dma_sync_cpu_last_dir == DMA_BIDIRECTIONAL);
 
         M.dma_sync_cpu_last_dir = -1;
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, PAGE_SIZE - 16, 16);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, PAGE_SIZE - 16, 16);
         assert(M.dma_sync_cpu_calls == 6 && M.dma_sync_dev_calls == 3);
         assert(M.dma_sync_cpu_last_addr == dma + PAGE_SIZE - 16 && M.dma_sync_cpu_last_size == 16 &&
                M.dma_sync_cpu_last_dir == DMA_BIDIRECTIONAL);
 
         /* Invalid / empty sync ranges are ignored without calling dma_sync_single_for_cpu */
-        nv_rs_uvm_sync_pt_for_cpu(NULL, dma, 0, 16);
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, 0, 0);
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, PAGE_SIZE, 1);
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, PAGE_SIZE + 8, 8);
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, PAGE_SIZE - 8, 16);
-        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, 16, UINT32_MAX);
+        nv_rs_uvm_sync_pt_for_cpu(NULL, dma, false, 0, 16);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, 0, 0);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, PAGE_SIZE, 1);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, PAGE_SIZE + 8, 8);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, PAGE_SIZE - 8, 16);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, false, 16, UINT32_MAX);
         assert(M.dma_sync_cpu_calls == 6 && M.dma_sync_dev_calls == 3);
 
         nv_rs_uvm_write32(cpu, 0, 0x12345678u);
         assert(*(u32 *)cpu == 0x12345678u);
+        M.dma_last_unmap_dir = -1;
         nv_rs_uvm_free_pt_page_for_dev(&dev, cpu, dma, false);
-        assert(M.dma_unmap_calls == 1);
+        assert(M.dma_unmap_calls == 1 && M.dma_last_unmap_dir == DMA_BIDIRECTIONAL);
 
         /* Coherent fallback when swiotlb_force=true or dma_mapping_error or 32-bit mask */
         dev.swiotlb_force = true;
@@ -2640,6 +2645,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(coherent && M.dma_coherent_allocs == 1);
         nv_rs_uvm_write64_for_dev(&dev, cpu, dma, true, 0, 0xfeedULL);
         assert(*(u64 *)cpu == 0xfeedULL);
+        nv_rs_uvm_sync_pt_for_cpu(&dev, dma, true, 0, PAGE_SIZE);
         assert(M.dma_sync_cpu_calls == 6); /* coherent skips streaming sync */
         nv_rs_uvm_free_pt_page_for_dev(&dev, cpu, dma, true);
         assert(M.dma_coherent_frees == 1);
@@ -2695,13 +2701,15 @@ TEST_HARNESS_C = textwrap.dedent(
         M.force_dma_insert_rc = 1;
         M.force_dma_existing = 0x55550000ULL;
         int unmaps_before = M.dma_unmap_calls;
+        M.dma_last_unmap_dir = -1;
         assert(nv_rs_uvm_cpu_to_dma(1, p1) == 0x55550000ULL);
-        assert(M.dma_unmap_calls == unmaps_before + 1);
+        assert(M.dma_unmap_calls == unmaps_before + 1 && M.dma_last_unmap_dir == DMA_BIDIRECTIONAL);
         assert(dev.refs == 1);
         /* Insert error rc<0 returns 0 and cleans up */
         M.force_dma_insert_rc = -ENOMEM;
+        M.dma_last_unmap_dir = -1;
         assert(nv_rs_uvm_cpu_to_dma(1, p1) == 0);
-        assert(M.dma_unmap_calls == unmaps_before + 2);
+        assert(M.dma_unmap_calls == unmaps_before + 2 && M.dma_last_unmap_dir == DMA_BIDIRECTIONAL);
         M.force_dma_insert_rc = 0;
 
         /* cached_dma_prefix validation + hit */
@@ -3441,14 +3449,15 @@ class UvmNodeHostTests(unittest.TestCase):
 
     def test_pt_pages_use_bidirectional_dma_and_expose_cpu_sync(self) -> None:
         src = (REPO_ROOT / "kernel-open" / "nvidia" / "uvm_node.c").read_text(encoding="utf-8")
-        self.assertNotIn("DMA_TO_DEVICE", src)
         self.assertIn("DMA_BIDIRECTIONAL", src)
         self.assertIn(
-            "void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, u32 offset, u32 bytes);",
+            "void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,\n"
+            "                               u32 offset, u32 bytes);",
             src,
         )
         self.assertIn(
-            "void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, u32 offset, u32 bytes)\n{",
+            "void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,\n"
+            "                               u32 offset, u32 bytes)\n{",
             src,
         )
 

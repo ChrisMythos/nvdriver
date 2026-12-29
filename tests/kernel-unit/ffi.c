@@ -331,9 +331,10 @@ void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32
         abort();
     *(u64 *)((unsigned char *)cpu + offset) = val;
 }
-void nv_rs_uvm_sync_pt_for_cpu(void *dev, u64 dma, u32 offset, u32 bytes)
+void nv_rs_uvm_sync_pt_for_cpu(void *dev, u64 dma, bool coherent, u32 offset, u32 bytes)
 {
     (void)dma;
+    (void)coherent;
     if (dev || offset > 4096 || bytes > 4096 - offset)
         abort();
 }

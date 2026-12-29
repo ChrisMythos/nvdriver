@@ -369,7 +369,8 @@ void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_fault_poll_r620(bool on);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
-void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, u32 offset, u32 bytes);
+void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
+                               u32 offset, u32 bytes);
 void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                      bool coherent, u32 first_offset,
                                      const u64 *vals, u32 count);
@@ -1021,11 +1022,12 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                    sizeof(u64), DMA_BIDIRECTIONAL);
 }
 
-void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, u32 offset, u32 bytes)
+void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
+                               u32 offset, u32 bytes)
 {
     struct device *dev = dev_ptr;
 
-    if (!dev || bytes == 0 || offset > PAGE_SIZE || bytes > PAGE_SIZE - offset)
+    if (!dev || coherent || bytes == 0 || offset > PAGE_SIZE || bytes > PAGE_SIZE - offset)
         return;
     dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
                             bytes, DMA_BIDIRECTIONAL);
