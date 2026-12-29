@@ -47,6 +47,9 @@ static bool retiring;
 #define kms_close_device(x) ((void)(x), assert(kms_refs > 0), kms_refs--)
 static u32 edid_dpy;
 #define kms_get_edid(kms, dpy, ...) (edid_dpy = (dpy), 0)
+/* Standalone host C probe cannot link the Rust nv_rs_core module (AGENTS.md §4 host-fixture
+ * exception), so it mirrors validate_mode_index()'s nonzero-handle and envelope-size checks
+ * from src/nvidia/src/nvkms/mod.rs:1445-1461 locally. */
 static int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, bool since_615,
                                            u32 dev_h, u32 disp_h, u32 dpy_id) {
     return (!address || size != (since_615 ? 736u : 720u) || !dev_h || !disp_h || !dpy_id)
@@ -116,7 +119,8 @@ static void check_reply_layout(struct nv_rs_modeset_file *file, u32 abi) {
 /* Every release has a dispHandle word at +4. Stock 620 goes straight from
  * deviceHandle to dpyId in these handlers. */
 static void check_dpy_lookup(struct nv_rs_modeset_file *file, u32 abi,
-                             u32 device, u32 disp, u32 dpy, int expected) {
+                             u32 device, u32 disp, u32 dpy,
+                             int expected, int val_expected) {
     static u8 buf[37168];
     const u32 handles[] = {device, disp, dpy};
     struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, abi != NV_RS_KMS_CLIENT_580 ? 37168 : 37160};
@@ -130,9 +134,6 @@ static void check_dpy_lookup(struct nv_rs_modeset_file *file, u32 abi,
 
     p.size = abi != NV_RS_KMS_CLIENT_580 ? 736 : 720;
     edid_dpy = 0;
-    const u32 eff_disp = abi == NV_RS_KMS_CLIENT_620 ? 1u : disp;
-    const int val_expected = expected == 0 ? 0
-        : (!device || !eff_disp || !dpy) ? -EINVAL : -EPERM;
     assert(nv_rs_modeset_validate_mode_index(file, &p) == val_expected);
     assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
     /* Only a known display with no more modes returns a successful end. */
@@ -184,17 +185,18 @@ int main(void) {
     }
     for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {
         const int without_disp = abi == NV_RS_KMS_CLIENT_620 ? 0 : -EINVAL;
+        const int bad_disp_val = abi == NV_RS_KMS_CLIENT_620 ? 0 : -EPERM;
         check_reply_layout(&file, abi);
-        check_dpy_lookup(&file, abi, 1, 1, 128, 0);
-        check_dpy_lookup(&file, abi, 1, 0, 128, without_disp);
-        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, without_disp);
-        check_dpy_lookup(&file, abi, 1, 1, 256, -EINVAL);
+        check_dpy_lookup(&file, abi, 1, 1, 128, 0, 0);
+        check_dpy_lookup(&file, abi, 1, 0, 128, without_disp, without_disp);
+        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, without_disp, bad_disp_val);
+        check_dpy_lookup(&file, abi, 1, 1, 256, -EINVAL, -EPERM);
         /* nvGetDpyEvoFromDispEvo selects the first matching display. */
-        check_dpy_lookup(&file, abi, 1, 1, 3, 0);
-        check_dpy_lookup(&file, abi, 1, 1, 256 | 128, 0);
-        check_dpy_lookup(&file, abi, 2, 1, 1, -EINVAL);
+        check_dpy_lookup(&file, abi, 1, 1, 3, 0, 0);
+        check_dpy_lookup(&file, abi, 1, 1, 256 | 128, 0, 0);
+        check_dpy_lookup(&file, abi, 2, 1, 1, -EINVAL, -EPERM);
         retiring = true;
-        check_dpy_lookup(&file, abi, 1, 1, 1, -EINVAL);
+        check_dpy_lookup(&file, abi, 1, 1, 1, -EINVAL, -EPERM);
         retiring = false;
     }
 }

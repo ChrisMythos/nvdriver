@@ -4098,17 +4098,24 @@ mod tests {
         }
     }
 
+    fn push_type9_1080p_rb2_blocks(out: &mut std::vec::Vec<u8>, first_rate_byte: u8, count: u8) {
+        let mut written = 0u8;
+        while written < count {
+            let chunk = (count - written).min(10);
+            out.extend_from_slice(&[0x24, 0, chunk * 6]);
+            for i in 0..chunk {
+                out.extend_from_slice(&[2, 0x7f, 7, 0x37, 4, first_rate_byte + written + i]);
+            }
+            written += chunk;
+        }
+    }
+
     #[test]
     fn displayid_formula_selection_crosses_batches_and_stops_at_128() {
         let mut edid = std::vec::Vec::from(formula_base(7));
-        for block in 0..7 {
+        for block in 0..7u8 {
             let mut data = std::vec::Vec::new();
-            for i in 0..19 {
-                if i == 0 || i == 10 {
-                    data.extend_from_slice(&[0x24, 0, if i == 0 { 60 } else { 54 }]);
-                }
-                data.extend_from_slice(&[2, 0x7f, 7, 0x37, 4, 9 + 19 * block + i]);
-            }
+            push_type9_1080p_rb2_blocks(&mut data, 9 + 19 * block, 19);
             edid.extend_from_slice(&displayid2_extension(&data));
         }
         let mut mode = NvkmsModeTiming::default();
@@ -4171,22 +4178,11 @@ mod tests {
             let mut ext1 = std::vec::Vec::new();
             ext1.extend_from_slice(&[0x22, 0x00, 20]);
             ext1.extend_from_slice(&type7);
-            for (start, len) in [(0u8, 10u8), (10u8, 5u8)] {
-                ext1.extend_from_slice(&[0x24, 0, len * 6]);
-                for i in 0..len {
-                    ext1.extend_from_slice(&[2, 0x7f, 7, 0x37, 4, 9 + start + i]);
-                }
-            }
+            push_type9_1080p_rb2_blocks(&mut ext1, 9, 15);
             edid.extend_from_slice(&displayid2_extension(&ext1));
             for blk in 0..6u8 {
                 let mut data = std::vec::Vec::new();
-                for (off, len) in [(0u8, 10u8), (10u8, 9u8)] {
-                    data.extend_from_slice(&[0x24, 0, len * 6]);
-                    for i in 0..len {
-                        let idx = 15 + blk * 19 + off + i;
-                        data.extend_from_slice(&[2, 0x7f, 7, 0x37, 4, 9 + idx]);
-                    }
-                }
+                push_type9_1080p_rb2_blocks(&mut data, 9 + 15 + blk * 19, 19);
                 edid.extend_from_slice(&displayid2_extension(&data));
             }
             edid
@@ -4237,19 +4233,15 @@ mod tests {
             let h_enc = (h - 1).to_le_bytes();
             [opts, w_enc[0], w_enc[1], h_enc[0], h_enc[1], rr - 1]
         };
-        assert_eq!(
-            displayid_formula_timing(&rec(0, 300, 200, 60), false).map(|m| m.hdisplay),
-            Some(296)
-        );
-        assert_eq!(
-            displayid_formula_timing(&rec(1, 300, 200, 60), false).map(|m| m.hdisplay),
-            Some(296)
-        );
-        assert_eq!(
-            displayid_formula_timing(&rec(2, 300, 200, 60), false).map(|m| m.hdisplay),
-            Some(300)
-        );
-        for f in [0u8, 1, 2] {
+        for (f, expected_w) in [(0u8, 296u32), (1, 296), (2, 300)] {
+            assert_eq!(
+                displayid_formula_timing(&rec(f, 300, 200, 60), false).map(|m| m.hdisplay),
+                Some(expected_w)
+            );
+            assert_eq!(
+                displayid_formula_timing(&rec(f, 300, 200, 10), false).map(|m| m.hdisplay),
+                Some(expected_w)
+            );
             assert!(displayid_formula_timing(&rec(f, 299, 200, 60), false).is_none());
             assert!(displayid_formula_timing(&rec(f, 300, 199, 60), false).is_none());
             assert!(displayid_formula_timing(&rec(f, 300, 200, 9), false).is_none());
