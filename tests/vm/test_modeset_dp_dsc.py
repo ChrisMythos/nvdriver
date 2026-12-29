@@ -49,6 +49,7 @@ static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define atomic_read(p) (*(p))
 #define ktime_get_boottime_ns() 0ULL
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
 struct mutex { bool held; };
@@ -110,8 +111,16 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dp_link_down_mask;
+    int hotplug_unplug_seq;
     u64 dsc_teardown_gen;
 };
+
+static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                                const struct nv_rs_kms_dp_sink *prev,
+                                                struct nv_rs_kms_dp_sink *slot) {
+    (void)dev; (void)dpy_id; (void)prev; (void)slot;
+    return true;
+}
 
 struct rm_event {
     u32 h_object;
@@ -2416,7 +2425,9 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked("),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected("),
-            extract_function(source, "static void kms_dp_wake_if_down_locked("),
+            extract_function(source, "static bool kms_dp_wake_if_down_locked("),
+            extract_function(source, "static void kms_dp_restore_sleep_locked("),
+            extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
@@ -5364,6 +5375,7 @@ static struct mutex nv_rs_dp_sink_lock;
 #define msleep(ms) ((void)(ms))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define atomic_read(p) (*(p))
 #include "dp_sink_caps.h"
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -5380,11 +5392,19 @@ struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     u32 dp_link_down_mask;
+    int hotplug_unplug_seq;
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
+
+static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                                const struct nv_rs_kms_dp_sink *prev,
+                                                struct nv_rs_kms_dp_sink *slot) {{
+    (void)dev; (void)dpy_id; (void)prev; (void)slot;
+    return true;
+}}
 
 static u32 mock_cap_rate = 4U; /* HBR3 */
 static u32 mock_sor_cap_rate[4] = {{ 0U, 0U, 0U, 0U }}; /* non-zero overrides mock_cap_rate per SOR */

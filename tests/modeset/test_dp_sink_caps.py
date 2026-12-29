@@ -127,6 +127,37 @@ int main(void) {
         assert(kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
         edid[10] = 0x30U; edid[11] = 0x19U;
         assert(!kms_dp_edid_bypass_dpcd_power_off(edid, sizeof(edid)));
+
+        /* kms_dp_sink_apply_edid records both WAR bit and 8-byte EDID sink identity. */
+        struct nv_rs_kms_dp_sink slot;
+        memset(&slot, 0, sizeof(slot));
+        edid[8] = 0x06U; edid[9] = 0xAFU; edid[10] = 0x9BU; edid[11] = 0x10U;
+        edid[12] = 0x12U; edid[13] = 0x34U; edid[14] = 0x56U; edid[15] = 0x78U;
+        kms_dp_sink_apply_edid(&slot, edid, 12U);
+        assert(slot.edid_war_valid == 1U && slot.bypass_dpcd_off == 1U && slot.edid_id_valid == 0U);
+        kms_dp_sink_apply_edid(&slot, edid, sizeof(edid));
+        assert(slot.edid_id_valid == 1U && memcmp(slot.edid_id, edid + 8, 8) == 0);
+
+        /* kms_dp_sink_identity_matches requires LIVE state, same aux_rd/ext_block, and all 16 bytes. */
+        uint8_t blk[16];
+        for (uint32_t i = 0U; i < 16U; i++)
+            blk[i] = (uint8_t)(0x10U + i);
+        memset(&slot, 0, sizeof(slot));
+        slot.state = KMS_DP_SINK_LIVE;
+        slot.aux_rd = 0x80U;
+        slot.ext_block = 1U;
+        memcpy(slot.cap_block, blk, sizeof(blk));
+        assert(kms_dp_sink_identity_matches(&slot, 0x80U, 1U, blk));
+        assert(!kms_dp_sink_identity_matches(&slot, 0x00U, 1U, blk));
+        assert(!kms_dp_sink_identity_matches(&slot, 0x80U, 0U, blk));
+        blk[0] = 0x12U;
+        assert(!kms_dp_sink_identity_matches(&slot, 0x80U, 1U, blk));
+        blk[0] = 0x10U;
+        blk[15] ^= 0x01U;
+        assert(!kms_dp_sink_identity_matches(&slot, 0x80U, 1U, blk));
+        blk[15] ^= 0x01U;
+        slot.state = KMS_DP_SINK_FAKE;
+        assert(!kms_dp_sink_identity_matches(&slot, 0x80U, 1U, blk));
     }
     return 0;
 }

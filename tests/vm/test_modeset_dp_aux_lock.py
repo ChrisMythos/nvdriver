@@ -45,6 +45,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 typedef int atomic_t;
 static int atomic_xchg(atomic_t *v, int n) { int o = *v; *v = n; return o; }
 static void atomic_or(int bits, atomic_t *v) { *v |= bits; }
+static void atomic_inc(atomic_t *v) { (*v)++; }
 struct work_struct { bool pending; };
 /* A freezable queue holds its items while the system sleeps; any other queue keeps running them. */
 struct workqueue_struct { bool freezable; };
@@ -68,6 +69,7 @@ struct nv_rs_kms_device {
     bool rm_disp_ready, has_physical_connectors;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
+    atomic_t hotplug_unplug_seq;
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };
@@ -99,8 +101,8 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
     return 0U;
 }
 static bool sequence_ok = true;
-static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *d, u32 dpy) {
-    (void)d; in_sequence(dpy); return sequence_ok;
+static bool kms_dp_teardown_dsc_locked_ex(struct nv_rs_kms_device *d, u32 dpy, bool restore_sleep) {
+    (void)d; assert(restore_sleep); in_sequence(dpy); return sequence_ok;
 }
 static void kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *d, u32 dpy) {
     (void)d; (void)dpy;
@@ -172,8 +174,10 @@ int main(void) {
     assert(sequences == 2U && seen_mask == 0x2800U); /* bit 0 is not DisplayPort */
     assert(broadcasts == 1U && drm_events == 1U && event_mask == 0x2801U);
 
-    /* An unplug has an empty plug mask: no refresh, but both listeners hear of it. */
+    /* An unplug has an empty plug mask: bumps hotplug_unplug_seq, no refresh, both listeners hear of it. */
+    assert(dev.hotplug_unplug_seq == 0);
     kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
+    assert(dev.hotplug_unplug_seq == 1);
     run_work();
     assert(sequences == 2U && broadcasts == 2U && drm_events == 2U && event_mask == 0U);
 

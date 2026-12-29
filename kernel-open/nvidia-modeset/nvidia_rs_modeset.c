@@ -1088,6 +1088,7 @@ struct nv_rs_kms_device {
 	int hotplug_irq_slot;
 	struct work_struct hotplug_work;
 	atomic_t hotplug_dpy_mask;       /* plug mask not yet taken by hotplug_work */
+	atomic_t hotplug_unplug_seq;     /* bumped on unplug IRQs (dpy_mask == 0) */
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	struct list_head mem_list;
 	spinlock_t retained_mem_lock;
@@ -1994,7 +1995,10 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 
 	if (!dev)
 		return;
-	atomic_or((int)dpy_mask, &dev->hotplug_dpy_mask);
+	if (dpy_mask == 0U)
+		atomic_inc(&dev->hotplug_unplug_seq);
+	else
+		atomic_or((int)dpy_mask, &dev->hotplug_dpy_mask);
 	queue_work(system_freezable_wq, &dev->hotplug_work);
 }
 
@@ -4806,11 +4810,14 @@ static struct mutex *kms_dp_aux_mutex(struct nv_rs_kms_device *dev, u32 dpy_id)
 static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id,
 					const u8 *edid, u32 len);
 
-/* Shared RM EDID v2 fetch under already-held dp_aux_lock (used by kms_get_edid
- * and kms_dp_fetch_edid_war_locked). Records Stock's EDID disableDpcdPowerOff WAR
- * whenever >= 12 bytes are returned. */
+/* Shared RM EDID v2 fetch under already-held dp_aux_lock (used by kms_get_edid,
+ * kms_dp_fetch_edid_war_locked, and kms_dp_edid_identity_matches_locked). When
+ * hdr16_out is NULL, records Stock's EDID disableDpcdPowerOff WAR and 8-byte sink
+ * identity on dev->dp_sink; when hdr16_out is non-NULL, copies the first 16 bytes
+ * to hdr16_out without mutating dev->dp_sink directly. */
 static int kms_fetch_edid_rm_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
-				    u8 *buf, u32 buf_len, u32 min_len, u32 *out_len)
+				    u8 *buf, u32 buf_len, u32 min_len,
+				    u32 *out_len, u8 *hdr16_out)
 {
 	struct nv0073_specific_get_edid_v2_params *edid;
 	u32 st;
@@ -4827,9 +4834,13 @@ static int kms_fetch_edid_rm_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (st == 0U && edid->buffer_size >= min_len &&
 	    edid->buffer_size <= buf_len &&
 	    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES) {
-		if (edid->buffer_size >= 12U)
+		if (hdr16_out) {
+			if (edid->buffer_size >= 16U)
+				memcpy(hdr16_out, edid->edid_buffer, 16U);
+		} else if (edid->buffer_size >= 12U) {
 			kms_dp_sink_record_edid_war(dev, dpy_id, edid->edid_buffer,
 						    edid->buffer_size);
+		}
 		if (buf)
 			memcpy(buf, edid->edid_buffer, edid->buffer_size);
 		if (out_len)
@@ -4851,7 +4862,7 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
 		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-		rc = kms_fetch_edid_rm_locked(dev, dpy_id, buf, buf_len, 128U, out_len);
+		rc = kms_fetch_edid_rm_locked(dev, dpy_id, buf, buf_len, 128U, out_len, NULL);
 		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 		return rc;
 	}
@@ -6924,9 +6935,7 @@ static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id
 	if (!dev || idx < 0 || !edid || len < 12U)
 		return;
 	mutex_lock(&nv_rs_dp_sink_lock);
-	dev->dp_sink[idx].bypass_dpcd_off =
-		kms_dp_edid_bypass_dpcd_power_off(edid, len) ? 1U : 0U;
-	dev->dp_sink[idx].edid_war_valid = 1U;
+	kms_dp_sink_apply_edid(&dev->dp_sink[idx], edid, len);
 	mutex_unlock(&nv_rs_dp_sink_lock);
 }
 
@@ -7206,7 +7215,7 @@ static bool kms_dp_fetch_edid_war_locked(struct nv_rs_kms_device *dev, u32 dpy_i
 	if (!dev->rm_disp_ready || !dev->has_physical_connectors)
 		return false;
 	if (kms_fetch_edid_rm_locked(dev, dpy_id, NULL, NV_RS_KMS_EDID_MAX_BYTES,
-				     12U, NULL) != 0)
+				     12U, NULL, NULL) != 0)
 		return false;
 	kms_dp_sink_load(dev, dpy_id, &sink);
 	return sink.edid_war_valid && sink.bypass_dpcd_off != 0U;
@@ -7403,9 +7412,34 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)
 }
 
 /* Wakes a DPMS-powered-down sink (dp_link_down_mask set) back to D0 before AUX
- * or link-training traffic. Caller holds kms_dp_aux_mutex(dev, dpy_id). */
-static void kms_dp_wake_if_down_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+ * or link-training traffic. Returns true if it powered up eDP or issued a D0 write.
+ * Caller holds kms_dp_aux_mutex(dev, dpy_id). */
+static bool kms_dp_wake_if_down_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				       bool power_up_edp, bool honor_removing)
+{
+	struct nv_rs_kms_dp_sink sink;
+	bool woke = false;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if (!kms_dp_link_down_test(dev, dpy_id))
+		return false;
+	kms_dp_sink_load(dev, dpy_id, &sink);
+	if (power_up_edp && (READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U) {
+		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
+		woke = true;
+	}
+	if (kms_dp_supports_power_state(sink.state, sink.dpcd_rev)) {
+		(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
+						      sink.wake_timeout_ms, honor_removing);
+		woke = true;
+	}
+	return woke;
+}
+
+/* Restores DPMS sleep state (DPCD 0x00600 D3 and eDP main-link powerdown) after
+ * post-detach DSC teardown temporarily woke a DPMS-OFF sink to D0.
+ * Caller holds kms_dp_aux_mutex(dev, dpy_id). */
+static void kms_dp_restore_sleep_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 {
 	struct nv_rs_kms_dp_sink sink;
 
@@ -7413,22 +7447,26 @@ static void kms_dp_wake_if_down_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!kms_dp_link_down_test(dev, dpy_id))
 		return;
 	kms_dp_sink_load(dev, dpy_id, &sink);
-	if (!kms_dp_supports_power_state(sink.state, sink.dpcd_rev))
+	if (sink.edid_war_valid && sink.bypass_dpcd_off)
 		return;
-	if (power_up_edp && (READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U)
-		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
-	(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
-					      sink.wake_timeout_ms, honor_removing);
+	if (kms_dp_supports_power_state(sink.state, sink.dpcd_rev))
+		(void)kms_dp_write_power_state_locked(dev, dpy_id, false,
+						      sink.wake_timeout_ms, true);
+	if ((READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U)
+		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, false);
 }
 
 /* Cleanly disables Sink DPCD 0x00160 DSC decompression, GPU FEC (dp_connectorimpl.cpp:4941),
  * and Sink DPCD 0x00120 FEC_READY. Preserves per-displayId pending cleanup masks on failure
  * so unfinished steps are retried before reusing the link, on head disable retry, or on device
- * close until confirmed or a fresh disconnect probe retires them. */
-static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
+ * close until confirmed or a fresh disconnect probe retires them. When restore_sleep is true
+ * (post-detach/close cleanup), restores D3 and eDP main-link powerdown if teardown woke a
+ * DPMS-OFF sink; link-training callers pass false to keep the sink awake. */
+static bool kms_dp_teardown_dsc_locked_ex(struct nv_rs_kms_device *dev, u32 dpy_id,
+					  bool restore_sleep)
 {
 	bool sink_ok = true, fec_ok = true, fec_ready_ok = true;
-	bool need_sink, need_fec, need_fec_ready;
+	bool need_sink, need_fec, need_fec_ready, woke = false;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
@@ -7445,7 +7483,7 @@ static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 	 * timeout of up to 5.1 s), wake it to D0 before issuing the 5-try AUX clears
 	 * for DPCD 0x00160 / 0x00120 so head disable and close do not fail -EBUSY. */
 	if (need_sink || need_fec_ready)
-		kms_dp_wake_if_down_locked(dev, dpy_id, true, false);
+		woke = kms_dp_wake_if_down_locked(dev, dpy_id, true, false);
 
 	if (need_sink) {
 		sink_ok = kms_dp_set_sink_dsc_enable_gsp(dev, dpy_id, false);
@@ -7471,10 +7509,17 @@ static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 			mutex_unlock(&nv_rs_kms_lock);
 		}
 	}
+	if (woke && restore_sleep)
+		kms_dp_restore_sleep_locked(dev, dpy_id);
 	if (!(sink_ok && fec_ok && fec_ready_ok))
 		return kms_fail(false, "dpy 0x%x: sink DSC off %d, FEC off %d, sink FEC-ready clear %d",
 				dpy_id, sink_ok, fec_ok, fec_ready_ok);
 	return true;
+}
+
+static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	return kms_dp_teardown_dsc_locked_ex(dev, dpy_id, false);
 }
 
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
@@ -7482,7 +7527,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
 	bool ok;
 
 	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-	ok = kms_dp_teardown_dsc_locked(dev, dpy_id);
+	ok = kms_dp_teardown_dsc_locked_ex(dev, dpy_id, true);
 	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 	return ok;
 }
@@ -8907,15 +8952,18 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 }
 
 /* Loads the previous live sink slot when the display is currently asleep in DPMS D3
- * (dp_link_down_mask set), so probe/hotplug AUX failures during sleep do not overwrite
- * cached receiver capabilities with fake defaults (stock divergence SD-22). */
+ * (dp_link_down_mask set) and no hotplug unplug IRQ has occurred since that slot was
+ * sampled, so probe/hotplug AUX failures during sleep do not overwrite cached receiver
+ * capabilities with fake defaults without merging stale caps across a monitor swap
+ * (stock divergence SD-22). */
 static bool kms_dp_load_asleep_live_sink(struct nv_rs_kms_device *dev, u32 dpy_id,
 					 struct nv_rs_kms_dp_sink *out)
 {
 	if (!kms_dp_link_down_test(dev, dpy_id))
 		return false;
 	kms_dp_sink_load(dev, dpy_id, out);
-	return out->state == KMS_DP_SINK_LIVE;
+	return out->state == KMS_DP_SINK_LIVE &&
+	       out->unplug_seq == (u32)atomic_read(&dev->hotplug_unplug_seq);
 }
 
 static bool kms_dp_keep_live_caps_while_asleep(struct nv_rs_kms_device *dev,
@@ -8930,18 +8978,44 @@ static bool kms_dp_keep_live_caps_while_asleep(struct nv_rs_kms_device *dev,
 	return true;
 }
 
+/* Verifies that a connected sink's EDID identity (ManufID, ProductID, Serial: bytes
+ * 8..15) does not conflict with a sleeping sink slot when the 16-byte primary DPCD
+ * block matched. Populates the candidate slot's EDID fields when readable without
+ * mutating dev->dp_sink directly (preserving generation-check safety). If EDID is
+ * unreadable while the same monitor sleeps in D3, returns true so sleeping caps stay
+ * intact. Caller holds kms_dp_aux_mutex(dev, dpy_id). */
+static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev,
+						u32 dpy_id,
+						const struct nv_rs_kms_dp_sink *prev,
+						struct nv_rs_kms_dp_sink *slot)
+{
+	u8 hdr[16];
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if (!prev->edid_id_valid || !dev->rm_disp_ready || !dev->has_physical_connectors)
+		return true;
+	if (kms_fetch_edid_rm_locked(dev, dpy_id, NULL, NV_RS_KMS_EDID_MAX_BYTES,
+				     sizeof(hdr), NULL, hdr) != 0)
+		return true;
+	kms_dp_sink_apply_edid(slot, hdr, sizeof(hdr));
+	return slot->edid_id_valid &&
+	       memcmp(slot->edid_id, prev->edid_id, sizeof(slot->edid_id)) == 0;
+}
+
 /* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
  * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
  * come from that same block; the unused side is not read on this path.
  * A failure of either read installs populateFakeDpcd's HBR3 x4 and drops a
- * previous sink, except while dp_link_down_mask is set (DPMS D3 sleep), where a
- * previously live sink slot and its optional 0x02211/DSC/FEC/UHBR/EDID-WAR fields
- * are preserved across failed probes. DSC, FEC, UHBR and LTTPR land in the same
- * slot, so atomic_check and training do not read capabilities again; a failed
- * read of one of those keeps the slot live. A failed LTTPR read leaves the DPCD
- * count at 0. A failed DFP_GET_INFO leaves the RM count unknown, so training will
- * not set TRAIN_PHY_REPEATER. A store whose generation is older than the latest
- * connection observation is dropped.
+ * previous sink, except while dp_link_down_mask is set (DPMS D3 sleep) with an
+ * unchanged unplug sequence, where a previously live sink slot and its optional
+ * 0x02211/DSC/FEC/UHBR/EDID-WAR fields are preserved across failed probes only
+ * when the sink identity (16-byte primary DPCD block + readable EDID bytes 8..15)
+ * matches so replacement monitors never inherit stale caps. DSC, FEC, UHBR and
+ * LTTPR land in the same slot, so atomic_check and training do not read
+ * capabilities again; a failed read of one of those keeps the slot live. A failed
+ * LTTPR read leaves the DPCD count at 0. A failed DFP_GET_INFO leaves the RM count
+ * unknown, so training will not set TRAIN_PHY_REPEATER. A store whose generation
+ * is older than the latest connection observation is dropped.
  * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
  * dpcdOffline, and notifyHPD(false) reads REV before faking. */
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -8949,6 +9023,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 {
 	struct nv_rs_kms_dp_sink slot, prev;
 	bool keep_asleep = false;
+	u32 unplug_seq;
 	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
 	bool base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
@@ -8959,6 +9034,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
+	unplug_seq = (u32)atomic_read(&dev->hotplug_unplug_seq);
 	slot.connected = 1U;
 
 	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
@@ -9002,10 +9078,20 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		return;
 	}
 
-	keep_asleep = kms_dp_load_asleep_live_sink(dev, dpy_id, &prev);
-	if (keep_asleep && prev.edid_war_valid) {
-		slot.edid_war_valid = 1U;
-		slot.bypass_dpcd_off = prev.bypass_dpcd_off;
+	memcpy(slot.cap_block, block, sizeof(slot.cap_block));
+	slot.unplug_seq = unplug_seq;
+	keep_asleep = kms_dp_load_asleep_live_sink(dev, dpy_id, &prev) &&
+		      kms_dp_sink_identity_matches(&prev, aux_rd, slot.ext_block, block) &&
+		      kms_dp_edid_identity_matches_locked(dev, dpy_id, &prev, &slot);
+	if (keep_asleep) {
+		if (!slot.edid_war_valid && prev.edid_war_valid) {
+			slot.edid_war_valid = 1U;
+			slot.bypass_dpcd_off = prev.bypass_dpcd_off;
+		}
+		if (!slot.edid_id_valid && prev.edid_id_valid) {
+			slot.edid_id_valid = 1U;
+			memcpy(slot.edid_id, prev.edid_id, sizeof(slot.edid_id));
+		}
 	}
 
 	bw = kms_dp_exact_link_bw(block[1]);

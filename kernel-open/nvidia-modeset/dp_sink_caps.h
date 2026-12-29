@@ -67,7 +67,11 @@ struct nv_rs_kms_dp_sink {
 	uint8_t phy_rm_ok;
 	uint8_t edid_war_valid;
 	uint8_t bypass_dpcd_off;
+	uint8_t edid_id_valid;
+	uint8_t edid_id[8];
+	uint8_t cap_block[16];
 	uint16_t wake_timeout_ms;
+	uint32_t unplug_seq;
 };
 
 static inline bool kms_dp_ext_block_present(uint8_t aux_rd)
@@ -221,6 +225,46 @@ static inline bool kms_dp_edid_bypass_dpcd_power_off(const uint8_t *edid,
 	if (manuf_id == 0xF022U && product_id == 0x192FU)
 		return true;
 	return false;
+}
+
+/* Records Stock's EDID disableDpcdPowerOff WAR (>= 12 B) and 8-byte EDID sink
+ * identity (ManufID, ProductID, Serial: bytes 8..15, when >= 16 B) on a slot. */
+static inline void kms_dp_sink_apply_edid(struct nv_rs_kms_dp_sink *slot,
+					  const uint8_t *edid,
+					  uint32_t len)
+{
+	uint32_t i;
+
+	if (!slot || !edid || len < 12U)
+		return;
+	slot->bypass_dpcd_off = kms_dp_edid_bypass_dpcd_power_off(edid, len) ? 1U : 0U;
+	slot->edid_war_valid = 1U;
+	if (len >= 16U) {
+		for (i = 0U; i < 8U; i++)
+			slot->edid_id[i] = edid[8U + i];
+		slot->edid_id_valid = 1U;
+	}
+}
+
+/* True when a newly read 16-byte primary receiver-capability block matches the
+ * cached live sink, preventing sleeping-sink capabilities from being merged into
+ * a replacement monitor whose optional DPCD reads NACK or fail. */
+static inline bool kms_dp_sink_identity_matches(const struct nv_rs_kms_dp_sink *prev,
+						uint8_t aux_rd,
+						uint8_t ext_block,
+						const uint8_t block[16])
+{
+	uint32_t i;
+
+	if (!prev || !block || prev->state != KMS_DP_SINK_LIVE)
+		return false;
+	if (prev->aux_rd != aux_rd || prev->ext_block != ext_block)
+		return false;
+	for (i = 0U; i < 16U; i++) {
+		if (prev->cap_block[i] != block[i])
+			return false;
+	}
+	return true;
 }
 
 #endif

@@ -164,6 +164,19 @@ static inline void mock_pr_ignore(const char *fmt, ...) { (void)fmt; }
 #define NV_DRM_FMT_XBGR16161616F              0x48344258U
 #define __ffs(x) ((u32)__builtin_ctz(x))
 
+typedef int atomic_t;
+static inline int atomic_read(const atomic_t *v) { return *v; }
+static inline void atomic_inc(atomic_t *v) { (*v)++; }
+static inline void atomic_or(int bits, atomic_t *v) { *v |= bits; }
+struct work_struct { int pending; };
+static int system_freezable_wq_obj;
+#define system_freezable_wq (&system_freezable_wq_obj)
+static inline bool queue_work(void *wq, struct work_struct *w) {
+    (void)wq;
+    w->pending = 1;
+    return true;
+}
+
 struct mutex { int held; };
 static inline void mutex_lock(struct mutex *m) { assert(m->held == 0); m->held = 1; }
 static inline void mutex_unlock(struct mutex *m) { assert(m->held == 1); m->held = 0; }
@@ -253,6 +266,9 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
+    struct work_struct hotplug_work;
+    atomic_t hotplug_dpy_mask;
+    atomic_t hotplug_unplug_seq;
     struct mutex conn_probe_lock;
     struct mutex commit_lock;
     struct mutex dp_aux_lock[32];
@@ -318,6 +334,7 @@ static u32 mock_dpcd_119_writes = 0U;
 static u8  mock_dpcd_119_val = 0U;
 static bool mock_dpcd_119_fail = false;
 static bool mock_dpcd_160_need_d0 = false;
+static bool mock_dpcd_160_fail = false;
 static u32 mock_dpcd_160_writes = 0U;
 static u8  mock_dpcd_160_last = 0xffU;
 static u32 mock_dpcd_120_writes = 0U;
@@ -383,6 +400,7 @@ static void reset_mock(struct nv_rs_kms_device *dev) {
     mock_dpcd_119_val = 0U;
     mock_dpcd_119_fail = false;
     mock_dpcd_160_need_d0 = false;
+    mock_dpcd_160_fail = false;
     mock_dpcd_160_writes = 0U;
     mock_dpcd_160_last = 0xffU;
     mock_dpcd_120_writes = 0U;
@@ -683,6 +701,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
             }
             if (addr == NV_DPCD14_DSC_ENABLE) {
                 record_ev(cmd, dpy, aux_cmd, addr, val, mock_dpcd_600);
+                if (mock_dpcd_160_fail)
+                    return NV_ERR_INVALID_DATA;
                 if (mock_dpcd_160_need_d0 && mock_dpcd_600 != NV_DPCD_SET_POWER_VAL_D0_NORMAL)
                     return NV_ERR_TIMEOUT;
                 mock_dpcd_160_writes++;
@@ -1367,15 +1387,99 @@ int main(void) {
     assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
     assert(dev.dp_sink[11].wake_timeout_ms == 100U);
     /* N3: partial D3 probe failure (0x000e + 16-byte block succeed, but 0x2211/DSC/FEC fail)
-     *     MUST preserve live DSC/FEC/wake-timeout caps while asleep: */
+     *     MUST preserve live DSC/FEC/wake-timeout caps while the same monitor sleeps (both
+     *     when EDID matches and when EDID is unreadable in D3): */
     mock_dpcd_probe_fail = false;
     mock_dpcd_dsc_ok = false;
     mock_dpcd_2211_ok = false;
     seed_sink(&dev, DP);
     assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
     assert(dev.dp_sink[11].fec_cap == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
+    mock_edid_ok = false;
+    seed_sink(&dev, DP);
+    assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+    assert(dev.dp_sink[11].fec_cap == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
+    assert(dev.dp_sink[11].edid_id_valid == 1U && dev.dp_sink[11].edid_war_valid == 1U);
+    mock_edid_ok = true;
     mock_dpcd_dsc_ok = true;
     mock_dpcd_2211_ok = true;
+    /* 8b: Replacement monitor with different DPCD identity (DP 1.4 DSC -> DP 1.2 non-DSC,
+     *     failed optional reads, NO unplug IRQ) MUST NOT inherit Monitor A's DSC/FEC/wake/WAR: */
+    {
+        mock_dpcd_0e = 0x00U;
+        mock_dpcd_rev = 0x12U;
+        mock_dpcd_dsc_ok = false;
+        mock_dpcd_2211_ok = false;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dpcd_rev == 0x12U);
+        assert(dev.dp_sink[11].dsc_ok == 0U && dev.dp_sink[11].fec_cap == 0U);
+        assert(dev.dp_sink[11].wake_timeout_ms == 0U);
+        assert(dev.dp_sink[11].edid_war_valid == 0U && dev.dp_sink[11].edid_id_valid == 0U);
+        /* Restore Monitor A and sleep again for 8c/8d. */
+        mock_dpcd_0e = 0x80U;
+        mock_dpcd_rev = 0x14U;
+        mock_dpcd_2211 = 5U;
+        mock_dpcd_dsc_ok = true;
+        mock_dpcd_2211_ok = true;
+        seed_sink(&dev, DP);
+        assert(send_dpms(&mf, DP, 3) == 0);
+        assert(dev.dp_sink[11].dsc_ok == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
+        assert(dev.dp_sink[11].edid_id_valid == 1U && dev.dp_sink[11].bypass_dpcd_off == 0U);
+    }
+    /* 8c: Replacement monitor with IDENTICAL 16-byte DPCD block + failed optional reads,
+     *     but different EDID identity (bytes 8..15, AUO WAR panel) MUST NOT inherit Monitor A's
+     *     DSC/FEC/wake_timeout_ms AND picks up Monitor B's fresh EDID WAR: */
+    {
+        u8 saved_edid[128];
+        memcpy(saved_edid, mock_edid, sizeof(saved_edid));
+        mock_edid[8] = 0x06U;
+        mock_edid[9] = 0xAFU;
+        mock_edid[10] = 0x9BU;
+        mock_edid[11] = 0x10U;
+        mock_dpcd_dsc_ok = false;
+        mock_dpcd_2211_ok = false;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dpcd_rev == 0x14U);
+        assert(dev.dp_sink[11].dsc_ok == 0U && dev.dp_sink[11].fec_cap == 0U);
+        assert(dev.dp_sink[11].wake_timeout_ms == 0U);
+        assert(dev.dp_sink[11].edid_war_valid == 1U && dev.dp_sink[11].bypass_dpcd_off == 1U);
+        assert(dev.dp_sink[11].edid_id_valid == 1U &&
+               memcmp(dev.dp_sink[11].edid_id, mock_edid + 8, 8) == 0);
+        memcpy(mock_edid, saved_edid, sizeof(saved_edid));
+        mock_dpcd_dsc_ok = true;
+        mock_dpcd_2211_ok = true;
+        seed_sink(&dev, DP);
+        assert(send_dpms(&mf, DP, 3) == 0);
+        assert(dev.dp_sink[11].dsc_ok == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
+    }
+    /* 8d: Coalesced unplug+plug hotplug IRQs (dpy_mask == 0 then DP via real
+     *     kms_hotplug_irq_trampoline) MUST invalidate asleep cap preservation on BOTH
+     *     primary-read failure and optional-read failure: */
+    {
+        kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
+        kms_hotplug_irq_trampoline((unsigned long)&dev, DP);
+        mock_dpcd_probe_fail = true;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE && dev.dp_sink[11].dsc_ok == 0U);
+        mock_dpcd_probe_fail = false;
+        seed_sink(&dev, DP);
+        assert(send_dpms(&mf, DP, 3) == 0);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+        kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
+        kms_hotplug_irq_trampoline((unsigned long)&dev, DP);
+        mock_edid_ok = false;
+        mock_dpcd_dsc_ok = false;
+        mock_dpcd_2211_ok = false;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE);
+        assert(dev.dp_sink[11].dsc_ok == 0U && dev.dp_sink[11].fec_cap == 0U);
+        assert(dev.dp_sink[11].wake_timeout_ms == 0U && dev.dp_sink[11].edid_war_valid == 0U);
+        mock_edid_ok = true;
+        mock_dpcd_dsc_ok = true;
+        mock_dpcd_2211_ok = true;
+        seed_sink(&dev, DP);
+        assert(send_dpms(&mf, DP, 3) == 0);
+    }
     /* N2: a stale disconnect observation (old gen) MUST NOT clear dp_link_down_mask or live caps: */
     {
         u32 stale_gen = kms_dp_sink_begin_obs(&dev, DP);
@@ -1625,6 +1729,62 @@ int main(void) {
     }
     assert_all_locks_released(&dev, &mf);
 
+    /*     10c. Post-detach / close cleanup via kms_dp_teardown_dsc_gsp() restores D3 (and
+     *          eDP MAIN_LINK_CTRL POWERDOWN) after temporarily waking a DPMS-OFF sink, leaves
+     *          an awake sink untouched, and still restores D3 when sink DSC clear fails. */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    mock_dpcd_2211 = 5U; /* 100 ms */
+    seed_sink(&dev, DP);
+    kms_dp_mark_dsc_cleanup(&dev, DP, DP, DP);
+    assert(send_dpms(&mf, DP, 3) == 0);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    mock_dpcd_160_need_d0 = true;
+    mock_dpcd_119_writes = 0U;
+    mock_dpcd_160_writes = 0U;
+    mock_dpcd_120_writes = 0U;
+    mock_fec_off_calls = 0U;
+    ev_n = 0U;
+    assert(kms_dp_teardown_dsc_gsp(&dev, DP) == true);
+    assert(mock_dpcd_160_writes == 1U && mock_dpcd_160_last == 0U);
+    assert(mock_dpcd_120_writes == 1U && mock_dpcd_120_last == 0U);
+    assert(mock_fec_off_calls == 1U);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    assert(mock_dpcd_119_writes == 1U);
+    assert((dev.dp_link_down_mask & DP) != 0U);
+    /* eDP post-detach cleanup after DPMS OFF balances POWERUP -> D0 -> clears -> D3 -> POWERDOWN: */
+    seed_sink(&dev, EDP);
+    kms_dp_mark_dsc_cleanup(&dev, EDP, EDP, EDP);
+    assert(send_dpms(&mf, EDP, 3) == 0);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    ev_n = 0U;
+    assert(kms_dp_teardown_dsc_gsp(&dev, EDP) == true);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    {
+        int pu = find_ev(NV0073_CMD_DP_MAIN_LINK_CTRL, EDP, 0U, 0U, 1U);
+        int pd = find_ev(NV0073_CMD_DP_MAIN_LINK_CTRL, EDP, 0U, 0U, 0U);
+        assert(pu >= 0 && pd > pu);
+    }
+    /* Failed sink DSC clear (0x00160) on a sleeping sink STILL restores D3 before returning false: */
+    kms_dp_mark_dsc_cleanup(&dev, DP, DP, DP);
+    assert(send_dpms(&mf, DP, 3) == 0);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    mock_dpcd_160_fail = true;
+    assert(kms_dp_teardown_dsc_gsp(&dev, DP) == false);
+    mock_dpcd_160_fail = false;
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    assert((dev.dsc_teardown_sink_mask & DP) != 0U);
+    assert((dev.dp_link_down_mask & DP) != 0U);
+    /* Awake DP head teardown MUST NOT write 0x00600 or put the sink to sleep: */
+    assert(send_dpms(&mf, DP, 0) == 0);
+    assert((dev.dp_link_down_mask & DP) == 0U);
+    kms_dp_mark_dsc_cleanup(&dev, DP, DP, DP);
+    mock_dpcd_600_wr_attempts = 0U;
+    assert(kms_dp_teardown_dsc_gsp(&dev, DP) == true);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+    assert(mock_dpcd_600_wr_attempts == 0U);
+    assert_all_locks_released(&dev, &mf);
+
     /* 11. Non-DP (HDMI) routing, DP++ signal-protocol classification, removing device,
      *     and multi-bit displayId guards. */
     {
@@ -1694,6 +1854,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
         funcs = [
             kms_fail_macro(source),
             extract_function(source, "static bool kms_connector_is_dp_signal("),
+            extract_function(source, "static void kms_hotplug_irq_trampoline("),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             "static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid, u32 len);",
             extract_function(source, "static int kms_fetch_edid_rm_locked("),
@@ -1740,8 +1901,11 @@ class ModesetDpDpmsTests(unittest.TestCase):
             ),
             extract_function(source, "static bool kms_dp_is_disconnected("),
             extract_function(source, "static void kms_dp_clear_disconnected("),
-            extract_function(source, "static void kms_dp_wake_if_down_locked("),
+            extract_function(source, "static bool kms_dp_wake_if_down_locked("),
+            extract_function(source, "static void kms_dp_restore_sleep_locked("),
+            extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
+            extract_function(source, "static bool kms_dp_teardown_dsc_gsp("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
@@ -1757,6 +1921,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static int kms_set_monitor_power_gsp("),
             extract_function(source, "static bool kms_dp_load_asleep_live_sink("),
             extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
+            extract_function(source, "static bool kms_dp_edid_identity_matches_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static long nv_rs_modeset_set_dpy_attribute("),
         ]
