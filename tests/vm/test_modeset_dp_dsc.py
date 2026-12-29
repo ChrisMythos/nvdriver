@@ -4306,6 +4306,7 @@ typedef uint64_t u64;
 typedef int32_t s32;
 
 #define __KERNEL__
+#include "nv_rs_surface_valid.h"
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_CONN_DP   1U
@@ -4367,7 +4368,14 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_kms_memory {{
+    u64 handle_id;
+    u64 size;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u64 vram_offset;
+    u32 rm_ctxdma_handle;
+}};
 {extract_block(source, "struct nv_rs_dp_dsc_plan {", "};")}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -4392,7 +4400,11 @@ struct nv_rs_kms_device {{
     bool dp_manual_enabled;
     int commit_lock; u32 h_client;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct {{
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u8 generic_page_kind, page_kind_generation, sector_layout;
+        bool is_gsp_rm;
+    }} caps;
     void __iomem *disp_bar0;
     bool notify_ready;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
@@ -4786,7 +4798,7 @@ int main(void) {{
         static const u32 win_class[] = {{ 0xc37eU, 0xc67eU, 0xc97eU, 0xca7eU }};
         /* offset 0 is a valid video memory address */
         struct nv_rs_kms_mem_entry fb_entry = {{
-            .mem = {{ .is_vidmem = 1U, .vram_offset = 0U, .rm_ctxdma_handle = 0x1234U }},
+            .mem = {{ .size = 1920ULL * 1080ULL * 4ULL, .is_vidmem = 1U, .vram_offset = 0U, .rm_ctxdma_handle = 0x1234U }},
             .scanout_vram_valid = 1U,
         }};
         struct nv_rs_kms_memory *fb = &fb_entry.mem;
@@ -5232,7 +5244,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "commit_rebind_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -7089,6 +7101,7 @@ typedef uint64_t u64;
 typedef int32_t s32;
 
 #define __KERNEL__
+#include "nv_rs_surface_valid.h"
 #define __iomem
 #define __user
 #define NV_RS_KMS_MAX_HEADS 4U
@@ -7138,7 +7151,14 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_kms_memory {{
+    u64 handle_id;
+    u64 size;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u64 vram_offset;
+    u32 rm_ctxdma_handle;
+}};
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -7164,7 +7184,11 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct {{
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u8 generic_page_kind, page_kind_generation, sector_layout;
+        bool is_gsp_rm;
+    }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
@@ -7602,7 +7626,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "cursor_off_owner_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,

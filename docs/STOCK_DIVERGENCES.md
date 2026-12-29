@@ -2824,6 +2824,33 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
 - **Status:** open.
 
+### SD-4866: window surface validation accepts only the nine single-plane RGB formats advertised by DRM
+- **Stock:** 580.178.04 `nvidia-drm-format.c:36-55,75` also maps ARGB1555/XRGB1555 and YUV formats (such as `YUYV` and `NV12`), and `nvkms-evo3.c:4178-4340,6191-6294,6711-6745` validates YUV formats per window class (C3 vs C5+) and semiplanar capability with YUV-specific fetch geometry and multi-plane pitch rules.
+- **nvdriver:** `nvdisp_fourcc_to_hw_fmt()` maps only the nine single-plane RGB fourccs advertised in `nv_rs_primary_formats[]` (`RGB565`, `ARGB8888`, `XRGB8888`, `ABGR8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F`) and rejects all other fourccs — including `NV12`, `YUYV`, and 1555 — with `-EINVAL` before window programming.
+- **Why:** `nvidia_rs_drm` currently registers only those nine single-plane RGB formats on its primary plane, and `nvidia_rs_modeset` does not yet program multi-plane ISO surface descriptors, chroma decimation geometry, or YUV CSC state. Rejecting unimplemented formats cleanly prevents emitting a fabricated RGB descriptor.
+- **Stock's likely reason:** stock supports YUV direct scanout across multi-plane windows and 1555 legacy RGB surfaces.
+- **Suspect it when:** a direct NVKMS commit or a future multi-plane DRM surface format (for example `NV12`, `YUYV`, or `ARGB1555`) returns `-EINVAL` from `kms_hw_commit_head()`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nvdisp_fourcc_to_hw_fmt`, comment `stock divergence SD-4866`).
+- **Status:** open.
+
+### SD-4866b: implicit-modifier block-linear surfaces on locally allocated memory default to `log2GobsPerBlockY = 4` and caller pitch
+- **Stock:** 580.178.04 `nvkms-kapi.c:1650-1660,1747,2258-2322` preserves `NvKmsKapiPrivSurfaceParams` on `ImportMemory`, leaves `pitchInBlocks = 0` on `AllocateMemory(BlockLinear)`, and always uses `memory->surfaceParams.blockLinear.{log2GobsPerBlock.y, pitchInBlocks}` when `explicit_layout` is false (so an implicit-modifier FB on locally allocated block-linear memory fails `planePitch == 0` in `nvkms-surface.c:211`).
+- **nvdriver:** imported memory (`nv_rs_ioctl_gem_import_nvkms_memory`) stores `NvKmsKapiPrivSurfaceParams` (`layout`, `log2GobsPerBlock.y`, `pitchInBlocks`) and uses them for implicit-modifier resolution as stock does. Locally allocated `block_linear=1` memory without imported surface parameters (`has_surface_params == 0`) falls back to `log2_gobs_y = 4` (16 GOBs/block) and the caller's byte pitch.
+- **Why:** keeps existing local-allocation callers that create a `block_linear=1` framebuffer without `DRM_MODE_FB_MODIFIERS` working while matching stock on imported NVKMS memory.
+- **Stock's likely reason:** stock expects DRM clients allocating block-linear memory directly to supply an explicit `DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(...)` modifier and only carries implicit block-linear geometry on imported memory.
+- **Suspect it when:** a locally allocated `block_linear=1` framebuffer created without explicit modifiers shows tiled corruption because its producer used a block height other than 16 GOBs (`h != 4`) or a block pitch differing from DRM's `pitches[0]`.
+- **Code:** `kernel-open/nvidia-modeset/nv_rs_surface_valid.h` (`nv_rs_surface_resolve_layout`, comment `stock divergence SD-4866b`).
+- **Status:** open.
+
+### SD-4866c: foreign DMA-only direct commits rely on DRM registration bounds, and hardware cursor commits require `offsets[0] == 0`
+- **Stock:** 580.178.04 `nvidia-drm-fb.c:158-251`, `nvkms-kapi.c:2387-2395`, and `nvkms-surface.c:200-310` register every scannable FB (including cursors) as an `NVSurfaceEvo` carrying each plane's `rmObjectSizeInBytes` and `offset`, and `EvoSetCursorImage` programs the cursor surface's offset (`nvkms-evo3.c:6560-6685`).
+- **nvdriver:** `nv_rs_fb_create()` enforces 1 KiB offset alignment and full pitched extent (`height * effective_pitch <= size && offset <= size - extent`) against `obj->size` (and `sg_dma_len` for single-segment `SD-88` imports) at FB creation, and `kms_hw_commit_head()` re-validates full pitched extent whenever `commit->primary_mem != NULL`. A direct `kms_hw_commit_head()` carrying only `primary_dma_addr` without `primary_mem` has no backing-size field in `struct nv_rs_kms_head_commit` and relies on `nv_rs_fb_create()` having checked extent bounds. Because `kms_hw_push_cursor_core()` always programs the cursor allocation base without an offset word, `nv_rs_plane_atomic_check()` refuses hardware cursor FBs with `fb->offsets[0] != 0` with `-EINVAL`.
+- **Why:** avoids expanding the cursor hardware commit ABI before non-zero cursor offsets are wired while preventing silent scanout of the wrong buffer offset when userspace supplies `offsets[0] != 0`.
+- **Stock's likely reason:** stock passes both primary and cursor scanout through registered `NVSurfaceEvo` descriptors that carry per-plane offset and allocation size uniformly.
+- **Suspect it when:** a client places a hardware cursor in a shared buffer at a non-zero 1 KiB-aligned `offsets[0]` and receives `-EINVAL` from atomic check, or an internal caller submits a raw `primary_dma_addr` commit bypassing `nv_rs_fb_create()`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`), `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`), comment `stock divergence SD-4866c`.
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one

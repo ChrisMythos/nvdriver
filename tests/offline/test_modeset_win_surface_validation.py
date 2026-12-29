@@ -1,73 +1,50 @@
-#!/usr/bin/env python3
 """Compiled-C regression tests for NVDisplay window surface validation (#2492).
 
-Verifies exact stock 580.178.04 parity in nvidia_rs_modeset.c across Volta
-(NVC37E), Turing (NVC57E), Ampere/Ada (NVC67E), and Blackwell (NVC97E..NVCC7E):
-1. nvdisp_fourcc_to_hw_fmt() returns 0 for unsupported DRM fourccs instead of
-   silently falling back to X8R8G8B8 (0xe6), and maps XBGR2101010 to 0x22 on
-   NVC37E vs 0xd1 on NVC57E+.
+Verifies stock 580.178.04 parity in nvidia_rs_modeset.c across all eight
+NVDisplay Core/Window pairs (seven distinct Window classes: Volta NVC37E,
+Turing NVC57E, Ampere/Ada NVC67E, Blackwell NVC97E..NVCC7E):
+1. nvdisp_fourcc_to_hw_fmt() maps the nine advertised single-plane RGB formats
+   (including XBGR2101010 -> 0x22 on NVC37E vs 0xd1 on NVC57E+) and returns 0
+   for genuinely unknown fourccs as well as formats outside this implementation's
+   local RGB subset (YUV/1555, stock divergence SD-4866).
 2. nvdisp_win_resolve_src_rect() rejects NULL arguments, zero/oversized surface
-   dimensions (> 0xffff), and out-of-range crop rects.
-3. kms_hw_commit_head() validates format, class-specific max surface dimensions
-   (0x7fff on NVC37E, 0xffff on NVC57E..NVCC7E), crop rect, 64B-aligned byte
-   pitch (non-zero, <= 0x7ffc0, >= fb_width * bpp), 1KB offset alignment
-   (NV_SURFACE_OFFSET_ALIGNMENT_SHIFT = 10), and block-linear storage modifiers
-   (log2_gobs <= 5, non-compressible) BEFORE Core modeset, link training, or
-   any pushbuffer/head-state mutation.
-4. NVDISP_WIN_SET_SIZE preserves all 16 width/height bits on NVC57E..NVCC7E
-   instead of wrapping 32768 (0x8000) to 0.
+   dimensions (> 0xffff), UINT_MAX origins/extents, and out-of-range crops while
+   accepting exact last-pixel crops.
+3. kms_hw_commit_head() rejects backed zero-width/zero-height commits before
+   window-off (while still turning the window off for genuine no-primary commits),
+   enforces 256B linear pitch alignment (max 0x7ff00) vs 64B BL pitch alignment
+   (max 0x7ffc0), preserves 32x32 pitch=128->256 cursor normalization and
+   imported implicit BL parameters, validates full pitched extent (including
+   over-4-GiB extents) and 1 KiB offset alignment, and accepts only strict
+   device-advertised modifiers — all atomically before Core/Window mutation.
+4. NVDISP_WIN_SET_SIZE preserves all 16 width/height bits on NVC57E..NVCC7E.
 """
 
-import os
-import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _modeset_source import (
+    MODESET_INCLUDE_DIR,
+    REPO_ROOT,
+    cc_cmd,
+    extract_block,
+    extract_function,
+)
 
+MODESET_SOURCE = REPO_ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
-def extract_function(source: str, signature_prefix: str) -> str:
-    """Extract a complete C function definition starting with signature_prefix."""
-    pos = 0
-    while True:
-        start = source.index(signature_prefix, pos)
-        open_paren = source.index("(", start)
-        depth = 0
-        close_paren = -1
-        for i in range(open_paren, len(source)):
-            ch = source[i]
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    close_paren = i
-                    break
-        if close_paren < 0:
-            raise ValueError(f"Unmatched '(' in {signature_prefix}")
-        after = source[close_paren + 1 :].lstrip()
-        if after.startswith("{"):
-            end = source.index("\n}\n", close_paren) + 3
-            return source[start:end]
-        pos = close_paren + 1
-
-
-def extract_block(source: str, start_marker: str, end_marker: str) -> str:
-    start = source.index(start_marker)
-    end = source.index(end_marker, start) + len(end_marker)
-    return source[start:end]
-
-
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-
-
+# Host-C fixture declarations below mirror only the minimal kernel KMS types and
+# helper stubs needed to compile the extracted driver functions on the host without
+# kernel headers (AGENTS.md §4).
 HARNESS_PREFIX = r"""
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -79,6 +56,8 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
+
+#include "nv_rs_surface_valid.h"
 
 #define __iomem
 #define BIT(n) (1U << (n))
@@ -115,8 +94,13 @@ struct nv_rs_kms_mode_timings {
 
 struct nv_rs_kms_memory {
     u64 handle_id;
+    u64 size;
     u8 block_linear;
     u8 is_vidmem;
+    u8 has_surface_params;
+    u32 surface_layout;
+    u32 log2_gobs_per_block_y;
+    u32 pitch_in_blocks;
     u64 vram_offset;
     u32 rm_ctxdma_handle;
 };
@@ -166,6 +150,9 @@ struct nv_rs_kms_device {
         u32 window_channel_class;
         u32 cursor_channel_class;
         u32 max_sors;
+        u8 generic_page_kind;
+        u8 page_kind_generation;
+        u8 sector_layout;
         bool is_gsp_rm;
     } caps;
     void __iomem *disp_bar0;
@@ -198,6 +185,7 @@ struct ca_boot_state { u32 sor, window, display, cursor; };
 
 static u32 core_kickoffs = 0;
 static u32 win_kickoffs = 0;
+static u32 win_off_calls = 0;
 static u32 link_train_calls = 0;
 static u32 make_room_calls = 0;
 static struct { u32 m, d; } win_log[64];
@@ -206,6 +194,7 @@ static u32 win_log_n = 0;
 static void reset_logs(void) {
     core_kickoffs = 0;
     win_kickoffs = 0;
+    win_off_calls = 0;
     link_train_calls = 0;
     make_room_calls = 0;
     win_log_n = 0;
@@ -229,13 +218,6 @@ static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
 static u32 nvdisp_head_base(const struct nv_rs_kms_device *dev, u32 head) {
     return NVDISP_CORE_HEAD_BASE + head * (nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U);
 }
-static bool kms_hw_window_usable(const struct nv_rs_kms_device *dev, u32 head) {
-    return dev->win_ready[head] && dev->win_pb[head].cpu_va;
-}
-static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem) {
-    return mem && mem->is_vidmem &&
-           !container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid;
-}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {
     (void)c; (void)pb; (void)put; (void)n;
     make_room_calls++;
@@ -256,9 +238,12 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
     else
         win_kickoffs++;
 }
-static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
+static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) {
+    (void)d; (void)h;
+    win_off_calls++;
+}
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *ctrl, bool off) {
-    (void)d; (void)h; (void)off;
+    d->heads[h].hw_win_off = off;
     nvdisp_pb_push1(&d->win_pb[h], &d->win_put[h], NVDISP_WIN_UPDATE, 1U);
     nvdisp_pb_kickoff(ctrl, d->win_put[h]);
 }
@@ -344,6 +329,7 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32
 
 HARNESS_MAIN = r"""
 static void init_dev(struct nv_rs_kms_device *dev, u32 core_cls, u32 win_cls) {
+    bool is_volta = (win_cls == 0xc37eU);
     memset(dev, 0, sizeof(*dev));
     dev->rm_disp_ready = true;
     dev->connector_probe_ok = true;
@@ -353,6 +339,9 @@ static void init_dev(struct nv_rs_kms_device *dev, u32 core_cls, u32 win_cls) {
     dev->caps.core_channel_class = core_cls;
     dev->caps.window_channel_class = win_cls;
     dev->caps.max_sors = 4U;
+    dev->caps.generic_page_kind = is_volta ? 0xfeU : 0x06U;
+    dev->caps.page_kind_generation = is_volta ? 0U : 2U;
+    dev->caps.sector_layout = 1U;
     dev->disp_bar0 = (void *)(uintptr_t)0x100000;
     dev->core_pb.cpu_va = (void *)(uintptr_t)0x1000;
     dev->win_ready[0] = true;
@@ -397,6 +386,7 @@ static void assert_rejected_atomically(struct nv_rs_kms_device *dev,
     assert(make_room_calls == 0U);
     assert(core_kickoffs == 0U);
     assert(win_kickoffs == 0U);
+    assert(win_off_calls == 0U);
     assert(link_train_calls == 0U);
     assert(win_log_n == 0U);
     assert(dev->core_put == core_put_before);
@@ -409,14 +399,14 @@ int main(void) {
         { 0xc37dU, 0xc37eU }, /* Volta */
         { 0xc57dU, 0xc57eU }, /* Turing */
         { 0xc67dU, 0xc67eU }, /* Ampere */
-        { 0xc77dU, 0xc67eU }, /* Ada */
+        { 0xc77dU, 0xc67eU }, /* Ada (shares NVC67E Window class) */
         { 0xc97dU, 0xc97eU }, /* Blackwell GB10x */
         { 0xca7dU, 0xca7eU }, /* Blackwell GB20x */
         { 0xcb7dU, 0xcb7eU }, /* Blackwell+ CB */
         { 0xcc7dU, 0xcc7eU }, /* Blackwell+ CC */
     };
 
-    /* 1. Direct nvdisp_fourcc_to_hw_fmt() parity across all display classes. */
+    /* 1. Direct nvdisp_fourcc_to_hw_fmt() checks across all eight pairs. */
     for (size_t i = 0; i < ARRAY_SIZE(classes); i++) {
         u32 wcls = classes[i].win_cls;
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_DRM_FMT_RGB565) == 0xe8U);
@@ -430,17 +420,22 @@ int main(void) {
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_DRM_FMT_ABGR16161616F) == 0xcaU);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_DRM_FMT_XBGR16161616F) == 0xcaU);
 
-        /* Unsupported formats must return 0 (never silently 0xe6 X8R8G8B8). */
+        /* Genuinely unknown / universally invalid fourccs return 0 (never silent 0xe6). */
         assert(nvdisp_fourcc_to_hw_fmt(wcls, 0U) == 0U);
-        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('N', 'V', '1', '2')) == 0U);
-        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('Y', 'U', 'Y', 'V')) == 0U);
+        assert(nvdisp_fourcc_to_hw_fmt(wcls, 0xffffffffU) == 0U);
+        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('B', 'A', 'D', '!')) == 0U);
+        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('C', '8', ' ', ' ')) == 0U);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('A', 'R', '3', '0')) == 0U);
         assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('X', 'R', '3', '0')) == 0U);
-        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('C', '8', ' ', ' ')) == 0U);
-        assert(nvdisp_fourcc_to_hw_fmt(wcls, 0xffffffffU) == 0U);
+
+        /* Formats supported on stock NVDisplay but outside this implementation's
+         * 9-format RGB subset (stock divergence SD-4866) are also cleanly rejected. */
+        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('N', 'V', '1', '2')) == 0U);
+        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('Y', 'U', 'Y', 'V')) == 0U);
+        assert(nvdisp_fourcc_to_hw_fmt(wcls, NV_FOURCC('A', 'R', '1', '5')) == 0U);
     }
 
-    /* 2. Direct nvdisp_win_resolve_src_rect() NULL and 16-bit surface bounds. */
+    /* 2. Direct nvdisp_win_resolve_src_rect() NULL, 16-bit surface, and UINT_MAX boundary checks. */
     {
         u32 xy = 0U, wh = 0U;
         struct nv_rs_kms_head_commit c;
@@ -455,33 +450,58 @@ int main(void) {
         c.fb_width = 1920U; c.fb_height = 0x10000U; c.src_w = 1920U; c.src_h = 1080U;
         assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
 
-        /* Full-FB 32768px exceeds 15-bit SET_SIZE_IN_WIDTH, so src_w=0 fails. */
-        c.fb_width = 0x8000U; c.fb_height = 1080U; c.src_w = 0U; c.src_h = 0U;
+        /* UINT_MAX origins and extents must not wrap into valid coordinates. */
+        c.fb_width = 1920U; c.fb_height = 1080U;
+        c.src_x = UINT_MAX; c.src_y = 0U; c.src_w = 1U; c.src_h = 1U;
+        assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
+        c.src_x = 0U; c.src_y = UINT_MAX; c.src_w = 1U; c.src_h = 1U;
+        assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
+        c.src_x = 0U; c.src_y = 0U; c.src_w = UINT_MAX; c.src_h = 1U;
+        assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
+        c.src_x = 0U; c.src_y = 0U; c.src_w = 1U; c.src_h = UINT_MAX;
         assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
 
-        /* Cropped 1920x1080 window inside 65535x65535 surface succeeds. */
+        /* Exact last-pixel crop passes; 1 pixel beyond fails. */
         c.fb_width = 0xffffU; c.fb_height = 0xffffU;
-        c.src_x = 0x8000U; c.src_y = 0x8000U; c.src_w = 1920U; c.src_h = 1080U;
+        c.src_x = 0xffffU - 1920U; c.src_y = 0xffffU - 1080U;
+        c.src_w = 1920U; c.src_h = 1080U;
         assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == 0);
-        assert(xy == ((0x8000U << 16) | 0x8000U));
+        assert(xy == (((0xffffU - 1080U) << 16) | (0xffffU - 1920U)));
         assert(wh == ((1080U << 16) | 1920U));
+        c.src_x = 0xffffU - 1919U;
+        assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
+        c.src_x = 0xffffU - 1920U; c.src_y = 0xffffU - 1079U;
+        assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
+
+        /* Full-FB 32768px exceeds 15-bit SET_SIZE_IN_WIDTH, so src_w=0 fails. */
+        c.fb_width = 0x8000U; c.fb_height = 1080U; c.src_x = 0U; c.src_y = 0U;
+        c.src_w = 0U; c.src_h = 0U;
+        assert(nvdisp_win_resolve_src_rect(&c, &xy, &wh) == -EINVAL);
     }
 
     /* 3. End-to-end kms_hw_commit_head() checks across every NVDisplay generation. */
     for (size_t i = 0; i < ARRAY_SIZE(classes); i++) {
         struct nv_rs_kms_device dev;
         struct nv_rs_kms_mem_entry fb_entry = {
-            .mem = { .handle_id = 1U, .is_vidmem = 1U, .vram_offset = 0x100000ULL, .rm_ctxdma_handle = 0x5678U },
+            .mem = {
+                .handle_id = 1U,
+                .size = 16ULL * 1024ULL * 1024ULL * 1024ULL, /* 16 GiB for wide/max tests */
+                .is_vidmem = 1U,
+                .vram_offset = 0x100000ULL,
+                .rm_ctxdma_handle = 0x5678U,
+            },
             .scanout_vram_valid = 1U,
         };
         struct nv_rs_kms_head_commit c;
         u32 val = 0U;
         bool is_volta = (classes[i].win_cls == 0xc37eU);
+        u64 dev_bl_h4 = nv_rs_surface_encode_bl_mod(
+            0U, 1U, is_volta ? 0U : 2U, is_volta ? 0xfeU : 0x06U, 4U);
 
         init_dev(&dev, classes[i].core_cls, classes[i].win_cls);
 
         /* Establish an active head first so every rejection below also proves the
-         * active head is never detached, retrained, or mutated on -EINVAL. */
+         * active head is never detached, blanked, retrained, or mutated on -EINVAL. */
         c = make_commit(&fb_entry.mem);
         reset_logs();
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
@@ -489,17 +509,42 @@ int main(void) {
         assert(win_log_find(NVDISP_WIN_SET_PARAMS, &val) && val == 0xe6U);
         assert(win_log_find(NVDISP_WIN_SET_SIZE, &val) && val == ((1080U << 16) | 1920U));
 
-        /* 3a. Unsupported formats (including 0 and NV12) fail atomically even on a mode change. */
+        /* 3a. Backed zero-width / zero-height commits must NEVER bypass validation
+         *     and blank the active window via win_off (memory AND DMA-only backing). */
         c = make_commit(&fb_entry.mem);
-        c.mode.hdisplay = 2560U; /* would trigger needs_modeset if validation were late */
+        c.mode.hdisplay = 2560U; /* pending mode change must not enter Core either */
+        c.fb_width = 0U;
+        assert_rejected_atomically(&dev, &c);
+        c = make_commit(&fb_entry.mem);
+        c.mode.hdisplay = 2560U;
+        c.fb_height = 0U;
+        assert_rejected_atomically(&dev, &c);
+
+        c = make_commit(NULL);
+        c.primary_dma_addr = 0x200000ULL;
+        c.mode.hdisplay = 2560U;
+        c.fb_width = 0U;
+        assert_rejected_atomically(&dev, &c);
+        c = make_commit(NULL);
+        c.primary_dma_addr = 0x200000ULL;
+        c.mode.hdisplay = 2560U;
+        c.fb_height = 0U;
+        assert_rejected_atomically(&dev, &c);
+
+        /* 3b. Unknown fourccs and unimplemented local-subset formats (SD-4866)
+         *     fail atomically even on a mode change. */
+        c = make_commit(&fb_entry.mem);
+        c.mode.hdisplay = 2560U;
         c.fb_format = 0U;
         assert_rejected_atomically(&dev, &c);
-        c.fb_format = NV_FOURCC('N', 'V', '1', '2');
+        c.fb_format = NV_FOURCC('B', 'A', 'D', '!');
         assert_rejected_atomically(&dev, &c);
         c.fb_format = NV_FOURCC('A', 'R', '3', '0');
         assert_rejected_atomically(&dev, &c);
+        c.fb_format = NV_FOURCC('N', 'V', '1', '2'); /* local-subset SD-4866 */
+        assert_rejected_atomically(&dev, &c);
 
-        /* 3b. XBGR2101010 uses 0x22 on Volta C37E and 0xd1 on Turing+ C57E..CC7E. */
+        /* 3c. XBGR2101010 uses 0x22 on Volta C37E and 0xd1 on Turing+ C57E..CC7E. */
         c = make_commit(&fb_entry.mem);
         c.fb_format = NV_DRM_FMT_XBGR2101010;
         reset_logs();
@@ -507,7 +552,7 @@ int main(void) {
         assert(win_log_find(NVDISP_WIN_SET_PARAMS, &val) &&
                val == (is_volta ? 0x22U : 0xd1U));
 
-        /* 3c. Class-specific surface width/height limits and 16-bit SET_SIZE encoding. */
+        /* 3d. Class-specific surface width/height limits and 16-bit SET_SIZE encoding. */
         c = make_commit(&fb_entry.mem);
         c.fb_format = NV_DRM_FMT_RGB565; /* 2 Bpp */
         c.src_w = 1920U;
@@ -516,13 +561,13 @@ int main(void) {
         /* Volta max 0x7fff (32767) passes on all classes. */
         c.fb_width = 0x7fffU;
         c.fb_height = 1080U;
-        c.fb_pitch = 0x10000U; /* 65536 >= 32767 * 2, 64B-aligned */
+        c.fb_pitch = 0x10000U; /* 65536 >= 32767 * 2, 256B-aligned */
         reset_logs();
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
         assert(win_log_find(NVDISP_WIN_SET_SIZE, &val) && val == ((1080U << 16) | 0x7fffU));
         assert(win_log_find(NVDISP_WIN_SET_PARAMS, &val) && val == 0xe8U);
 
-        /* 32768 (0x8000): rejected on Volta C37E; preserved (NOT wrapped to 0!) on Turing+ C57E..CC7E. */
+        /* 32768 (0x8000): rejected on Volta C37E; preserved (NOT wrapped to 0!) on Turing+. */
         c.fb_width = 0x8000U;
         c.fb_height = 1080U;
         c.fb_pitch = 0x10000U;
@@ -537,7 +582,7 @@ int main(void) {
 
             c.fb_width = 0xffffU;
             c.fb_height = 0xffffU;
-            c.fb_pitch = 0x20000U; /* 131072 >= 65535 * 2 */
+            c.fb_pitch = 0x20000U; /* 131072 >= 65535 * 2, 256B-aligned */
             reset_logs();
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
             assert(win_log_find(NVDISP_WIN_SET_SIZE, &val) && val == 0xffffffffU);
@@ -549,7 +594,7 @@ int main(void) {
         c.fb_width = 1920U; c.fb_height = 0x10000U; c.fb_pitch = 3840U;
         assert_rejected_atomically(&dev, &c);
 
-        /* 3d. Pitch bounds, 64B alignment, and per-format BPP minimum row bytes. */
+        /* 3e. Linear 256B pitch alignment (max 0x7ff00) vs explicit BL 64B alignment (max 0x7ffc0). */
         c = make_commit(&fb_entry.mem);
         c.fb_pitch = 0U;
         assert_rejected_atomically(&dev, &c);
@@ -557,30 +602,145 @@ int main(void) {
         assert_rejected_atomically(&dev, &c);
         c.fb_pitch = 1920U * 4U + 32U; /* non-64B aligned */
         assert_rejected_atomically(&dev, &c);
-        c.fb_pitch = 1920U * 4U - 64U; /* 64B aligned, but < fb_width * 4 */
+        c.fb_pitch = 1920U * 4U - 256U; /* 256B aligned, but < fb_width * 4 */
         assert_rejected_atomically(&dev, &c);
-        c.fb_pitch = 0x80000U; /* 524288: would wrap 13-bit SET_PLANAR_STORAGE_PITCH to 0! */
+        c.fb_pitch = 0x80000U; /* exceeds 13-bit SET_PLANAR_STORAGE_PITCH */
         assert_rejected_atomically(&dev, &c);
 
-        /* Max valid 13-bit pitch (0x7ffc0 = 524224 B) passes and encodes 0x1fff. */
-        c.fb_pitch = 0x7ffc0U;
+        /* Same non-256B multiple (7744 = 7680 + 64, and 15424 for 3840x2160):
+         * REJECTED under linear layout, ACCEPTED under explicit BL layout! */
+        c = make_commit(&fb_entry.mem);
+        c.fb_modifier = 0ULL;
+        c.fb_pitch = 7744U;
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = dev_bl_h4;
+        reset_logs();
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+        assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == (7744U >> 6));
+        assert(win_log_find(NVDISP_WIN_SET_STORAGE, &val) && val == 4U);
+
+        c = make_commit(&fb_entry.mem);
+        c.fb_width = 3840U; c.fb_height = 2160U; c.src_w = 1920U; c.src_h = 1080U;
+        c.fb_pitch = 15424U;
+        c.fb_modifier = 0ULL;
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = dev_bl_h4;
+        reset_logs();
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+        assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == (15424U >> 6));
+
+        /* Distinct maxima: linear max 0x7ff00 (encodes 0x1ffc) vs explicit BL max 0x7ffc0 (0x1fff). */
+        c = make_commit(&fb_entry.mem);
+        c.fb_modifier = 0ULL;
+        c.fb_pitch = 0x7ffc0U; /* mod 256 == 192 -> invalid for pitch-linear! */
+        assert_rejected_atomically(&dev, &c);
+        c.fb_pitch = 0x7ff40U; /* mod 256 == 64 -> invalid for pitch-linear! */
+        assert_rejected_atomically(&dev, &c);
+        c.fb_pitch = 0x7ff00U; /* largest 256B-aligned linear pitch <= 0x7ffc0 */
+        reset_logs();
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+        assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == 0x1ffcU);
+
+        c.fb_modifier = dev_bl_h4;
+        c.fb_pitch = 0x7ffc0U; /* largest 64B-aligned BL pitch (8191 * 64) */
         reset_logs();
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
         assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == 0x1fffU);
+        c.fb_pitch = 0x80000U;
+        assert_rejected_atomically(&dev, &c);
 
-        /* RGB565 (2 Bpp): 3840 passes, 3776 rejects. */
+        /* 32x32 linear pitch=128 -> 256 cursor normalization (stock nvidia-drm-fb.c:229-232). */
+        {
+            struct nv_rs_kms_mem_entry cur32 = fb_entry;
+            cur32.mem.size = 8192ULL;
+            c = make_commit(&cur32.mem);
+            c.fb_width = 32U; c.fb_height = 32U; c.fb_pitch = 128U; c.fb_modifier = 0ULL;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == 4U);
+            /* 4096 B is too small for normalized 256B rows (32 * 256 = 8192). */
+            cur32.mem.size = 4096ULL;
+            assert_rejected_atomically(&dev, &c);
+        }
+
+        /* Implicit imported BL (NvKmsKapiPrivSurfaceParams): overrides DRM pitch=7680
+         * with pitch_in_blocks=121 (7744 B) and log2_gobs_per_block_y=2! */
+        {
+            struct nv_rs_kms_mem_entry imp = fb_entry;
+            imp.mem.block_linear = 1U;
+            imp.mem.has_surface_params = 1U;
+            imp.mem.surface_layout = NV_RS_SURFACE_LAYOUT_BLOCK_LINEAR;
+            imp.mem.log2_gobs_per_block_y = 2U;
+            imp.mem.pitch_in_blocks = 121U; /* 7744 B */
+            imp.mem.size = 1080ULL * 7744ULL;
+
+            c = make_commit(&imp.mem);
+            c.fb_modifier = NV_RS_DRM_MOD_INVALID;
+            c.fb_pitch = 7680U; /* DRM pitch differs from imported pitch_in_blocks * 64 */
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_find(NVDISP_WIN_SET_STORAGE, &val) && val == 2U);
+            assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == 121U);
+
+            /* Backing sized only for DRM's 7680 pitch is too small for imported 7744 pitch. */
+            imp.mem.size = 1080ULL * 7680ULL;
+            assert_rejected_atomically(&dev, &c);
+            imp.mem.size = 16ULL * 1024ULL * 1024ULL;
+
+            /* Invalid imported parameters reject atomically. */
+            imp.mem.pitch_in_blocks = 0U;
+            assert_rejected_atomically(&dev, &c);
+            imp.mem.pitch_in_blocks = 119U; /* 7616 < 1920 * 4 */
+            assert_rejected_atomically(&dev, &c);
+            imp.mem.pitch_in_blocks = 0x2000U; /* > 0x1fff */
+            assert_rejected_atomically(&dev, &c);
+            imp.mem.pitch_in_blocks = 121U;
+            imp.mem.log2_gobs_per_block_y = 6U;
+            assert_rejected_atomically(&dev, &c);
+            imp.mem.log2_gobs_per_block_y = 2U;
+            imp.mem.surface_layout = 2U;
+            assert_rejected_atomically(&dev, &c);
+            imp.mem.surface_layout = 0x100U;
+            assert_rejected_atomically(&dev, &c);
+
+            /* Imported implicit pitch (surface_layout=PITCH) enforces 256B linear alignment. */
+            imp.mem.surface_layout = NV_RS_SURFACE_LAYOUT_PITCH;
+            imp.mem.block_linear = 0U;
+            c.fb_pitch = 7744U;
+            assert_rejected_atomically(&dev, &c);
+            c.fb_pitch = 7680U;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == (7680U >> 6));
+            assert(win_log_find(NVDISP_WIN_SET_STORAGE, &val) &&
+                   val == (classes[i].win_cls >= 0xc67eU ? 0x00U : 0x10U));
+
+            /* Locally allocated BL fallback (has_surface_params=0, block_linear=1, SD-4866b):
+             * defaults to log2_gobs_y=4 and 64B-aligned caller pitch. */
+            imp.mem.has_surface_params = 0U;
+            imp.mem.block_linear = 1U;
+            c.fb_pitch = 7744U;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(win_log_find(NVDISP_WIN_SET_STORAGE, &val) && val == 4U);
+            assert(win_log_find(NVDISP_WIN_SET_PLANAR_STRG0, &val) && val == (7744U >> 6));
+            c.fb_pitch = 7712U;
+            assert_rejected_atomically(&dev, &c);
+        }
+
+        /* RGB565 (2 Bpp): 3840 (256B-aligned) passes, 3584 (< 3840) rejects. */
         c = make_commit(&fb_entry.mem);
         c.fb_format = NV_DRM_FMT_RGB565;
-        c.fb_pitch = 3776U;
+        c.fb_pitch = 3584U;
         assert_rejected_atomically(&dev, &c);
         c.fb_pitch = 3840U;
         reset_logs();
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
 
-        /* FP16 (8 Bpp): 15296 rejects, 15360 passes; 65535*8 > 0x7ffc0 rejects on C5+. */
+        /* FP16 (8 Bpp): 15104 rejects, 15360 passes; 65535*8 > 0x7ffc0 rejects on C5+. */
         c = make_commit(&fb_entry.mem);
         c.fb_format = NV_DRM_FMT_ABGR16161616F;
-        c.fb_pitch = 15296U;
+        c.fb_pitch = 15104U;
         assert_rejected_atomically(&dev, &c);
         c.fb_pitch = 15360U;
         reset_logs();
@@ -589,47 +749,125 @@ int main(void) {
         if (!is_volta) {
             c.fb_width = 0xffffU; c.fb_height = 1080U;
             c.src_w = 1920U; c.src_h = 1080U;
+            c.fb_modifier = dev_bl_h4;
             c.fb_pitch = 0x7ffc0U; /* 524224 < 65535 * 8 (524280) */
             assert_rejected_atomically(&dev, &c);
         }
 
-        /* 3e. 1KB offset alignment (NV_SURFACE_OFFSET_ALIGNMENT_SHIFT = 10). */
+        /* 3f. Full pitched extent (height * pitch) and 1 KiB offset alignment. */
+        {
+            struct nv_rs_kms_mem_entry exact = fb_entry;
+            /* 64x16 pitch=4352: omitted final-row padding (65536) fails; exact 69632 passes. */
+            exact.mem.size = 65536ULL;
+            c = make_commit(&exact.mem);
+            c.fb_width = 64U; c.fb_height = 16U; c.fb_pitch = 4352U;
+            assert_rejected_atomically(&dev, &c);
+            exact.mem.size = 69631ULL;
+            assert_rejected_atomically(&dev, &c);
+            exact.mem.size = 69632ULL;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+
+            /* Nonzero aligned offset: exact fit passes, 1 byte short fails. */
+            c.fb_offset = 4096U;
+            exact.mem.size = 69632ULL + 4095ULL;
+            assert_rejected_atomically(&dev, &c);
+            exact.mem.size = 69632ULL + 4096ULL;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            if (classes[i].win_cls < 0xc97eU) {
+                assert(win_log_find(NVDISP_WIN_SET_OFFSET_ISO0, &val) && val == (4096U >> 8));
+            } else {
+                assert(win_log_find(NVDISP_WIN_SET_SURF_LO_ISO0, &val) &&
+                       (val & ~0xfU) == (u32)(0x100000ULL + 4096U));
+            }
+
+            /* Large aligned offset (0xfffffc00U) with sufficient backing passes; 1B short fails. */
+            c.fb_offset = 0xfffffc00U;
+            exact.mem.size = (u64)0xfffffc00U + 69632ULL - 1ULL;
+            assert_rejected_atomically(&dev, &c);
+            exact.mem.size = (u64)0xfffffc00U + 69632ULL;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+
+            /* Over-4-GiB extent (16385 * 0x40000 = 0x100040000): must not wrap u32. */
+            c = make_commit(&exact.mem);
+            c.fb_width = 64U; c.fb_height = 16385U; c.fb_pitch = 0x40000U;
+            c.src_w = 64U; c.src_h = 64U;
+            exact.mem.size = 0x100000000ULL;
+            assert_rejected_atomically(&dev, &c);
+            exact.mem.size = 0x100040000ULL;
+            reset_logs();
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+        }
+
         c = make_commit(&fb_entry.mem);
         static const u32 bad_offsets[] = { 1U, 16U, 64U, 256U, 512U, 1023U, 1025U };
         for (size_t j = 0; j < ARRAY_SIZE(bad_offsets); j++) {
             c.fb_offset = bad_offsets[j];
             assert_rejected_atomically(&dev, &c);
         }
-        c.fb_offset = 4096U;
-        reset_logs();
-        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
-        if (classes[i].win_cls < 0xc97eU) {
-            assert(win_log_find(NVDISP_WIN_SET_OFFSET_ISO0, &val) && val == (4096U >> 8));
-        } else {
-            assert(win_log_find(NVDISP_WIN_SET_SURF_LO_ISO0, &val) &&
-                   (val & ~0xfU) == (u32)(0x100000ULL + 4096U));
-        }
 
-        /* 3f. NVIDIA block-linear modifier bounds (log2_gobs 0..5, non-compressible). */
+        /* 3g. Strict explicit modifier decoding (vendor, layout, sector, gen, kind, c=0, reserved=0, h<=5). */
         c = make_commit(&fb_entry.mem);
-        for (u32 gob = 0U; gob <= 5U; gob++) {
-            c.fb_modifier = (0x03ULL << 56) | 0x10ULL | (u64)gob;
+        for (u8 gob = 0U; gob <= 5U; gob++) {
+            c.fb_modifier = nv_rs_surface_encode_bl_mod(
+                0U, 1U, is_volta ? 0U : 2U, is_volta ? 0xfeU : 0x06U, gob);
             reset_logs();
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
             assert(win_log_find(NVDISP_WIN_SET_STORAGE, &val) && val == gob);
         }
-        /* Reserved SET_STORAGE_BLOCK_HEIGHT (6..15) rejected atomically. */
-        c.fb_modifier = (0x03ULL << 56) | 0x10ULL | 6ULL;
+        /* Reserved block heights (6..15) rejected atomically. */
+        c.fb_modifier = nv_rs_surface_encode_bl_mod(
+            0U, 1U, is_volta ? 0U : 2U, is_volta ? 0xfeU : 0x06U, 6U);
         assert_rejected_atomically(&dev, &c);
-        c.fb_modifier = (0x03ULL << 56) | 0x10ULL | 15ULL;
+        c.fb_modifier = nv_rs_surface_encode_bl_mod(
+            0U, 1U, is_volta ? 0U : 2U, is_volta ? 0xfeU : 0x06U, 15U);
         assert_rejected_atomically(&dev, &c);
-        /* Compressible block-linear modifier (c != 0 in bits 25:23) rejected atomically. */
-        c.fb_modifier = (0x03ULL << 56) | (1ULL << 23) | 0x10ULL | 4ULL;
+        /* Compressible BL modifier (c != 0) rejected atomically. */
+        c.fb_modifier = nv_rs_surface_encode_bl_mod(
+            1U, 1U, is_volta ? 0U : 2U, is_volta ? 0xfeU : 0x06U, 4U);
         assert_rejected_atomically(&dev, &c);
-        /* DRM_FORMAT_MOD_INVALID (implicit modifier) remains valid. */
-        c.fb_modifier = 0x00ffffffffffffffULL;
+        /* Foreign vendor (Intel=0x01, AMD=0x02) rejected atomically. */
+        c.fb_modifier = (0x01ULL << 56) | 0x10ULL | 4ULL;
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = (0x02ULL << 56) | 1ULL;
+        assert_rejected_atomically(&dev, &c);
+        /* NVIDIA vendor without BL layout bit (bit 4 clear) rejected atomically. */
+        c.fb_modifier = (0x03ULL << 56);
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = (0x03ULL << 56) | 4ULL;
+        assert_rejected_atomically(&dev, &c);
+        /* Mismatched kind/gen (Volta 0xfe/0 vs Turing+ 0x06/2) and wrong sector rejected. */
+        c.fb_modifier = nv_rs_surface_encode_bl_mod(
+            0U, 1U, is_volta ? 2U : 0U, is_volta ? 0x06U : 0xfeU, 4U);
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = nv_rs_surface_encode_bl_mod(
+            0U, 0U, is_volta ? 0U : 2U, is_volta ? 0xfeU : 0x06U, 4U);
+        assert_rejected_atomically(&dev, &c);
+        /* Reserved payload bits set on otherwise valid BL modifier rejected atomically. */
+        c.fb_modifier = dev_bl_h4 | (1ULL << 5);
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = dev_bl_h4 | (1ULL << 28);
+        assert_rejected_atomically(&dev, &c);
+        c.fb_modifier = dev_bl_h4 | (1ULL << 55);
+        assert_rejected_atomically(&dev, &c);
+        /* Internal implicit sentinel (NV_RS_DRM_MOD_INVALID) remains valid. */
+        c.fb_modifier = NV_RS_DRM_MOD_INVALID;
         reset_logs();
         assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+
+        /* 3h. Genuine no-primary commit (no memory, no DMA addr, 0x0) still turns window off. */
+        c = make_commit(NULL);
+        c.fb_width = 0U;
+        c.fb_height = 0U;
+        c.fb_pitch = 0U;
+        c.fb_format = 0U;
+        reset_logs();
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+        assert(win_off_calls == 1U);
+        assert(win_kickoffs == 1U);
+        assert(dev.heads[0].hw_win_off);
     }
 
     return 0;
@@ -648,6 +886,8 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
         prefix = HARNESS_PREFIX.replace("__EXTRACTED_DEFINES__", defines)
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_hw_window_usable("),
+                extract_function(source, "static bool kms_scanout_vram_unresolved("),
                 extract_function(source, "static bool nvdisp_fourcc_is_10bpc("),
                 extract_function(source, "static u32 nvdisp_fourcc_to_hw_fmt("),
                 extract_function(source, "static int nvdisp_win_resolve_src_rect("),
@@ -662,7 +902,17 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
                 encoding="utf-8",
             )
             compile_res = subprocess.run(
-                [*cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
+                [
+                    *cc_cmd(),
+                    "-std=gnu11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{MODESET_INCLUDE_DIR}",
+                    str(src_path),
+                    "-o",
+                    str(bin_path),
+                ],
                 check=False,
                 capture_output=True,
                 text=True,
