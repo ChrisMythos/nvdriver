@@ -21410,6 +21410,8 @@ mod tests {
         }
     }
 
+    // SAFETY: declares host kernel-unit FFI test hooks defined in `tests/kernel-unit/ffi.c`
+    // with matching C ABI signatures (`bool`, `u32`, `u64` widths and calling convention).
     unsafe extern "C" {
         fn nv_rs_test_engine_events_later_calls() -> u32;
         fn nv_rs_test_shared_sem_backing(on: bool, token: u64);
@@ -21417,6 +21419,98 @@ mod tests {
         fn nv_rs_test_shared_sem_read_u64(offset: u64) -> u64;
         fn nv_rs_test_shared_sem_busy(read_busy: u32, cmpxchg_busy: u32);
         fn nv_rs_test_shared_sem_advance_on_cmpxchg(offset: u64, new_val: u64);
+    }
+
+    fn install_fast_waiter_slot0(
+        entry: &FastSemSurf,
+        wait_val: u64,
+        threshold_pending: bool,
+        callback_fn: u64,
+    ) {
+        use core::sync::atomic::Ordering;
+        let _guard = FastSemSurfLockGuard::acquire();
+        // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+        let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+        waiters[0] = FastSemWaiter::EMPTY;
+        waiters[0].active = true;
+        waiters[0].threshold_pending = threshold_pending;
+        waiters[0].surf_slot = 0;
+        waiters[0].gpu = entry.gpu;
+        waiters[0].client = entry.client;
+        waiters[0].handle = entry.handle;
+        waiters[0].semsurf_id = entry.semsurf_id;
+        waiters[0].index = 0;
+        waiters[0].wait_val = wait_val;
+        waiters[0].callback_fn = callback_fn;
+        waiters[0].order = 1;
+        FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[test]
+    fn shared_sem_backing_range_checks_reject_overrun_and_wrap() {
+        use crate::rmapi_node::memory_os::{
+            KernelOs, alloc_locked_cmpxchg_u32, alloc_locked_cmpxchg_u64, alloc_locked_kernel_read,
+            alloc_locked_kernel_write,
+        };
+        use nv_rs_core::rmapi::memory::OsMemory;
+        use nv_rs_core::rmapi::status;
+
+        let tok = 0x3001u64;
+        let backing = SharedSemBackingGuard::new(tok);
+        let mut os = KernelOs;
+
+        // 1) Last valid 64-bit word (248..256) and 32-bit word (252..256) succeed.
+        backing.wr64(0, 0x1122_3344_5566_7788);
+        assert_eq!(
+            alloc_locked_kernel_write(0, tok, 248, &0xaabb_ccdd_1122_3344u64.to_le_bytes()),
+            status::OK
+        );
+        assert_eq!(backing.rd64(248), 0xaabb_ccdd_1122_3344);
+        assert_eq!(os.kernel_read_u64_status(0, tok, 248), Ok(0xaabb_ccdd_1122_3344));
+        assert_eq!(os.kernel_read_u32_status(0, tok, 252), Ok(0xaabb_ccdd));
+        let mut tail = [0u8; 8];
+        assert_eq!(alloc_locked_kernel_read(0, tok, 248, &mut tail), status::OK);
+        assert_eq!(u64::from_le_bytes(tail), 0xaabb_ccdd_1122_3344);
+        assert_eq!(
+            alloc_locked_cmpxchg_u64(0, tok, 248, 0xaabb_ccdd_1122_3344, 0x5566_7788_99aa_bbcc),
+            Ok(0xaabb_ccdd_1122_3344)
+        );
+        assert_eq!(
+            alloc_locked_cmpxchg_u32(0, tok, 252, 0x5566_7788, 0x1234_5678),
+            Ok(0x5566_7788)
+        );
+        assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
+
+        // 2) One-byte overruns are rejected without modifying the last valid word.
+        assert_eq!(os.kernel_read_u64_status(0, tok, 249), Err(status::INVALID_ARGUMENT));
+        assert_eq!(os.kernel_read_u32_status(0, tok, 253), Err(status::INVALID_ARGUMENT));
+        assert_eq!(alloc_locked_kernel_read(0, tok, 256, &mut tail[..1]), status::INVALID_ARGUMENT);
+        assert_eq!(alloc_locked_kernel_write(0, tok, 256, &[0xff]), status::INVALID_ARGUMENT);
+        assert_eq!(alloc_locked_cmpxchg_u64(0, tok, 249, 0, 1), Err(status::INVALID_ARGUMENT));
+        assert_eq!(alloc_locked_cmpxchg_u32(0, tok, 253, 0, 1), Err(status::INVALID_ARGUMENT));
+        backing.wr64(249, 0xdead_beef);
+        assert_eq!(backing.rd64(249), 0);
+        assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
+
+        // 3) Wrapping offsets (UINT64_MAX / UINT64_MAX - 3 / UINT64_MAX - 7) are rejected
+        //    across read, write, CAS, and injected advance without corrupting byte 0.
+        for bad_off in [u64::MAX, u64::MAX - 3, u64::MAX - 7] {
+            assert_eq!(os.kernel_read_u64_status(0, tok, bad_off), Err(status::INVALID_ARGUMENT));
+            assert_eq!(os.kernel_read_u32_status(0, tok, bad_off), Err(status::INVALID_ARGUMENT));
+            assert_eq!(alloc_locked_kernel_read(0, tok, bad_off, &mut tail), status::INVALID_ARGUMENT);
+            assert_eq!(alloc_locked_kernel_write(0, tok, bad_off, &tail), status::INVALID_ARGUMENT);
+            assert_eq!(alloc_locked_cmpxchg_u64(0, tok, bad_off, 0, 1), Err(status::INVALID_ARGUMENT));
+            assert_eq!(alloc_locked_cmpxchg_u32(0, tok, bad_off, 0, 1), Err(status::INVALID_ARGUMENT));
+            backing.wr64(bad_off, 0xdead_beef);
+            assert_eq!(backing.rd64(bad_off), 0);
+        }
+        backing.advance_on_cmpxchg(u64::MAX - 7, 0xbad0_0000);
+        assert_eq!(
+            alloc_locked_cmpxchg_u64(0, tok, 0, 0x1122_3344_5566_7788, 0x2233_4455_6677_8899),
+            Ok(0x1122_3344_5566_7788)
+        );
+        assert_eq!(backing.rd64(0), 0x2233_4455_6677_8899);
+        assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
     }
 
     /// A submit to a memory mapper looks after real published fast waiters on shared backing
@@ -21519,24 +21613,12 @@ mod tests {
                 // 1) Valid published monitored waiter with raised threshold (u64::MAX) and
                 //    `threshold_pending = true`: submit lowers threshold synchronously to 10,
                 //    clears `threshold_pending`, and schedules 0 delayed retries.
-                {
-                    let _guard = FastSemSurfLockGuard::acquire();
-                    // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
-                    let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-                    waiters[0] = FastSemWaiter::EMPTY;
-                    waiters[0].active = true;
-                    waiters[0].threshold_pending = true;
-                    waiters[0].surf_slot = 0;
-                    waiters[0].gpu = gpu;
-                    waiters[0].client = entry.client;
-                    waiters[0].handle = entry.handle;
-                    waiters[0].semsurf_id = entry.semsurf_id;
-                    waiters[0].index = 0;
-                    waiters[0].wait_val = 10;
-                    waiters[0].callback_fn = submit_waiter_cb as *const () as usize as u64;
-                    waiters[0].order = 1;
-                    FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
-                }
+                install_fast_waiter_slot0(
+                    &entry,
+                    10,
+                    true,
+                    submit_waiter_cb as *const () as usize as u64,
+                );
                 assert_eq!(submit_nothing(), (Some(0), 0));
                 assert_eq!(backing.rd64(16), 10);
                 {
@@ -21808,64 +21890,45 @@ mod tests {
         }
     }
 
-    /// Turing-style unmonitored semaphore surface (`semsurf_caps() == 0`, `monitored_fence == false`)
-    /// sharing backing memory between an RM value-only waiter (notify_handle == 0) and a fast
-    /// callback waiter: a silent RM write (5 -> 10) must trigger another bounded fast scan in the
-    /// same pass so the fast callback fires once with no further interrupt and no continuing timer.
-    #[test]
-    fn silent_rm_semsurf_update_wakes_unmonitored_fast_waiter() {
-        use core::sync::atomic::Ordering;
+    /// Adds a GPU with the supplied IDs/facts to `node`, opens it, and allocates root client
+    /// (verifying RM_ALLOC status 0), device `0x101`, subdevice `0x102`, system memory `0x103`,
+    /// and semaphore surface `0x104`. Returns `(client, rec, slots)`.
+    fn setup_rm_semsurf_on_node(
+        node: &mut Node,
+        rm_os: &mut RmTestOs,
+        engine: &mut nv_rs_core::rmapi::channel::NoEngine,
+        gpu_id: u32,
+        bus: u8,
+        device_id: u16,
+        pmc_boot0: u32,
+    ) -> (u32, nv_rs_core::rmapi::gpu::SemSurfEntry, u64) {
         use nv_rs_abi::{CardInfo, PciInfo};
-        use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::client::UserWrites;
-        use nv_rs_core::rmapi::gpu::{GpuFacts, Kind, SemSurfWaiter};
-        use nv_rs_core::rmapi::memory::{self, Backing};
+        use nv_rs_core::rmapi::escape;
+        use nv_rs_core::rmapi::gpu::{GpuFacts, Kind};
+        use nv_rs_core::rmapi::memory;
         use nv_rs_core::rmapi::node::Call;
         use nv_rs_core::rmapi::server::Caller;
         use nv_rs_core::rmapi::system::Gpu;
-        use nv_rs_core::rmapi::{escape, status};
 
-        extern "C" fn silent_rm_fast_cb(
-            _arg: *mut core::ffi::c_void,
-            _ev: *mut core::ffi::c_void,
-            _h: u32,
-            _d: u32,
-            _s: u32,
-        ) {
-        }
-
-        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
-        let _serial = FastSemSurfTestGuard::acquire();
-        let kcb_before = TEST_QUEUED_KCBS.load(Ordering::Acquire);
-
-        let tok = 0x2000u64;
-        let backing = SharedSemBackingGuard::new(tok);
-        backing.wr64(0, 5);
-        backing.wr64(FAST_SEMSURF_MAX_SUBMITTED_OFF, 10);
-
-        let test_node = crate::rmapi_node::test_rmapi_node();
-        // SAFETY: the test owns this isolated node.
-        let node = unsafe { &mut *test_node.node };
-        // Turing TU102 (arch 0x160): semsurf_caps() == 0 -> monitored_fence == false.
-        let pci_id = (0x1e04u32 << 16) | 0x10de;
-        let gpu_id = 0x207u32;
+        let pci_id = ((device_id as u32) << 16) | 0x10de;
         node.gpus
             .add(Gpu {
                 card: CardInfo {
                     valid: 0,
                     pci_info: PciInfo {
                         domain: 0,
-                        bus: 0x03,
+                        bus,
                         slot: 0,
                         function: 0,
                         vendor_id: 0x10de,
-                        device_id: 0x1e04,
+                        device_id,
                     },
                     gpu_id,
-                    interrupt_line: 0xd4,
-                    reg_address: 0xaa00_0000,
+                    interrupt_line: 0xd3,
+                    reg_address: 0xa900_0000,
                     reg_size: 0x100_0000,
-                    fb_address: 0x3880_0000_0000,
+                    fb_address: 0x3870_0000_0000,
                     fb_size: 0x2_0000_0000,
                     minor_number: 0,
                     dev_name: [0; 10],
@@ -21873,18 +21936,15 @@ mod tests {
                 extra: 0,
                 excluded: false,
                 attached: None,
-                facts: Some(GpuFacts::new(0x1620_00a1, pci_id, pci_id, 0xa1)),
+                facts: Some(GpuFacts::new(pmc_boot0, pci_id, pci_id, 0xa1)),
                 opens: 0,
             })
             .unwrap();
         node.gpu_open(0).unwrap();
 
-        let mut rm_os = RmTestOs::shared_ffi(tok);
-        let mut engine = NoEngine;
         let mut writes = UserWrites::default();
-        let owner = KERNEL_MODESET_OWNER;
         let caller = Caller {
-            owner,
+            owner: KERNEL_MODESET_OWNER,
             admin: true,
             pid: 0,
             gpu_access: 1,
@@ -21892,7 +21952,7 @@ mod tests {
         };
         let alloc_obj = |n: &mut Node,
                          o: &mut RmTestOs,
-                         e: &mut NoEngine,
+                         e: &mut nv_rs_core::rmapi::channel::NoEngine,
                          cli: u32,
                          par: u32,
                          h: u32,
@@ -21925,27 +21985,20 @@ mod tests {
             control_node: true,
         };
         assert_eq!(
-            node.execute_full(
-                &mut rm_os,
-                &mut engine,
-                &root_call,
-                &mut root_top,
-                &mut [],
-                &mut [],
-                &mut writes
-            ),
+            node.execute_full(rm_os, engine, &root_call, &mut root_top, &mut [], &mut [], &mut writes),
             0
         );
+        assert_eq!(u32::from_le_bytes(root_top[40..44].try_into().unwrap()), 0);
         let client = u32::from_le_bytes(root_top[8..12].try_into().unwrap());
         let mut dev_p = [0u8; 56];
         dev_p[4..8].copy_from_slice(&client.to_le_bytes());
         dev_p[48] = 2;
         assert_eq!(
-            alloc_obj(node, &mut rm_os, &mut engine, client, client, 0x101, 0x80, &mut dev_p, &mut writes),
+            alloc_obj(node, rm_os, engine, client, client, 0x101, 0x80, &mut dev_p, &mut writes),
             0
         );
         assert_eq!(
-            alloc_obj(node, &mut rm_os, &mut engine, client, 0x101, 0x102, 0x2080, &mut [0; 4], &mut writes),
+            alloc_obj(node, rm_os, engine, client, 0x101, 0x102, 0x2080, &mut [0; 4], &mut writes),
             0
         );
         let mut sys_p = [0u8; memory::PARAMS];
@@ -21953,27 +22006,82 @@ mod tests {
         sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
         sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
         assert_eq!(
-            alloc_obj(node, &mut rm_os, &mut engine, client, 0x101, 0x103, memory::CLASS_SYSTEM, &mut sys_p, &mut writes),
+            alloc_obj(
+                node,
+                rm_os,
+                engine,
+                client,
+                0x101,
+                0x103,
+                memory::CLASS_SYSTEM,
+                &mut sys_p,
+                &mut writes
+            ),
             0
         );
         let mut ss_p = [0u8; 16];
         ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
         ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
         assert_eq!(
-            alloc_obj(node, &mut rm_os, &mut engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
+            alloc_obj(node, rm_os, engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
             0
         );
         let entry = node.classes.find(client, 0x104).unwrap();
         assert_eq!(entry.kind, Kind::SemaphoreSurface);
         let rec = node.classes.find_semsurf(entry.instance).unwrap();
-        assert!(!rec.monitored_fence);
         let slots = node.classes.semsurf_slot_count(&rec).unwrap();
+        (client, rec, slots)
+    }
+
+    /// Turing-style unmonitored semaphore surface (`semsurf_caps() == 0`, `monitored_fence == false`)
+    /// sharing backing memory between an RM value-only waiter (notify_handle == 0) and a fast
+    /// callback waiter: a silent RM write (5 -> 10) must trigger another bounded fast scan in the
+    /// same pass so the fast callback fires and is delivered once with no further interrupt and no
+    /// continuing timer.
+    #[test]
+    fn silent_rm_semsurf_update_wakes_unmonitored_fast_waiter() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::gpu::SemSurfWaiter;
+        use nv_rs_core::rmapi::memory::Backing;
+        use nv_rs_core::rmapi::status;
+
+        static TURING_SILENT_CB_CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn silent_rm_fast_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _s: u32,
+        ) {
+            TURING_SILENT_CB_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _serial = FastSemSurfTestGuard::acquire();
+        TURING_SILENT_CB_CALLS.store(0, Ordering::Release);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+
+        let tok = 0x2000u64;
+        let backing = SharedSemBackingGuard::new(tok);
+        backing.wr64(0, 5);
+        backing.wr64(FAST_SEMSURF_MAX_SUBMITTED_OFF, 10);
+
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test owns this isolated node.
+        let node = unsafe { &mut *test_node.node };
+        let mut rm_os = RmTestOs::shared_ffi(tok);
+        let mut engine = NoEngine;
+        // Turing TU102 (arch 0x160): semsurf_caps() == 0 -> monitored_fence == false.
+        let (client, rec, slots) =
+            setup_rm_semsurf_on_node(node, &mut rm_os, &mut engine, 0x207, 0x03, 0x1e04, 0x1620_00a1);
+        assert!(!rec.monitored_fence);
         let Backing::System { pages: sem_pages, .. } = node.classes.memory.find(0, rec.sem_pin).unwrap().backing else {
             panic!("expected system backing");
         };
         assert_eq!(sem_pages, tok);
 
-        assert!(publish_fast_semsurf_entry(&FastSemSurf {
+        let fast_entry = FastSemSurf {
             active: true,
             same_as_sem: rec.same_as_sem,
             is_64bit: rec.is_64bit,
@@ -21990,74 +22098,72 @@ mod tests {
             max_pages: 0,
             max_size: 0,
             slots,
-        }));
+        };
+        assert!(publish_fast_semsurf_entry(&fast_entry));
 
         // Register fast callback waiter waiting for 10 on slot 0 (value currently 5).
-        {
-            let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
-            let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-            waiters[0] = FastSemWaiter::EMPTY;
-            waiters[0].active = true;
-            waiters[0].surf_slot = 0;
-            waiters[0].gpu = rec.gpu;
-            waiters[0].client = client;
-            waiters[0].handle = 0x104;
-            waiters[0].semsurf_id = rec.id;
-            waiters[0].index = 0;
-            waiters[0].wait_val = 10;
-            waiters[0].callback_fn = silent_rm_fast_cb as *const () as usize as u64;
-            waiters[0].order = 1;
-            FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
-        }
-
-        // Unchanged armed waiter without RM progress -> (false, false), zero retry.
-        let mut rem = 8usize;
-        assert_eq!(
-            poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
-            (false, false)
-        );
-        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), kcb_before);
-
-        // Now register silent RM value-only waiter (wait=5 -> new_val=10, notify_handle=0).
-        let rm_waiter = SemSurfWaiter {
-            semsurf_id: rec.id,
-            gpu: rec.gpu,
-            client,
-            handle: 0x104,
-            index: 0,
-            wait_val: 5,
-            new_val: 10,
-            notify_handle: 0,
-            callback_fn: 0,
-            callback_arg: 0,
-            os_record: 0,
-            order: 0,
-            threshold_pending: false,
-        };
-        assert_eq!(
-            node.classes.register_semsurf_waiter(&rec, rm_waiter, &mut rm_os),
-            status::OK
+        install_fast_waiter_slot0(
+            &fast_entry,
+            10,
+            false,
+            silent_rm_fast_cb as *const () as usize as u64,
         );
 
-        // Single poll pass with NO subsequent GPU interrupt: RM silently writes 10 and removes
-        // its waiter, the bounded next pass runs fast waiters, fires and retires the fast
-        // callback waiter, queues its callback once, and leaves no continuing timer.
-        let (fired, more) =
-            poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
-        assert!(fired);
-        assert!(!more);
-        assert_eq!(backing.rd64(0) as u32, 10);
-        assert!(!node.classes.has_semsurf_waiters());
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), kcb_before + 1);
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(rec.gpu, gsp, || {
+                // Unchanged armed waiter without RM progress -> (false, false), zero callbacks.
+                let mut rem = 8usize;
+                assert_eq!(
+                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                    (false, false)
+                );
+                ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                assert_eq!(TURING_SILENT_CB_CALLS.load(Ordering::Acquire), 0);
 
-        // Follow-up poll confirms no continuing timer and no duplicate callback.
-        assert_eq!(
-            poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
-            (false, false)
-        );
-        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), kcb_before + 1);
+                // Now register silent RM value-only waiter (wait=5 -> new_val=10, notify_handle=0).
+                let rm_waiter = SemSurfWaiter {
+                    semsurf_id: rec.id,
+                    gpu: rec.gpu,
+                    client,
+                    handle: 0x104,
+                    index: 0,
+                    wait_val: 5,
+                    new_val: 10,
+                    notify_handle: 0,
+                    callback_fn: 0,
+                    callback_arg: 0,
+                    os_record: 0,
+                    order: 0,
+                    threshold_pending: false,
+                };
+                assert_eq!(
+                    node.classes.register_semsurf_waiter(&rec, rm_waiter, &mut rm_os),
+                    status::OK
+                );
+
+                // Single poll pass with NO subsequent GPU interrupt: RM silently writes 10 and
+                // removes its waiter, the bounded next pass runs fast waiters, fires and retires
+                // the fast callback waiter, queues and delivers its callback once, and leaves no
+                // continuing timer.
+                let (fired, more) =
+                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
+                assert!(fired);
+                assert!(!more);
+                assert_eq!(backing.rd64(0) as u32, 10);
+                assert!(!node.classes.has_semsurf_waiters());
+                assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+                ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                assert_eq!(TURING_SILENT_CB_CALLS.load(Ordering::Acquire), 1);
+
+                // Follow-up poll + dispatch confirms no continuing timer and no duplicate callback.
+                assert_eq!(
+                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                    (false, false)
+                );
+                ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                assert_eq!(TURING_SILENT_CB_CALLS.load(Ordering::Acquire), 1);
+            })
+        });
     }
 
     #[test]
@@ -23479,150 +23585,18 @@ mod tests {
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use core::sync::atomic::Ordering;
-        use nv_rs_abi::{CardInfo, PciInfo};
-        use nv_rs_core::rmapi::client::UserWrites;
-        use nv_rs_core::rmapi::gpu::{GpuFacts, Kind, SemSurfWaiter};
-        use nv_rs_core::rmapi::memory;
-        use nv_rs_core::rmapi::node::Call;
-        use nv_rs_core::rmapi::server::Caller;
-        use nv_rs_core::rmapi::system::Gpu;
-        use nv_rs_core::rmapi::{escape, status};
+        use nv_rs_core::rmapi::gpu::SemSurfWaiter;
+        use nv_rs_core::rmapi::status;
 
         let _test_guard = FastSemSurfTestGuard::acquire();
         let test_node = crate::rmapi_node::test_rmapi_node();
         // SAFETY: the test owns this node.
         let mut node = unsafe { &mut *test_node.node };
-        let pci_id = (0x2208u32 << 16) | 0x10de;
-        let gpu = Gpu {
-            card: CardInfo {
-                valid: 0,
-                pci_info: PciInfo {
-                    domain: 0,
-                    bus: 0x02,
-                    slot: 0,
-                    function: 0,
-                    vendor_id: 0x10de,
-                    device_id: 0x2208,
-                },
-                gpu_id: 0x206,
-                interrupt_line: 0xd3,
-                reg_address: 0xa900_0000,
-                reg_size: 0x100_0000,
-                fb_address: 0x3870_0000_0000,
-                fb_size: 0x6_0000_0000,
-                minor_number: 0,
-                dev_name: [0; 10],
-            },
-            extra: 0,
-            excluded: false,
-            attached: None,
-            facts: Some(GpuFacts::new(0x1720_00a1, pci_id, pci_id, 0xa1)),
-            opens: 0,
-        };
-        node.gpus.add(gpu).unwrap();
-        node.gpu_open(0).unwrap();
-
+        let owner = KERNEL_MODESET_OWNER;
         let mut rm_os = RmTestOs::local(0x2000);
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
-        let mut writes = UserWrites::default();
-        let owner = KERNEL_MODESET_OWNER;
-        let caller = Caller {
-            owner,
-            admin: true,
-            pid: 0,
-            gpu_access: 1,
-            pinned: false,
-        };
-        let alloc_obj = |n: &mut Node,
-                         o: &mut RmTestOs,
-                         e: &mut nv_rs_core::rmapi::channel::NoEngine,
-                         cli: u32,
-                         par: u32,
-                         h: u32,
-                         cls: u32,
-                         p: &mut [u8],
-                         w: &mut UserWrites|
-         -> u32 {
-            let mut top = [0u8; 48];
-            top[0..4].copy_from_slice(&cli.to_le_bytes());
-            top[4..8].copy_from_slice(&par.to_le_bytes());
-            top[8..12].copy_from_slice(&h.to_le_bytes());
-            top[12..16].copy_from_slice(&cls.to_le_bytes());
-            if !p.is_empty() {
-                top[16..24].copy_from_slice(&1u64.to_le_bytes());
-                top[32..36].copy_from_slice(&(p.len() as u32).to_le_bytes());
-            }
-            let call = Call {
-                caller,
-                escape: escape::RM_ALLOC,
-                control_node: true,
-            };
-            assert_eq!(n.execute_full(o, e, &call, &mut top, p, &mut [], w), 0);
-            u32::from_le_bytes(top[40..44].try_into().unwrap())
-        };
-
-        let mut root_top = [0u8; 48];
-        let root_call = Call {
-            caller,
-            escape: escape::RM_ALLOC,
-            control_node: true,
-        };
-        assert_eq!(
-            node.execute_full(
-                &mut rm_os,
-                &mut engine,
-                &root_call,
-                &mut root_top,
-                &mut [],
-                &mut [],
-                &mut writes
-            ),
-            0
-        );
-        assert_eq!(u32::from_le_bytes(root_top[40..44].try_into().unwrap()), 0);
-        let client = u32::from_le_bytes(root_top[8..12].try_into().unwrap());
-        let mut dev_p = [0u8; 56];
-        dev_p[0..4].copy_from_slice(&0u32.to_le_bytes());
-        dev_p[4..8].copy_from_slice(&client.to_le_bytes());
-        dev_p[48] = 2;
-        assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, client, 0x101, 0x80, &mut dev_p, &mut writes),
-            0
-        );
-        assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x101, 0x102, 0x2080, &mut [0; 4], &mut writes),
-            0
-        );
-        let mut sys_p = [0u8; memory::PARAMS];
-        sys_p[0..4].copy_from_slice(&0x7368_696du32.to_le_bytes());
-        sys_p[24..28].copy_from_slice(&((1u32 << 25) | (1u32 << 27)).to_le_bytes());
-        sys_p[64..72].copy_from_slice(&0x1000u64.to_le_bytes());
-        assert_eq!(
-            alloc_obj(
-                &mut node,
-                &mut rm_os,
-                &mut engine,
-                client,
-                0x101,
-                0x103,
-                memory::CLASS_SYSTEM,
-                &mut sys_p,
-                &mut writes
-            ),
-            0
-        );
-        let mut ss_p = [0u8; 16];
-        ss_p[0..4].copy_from_slice(&0x103u32.to_le_bytes());
-        ss_p[4..8].copy_from_slice(&0x103u32.to_le_bytes());
-        assert_eq!(
-            alloc_obj(&mut node, &mut rm_os, &mut engine, client, 0x102, 0x104, 0x00da, &mut ss_p, &mut writes),
-            0
-        );
-
-        let entry = node.classes.find(client, 0x104).unwrap();
-        assert_eq!(entry.kind, Kind::SemaphoreSurface);
-        let rec = node.classes.find_semsurf(entry.instance).unwrap();
-        let slots = node.classes.semsurf_slot_count(&rec).unwrap();
+        let (client, rec, slots) =
+            setup_rm_semsurf_on_node(node, &mut rm_os, &mut engine, 0x206, 0x02, 0x2208, 0x1720_00a1);
 
         let mut fast_os = MockSemOs::new();
         assert!(publish_fast_semsurf_entry(&FastSemSurf {
