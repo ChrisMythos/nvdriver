@@ -504,6 +504,50 @@ void nv_rs_test_fake_sem_memory(bool on, u64 value)
     fake_sem_on = on;
     fake_sem_value = value;
 }
+
+/* Shared 256-byte semaphore backing for kernel-unit tests exercising both KernelOs and AllocLockedSemMem. */
+static _Thread_local bool shared_sem_on;
+static _Thread_local u64 shared_sem_token;
+static _Thread_local uint8_t shared_sem_mem[256];
+static _Thread_local u32 shared_sem_read_busy;
+static _Thread_local u32 shared_sem_cmpxchg_busy;
+static _Thread_local bool shared_sem_adv_armed;
+static _Thread_local u64 shared_sem_adv_off;
+static _Thread_local u64 shared_sem_adv_val;
+
+void nv_rs_test_shared_sem_backing(bool on, u64 token)
+{
+    shared_sem_on = on;
+    shared_sem_token = token;
+    memset(shared_sem_mem, 0, sizeof(shared_sem_mem));
+    shared_sem_read_busy = 0;
+    shared_sem_cmpxchg_busy = 0;
+    shared_sem_adv_armed = false;
+}
+void nv_rs_test_shared_sem_write_u64(u64 offset, u64 val)
+{
+    if (offset + 8 <= sizeof(shared_sem_mem))
+        memcpy(shared_sem_mem + offset, &val, 8);
+}
+u64 nv_rs_test_shared_sem_read_u64(u64 offset)
+{
+    u64 val = 0;
+    if (offset + 8 <= sizeof(shared_sem_mem))
+        memcpy(&val, shared_sem_mem + offset, 8);
+    return val;
+}
+void nv_rs_test_shared_sem_busy(u32 read_busy, u32 cmpxchg_busy)
+{
+    shared_sem_read_busy = read_busy;
+    shared_sem_cmpxchg_busy = cmpxchg_busy;
+}
+void nv_rs_test_shared_sem_advance_on_cmpxchg(u64 offset, u64 new_val)
+{
+    shared_sem_adv_armed = true;
+    shared_sem_adv_off = offset;
+    shared_sem_adv_val = new_val;
+}
+
 static void need_fake_sem(const char *name)
 {
     if (!fake_sem_on) {
@@ -514,6 +558,16 @@ static void need_fake_sem(const char *name)
 u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
 {
     (void)gpu;
+    if (shared_sem_on && token == shared_sem_token) {
+        if (shared_sem_read_busy > 0) {
+            shared_sem_read_busy--;
+            return 0x03; /* NV_ERR_BUSY_RETRY */
+        }
+        if (offset + 4 > sizeof(shared_sem_mem))
+            return 0x1f;
+        memcpy(value, shared_sem_mem + offset, 4);
+        return 0;
+    }
     (void)token;
     (void)offset;
     need_fake_sem("nv_rs_rmapi_os_kernel_read_u32_status");
@@ -523,6 +577,16 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *v
 u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
 {
     (void)gpu;
+    if (shared_sem_on && token == shared_sem_token) {
+        if (shared_sem_read_busy > 0) {
+            shared_sem_read_busy--;
+            return 0x03; /* NV_ERR_BUSY_RETRY */
+        }
+        if (offset + 8 > sizeof(shared_sem_mem))
+            return 0x1f;
+        memcpy(value, shared_sem_mem + offset, 8);
+        return 0;
+    }
     (void)token;
     (void)offset;
     need_fake_sem("nv_rs_rmapi_os_kernel_read_u64_status");
@@ -531,6 +595,12 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *v
 }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
+    if (shared_sem_on && token == shared_sem_token) {
+        if (offset + length > sizeof(shared_sem_mem))
+            return 0x1f;
+        memcpy(shared_sem_mem + offset, bytes, length);
+        return 0;
+    }
     if (kernel_write_log_on) {
         if (kernel_write_count == 16 || length > 16) {
             fputs("kernel write log: too many or too long writes\n", stderr);
@@ -2059,13 +2129,76 @@ unsigned long fixture_freed_pages(void)
     return freed_page_calls;
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_os_kernel_address, u64)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u32, u32, u64, u64, u32, u32, u32 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u64, u32, u64, u64, u64, u64, u64 *)
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu, u64 token, u64 offset, u32 expected, u32 desired, u32 *prev)
+{
+    (void)gpu;
+    if (!shared_sem_on || token != shared_sem_token) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_kernel_cmpxchg_u32\n", stderr);
+        abort();
+    }
+    if (shared_sem_cmpxchg_busy > 0) {
+        shared_sem_cmpxchg_busy--;
+        return 0x03;
+    }
+    if (offset + 4 > sizeof(shared_sem_mem))
+        return 0x1f;
+    u32 cur = 0;
+    memcpy(&cur, shared_sem_mem + offset, 4);
+    *prev = cur;
+    if (cur == expected) {
+        memcpy(shared_sem_mem + offset, &desired, 4);
+        if (shared_sem_adv_armed) {
+            shared_sem_adv_armed = false;
+            nv_rs_test_shared_sem_write_u64(shared_sem_adv_off, shared_sem_adv_val);
+        }
+    }
+    return 0;
+}
+u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu, u64 token, u64 offset, u64 expected, u64 desired, u64 *prev)
+{
+    (void)gpu;
+    if (!shared_sem_on || token != shared_sem_token) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_kernel_cmpxchg_u64\n", stderr);
+        abort();
+    }
+    if (shared_sem_cmpxchg_busy > 0) {
+        shared_sem_cmpxchg_busy--;
+        return 0x03;
+    }
+    if (offset + 8 > sizeof(shared_sem_mem))
+        return 0x1f;
+    u64 cur = 0;
+    memcpy(&cur, shared_sem_mem + offset, 8);
+    *prev = cur;
+    if (cur == expected) {
+        memcpy(shared_sem_mem + offset, &desired, 8);
+        if (shared_sem_adv_armed) {
+            shared_sem_adv_armed = false;
+            nv_rs_test_shared_sem_write_u64(shared_sem_adv_off, shared_sem_adv_val);
+        }
+    }
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_register, u32, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_va, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read, u32, u64, u64, uint8_t *, size_t)
+u32 nv_rs_rmapi_os_kernel_read(u32 gpu, u64 token, u64 offset, uint8_t *out, size_t len)
+{
+    (void)gpu;
+    if (!shared_sem_on || token != shared_sem_token) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_kernel_read\n", stderr);
+        abort();
+    }
+    if (shared_sem_read_busy > 0) {
+        shared_sem_read_busy--;
+        return 0x03;
+    }
+    if (offset + len > sizeof(shared_sem_mem))
+        return 0x1f;
+    memcpy(out, shared_sem_mem + offset, len);
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_read_u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)

@@ -3217,19 +3217,20 @@ Existing entries keep their original numbers.
   and `src/nvidia/src/rmapi/server.rs` (`finish_pid_query`).
 - **Status:** open for namespace duplicate handling.
 
-### SD-4347: a memory-mapper submit polls all active mappers and fast semaphore waiters whenever any fast waiter is registered
+### SD-4347: a memory-mapper submit reaching the poll branch polls all active mappers and fast semaphore waiters when any fast waiter is registered
 
 - **Stock:** 580.178.04 `src/nvidia/src/kernel/gpu/mem_mgr/mem_mapper.c:500-521,540-545,604-612` registers a
   semaphore callback only when a submit actually waits on an unsignaled fence and schedules work for the
   submitting mapper only when its own queue becomes non-empty; a zero-operation submit on an idle mapper does
   neither.
-- **nvdriver:** `handle_mem_mapper_ctrl` (`0x00fe0101`) enters `poll_semsurf_waiters_and_queue(..., None, ...)`
-  not only when the submit signaled or queued work, but also whenever `FAST_SEMSURF_WAITER_COUNT != 0` anywhere
-  in the driver. That unfiltered call first pumps all eligible memory-mapper queues across the node, then polls
-  semaphore-surface waiters and rearms monitored-fence thresholds, and schedules a delayed retry
-  (`nv_rs_rmapi_engine_events_later`) only when work still requires another pass (pending mapper queues, RM
-  waiters, deferred KCBs, or fast waiters needing threshold restoration or retry — not merely because an
-  interrupt-armed fast waiter exists).
+- **nvdriver:** when `handle_mem_mapper_ctrl` (`0x00fe0101`) reaches its post-submit poll branch (after
+  early returns such as a latched mapper failure), it enters `poll_semsurf_waiters_and_queue(..., None, ...)`
+  not only when the submit signaled or queued work, but also when `FAST_SEMSURF_WAITER_COUNT != 0` anywhere in
+  the driver. That unfiltered call first pumps all eligible memory-mapper queues across the node, then polls
+  semaphore-surface waiters (re-scanning fast waiters on silent RM value writes) and rearms monitored-fence
+  thresholds, and schedules a delayed retry (`nv_rs_rmapi_engine_events_later`) only when work still requires
+  another pass (pending mapper queues, RM waiters, deferred KCBs, or fast waiters needing threshold
+  restoration or retry — not merely because an interrupt-armed fast waiter exists).
 - **Why:** an already-completed wait in a memory-mapper submit can have raised a monitored fence threshold for
   RM's own waiters alone without leaving work queued on that mapper; polling on submit restores the threshold
   for fast waiters even when the submit neither signaled nor queued anything.
