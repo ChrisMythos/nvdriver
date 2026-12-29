@@ -1672,6 +1672,35 @@ Existing entries keep their original numbers.
   `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
 - **Status:** open.
 
+### SD-4359: `UvmPmmPool` and `BlockResidency` carry persistent per-page clean-zero tracking across partial chunk use (planner awaiting integration)
+
+- **Stock:** 580.178.04 `kernel-open/nvidia-uvm/uvm_pmm_gpu.h:257-263` tracks chunk cleanliness as an
+  allocation-time chunk-provenance property, and `kernel-open/nvidia-uvm/uvm_va_block.c:2802-2803,2819-2846,2918-2933`
+  consumes that provenance during population while handling already-populated chunks and discards separately.
+- **nvdriver:** `UvmPmmPool` preserves a per-slot `free_zero` bit through min-heap operations
+  (`push_refilled_clean` / `pop_chunk_with_zero`, while legacy `push_refilled` and `pop_chunk` stay
+  fail-closed), and `BlockResidency::vram_zero_pages` carries a persistent per-page clean-zero bitmap across
+  partial chunk use (including CE-scrubbed refills). `plan_make_resident_gpu_into` skips CE zeroing for
+  nowhere-resident pages whose clean bit is still set. Clean bits are cleared fail-closed on
+  `apply_residency_gpu`, `apply_map_gpu_vid`, `clear_vram_zero`, `take_vram_chunk`, `apply_detach_vram_chunk`,
+  `mark_lost_on_session_stop`, `apply_teardown_complete`, and `init_in_place`, and checked in
+  `check_invariants`. No kernel executor consumes `CePopulateAndWait` on `master` yet; any future executor
+  wiring `CePopulateAndWait` must call `clear_vram_zero` on all potentially written destination pages before
+  submission (or quarantine/detach the chunk on ambiguous completion) and must never drop CPU residency while
+  leaving potentially dirty VRAM pages marked clean.
+- **Why:** avoiding redundant CE `memset` passes on already-scrubbed 2 MiB VRAM chunks cuts GPU migration
+  latency and CE bandwidth once the managed-memory executor is wired.
+- **Stock's likely reason:** stock resolves zero-chunk eligibility at chunk population time in `uvm_va_block.c`
+  rather than through a pure planner/state split with persistent per-page clean bits.
+- **Suspect it when:** a future managed-memory CE executor skips zeroing a VRAM page that received partial
+  writes before a failed copy, or `BlockResidency::check_invariants` returns `InvalidVramZeroPages`.
+- **Code:** `src/nvidia/src/uvm/managed.rs` (`UvmPmmPool::free_zero`, `BlockResidency::vram_zero_pages`,
+  `apply_vram_chunk_clean`, `clear_vram_zero`, `plan_make_resident_gpu_into`, comment
+  `stock divergence SD-4359`), `src/nvidia/src/uvm/managed_tests.rs`
+  (`uvm_pmm_pool_preserves_clean_zero_bit_across_min_heap_ops`,
+  `clean_vram_chunk_skips_zeroing_and_clears_used_pages`).
+- **Status:** open (planner awaiting kernel executor integration).
+
 ## GSP
 
 ### SD-243: mapped memory of idle programs moves to system memory when another program needs room

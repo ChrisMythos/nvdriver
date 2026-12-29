@@ -5585,7 +5585,19 @@ fn clean_vram_chunk_skips_zeroing_and_clears_used_pages() {
         }
     )));
 
-    // 4. All teardown/detach paths clear vram_zero_pages.
+    // 4. All teardown/detach paths and direct clear/map helpers clear vram_zero_pages.
+    let mut mapped_only = BlockResidency::empty();
+    mapped_only.apply_vram_chunk_clean(chunk, true);
+    mapped_only.apply_map_gpu_vid(&first_16);
+    assert!(!mapped_only.vram_zero_pages.intersects(&first_16));
+    assert!(rest.is_subset_of(&mapped_only.vram_zero_pages));
+
+    let mut direct_clear = BlockResidency::empty();
+    direct_clear.apply_vram_chunk_clean(chunk, true);
+    direct_clear.clear_vram_zero(&first_16);
+    assert!(!direct_clear.vram_zero_pages.intersects(&first_16));
+    assert!(rest.is_subset_of(&direct_clear.vram_zero_pages));
+
     let mut taken = BlockResidency::empty();
     taken.apply_vram_chunk_clean(chunk, true);
     assert_eq!(taken.take_vram_chunk(), Some(chunk));

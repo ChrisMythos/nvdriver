@@ -2104,7 +2104,8 @@ pub struct BlockResidency {
     pub cpu_mapped: PageMask,
     pub gpu_mapped_vid: PageMask,
     pub gpu_mapped_sys: PageMask,
-    /// Pages in `vram_chunk` guaranteed still all-zero (never written, copied, mapped, or made GPU-resident).
+    /// Pages in `vram_chunk` guaranteed still all-zero (never written, copied, mapped, or made GPU-resident;
+    /// stock divergence SD-4359, planner awaiting kernel executor integration).
     pub vram_zero_pages: PageMask,
     pub vram_chunk: Option<VramChunk>,
     pub has_cpu_chunk: bool,
@@ -2249,7 +2250,8 @@ impl BlockResidency {
         }
     }
 
-    /// Step update after `EnsureVramChunk`, setting `vram_zero_pages` only when the chunk is confirmed all-zero.
+    /// Step update after `EnsureVramChunk`, setting `vram_zero_pages` only when the chunk is confirmed all-zero
+    /// (stock divergence SD-4359).
     pub fn apply_vram_chunk_clean(&mut self, chunk: VramChunk, is_zero: bool) {
         self.vram_chunk = Some(chunk);
         if is_zero {
@@ -2265,6 +2267,9 @@ impl BlockResidency {
     }
 
     /// Clears the clean-zero bits for all pages in `mask`.
+    ///
+    /// Shared single-source clearance for `apply_residency_gpu`, `apply_map_gpu_vid`, and future CE executors
+    /// (which must clear any potentially written destination pages before submission; stock divergence SD-4359).
     pub fn clear_vram_zero(&mut self, mask: &PageMask) {
         for w in 0..8 {
             self.vram_zero_pages.words[w] &= !mask.words[w];
@@ -2291,8 +2296,8 @@ impl BlockResidency {
             let m = migrated.words[w];
             self.cpu_resident.words[w] &= !m;
             self.gpu_resident.words[w] |= m;
-            self.vram_zero_pages.words[w] &= !m;
         }
+        self.clear_vram_zero(migrated);
         if ce_payload != 0 {
             if self.last_ce_payload != 0 && self.last_ce_session != ce_session {
                 self.unquiesced_session_fence = true;
@@ -2331,16 +2336,15 @@ impl BlockResidency {
     pub fn apply_detach_vram_chunk(&mut self) {
         self.gpu_resident.clear_all_in_place();
         self.gpu_mapped_vid.clear_all_in_place();
-        self.vram_zero_pages.clear_all_in_place();
-        self.vram_chunk = None;
+        let _ = self.take_vram_chunk();
     }
 
     /// Step update after `MapGpuVid`.
     pub fn apply_map_gpu_vid(&mut self, mask: &PageMask) {
         for w in 0..8 {
             self.gpu_mapped_vid.words[w] |= mask.words[w];
-            self.vram_zero_pages.words[w] &= !mask.words[w];
         }
+        self.clear_vram_zero(mask);
     }
 
     /// Step update after `MapGpuSysRemote`.
@@ -2372,8 +2376,7 @@ impl BlockResidency {
             self.lost_on_session_stop = true;
             self.gpu_resident.clear_all_in_place();
         }
-        self.vram_zero_pages.clear_all_in_place();
-        self.vram_chunk = None;
+        let _ = self.take_vram_chunk();
         self.cpu_mapped.clear_all_in_place();
         self.gpu_mapped_vid.clear_all_in_place();
         self.gpu_mapped_sys.clear_all_in_place();
@@ -2395,10 +2398,7 @@ impl BlockResidency {
             self.cpu_chunk_order9 = false;
         }
         if cleared_vram {
-            self.gpu_resident.clear_all_in_place();
-            self.gpu_mapped_vid.clear_all_in_place();
-            self.vram_zero_pages.clear_all_in_place();
-            self.vram_chunk = None;
+            self.apply_detach_vram_chunk();
         }
     }
 }
@@ -2851,6 +2851,7 @@ pub fn plan_make_resident_gpu_into(
         let to_mig = p & !g;
         let from_cpu = to_mig & c;
         let from_nowhere = to_mig & !c;
+        // stock divergence SD-4359: skip CE zeroing for nowhere-resident pages whose clean-zero bit is still set.
         let clean_zero = if state.vram_chunk.is_some() {
             state.vram_zero_pages.words[w]
         } else {
