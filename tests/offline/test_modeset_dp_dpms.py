@@ -255,6 +255,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     bool removing;
@@ -330,6 +331,9 @@ static u32 mock_dpcd_600_wr_fail_sz = 0U;
 static u32 mock_dpcd_600_wr_fail_retry_ms = 1U;
 static u32 mock_dpcd_600_wr_remove_at = 0U;
 static u32 mock_dpcd_600_wr_attempts = 0U;
+static bool mock_dpcd_600_wr_fail_d3 = false;
+static u32 mock_unplug_on_dsc_read = 0U;
+static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask, u32 unplug_mask);
 static u32 mock_dpcd_119_writes = 0U;
 static u8  mock_dpcd_119_val = 0U;
 static bool mock_dpcd_119_fail = false;
@@ -396,6 +400,8 @@ static void reset_mock(struct nv_rs_kms_device *dev) {
     mock_dpcd_600_wr_fail_retry_ms = 1U;
     mock_dpcd_600_wr_remove_at = 0U;
     mock_dpcd_600_wr_attempts = 0U;
+    mock_dpcd_600_wr_fail_d3 = false;
+    mock_unplug_on_dsc_read = 0U;
     mock_dpcd_119_writes = 0U;
     mock_dpcd_119_val = 0U;
     mock_dpcd_119_fail = false;
@@ -656,6 +662,11 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
                 p[0x15] = mock_dpcd_bw;
                 p[0x16] = mock_dpcd_lanes;
             } else if (addr == NV_DPCD14_DSC_CAPS_BASE) {
+                if (mock_unplug_on_dsc_read != 0U) {
+                    u32 unplug_bits = mock_unplug_on_dsc_read;
+                    mock_unplug_on_dsc_read = 0U;
+                    kms_hotplug_irq_trampoline((unsigned long)active_dev, 0U, unplug_bits);
+                }
                 if (!mock_dpcd_dsc_ok)
                     return 0x1fU;
                 memcpy(p + 0x14, mock_dpcd_dsc, len <= 16U ? len : 16U);
@@ -726,6 +737,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
             if (addr == NV_DPCD_SET_POWER) {
                 mock_dpcd_600_wr_attempts++;
                 record_ev(cmd, dpy, aux_cmd, addr, val, mock_dpcd_600_wr_attempts);
+                if (mock_dpcd_600_wr_fail_d3 && val == NV_DPCD_SET_POWER_VAL_D3_PWRDWN)
+                    return NV_ERR_TIMEOUT;
                 if (mock_dpcd_600_wr_remove_at != 0U &&
                     mock_dpcd_600_wr_attempts >= mock_dpcd_600_wr_remove_at)
                     active_dev->removing = true;
@@ -1499,6 +1512,26 @@ int main(void) {
         seed_sink(&dev, DP);
         assert(send_dpms(&mf, DP, 3) == 0);
     }
+    /* 8e: Mid-refresh unplug-only IRQ firing AFTER keep_asleep was computed (during optional
+     *     DSC read) MUST invalidate every preserved field at publication time: */
+    {
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+        assert(dev.dp_sink[11].wake_timeout_ms == 100U && dev.dp_sink[11].edid_war_valid == 1U);
+        mock_edid_ok = false;
+        mock_dpcd_dsc_ok = false;
+        mock_dpcd_2211_ok = false;
+        mock_unplug_on_dsc_read = DP;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE);
+        assert(dev.dp_sink[11].dsc_ok == 0U && dev.dp_sink[11].fec_cap == 0U);
+        assert(dev.dp_sink[11].wake_timeout_ms == 0U);
+        assert(dev.dp_sink[11].edid_war_valid == 0U && dev.dp_sink[11].edid_id_valid == 0U);
+        mock_edid_ok = true;
+        mock_dpcd_dsc_ok = true;
+        mock_dpcd_2211_ok = true;
+        seed_sink(&dev, DP);
+        assert(send_dpms(&mf, DP, 3) == 0);
+    }
     /* N2: a stale disconnect observation (old gen) MUST NOT clear dp_link_down_mask or live caps: */
     {
         u32 stale_gen = kms_dp_sink_begin_obs(&dev, DP);
@@ -1794,6 +1827,41 @@ int main(void) {
     assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
     assert((dev.dsc_teardown_sink_mask & DP) != 0U);
     assert((dev.dp_link_down_mask & DP) != 0U);
+    /*     10d. Failed D3 sleep restoration after successful DSC cleanup propagates false
+     *          and retains dsc_teardown_sleep_mask so a subsequent kms_dp_teardown_dsc_gsp()
+     *          retries D3 restoration without repeating 0x160/0x120; link-training teardown
+     *          clears any pending sleep-restore obligation without writing D3. */
+    kms_dp_mark_dsc_cleanup(&dev, DP, DP, DP);
+    assert(send_dpms(&mf, DP, 3) == 0);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    mock_dpcd_160_writes = 0U;
+    mock_dpcd_120_writes = 0U;
+    mock_dpcd_600_wr_fail_d3 = true;
+    assert(kms_dp_teardown_dsc_gsp(&dev, DP) == false);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+    assert(mock_dpcd_160_writes == 1U && mock_dpcd_120_writes == 1U);
+    assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_mask == 0U &&
+           dev.dsc_teardown_fec_ready_mask == 0U);
+    assert((dev.dsc_teardown_sleep_mask & DP) != 0U);
+    assert((kms_dp_pending_dsc_mask(&dev) & DP) != 0U);
+    /* Retry once D3 succeeds: restores D3 without re-issuing 0x160/0x120 and clears mask: */
+    mock_dpcd_600_wr_fail_d3 = false;
+    assert(kms_dp_teardown_dsc_gsp(&dev, DP) == true);
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+    assert(mock_dpcd_160_writes == 1U && mock_dpcd_120_writes == 1U);
+    assert(dev.dsc_teardown_sleep_mask == 0U && kms_dp_pending_dsc_mask(&dev) == 0U);
+    /* Link-training teardown (restore_sleep == false) retires pending sleep-restore mask: */
+    kms_dp_mark_dsc_cleanup(&dev, DP, DP, DP);
+    mock_dpcd_600_wr_fail_d3 = true;
+    assert(kms_dp_teardown_dsc_gsp(&dev, DP) == false);
+    mock_dpcd_600_wr_fail_d3 = false;
+    assert((dev.dsc_teardown_sleep_mask & DP) != 0U);
+    mock_dpcd_600_wr_attempts = 0U;
+    mutex_lock(kms_dp_aux_mutex(&dev, DP));
+    assert(kms_dp_teardown_dsc_locked(&dev, DP) == true);
+    mutex_unlock(kms_dp_aux_mutex(&dev, DP));
+    assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL && mock_dpcd_600_wr_attempts == 0U);
+    assert(dev.dsc_teardown_sleep_mask == 0U && kms_dp_pending_dsc_mask(&dev) == 0U);
     /* Awake DP head teardown MUST NOT write 0x00600 or put the sink to sleep: */
     assert(send_dpms(&mf, DP, 0) == 0);
     assert((dev.dp_link_down_mask & DP) == 0U);
@@ -1888,6 +1956,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static inline bool kms_dp_link_down_test("),
             extract_function(source, "static inline void kms_dp_link_down_set("),
             extract_function(source, "static inline void kms_dp_link_down_clear("),
+            extract_function(source, "static bool kms_dp_sink_store_checked("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static void kms_dp_sink_record_edid_war("),
@@ -1921,7 +1990,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_is_disconnected("),
             extract_function(source, "static void kms_dp_clear_disconnected("),
             extract_function(source, "static bool kms_dp_wake_if_down_locked("),
-            extract_function(source, "static void kms_dp_restore_sleep_locked("),
+            extract_function(source, "static bool kms_dp_restore_sleep_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_gsp("),

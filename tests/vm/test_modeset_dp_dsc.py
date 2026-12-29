@@ -109,6 +109,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_link_down_mask;
     int dp_unplug_seq[32];
@@ -2140,6 +2141,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
@@ -2405,6 +2407,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static inline bool kms_dp_link_down_test("),
             extract_function(source, "static inline void kms_dp_link_down_set("),
             extract_function(source, "static inline void kms_dp_link_down_clear("),
+            extract_function(source, "static bool kms_dp_sink_store_checked("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static inline bool kms_dp_aux_is_ack("),
@@ -2426,7 +2429,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected("),
             extract_function(source, "static bool kms_dp_wake_if_down_locked("),
-            extract_function(source, "static void kms_dp_restore_sleep_locked("),
+            extract_function(source, "static bool kms_dp_restore_sleep_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
@@ -2942,6 +2945,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
@@ -3276,6 +3280,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
     u32 edp_dpy_mask;
@@ -3684,7 +3689,7 @@ struct nv_rs_kms_device {{
     bool rm_open, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
     u32 edp_dpy_mask;
@@ -4448,7 +4453,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask, dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
@@ -5325,6 +5330,7 @@ int main(void) {{
             extract_function(source, "static inline bool kms_dp_link_down_test("),
             extract_function(source, "static inline void kms_dp_link_down_set("),
             extract_function(source, "static inline void kms_dp_link_down_clear("),
+            extract_function(source, "static bool kms_dp_sink_store_checked("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static inline bool kms_dp_aux_is_ack("),
@@ -7237,7 +7243,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask, dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
