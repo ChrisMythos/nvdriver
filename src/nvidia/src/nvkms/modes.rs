@@ -209,16 +209,7 @@ const ESTABLISHED_DMT: [(u16, NvkmsModeTiming); 12] = {
 };
 
 fn edid_block_checksum_valid(block: &[u8]) -> bool {
-    if block.len() < 128 {
-        return false;
-    }
-    let mut sum: u8 = 0;
-    let mut i = 0;
-    while i < 128 {
-        sum = sum.wrapping_add(block[i]);
-        i += 1;
-    }
-    sum == 0
+    block.first_chunk::<128>().is_some_and(edid_block_intact)
 }
 
 /// Validates a 128-byte EDID base block header and checksum.
@@ -315,8 +306,11 @@ fn dtd_visible_dimensions(dtd: &[u8]) -> Option<(u32, u32)> {
     Some((hactive, vactive))
 }
 
-/// Decodes an 18-byte EDID Detailed Timing Descriptor (DTD) into `NvkmsModeTiming`.
-pub fn parse_dtd(
+/// Decodes an 18-byte EDID Detailed Timing Descriptor (DTD) matching stock
+/// `parseEdidDetailedTimingDescriptor` (`nvt_edid.c:530-625`), prior to per-mode
+/// acceptance checks (e.g. allowing zero horizontal front porch for EDID sync-limit
+/// collection).
+fn parse_dtd_raw(
     dtd: &[u8],
     fallback_w_mm: u32,
     fallback_h_mm: u32,
@@ -382,6 +376,17 @@ pub fn parse_dtd(
         let num = (pixel_clock_khz as u64) * 1_000_000u64;
         timing.refresh_mhz = ((num + field_pixels / 2) / field_pixels) as u32;
     }
+    Some(timing)
+}
+
+/// Decodes an 18-byte EDID Detailed Timing Descriptor (DTD) into `NvkmsModeTiming`.
+pub fn parse_dtd(
+    dtd: &[u8],
+    fallback_w_mm: u32,
+    fallback_h_mm: u32,
+    preferred: bool,
+) -> Option<NvkmsModeTiming> {
+    let timing = parse_dtd_raw(dtd, fallback_w_mm, fallback_h_mm, preferred)?;
     if validate_mode_timing(
         &timing,
         MAX_DISPLAY_WIDTH,
@@ -1249,6 +1254,26 @@ struct EdidTimings<'a> {
     extensions: &'a [[u8; 128]],
 }
 
+fn decode_standard_timing(
+    b0: u8,
+    b1: u8,
+    edid: &[u8; 128],
+    w_mm: u32,
+    h_mm: u32,
+) -> Option<NvkmsModeTiming> {
+    let h = ((b0 as u32) + 31) * 8;
+    let v = match (b1 >> 6) & 0x3 {
+        // VESA E-EDID Table 3.19: code 00 meant 1:1 before EDID 1.3.
+        0 if edid[18] == 1 && edid[19] < 3 => h,
+        0 => (h * 10) / 16,
+        1 => (h * 3) / 4,
+        2 => (h * 4) / 5,
+        _ => (h * 9) / 16,
+    };
+    let refresh = ((b1 & 0x3f) as u32) + 60;
+    synthesize_standard_timing(h, v, refresh, edid[19] >= 4, w_mm, h_mm)
+}
+
 impl<'a> EdidTimings<'a> {
     fn from_edid(edid: &'a [u8]) -> Option<Self> {
         if !edid_base_block_valid(edid) {
@@ -1359,8 +1384,20 @@ impl<'a> EdidTimings<'a> {
     // Visit detailed and standard timings in source order. A repeated short
     // video code always decodes to the same timing for this monitor.
     // Keep the extension parser's scratch space out of select's 48-entry key array frame.
+    fn visit(&self, emit: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
+        self.visit_timings(false, emit)
+    }
+
+    // Shared EDID timing walker. When `for_limits` is true (EDID sync-limit collection),
+    // uses `parse_dtd_raw` prior to per-mode acceptance filtering and also visits stock
+    // VTB-EXT blocks (`nvt_edid.c:2693-2770`) while leaving cmd-7 mode enumeration bounds
+    // untouched.
     #[inline(never)]
-    fn visit(&self, mut emit: impl FnMut(NvkmsModeTiming) -> bool) -> bool {
+    fn visit_timings(
+        &self,
+        for_limits: bool,
+        mut emit: impl FnMut(NvkmsModeTiming) -> bool,
+    ) -> bool {
         #[cfg(test)]
         tests::TIMING_VISITS.set(tests::TIMING_VISITS.get() + 1);
         let mut ordinary = false;
@@ -1376,6 +1413,13 @@ impl<'a> EdidTimings<'a> {
             (0, _) | (_, 0) => (0, 0),
             (w, h) => (u32::from(w) * 10, u32::from(h) * 10),
         };
+        let decode_dtd = |dtd: &[u8], pref: bool| {
+            if for_limits {
+                parse_dtd_raw(dtd, w_mm, h_mm, pref)
+            } else {
+                parse_dtd(dtd, w_mm, h_mm, pref)
+            }
+        };
 
         // 1. Base-block Detailed Timing Descriptors (4 slots at bytes 54..126).
         // Before EDID 1.4, feature byte bit 1 marked the first DTD as preferred.
@@ -1384,8 +1428,7 @@ impl<'a> EdidTimings<'a> {
         let mut slot = 0usize;
         while slot < 4 {
             let off = 54 + slot * 18;
-            if let Some(m) = parse_dtd(&edid[off..off + 18], w_mm, h_mm, slot == 0 && preferred_dtd)
-            {
+            if let Some(m) = decode_dtd(&edid[off..off + 18], slot == 0 && preferred_dtd) {
                 if offer(m) {
                     return true;
                 }
@@ -1393,7 +1436,7 @@ impl<'a> EdidTimings<'a> {
             slot += 1;
         }
 
-        // 2. CTA or DisplayID timings in extension order.
+        // 2. CTA, DisplayID, and (for sync limits) VTB timings in extension order.
         let mut seen_vics = [0u64; 4];
         // 580.178.04 _nv000681kms and _nv002498kms retain the first and
         // last CTA collections, each with up to four vendor-specific blocks.
@@ -1403,6 +1446,39 @@ impl<'a> EdidTimings<'a> {
             let intact = edid_block_intact(blk);
             if intact && blk[0] == 0x70 && offer_displayid_modes(blk, w_mm, h_mm, &mut offer) {
                 return true;
+            }
+            if for_limits && intact && blk[0] == 0x10 && blk[1] != 0 {
+                // Stock parseVTBExtension (edid.h:289-298, nvt_edid.c:2693-2770):
+                // payload bytes 5..127 (max 122 B) carry DTDs, CVT3 entries, and Standard Timings.
+                let num_dtd = usize::from(blk[2]);
+                let num_cvt = usize::from(blk[3]);
+                let num_std = usize::from(blk[4]);
+                if 18 * num_dtd + 3 * num_cvt + 2 * num_std <= 122 {
+                    let mut off = 5usize;
+                    let mut i = 0usize;
+                    while i < num_dtd {
+                        if let Some(m) = parse_dtd_raw(&blk[off..off + 18], w_mm, h_mm, false) {
+                            if offer(m) {
+                                return true;
+                            }
+                            off += 18;
+                        }
+                        i += 1;
+                    }
+                    off += 3 * num_cvt;
+                    let mut j = 0usize;
+                    while j < num_std {
+                        if let Some(m) =
+                            decode_standard_timing(blk[off], blk[off + 1], edid, w_mm, h_mm)
+                        {
+                            if offer(m) {
+                                return true;
+                            }
+                        }
+                        off += 2;
+                        j += 1;
+                    }
+                }
             }
             if intact && blk[0] == 0x02 {
                 let order = &mut hdmi[hdmi_slot];
@@ -1442,7 +1518,7 @@ impl<'a> EdidTimings<'a> {
                 // 2b. CTA-861 extension DTDs (bytes dtd_start..127).
                 let mut dtd_off = dtd_start;
                 while dtd_off >= 4 && dtd_off + 18 <= 127 {
-                    if let Some(m) = parse_dtd(&blk[dtd_off..dtd_off + 18], w_mm, h_mm, false) {
+                    if let Some(m) = decode_dtd(&blk[dtd_off..dtd_off + 18], false) {
                         if offer(m) {
                             return true;
                         }
@@ -1459,24 +1535,12 @@ impl<'a> EdidTimings<'a> {
         ) {
             let b0 = pair[0];
             let b1 = pair[1];
-            if !(b0 == 0x01 && b1 == 0x01) && b0 != 0x00 {
-                let h = ((b0 as u32) + 31) * 8;
-                let v = match (b1 >> 6) & 0x3 {
-                    // VESA E-EDID Table 3.19: code 00 meant 1:1 before EDID 1.3.
-                    0 if edid[18] == 1 && edid[19] < 3 => h,
-                    0 => (h * 10) / 16,
-                    1 => (h * 3) / 4,
-                    2 => (h * 4) / 5,
-                    _ => (h * 9) / 16,
-                };
-                let refresh = ((b1 & 0x3f) as u32) + 60;
-                if let Some(m) =
-                    synthesize_standard_timing(h, v, refresh, edid[19] >= 4, w_mm, h_mm)
-                {
-                    if offer(m) {
-                        return true;
-                    }
-                }
+            if !(b0 == 0x01 && b1 == 0x01)
+                && b0 != 0x00
+                && let Some(m) = decode_standard_timing(b0, b1, edid, w_mm, h_mm)
+                && offer(m)
+            {
+                return true;
             }
         }
 
@@ -1533,7 +1597,9 @@ fn edid_eligible_for_limits(edid: &[u8]) -> bool {
         let mut slot = 0usize;
         while slot < 4 {
             let off = 54 + slot * 18;
-            if edid[off] == 0 && edid[off + 1] == 0 && edid[off + 2] == 0 && edid[off + 3] == 0xfd {
+            // Stock NvTiming_EDIDValidationMask (nvt_edid.c:2112-2137) checks only byte 3
+            // (tag == 0xFD) and breaks on the first match regardless of bytes 0..3.
+            if edid[off + 3] == 0xfd {
                 let rsvd2 = edid[off + 4];
                 let min_v_off = if (rsvd2 & 0x01) != 0 { 255u32 } else { 0u32 };
                 let max_v_off = if (rsvd2 & 0x02) != 0 { 255u32 } else { 0u32 };
@@ -1611,7 +1677,7 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
     let mut min_v = u32::MAX;
     let mut max_v = 0u32;
 
-    timings.visit(|m| {
+    timings.visit_timings(true, |m| {
         if m.source == MODE_SOURCE_EDID && m.htotal != 0 && m.pixel_clock_khz != 0 {
             let h_hz = (((m.pixel_clock_khz as u64) * 1_000 + (m.htotal as u64) / 2)
                 / (m.htotal as u64)) as u32;
@@ -3729,5 +3795,158 @@ mod tests {
         ext_edid[130] = 4;
         ext_edid[255] = ext_edid[255].wrapping_add(1); // bad CTA checksum
         assert_eq!(extract_edid_sync_limits(&ext_edid), None);
+
+        // 7. MAJOR 1: Strong validation checks byte 3 == 0xFD tag-only (first match + break)
+        //    even on a nonzero-clock DTD slot whose hblank low byte is 0xFD (253), whereas
+        //    endpoint extraction keeps the 00 00 00 FD prefix check (nvt_edid.c:2112-2137).
+        let mut tag_edid = [0u8; 128];
+        tag_edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        tag_edid[18] = 1;
+        tag_edid[19] = 4;
+        tag_edid[24] = 0x01; // continuous frequency bit set
+        encode_dtd(
+            &mut tag_edid[54..72],
+            14850,
+            1920,
+            280,
+            1080,
+            45,
+            88,
+            44,
+            4,
+            5,
+            0x1e,
+        );
+        // Second slot: nonzero 10 MHz clock, 240x320 active, 253x20 blanking -> bytes 3..6 = FD 00 40 14
+        // (minV=64 > maxV=20 under strong DRL tag check, but valid DTD when bit 0 is clear).
+        encode_dtd(
+            &mut tag_edid[72..90],
+            1000,
+            240,
+            253,
+            320,
+            20,
+            16,
+            32,
+            3,
+            5,
+            0x1e,
+        );
+        assert_eq!(&tag_edid[75..79], &[0xfd, 0x00, 0x40, 0x14]);
+        tag_edid[90..94].copy_from_slice(&[0, 0, 0, 0x10]);
+        tag_edid[108..112].copy_from_slice(&[0, 0, 0, 0x10]);
+        update_block_checksum(&mut tag_edid);
+        assert_eq!(extract_edid_sync_limits(&tag_edid), None); // EDID 1.4 bit 0 set -> rejected
+
+        let mut tag_edid_13 = tag_edid;
+        tag_edid_13[19] = 3;
+        tag_edid_13[24] = 0x00;
+        update_block_checksum(&mut tag_edid_13);
+        assert_eq!(extract_edid_sync_limits(&tag_edid_13), None); // EDID 1.3 -> rejected
+
+        let mut tag_edid_14_clear = tag_edid;
+        tag_edid_14_clear[24] = 0x00; // EDID 1.4 bit 0 clear -> skips strong DRL, keeps both DTDs
+        update_block_checksum(&mut tag_edid_14_clear);
+        // 10 MHz / 493 = 20,284 Hz; 10e9 / (493*340=167,620) = 59,659 mHz; 1080p60 = 67,500 Hz / 60,000 mHz.
+        assert_eq!(
+            extract_edid_sync_limits(&tag_edid_14_clear),
+            Some([20_284, 67_500, 59_659, 60_000])
+        );
+
+        // 8. MAJOR 2a: Zero horizontal front porch DTD (hsync_off = 0) passes stock DTD parsing
+        //    for sync limits (67,500 Hz / 60,000 mHz) while cmd-7 enumeration keeps its existing
+        //    validate_mode_timing filter.
+        let mut zero_hfp = [0u8; 128];
+        zero_hfp[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        zero_hfp[18] = 1;
+        zero_hfp[19] = 4;
+        encode_dtd(
+            &mut zero_hfp[54..72],
+            14850,
+            1920,
+            280,
+            1080,
+            45,
+            0, // zero horizontal front porch
+            44,
+            4,
+            5,
+            0x1e,
+        );
+        zero_hfp[72..76].copy_from_slice(&[0, 0, 0, 0x10]);
+        zero_hfp[90..94].copy_from_slice(&[0, 0, 0, 0x10]);
+        zero_hfp[108..112].copy_from_slice(&[0, 0, 0, 0x10]);
+        update_block_checksum(&mut zero_hfp);
+        assert_eq!(
+            extract_edid_sync_limits(&zero_hfp),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+        assert_eq!(validate_mode_index_from_edid(&zero_hfp, 0, &mut mode), 0);
+        assert_ne!(mode.source, MODE_SOURCE_EDID); // cmd-7 keeps per-mode HFP filter
+
+        // 9. MAJOR 2b: VTB-EXT block (10 01 01 00 00 + 720p50 DTD at byte 5) contributes to
+        //    sync limits ([37,500, 67,500, 50,000, 60,000]) while preserving cmd-7 enumeration.
+        let mut vtb_edid = [0u8; 256];
+        vtb_edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        vtb_edid[18] = 1;
+        vtb_edid[19] = 4;
+        encode_dtd(
+            &mut vtb_edid[54..72],
+            14850,
+            1920,
+            280,
+            1080,
+            45,
+            88,
+            44,
+            4,
+            5,
+            0x1e,
+        );
+        vtb_edid[72..76].copy_from_slice(&[0, 0, 0, 0x10]);
+        vtb_edid[90..94].copy_from_slice(&[0, 0, 0, 0x10]);
+        vtb_edid[108..112].copy_from_slice(&[0, 0, 0, 0x10]);
+        vtb_edid[126] = 1;
+        update_block_checksum((&mut vtb_edid[..128]).try_into().unwrap());
+        vtb_edid[128..133].copy_from_slice(&[0x10, 0x01, 0x01, 0x00, 0x00]);
+        // 720p50 DTD: 74.25 MHz, 1280+700=1980, 720+30=750 -> 37,500 Hz / 50,000 mHz.
+        encode_dtd(
+            &mut vtb_edid[133..151],
+            7425,
+            1280,
+            700,
+            720,
+            30,
+            440,
+            40,
+            5,
+            5,
+            0x1e,
+        );
+        update_block_checksum((&mut vtb_edid[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_edid),
+            Some([37_500, 67_500, 50_000, 60_000])
+        );
+        // cmd-7 enumeration remains unchanged (base 1080p60 only).
+        assert_eq!(validate_mode_index_from_edid(&vtb_edid, 0, &mut mode), 0);
+        assert_eq!((mode.hdisplay, mode.vdisplay), (1920, 1080));
+        assert_eq!(validate_mode_index_from_edid(&vtb_edid, 1, &mut mode), 1);
+
+        // VTB rev 0 or over-length payload (> 122 B) is ignored per parseVTBExtension.
+        let mut vtb_rev0 = vtb_edid;
+        vtb_rev0[129] = 0;
+        update_block_checksum((&mut vtb_rev0[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_rev0),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+        let mut vtb_over = vtb_edid;
+        vtb_over[130] = 7; // 7 * 18 = 126 > 122
+        update_block_checksum((&mut vtb_over[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_over),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
     }
 }

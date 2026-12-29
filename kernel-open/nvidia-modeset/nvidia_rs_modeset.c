@@ -13733,18 +13733,26 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 						const u8 *resolved_syncs,
 						const struct nv_rs_nvkms_mode_timing *mt,
 						u64 pclk_hz, u32 refresh_mhz,
-						bool hdmi3d)
+						bool hdmi3d,
+						const char **out_reason)
 {
 	u32 stereo_mode, dsc_mode, dsc_bpp, overrides;
 	u64 hsync_hz;
 	bool h_ok, v_ok;
 
+	if (out_reason)
+		*out_reason = NULL;
 	if (!mv || !resolved_syncs || !mt || mt->htotal == 0 || mt->vtotal == 0)
 		return false;
 	/* Stock ValidateModeTimings (nvkms-modepool.c:1535-1539): unconditionally
-	 * reject interlaced frame-packed HDMI 3D modes. */
-	if (hdmi3d && (mt->flags & 0x10u))
+	 * reject interlaced frame-packed HDMI 3D modes. Stock's reason string ends
+	 * with a period so LogModeValidationEnd (nvkms-modepool.c:917-929) emits
+	 * "supported..\n". */
+	if (hdmi3d && (mt->flags & 0x10u)) {
+		if (out_reason)
+			*out_reason = "Interlaced frame packed HDMI 3D modes are not supported.";
 		return false;
+	}
 	if (nv_rs_nvkms_mode_validate(mt, 16384u, 16384u, 2400000u) != 0)
 		return false;
 
@@ -14094,7 +14102,7 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 			nv_rs_modeset_check_mode_validation(ctx.req_buf + 12u,
 							    ctx.reply + NVKMS_VAL_IDX_REP_VALID_SYNCS,
 							    &mt, wire_pclk_hz, wire_refresh_mhz,
-							    false);
+							    false, NULL);
 		ctx.reply[0] = 0u; /* end = FALSE */
 		ctx.reply[1] = valid ? 1u : 0u;
 		ctx.reply[236] = mt.preferred ? 1u : 0u;
@@ -14187,8 +14195,7 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 		mt.flags |= 0x08u;
 
 	{
-		const bool hdmi3d = ctx.req_buf[mode_at + 40u] != 0u;
-		const bool interlaced_hdmi3d = hdmi3d && ((mt.flags & 0x10u) != 0u);
+		const char *reject_reason = NULL;
 
 		nvkms_fill_valid_syncs(ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
 				       ctx.req_buf + 12u + NVKMS_MV_VALID_SYNCS_OFF,
@@ -14197,7 +14204,8 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 				nv_rs_modeset_check_mode_validation(ctx.req_buf + 12u,
 								    ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
 								    &mt, pclk_hz, mt.refresh_mhz,
-								    hdmi3d);
+								    ctx.req_buf[mode_at + 40u] != 0u,
+								    &reject_reason);
 		color_valid = true;
 		if (timings_valid && abi != NV_RS_KMS_CLIENT_580 &&
 		    (ctx.req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 4u] ||
@@ -14217,8 +14225,8 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 			ctx.reply, NVKMS_VAL_MODE_REP_INFO_LEN, NVKMS_VAL_MODE_REP_MODE_USAGE,
 			ctx.req_buf + 12u, ctx.core_class, valid, ctx.req_buf + mode_at,
 			ctx.info_buf, ctx.info_size, false,
-			interlaced_hdmi3d ? "Interlaced frame packed HDMI 3D modes are not supported" :
-			!timings_valid ? "Mode validation constraints failed" :
+			!timings_valid ? (reject_reason ? reject_reason :
+					  "Mode validation constraints failed") :
 					 "Requested output color is unsupported",
 			&ctx.info_len_written);
 	}

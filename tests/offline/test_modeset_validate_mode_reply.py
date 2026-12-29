@@ -569,7 +569,11 @@ int main(void)
 
         memset(vbuf, 0, sizeof(vbuf));
         wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
-        wr32(vbuf + 12U + 12U + 76U + 0U, 3U);
+        wr32(vbuf + 12U + 12U + 4U + 0U, 1U); /* H CLIENT_BEFORE_EDID 60-80 kHz */
+        wr32(vbuf + 12U + 12U + 4U + 4U, 1U);
+        wr32(vbuf + 12U + 12U + 4U + 8U, 80000U);
+        wr32(vbuf + 12U + 12U + 4U + 12U, 60000U);
+        wr32(vbuf + 12U + 12U + 76U + 0U, 3U); /* V CLIENT_AFTER_EDID 70-80 Hz */
         wr32(vbuf + 12U + 12U + 76U + 4U, 1U);
         wr32(vbuf + 12U + 12U + 76U + 8U, 80000U);
         wr32(vbuf + 12U + 12U + 76U + 12U, 70000U);
@@ -579,9 +583,52 @@ int main(void)
                                 0U, 0U, 1U, 0U, 1U, 0U, 0U);
         assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
         assert(vbuf[0x120U] == 0U);
+        check_sync_range(vbuf + 0x120U + 4U + 4U, 1U, 1U, 60000U, 80000U);
         check_sync_range(vbuf + 0x120U + 4U + 76U, 3U, 1U, 70000U, 80000U);
         for (u32 j = 0U; j < 192U; j++)
             assert(vbuf[0x120U + 160U + j] == 0U);
+
+        /* MAJOR 2a: Zero-HFP 1080p60 DTD yields EDID limits [67500, 67500, 60000, 60000],
+         * displacing an excluding V CLIENT_AFTER_EDID 70-80 Hz -> EDID V wins, valid=1, usage set. */
+        mock_edid_limits[0] = 67500U; mock_edid_limits[1] = 67500U;
+        mock_edid_limits[2] = 60000U; mock_edid_limits[3] = 60000U;
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 1U);
+        check_sync_range(vbuf + 0x120U + 4U + 4U, 1U, 1U, 60000U, 80000U);
+        check_sync_range(vbuf + 0x120U + 4U + 76U, 2U, 1U, 60000U, 60000U);
+        check_usage_layer(vbuf + 0x120U + 160U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+
+        /* MAJOR 2b: VTB-EXT 1080p60 + 720p50 yields EDID limits [37500, 67500, 50000, 60000],
+         * displacing V CLIENT_AFTER_EDID 55-65 Hz on a 720p50 request -> EDID H/V win, valid=1. */
+        mock_edid_limits[0] = 37500U; mock_edid_limits[1] = 67500U;
+        mock_edid_limits[2] = 50000U; mock_edid_limits[3] = 60000U;
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        wr32(vbuf + 12U + 12U + 76U + 0U, 3U); /* V CLIENT_AFTER_EDID 55-65 Hz */
+        wr32(vbuf + 12U + 12U + 76U + 4U, 1U);
+        wr32(vbuf + 12U + 12U + 76U + 8U, 65000U);
+        wr32(vbuf + 12U + 12U + 76U + 12U, 55000U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 74250000ULL, 50000U,
+                                1280U, 1720U, 1760U, 1980U,
+                                720U, 725U, 730U, 750U,
+                                0U, 0U, 1U, 0U, 1U, 0U, 0U);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 1U);
+        check_sync_range(vbuf + 0x120U + 4U + 4U, 2U, 1U, 37500U, 67500U);
+        check_sync_range(vbuf + 0x120U + 4U + 76U, 2U, 1U, 50000U, 60000U);
+        check_usage_layer(vbuf + 0x120U + 160U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+
+        /* Restore vbuf for the inverted-EDID check below. */
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        wr32(vbuf + 12U + 12U + 76U + 0U, 3U);
+        wr32(vbuf + 12U + 12U + 76U + 4U, 1U);
+        wr32(vbuf + 12U + 12U + 76U + 8U, 80000U);
+        wr32(vbuf + 12U + 12U + 76U + 12U, 70000U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 60000U,
+                                1920U, 2008U, 2052U, 2200U,
+                                1080U, 1084U, 1089U, 1125U,
+                                0U, 0U, 1U, 0U, 1U, 0U, 0U);
 
         mock_edid_limits[0] = 30000U; mock_edid_limits[1] = 80000U;
         mock_edid_limits[2] = 120000U; mock_edid_limits[3] = 50000U;
@@ -921,7 +968,8 @@ int main(void)
             assert(strstr(info_str, "  Pixel Clock      : 74.25 MHz (HDMI 3D)\n") != NULL);
             assert(strstr(info_str, dscan ? "  Extra            : Interlace DoubleScan\n"
                                           : "  Extra            : Interlace\n") != NULL);
-            assert(strstr(info_str, "Mode is rejected: Interlaced frame packed HDMI 3D modes are not supported.\n") != NULL);
+            assert(strstr(info_str, "Mode is rejected: Interlaced frame packed HDMI 3D modes are not supported..\n") != NULL);
+            assert(rd32(vbuf + 0x120U + 152U) == (u32)(strlen(info_str) + 1U));
         }
 
         /* Progressive HDMI 3D: valid=1, layers populated, pixel clock halved to 74.25 MHz (HDMI 3D). */

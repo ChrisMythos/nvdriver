@@ -38,25 +38,29 @@ int main(void) {
     p.h.count = 1; p.h.range[0].low = p.h.range[0].high = 31500;
     p.v.source = NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID;
     p.v.count = 1; p.v.range[0].low = p.v.range[0].high = 60000;
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    const char *reason = NULL;
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     m.refresh_mhz = 59400; /* exactly at the exclusive 99% lower bound */
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     m.refresh_mhz = 59401;
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     p.h.range[0].low = p.h.range[0].high = 50000;
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     p.overrides = 1u << 2; /* bypass H only */
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     m.refresh_mhz = 30000;
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
     p.overrides |= 1u << 3; /* bypass V as well */
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, true));
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, NULL));
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, true, &reason));
+    assert(reason == NULL);
     m.flags = 0x10u; /* interlaced HDMI 3D unconditionally rejected */
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, true));
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, true, &reason));
+    assert(reason != NULL && strcmp(reason, "Interlaced frame packed HDMI 3D modes are not supported.") == 0);
     m.flags = 0;
     m.htotal = 0;
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false));
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, syncs, &m, pclk_hz, m.refresh_mhz, false, &reason));
+    assert(reason == NULL);
 }
 '''
 
