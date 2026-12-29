@@ -19,8 +19,8 @@ verifies every modeset-gated DRM_IOCTL_NVIDIA_* handler under:
         / GEM_ALLOC_NVKMS_MEMORY / PRIME_FENCE_CONTEXT_CREATE / SEMSURF_FENCE_CTX_CREATE -> -EOPNOTSUPP
       * DMABUF_SUPPORTED / FENCE_SUPPORTED -> -EINVAL when !modeset, 0 when ready
       * GET_DEV_INFO -> 0 with capability fields zeroed when !modeset, populated when ready
-      * Non-modeset ioctls (GET_CLIENT_CAPABILITY, GET_DRM_FILE_UNIQUE_ID, GEM_MAP_OFFSET)
-        continue to succeed when modeset=0
+      * Non-modeset ioctls (GEM_IMPORT_USERSPACE_MEMORY, GET_CLIENT_CAPABILITY,
+        GET_DRM_FILE_UNIQUE_ID, GEM_MAP_OFFSET) continue to bypass modeset gates when modeset=0
 """
 
 import subprocess
@@ -36,6 +36,8 @@ from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_
 
 FUNCTIONS = (
     "static inline bool nv_rs_drm_modeset_ready(",
+    "static inline int nv_rs_drm_enter_modeset_err(",
+    "static inline int nv_rs_drm_enter_modeset(",
     "static int nv_rs_ioctl_get_dev_info(",
     "static int nv_rs_ioctl_get_client_capability(",
     "static int nv_rs_ioctl_get_drm_file_unique_id(",
@@ -43,6 +45,7 @@ FUNCTIONS = (
     "static int nv_rs_ioctl_fence_supported(",
     "static int nv_rs_ioctl_gem_alloc_nvkms_memory(",
     "static int nv_rs_ioctl_gem_import_nvkms_memory(",
+    "static int nv_rs_ioctl_gem_import_userspace_memory(",
     "static int nv_rs_ioctl_gem_export_nvkms_memory(",
     "static int nv_rs_ioctl_gem_export_dmabuf_memory(",
     "static int nv_rs_ioctl_gem_map_offset(",
@@ -76,11 +79,17 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t s32;
+typedef int64_t s64;
 
 #define __user
 #define __iomem
 #define GFP_KERNEL 0
+#define PAGE_SHIFT 12
 #define PAGE_SIZE 4096ULL
+#define RLIMIT_MEMLOCK 8
+#define CAP_IPC_LOCK 14
+#define FOLL_WRITE 1
+#define FOLL_LONGTERM 2
 #define THIS_MODULE ((struct module *)0x1)
 #define DRM_COMMAND_BASE 0x40
 #define DRM_IO(nr) _IO('d', nr)
@@ -170,6 +179,9 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_memory *kms_mem;
     struct nv_rs_kms_semsurf *semsurf;
     struct sg_table *import_sgt;
+    struct page **user_pages;
+    unsigned long user_pages_count;
+    struct mm_struct *pinned_mm;
     void __iomem *prime_bar1_io;
     u64 fence_ctx_id;
     u64 fence_sem_index;
@@ -181,6 +193,12 @@ struct nv_rs_gem_object {
     struct mutex fence_ctx_lifecycle_lock;
     atomic_t fence_signal_err;
 };
+struct page { int dummy; };
+struct mm_struct { s64 pinned_vm; };
+struct task_struct { struct mm_struct *mm; };
+static struct mm_struct mock_mm;
+static struct task_struct mock_current = { .mm = &mock_mm };
+#define current (&mock_current)
 struct dma_fence { u64 context; u64 seqno; int refs; };
 struct drm_crtc { int dummy; };
 struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; };
@@ -338,8 +356,21 @@ static struct {
 
 static int nv_rs_drm_validate_gem_alloc_nvkms(u8 m, u16 p0, u32 p1, u64 sz, u64 ps, u64 *out)
 { (void)p0; (void)p1; (void)sz; (void)ps; (void)out; st.validate_calls++; return m ? 0 : -EOPNOTSUPP; }
+static int nv_rs_drm_validate_gem_import_userspace(u64 addr, u64 sz, u64 ps, u64 *out)
+{ (void)addr; (void)sz; (void)ps; *out = 1; st.validate_calls++; return -ERANGE; }
 static int nv_rs_drm_validate_gem_export_dmabuf(u8 m, u32 pad, u32 kind, u64 ptr, u64 sz)
 { (void)pad; (void)kind; (void)ptr; (void)sz; st.validate_calls++; return m ? 0 : -EINVAL; }
+static unsigned long rlimit(unsigned int r) { (void)r; return 16ULL * PAGE_SIZE; }
+static bool capable(int cap) { (void)cap; return false; }
+static s64 atomic64_add_return(unsigned long n, s64 *v) { *v += (s64)n; return *v; }
+static void atomic64_sub(unsigned long n, s64 *v) { *v -= (s64)n; }
+static void *kvcalloc(size_t n, size_t sz, int fl) { (void)fl; return calloc(n, sz); }
+static void kvfree(void *p) { free(p); }
+static long pin_user_pages_fast(unsigned long start, int nr, unsigned int fl, struct page **p)
+{ (void)start; (void)nr; (void)fl; (void)p; return -EFAULT; }
+static void unpin_user_pages(struct page **p, unsigned long n) { (void)p; (void)n; }
+static void mmgrab(struct mm_struct *mm) { (void)mm; }
+static void mmdrop(struct mm_struct *mm) { (void)mm; }
 
 @DRIVER@
 
@@ -362,7 +393,7 @@ static void check_all_gated_when_disabled(bool m, struct nv_rs_kms_device *kms, 
         check_balanced();
     }
 
-    /* 0x08 GEM_EXPORT_NVKMS_MEMORY: -EOPNOTSUPP before handle lookup (unknown and non-NVKMS). */
+    /* 0x09 GEM_EXPORT_NVKMS_MEMORY: -EOPNOTSUPP before handle lookup (unknown and non-NVKMS). */
     for (int have_gem = 0; have_gem <= 1; have_gem++) {
         reset_state(m, kms, unplugged);
         st.return_gem = have_gem != 0;
@@ -372,16 +403,17 @@ static void check_all_gated_when_disabled(bool m, struct nv_rs_kms_device *kms, 
         check_balanced();
     }
 
-    /* 0x0c GEM_EXPORT_DMABUF_MEMORY: Stock returns -EINVAL before __pad and before lookup. */
-    reset_state(m, kms, unplugged);
-    {
-        struct drm_nvidia_gem_export_dmabuf_memory_params p = { .handle = 99U, .__pad = 0 };
+    /* 0x0d GEM_EXPORT_DMABUF_MEMORY: Stock returns -EINVAL before __pad and before lookup
+     * (and -ENODEV when unplugged even with __pad != 0). */
+    for (u32 pad = 0; pad <= 1; pad++) {
+        reset_state(m, kms, unplugged);
+        struct drm_nvidia_gem_export_dmabuf_memory_params p = { .handle = 99U, .__pad = pad };
         assert(nv_rs_ioctl_gem_export_dmabuf_memory(&mock_dev, &p, &mock_file) == want_inv);
         assert(st.gem_lookups == 0 && st.validate_calls == 0);
         check_balanced();
     }
 
-    /* 0x0d GEM_IDENTIFY_OBJECT: -EOPNOTSUPP before lookup, even for valid USERMEMORY handle. */
+    /* 0x0e GEM_IDENTIFY_OBJECT: -EOPNOTSUPP before lookup, even for valid USERMEMORY handle. */
     for (int have_gem = 0; have_gem <= 1; have_gem++) {
         reset_state(m, kms, unplugged);
         st.return_gem = have_gem != 0;
@@ -400,7 +432,7 @@ static void check_all_gated_when_disabled(bool m, struct nv_rs_kms_device *kms, 
         check_balanced();
     }
 
-    /* 0x14 SEMSURF_FENCE_CREATE: -EOPNOTSUPP before lookup. */
+    /* 0x15 SEMSURF_FENCE_CREATE: -EOPNOTSUPP before lookup. */
     reset_state(m, kms, unplugged);
     {
         struct drm_nvidia_semsurf_fence_create_params p = { .fence_context_handle = 2U, .fd = -1 };
@@ -409,7 +441,7 @@ static void check_all_gated_when_disabled(bool m, struct nv_rs_kms_device *kms, 
         check_balanced();
     }
 
-    /* 0x16 SEMSURF_FENCE_ATTACH: -EOPNOTSUPP before lookup. */
+    /* 0x17 SEMSURF_FENCE_ATTACH: -EOPNOTSUPP before lookup. */
     reset_state(m, kms, unplugged);
     {
         struct drm_nvidia_semsurf_fence_attach_params p = { .handle = 1U, .fence_context_handle = 2U };
@@ -513,12 +545,17 @@ int main(void)
     check_all_gated_when_disabled(true, NULL, false);
     check_all_gated_when_disabled(true, &mock_kms, true);
 
-    /* Non-modeset ioctls continue working with modeset=0. */
+    /* Non-modeset ioctls continue working with modeset=0 (0x02, 0x08, 0x0a, 0x18). */
     reset_state(false, NULL, false);
     {
+        struct drm_nvidia_gem_import_userspace_memory_params uimp = { .address = 0x1000ULL, .size = 4096ULL };
         struct drm_nvidia_get_client_capability_params cap = { .capability = DRM_CLIENT_CAP_STEREO_3D };
         struct drm_nvidia_get_drm_file_unique_id_params uid = { 0 };
         struct drm_nvidia_gem_map_offset_params map = { .handle = 1U };
+
+        /* 0x02 reaches validation without a modeset gate when modeset=0. */
+        assert(nv_rs_ioctl_gem_import_userspace_memory(&mock_dev, &uimp, &mock_file) == -ERANGE);
+        assert(st.validate_calls == 1);
 
         st.return_gem = true;
         assert(nv_rs_ioctl_get_client_capability(&mock_dev, &cap, &mock_file) == 0 && cap.value == 1U);
@@ -526,12 +563,26 @@ int main(void)
         assert(nv_rs_ioctl_gem_map_offset(&mock_dev, &map, &mock_file) == 0 && map.offset == 0x1234000ULL);
         check_balanced();
     }
+    reset_state(false, NULL, true);
+    {
+        struct drm_nvidia_gem_import_userspace_memory_params uimp = { .address = 0x1000ULL, .size = 4096ULL };
+        assert(nv_rs_ioctl_gem_import_userspace_memory(&mock_dev, &uimp, &mock_file) == -ENODEV);
+        assert(st.validate_calls == 0);
+        check_balanced();
+    }
 
-    /* When modeset=1 and kms_dev != NULL, gates pass through to normal validation/lookup. */
+    /* When modeset=1 and kms_dev != NULL, gates pass through to normal validation/lookup
+     * for every changed handler (enabled invalid-handle and bad-pad controls). */
     reset_state(true, &mock_kms, false);
     {
         struct drm_nvidia_gem_import_nvkms_memory_params imp = { .mem_size = 0 };
+        struct drm_nvidia_gem_export_nvkms_memory_params exp_nv = { .handle = 1U };
+        struct drm_nvidia_gem_export_dmabuf_memory_params exp_db_pad = { .handle = 1U, .__pad = 1U };
+        struct drm_nvidia_gem_export_dmabuf_memory_params exp_db = { .handle = 1U, .__pad = 0U };
         struct drm_nvidia_gem_identify_object_params ident = { .handle = 1U };
+        struct drm_nvidia_gem_prime_fence_attach_params prime_att = { .handle = 1U, .fence_context_handle = 2U };
+        struct drm_nvidia_semsurf_fence_create_params ss_create = { .fence_context_handle = 2U, .fd = -1 };
+        struct drm_nvidia_semsurf_fence_attach_params ss_att = { .handle = 1U, .fence_context_handle = 2U };
         struct drm_nvidia_get_dev_info_params info = { 0 };
 
         assert(nv_rs_ioctl_dmabuf_supported(&mock_dev, NULL, &mock_file) == 0);
@@ -540,11 +591,41 @@ int main(void)
         assert(info.supports_alloc == 1 && info.supports_sync_fd == 1 && info.supports_semsurf == 1);
         assert(info.generic_page_kind == 6U && info.page_kind_generation == 2U && info.sector_layout == 1U);
 
+        /* 0x01: gate passes through to mem_size == 0 check. */
         assert(nv_rs_ioctl_gem_import_nvkms_memory(&mock_dev, &imp, &mock_file) == -EINVAL);
 
+        /* 0x09, 0x0d, 0x0e, 0x06, 0x15, 0x17: enabled controls with missing handle and bad pad. */
+        st.return_gem = false;
+        st.gem_lookups = 0;
+        assert(nv_rs_ioctl_gem_export_nvkms_memory(&mock_dev, &exp_nv, &mock_file) == -ENOENT);
+        assert(st.gem_lookups == 1);
+
+        st.gem_lookups = 0;
+        assert(nv_rs_ioctl_gem_export_dmabuf_memory(&mock_dev, &exp_db_pad, &mock_file) == -EINVAL);
+        assert(st.gem_lookups == 0);
+        assert(nv_rs_ioctl_gem_export_dmabuf_memory(&mock_dev, &exp_db, &mock_file) == -ENOENT);
+        assert(st.gem_lookups == 1);
+
+        st.gem_lookups = 0;
+        assert(nv_rs_ioctl_gem_identify_object(&mock_dev, &ident, &mock_file) == -ENOENT);
+        assert(st.gem_lookups == 1);
+
+        st.gem_lookups = 0;
+        assert(nv_rs_ioctl_gem_prime_fence_attach(&mock_dev, &prime_att, &mock_file) == -ENOENT);
+        assert(st.gem_lookups == 1);
+
+        st.gem_lookups = 0;
+        assert(nv_rs_ioctl_semsurf_fence_create(&mock_dev, &ss_create, &mock_file) == -ENOENT);
+        assert(st.gem_lookups == 1);
+
+        st.gem_lookups = 0;
+        assert(nv_rs_ioctl_semsurf_fence_attach(&mock_dev, &ss_att, &mock_file) == -ENOENT);
+        assert(st.gem_lookups == 1);
+
         st.return_gem = true;
+        st.gem_lookups = 0;
         assert(nv_rs_ioctl_gem_identify_object(&mock_dev, &ident, &mock_file) == 0);
-        assert(ident.object_type == NV_GEM_OBJECT_USERMEMORY);
+        assert(st.gem_lookups == 1 && ident.object_type == NV_GEM_OBJECT_USERMEMORY);
 
         st.return_conn = true;
         struct drm_nvidia_get_dpy_id_for_connector_id_params dpy = { .connectorId = 77U };
@@ -570,6 +651,16 @@ class DrmModesetGateIoctlsTest(unittest.TestCase):
             build = [*cc_cmd(), "-UNDEBUG", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"]
             subprocess.run([*build, str(Path(tmp, "test.c")), "-o", str(binary)], check=True, timeout=60)
             run_probe(binary, "drm_modeset_gate_ioctls", timeout=60)
+
+    def test_dmabuf_export_checks_modeset_before_pad_and_lookup(self) -> None:
+        source = DRM_SOURCE.read_text(encoding="utf-8")
+        fn = extract_function(source, "static int nv_rs_ioctl_gem_export_dmabuf_memory(")
+        gate_pos = fn.find("nv_rs_drm_enter_modeset_err(dev, &idx, -EINVAL)")
+        pad_pos = fn.find("p->__pad != 0")
+        lookup_pos = fn.find("drm_gem_object_lookup(")
+        self.assertGreater(gate_pos, 0)
+        self.assertGreater(pad_pos, gate_pos)
+        self.assertGreater(lookup_pos, pad_pos)
 
 
 if __name__ == "__main__":
