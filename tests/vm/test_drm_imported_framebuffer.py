@@ -6,9 +6,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import cc_cmd, run_probe
+    from .cc_helper import cc_cmd, extract_block, run_probe
 else:
-    from cc_helper import cc_cmd, run_probe
+    from cc_helper import cc_cmd, extract_block, run_probe
 
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -360,20 +360,15 @@ int main(void) {
 '''
 
 
-def definition(source, start, end):
-    first = source.index(start)
-    return source[first:source.index(end, first) + len(end)]
-
-
 class ImportedFramebufferTest(unittest.TestCase):
     def test_registration_and_plane_eligibility(self):
         source = DRIVER.read_text()
-        callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
-                     definition(source, "static bool nv_rs_has_window(", "\n}"),
-                     definition(source, "static bool nv_rs_import_scannable(", "\n}"),
-                     definition(source, "static int nv_rs_drm_resolve_fb_layout(", "\n}"),
-                     definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
-                     definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
+        callbacks = [extract_block(source, "struct nv_rs_drm_fb {", "\n};"),
+                     extract_block(source, "static bool nv_rs_has_window(", "\n}"),
+                     extract_block(source, "static bool nv_rs_import_scannable(", "\n}"),
+                     extract_block(source, "static int nv_rs_drm_resolve_fb_layout(", "\n}"),
+                     extract_block(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
+                     extract_block(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror",
