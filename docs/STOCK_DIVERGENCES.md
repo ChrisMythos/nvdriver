@@ -1704,16 +1704,16 @@ Existing entries keep their original numbers.
   `page_table_depth(max_page_size)` (`page_table_depth_ampere`, `uvm_ampere_mmu.c:39-48`: depth `3`, `UP_TO_PDE0`,
   for 2 MiB), and keeps CE copy pushes separate from the PTE-batch merge sequence (acquiring trackers between them).
 - **nvdriver:** `uvm_push::Map2M::encode` (pure encoder awaiting kernel consumer integration) passes
-  `INVALIDATE_DEPTH = 0` (`UP_TO_PDE3`, matching stock's page-tree teardown depth in `uvm_mmu.c:1225`) on both
+  `INVALIDATE_DEPTH = 0` (`UP_TO_PDE3`, matching stock's page-tree teardown depth in `uvm_mmu.c:1210`) on both
   targeted 2 MiB TLB invalidates, and offers an `after_copy: bool` parameter that prepends
   `wfi_membar(Membar::Gpu)` so a preceding video-memory CE copy and the PDE0 merge can share one push.
 - **Why:** per-VA invalidates clear PDE caches covering the specified VA range from `depth` down
-  (`uvm_hal.h:118-144`). Using depth `0` also flushes any stale upper directory entry above the 2 MiB window; if an
+  (`uvm_hal.h:132-144`). Using depth `0` also flushes any stale upper directory entry above the 2 MiB window; if an
   upper directory was linked without yet being invalidated (for instance after an earlier OOM while allocating the
   page table below it), depth `3` could leave the GPU faulting on the window without end. Combining the copy
   barrier and merge into one push avoids an extra push/kick round-trip once wired for video-memory populates.
 - **Stock's likely reason:** guess: stock tracks newly linked directories and invalidates them separately in
-  `uvm_mmu.c:741,825`, so its per-VA 2 MiB merge only needs `UP_TO_PDE0` (`depth = 3`) to avoid unnecessary
+  `uvm_mmu.c:722,806`, so its per-VA 2 MiB merge only needs `UP_TO_PDE0` (`depth = 3`) to avoid unnecessary
   upper-directory cache misses, and keeps copy and PTE-batch helpers decoupled via tracker dependencies.
 - **Suspect it when:** a future consumer of `Map2M` sees elevated upper page-directory cache misses after 2 MiB
   merges, or passes `after_copy = true` after a sysmem copy (where `Membar::Gpu` is insufficient and `Membar::Sys`
