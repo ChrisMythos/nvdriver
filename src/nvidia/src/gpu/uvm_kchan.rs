@@ -13,8 +13,9 @@
 //! (`uvm_hal_turing_host_write_gpu_put`, `uvm_turing_host.c:222-235`).
 //!
 //! Where this differs from stock, on purpose (none of it is visible to the GPU's methods):
-//! - One channel, not stock's pools of channels per type (`uvm_channel_manager_t`): replays and cancels use the MEMOPS
-//!   type, which this channel serves.
+//! - Primary channel ([`SPEC`]) plus one dedicated `GPU_TO_CPU` channel spec ([`SPEC_D2H`]; nothing builds the D2H
+//!   channel yet), still not stock's pools of channels per type (`uvm_channel_manager_t`): replays and cancels use the
+//!   MEMOPS type, which the primary channel serves.
 //! - The pushbuffer is the channel buffer's first part, one [`PUSH_SLOT_BYTES`] slot per GPFIFO entry, instead of
 //!   stock's shared `uvm_pushbuffer_t` with chunks of `UVM_PUSHBUFFER_CHUNK_SIZE`; a push is at most [`PUSH_DWORDS`]
 //!   dwords (stock: `UVM_MAX_PUSH_SIZE`, 128 KiB). The tracking semaphore is a word of the channel buffer, not an

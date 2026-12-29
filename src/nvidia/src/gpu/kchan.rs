@@ -122,7 +122,7 @@ pub const SPLIT_VAS_SIZE: u64 = 0x2000_0000;
 pub const WORK_SUBMIT_TOKEN_STATUS: u16 = 0xffff;
 
 /// ChID 0 is GSP-RM's; ChIDs `1..8` (`KERNEL_CHID_LIMIT`) are reserved for kernel channels
-/// (golden context, CE scrubber, UVM kernel CE channel) below user channels (`CHID_MIN = 8`).
+/// (golden context, CE scrubber, primary and dedicated D2H UVM kernel CE channels) below user channels (`CHID_MIN = 8`).
 pub const GSP_RESERVED_CHANNELS: u32 = 1;
 pub const KERNEL_CHID_LIMIT: u32 = 8;
 /// TSG id 0 is GSP-RM's.

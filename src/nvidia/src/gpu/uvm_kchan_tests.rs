@@ -50,6 +50,7 @@ fn spec_d2h_has_disjoint_handles_and_shared_geometry() {
         d.userd,
         d_extra.handle,
     ];
+    // Snapshot of existing kernel client and object handles on origin/master (not auto-generated).
     let other = [
         // Reserved kernel clients on origin/master
         kernel_client::FIRST,
