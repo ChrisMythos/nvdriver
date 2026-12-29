@@ -9089,40 +9089,59 @@ mod policy_tests {
         assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
         let _ = mock.taken();
 
-        let set_pref = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
-            let mut block = vec![0u8; 0x28];
+        let run_range_ioctl = |file: &mut TestFile,
+                               mock: &mut Mock,
+                               cmd: u32,
+                               len: usize,
+                               start: u64,
+                               uuid: Option<&[u8; 16]>,
+                               neg1_off: Option<usize>| {
+            let mut block = vec![0u8; len];
             put64(&mut block, 0, start);
             put64(&mut block, 8, part);
-            block[16..32].copy_from_slice(uuid);
-            put32(&mut block, 32, (-1i32) as u32);
-            assert_eq!(
-                run_uvm_ioctl(file, mock, ioctl::UVM_SET_PREFERRED_LOCATION, &mut block),
-                0
+            if let Some(u) = uuid {
+                block[16..32].copy_from_slice(u);
+            }
+            if let Some(off) = neg1_off {
+                put32(&mut block, off, (-1i32) as u32);
+            }
+            assert_eq!(run_uvm_ioctl(file, mock, cmd, &mut block), 0);
+        };
+        let set_pref = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_SET_PREFERRED_LOCATION,
+                0x28,
+                start,
+                Some(uuid),
+                Some(32),
             );
         };
         let set_acc = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
-            let mut block = vec![0u8; 0x28];
-            put64(&mut block, 0, start);
-            put64(&mut block, 8, part);
-            block[16..32].copy_from_slice(uuid);
-            assert_eq!(
-                run_uvm_ioctl(file, mock, ioctl::UVM_SET_ACCESSED_BY, &mut block),
-                0
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_SET_ACCESSED_BY,
+                0x28,
+                start,
+                Some(uuid),
+                None,
             );
         };
         let migrate = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
-            let mut block = vec![0u8; 0x50];
-            put64(&mut block, 0, start);
-            put64(&mut block, 8, part);
-            block[16..32].copy_from_slice(uuid);
-            put32(&mut block, 52, (-1i32) as u32);
-            assert_eq!(run_uvm_ioctl(file, mock, ioctl::UVM_MIGRATE, &mut block), 0);
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_MIGRATE,
+                0x50,
+                start,
+                Some(uuid),
+                Some(52),
+            );
         };
         let set_rdup = |file: &mut TestFile, mock: &mut Mock, start: u64, cmd: u32| {
-            let mut block = vec![0u8; 0x18];
-            put64(&mut block, 0, start);
-            put64(&mut block, 8, part);
-            assert_eq!(run_uvm_ioctl(file, mock, cmd, &mut block), 0);
+            run_range_ioctl(file, mock, cmd, 0x18, start, None, None);
         };
 
         // Part 0: preferred=GPU A, accessed_by={GPU A, GPU B, CPU}, read_dup=Enabled, last_prefetch=GPU A.
