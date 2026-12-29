@@ -13387,8 +13387,12 @@ fn dispatch_fired_fast_waiters(
 
 /// Evaluates pending lock-decoupled `0x00da` waiters matching `(gpu_filter, sid_filter)`
 /// without acquiring `nv_rs_rm_api_lock` or `nv_rs_rmapi_lock`.
-/// Returns `(fired_any, need_retry)` where `need_retry` is `true` only if transient
-/// contention, KCB-ring backpressure, or chain-pass capping left unfinished work.
+/// Returns `(fired_any, wrote_any, need_retry)`:
+/// - `fired_any`: at least one waiter completed and queued/invoked its notification;
+/// - `wrote_any`: at least one waiter raised backing semaphore memory (which can precede
+///   callback delivery, e.g. when KCB-ring backpressure retains the waiter for retry);
+/// - `need_retry`: `true` only if transient contention, KCB-ring backpressure, or
+///   chain-pass capping left unfinished work.
 #[inline(never)]
 fn pump_fast_semsurf_waiters_with_retry(
     gpu_filter: Option<u32>,
@@ -22127,92 +22131,94 @@ mod tests {
         };
         assert!(publish_fast_semsurf_entry(&cross_entry));
 
-        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
-            ga10x::with_two_test_control_gpus(rec.gpu, cross_gpu, gsp, || {
-                // Unchanged armed waiter without RM progress -> (false, false), zero callbacks.
-                let mut rem = 8usize;
-                assert_eq!(
-                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
-                    (false, false)
-                );
-                ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 0);
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp_a| {
+            crate::ga10x_gsp::with_test_rm_replies(&[], |gsp_b| {
+                ga10x::with_two_test_control_gpus_pair(rec.gpu, gsp_a, cross_gpu, gsp_b, || {
+                    // Unchanged armed waiter without RM progress -> (false, false), zero callbacks.
+                    let mut rem = 8usize;
+                    assert_eq!(
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                        (false, false)
+                    );
+                    ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 0);
 
-                // Now register silent RM value-only waiter (wait=5 -> new_val=10, notify_handle=0).
-                let rm_waiter = SemSurfWaiter {
-                    semsurf_id: rec.id,
-                    gpu: rec.gpu,
-                    client,
-                    handle: 0x104,
-                    index: 0,
-                    wait_val: 5,
-                    new_val: 10,
-                    notify_handle: 0,
-                    callback_fn: 0,
-                    callback_arg: 0,
-                    os_record: 0,
-                    order: 0,
-                    threshold_pending: false,
-                };
-                assert_eq!(
-                    node.classes.register_semsurf_waiter(&rec, rm_waiter, &mut rm_os),
-                    status::OK
-                );
+                    // Now register silent RM value-only waiter (wait=5 -> new_val=10, notify_handle=0).
+                    let rm_waiter = SemSurfWaiter {
+                        semsurf_id: rec.id,
+                        gpu: rec.gpu,
+                        client,
+                        handle: 0x104,
+                        index: 0,
+                        wait_val: 5,
+                        new_val: 10,
+                        notify_handle: 0,
+                        callback_fn: 0,
+                        callback_arg: 0,
+                        os_record: 0,
+                        order: 0,
+                        threshold_pending: false,
+                    };
+                    assert_eq!(
+                        node.classes.register_semsurf_waiter(&rec, rm_waiter, &mut rm_os),
+                        status::OK
+                    );
 
-                // Single poll pass with NO subsequent GPU interrupt: RM silently writes 10 and
-                // removes its waiter, the bounded next pass runs fast waiters, fires and retires
-                // the fast callback waiter, queues and delivers its callback once, and leaves no
-                // continuing timer.
-                let (fired, more) =
-                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
-                assert!(fired);
-                assert!(!more);
-                assert_eq!(backing.rd64(0) as u32, 10);
-                assert!(!node.classes.has_semsurf_waiters());
-                assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-                ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
+                    // Single poll pass with NO subsequent GPU interrupt: RM silently writes 10 and
+                    // removes its waiter, the bounded next pass runs fast waiters, fires and retires
+                    // the fast callback waiter, queues and delivers its callback once, and leaves no
+                    // continuing timer.
+                    let (fired, more) =
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
+                    assert!(fired);
+                    assert!(!more);
+                    assert_eq!(backing.rd64(0) as u32, 10);
+                    assert!(!node.classes.has_semsurf_waiters());
+                    assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+                    ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
 
-                // Follow-up poll + dispatch confirms no continuing timer and no duplicate callback.
-                assert_eq!(
-                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
-                    (false, false)
-                );
-                ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
+                    // Follow-up poll + dispatch confirms no continuing timer and no duplicate callback.
+                    assert_eq!(
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                        (false, false)
+                    );
+                    ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
 
-                // Cross-GPU shared backing memory: GPU A's silent RM write (10 -> 20) polled with
-                // `Some(rec.gpu)` must widen the follow-up scan so GPU B's unmonitored fast waiter
-                // (`wait_val = 20`) fires and delivers once while an unrelated armed fast waiter
-                // (`wait_val = 99`) on GPU B remains armed without starting continuous polling.
-                install_fast_waiter_in_slot(0, 1, &cross_entry, 20, false, cb_fn);
-                install_fast_waiter_in_slot(1, 1, &cross_entry, 99, false, cb_fn);
-                let cross_rm_waiter = SemSurfWaiter {
-                    wait_val: 10,
-                    new_val: 20,
-                    ..rm_waiter
-                };
-                assert_eq!(
-                    node.classes.register_semsurf_waiter(&rec, cross_rm_waiter, &mut rm_os),
-                    status::OK
-                );
-                let (fired_cross, more_cross) =
-                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
-                assert!(fired_cross);
-                assert!(!more_cross);
-                assert_eq!(backing.rd64(0) as u32, 20);
-                assert!(!node.classes.has_semsurf_waiters());
-                assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
-                ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
+                    // Cross-GPU shared backing memory: GPU A's silent RM write (10 -> 20) polled with
+                    // `Some(rec.gpu)` must widen the follow-up scan so GPU B's unmonitored fast waiter
+                    // (`wait_val = 20`) fires and delivers once while an unrelated armed fast waiter
+                    // (`wait_val = 99`) on GPU B remains armed without starting continuous polling.
+                    install_fast_waiter_in_slot(0, 1, &cross_entry, 20, false, cb_fn);
+                    install_fast_waiter_in_slot(1, 1, &cross_entry, 99, false, cb_fn);
+                    let cross_rm_waiter = SemSurfWaiter {
+                        wait_val: 10,
+                        new_val: 20,
+                        ..rm_waiter
+                    };
+                    assert_eq!(
+                        node.classes.register_semsurf_waiter(&rec, cross_rm_waiter, &mut rm_os),
+                        status::OK
+                    );
+                    let (fired_cross, more_cross) =
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
+                    assert!(fired_cross);
+                    assert!(!more_cross);
+                    assert_eq!(backing.rd64(0) as u32, 20);
+                    assert!(!node.classes.has_semsurf_waiters());
+                    assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+                    ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
 
-                // Unchanged armed fast waiter on GPU B does not spin retries or re-fire.
-                assert_eq!(
-                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
-                    (false, false)
-                );
-                ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
+                    // Unchanged armed fast waiter on GPU B does not spin retries or re-fire.
+                    assert_eq!(
+                        poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                        (false, false)
+                    );
+                    ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
+                    assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
+                })
             })
         });
     }
