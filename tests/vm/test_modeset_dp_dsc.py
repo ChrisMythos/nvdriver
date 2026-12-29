@@ -104,6 +104,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
 };
 
@@ -2125,6 +2126,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -2387,6 +2389,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
+            extract_function(source, "static u32 kms_dp_aux_xfer_once_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static bool kms_dp_configure_fec_gsp("),
             extract_function(source, "static bool kms_dp_set_sink_dsc_enable_gsp("),
@@ -2912,6 +2915,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot, hotplug_work;
@@ -3229,6 +3233,7 @@ struct nv_rs_kms_connector_info {{
     u8 display_type, connected, internal;
     u32 physical_location, or_type, or_protocol, or_location;
 }};
+#define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, hw_channels_ready;
@@ -3241,6 +3246,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
+    u32 edp_dpy_mask;
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
     pthread_mutex_t conn_probe_lock;
@@ -3647,6 +3653,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
+    u32 edp_dpy_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
@@ -4172,12 +4179,21 @@ int main(void) {{
             assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
             assert(pwr_set_calls == 4U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
 
-            /* Explicit DPMS on a DP sink is unsupported. */
+            /* DP sinks now route DPMS through kms_set_monitor_power_gsp() (DPCD 0x00600 D0/D3);
+             * verify success and error/rollback paths keep pending DSC cleanup intact. */
             live30->dp_dpy_mask = 0x0800U;
             live30->heads[0].hw_pending_cleanup_dpy_mask = 0x0800U;
             pwr_set_calls = 0U;
+            mock_dpms = 3;
+            mock_pwr_set_rc = -EOPNOTSUPP;
             assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EOPNOTSUPP);
-            assert(pwr_set_calls == 0U);
+            assert(mock_dpms == 3);
+            assert(pwr_set_calls == 1U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
+            assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
+            mock_pwr_set_rc = 0;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
+            assert(mock_dpms == 0);
+            assert(pwr_set_calls == 2U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
             assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
             live30->dp_dpy_mask = 0U;
 
@@ -5274,6 +5290,7 @@ int main(void) {{
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
+            extract_function(source, "static u32 kms_dp_aux_xfer_once_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),

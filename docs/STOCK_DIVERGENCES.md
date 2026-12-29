@@ -2533,7 +2533,8 @@ Existing entries keep their original numbers.
   slot. A failed DSC, FEC, UHBR or LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink
   counts as having no DSC. A disconnected DP display is stored as fake without an AUX read. Validation and training
   use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
-  in the switch away from the firmware's SST mode, and the DSC and FEC enables.
+  and `0x119` (extended wake-timeout grant) on DPMS and the switch away from the firmware's SST mode, and the DSC
+  and FEC enables.
 - **Why:** the live failure is an AUX read that already succeeded at probe and then returns 0x25 during
   atomic_check. Re-reading there is what admitted the GPU maximum. A second or third read on the hotplug path
   can be added if the single attempt proves too eager.

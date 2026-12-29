@@ -78,6 +78,29 @@ int main(void) {
     assert(!kms_dp_uncomp_fits(20000000000ULL, 0x14U, 4U));
     assert(!kms_dp_uncomp_fits(1ULL, 0x0aU, 0U));
     assert(!kms_dp_uncomp_fits(1ULL, 0x05U, 4U));
+
+    /* DPCD revision comparison and DP 1.0 power-state guard (dp_configcaps.cpp:1841). */
+    assert(kms_dp_rev_at_least(0x11U, 1U, 1U));
+    assert(kms_dp_rev_at_least(0x14U, 1U, 1U));
+    assert(kms_dp_rev_at_least(0x20U, 1U, 4U));
+    assert(!kms_dp_rev_at_least(0x10U, 1U, 1U));
+    assert(!kms_dp_rev_at_least(0x12U, 1U, 4U));
+
+    assert(!kms_dp_supports_power_state(KMS_DP_SINK_LIVE, 0x10U));
+    assert(kms_dp_supports_power_state(KMS_DP_SINK_LIVE, 0x11U));
+    assert(kms_dp_supports_power_state(KMS_DP_SINK_LIVE, 0x14U));
+    assert(kms_dp_supports_power_state(KMS_DP_SINK_LIVE, 0x00U));
+    assert(kms_dp_supports_power_state(KMS_DP_SINK_FAKE, 0x10U));
+    assert(kms_dp_supports_power_state(KMS_DP_SINK_EMPTY, 0x10U));
+
+    /* Extended DPRX sleep/wake timeout request (DPCD 0x2211) and D0/D3 clamping. */
+    assert(kms_dp_parse_wake_timeout_ms(0U) == 1U);
+    assert(kms_dp_parse_wake_timeout_ms(1U) == 20U);
+    assert(kms_dp_parse_wake_timeout_ms(5U) == 100U);
+    assert(kms_dp_power_timeout_ms(true, 0U) == 2U);
+    assert(kms_dp_power_timeout_ms(true, 1U) == 2U);
+    assert(kms_dp_power_timeout_ms(true, 60U) == 60U);
+    assert(kms_dp_power_timeout_ms(false, 60U) == 2U);
     return 0;
 }
 """

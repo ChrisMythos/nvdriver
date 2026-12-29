@@ -23,16 +23,29 @@
 
 #define KMS_DP_FAKE_LINK_BW 0x1eU
 #define KMS_DP_FAKE_LANES   4U
+#define KMS_DP_FAKE_DPCD_REV 0x11U
 
 #define KMS_DP_SINK_EMPTY 0U
 #define KMS_DP_SINK_LIVE  1U
 #define KMS_DP_SINK_FAKE  2U
+
+/* DPCD power-state and extended wake-timeout registers (ogkm-580.178.04
+ * dpcd.h:533,984 & dpcd14.h:451). */
+#define NV_DPCD_EXTENDED_DPRX_WAKE_TIMEOUT                 0x00119U
+#define NV_DPCD_EXTENDED_DPRX_WAKE_TIMEOUT_PERIOD_GRANTED  0x01U
+#define NV_DPCD_SET_POWER                                  0x00600U
+#define NV_DPCD_SET_POWER_VAL_MASK                         0x07U
+#define NV_DPCD_SET_POWER_VAL_D0_NORMAL                    0x01U
+#define NV_DPCD_SET_POWER_VAL_D3_PWRDWN                    0x02U
+#define NV_DPCD_SET_POWER_VAL_D3_AUX_ON                    0x05U
+#define NV_DPCD14_EXTENDED_DPRX_SLEEP_WAKE_TIMEOUT_REQUEST 0x02211U
 
 /* One display's cached sink. Production stores 32 of these on the device. */
 struct nv_rs_kms_dp_sink {
 	uint8_t state;
 	uint8_t bw;
 	uint8_t lanes;
+	uint8_t dpcd_rev;
 	uint8_t aux_rd;
 	uint8_t base_bw;
 	uint8_t base_lanes;
@@ -50,6 +63,7 @@ struct nv_rs_kms_dp_sink {
 	uint8_t phy_dpcd_ok;
 	uint8_t phy_rm;
 	uint8_t phy_rm_ok;
+	uint16_t wake_timeout_ms;
 };
 
 static inline bool kms_dp_ext_block_present(uint8_t aux_rd)
@@ -146,6 +160,42 @@ static inline bool kms_dp_uncomp_fits(uint64_t req_bps, uint32_t bw,
 		return false;
 	mbps = (uint64_t)bw * 216ULL * (uint64_t)lanes;
 	return req_bps < mbps * 1000ULL * 994ULL;
+}
+
+/* Exact DPCDHALImpl::isAtLeastVersion(major, minor) (dp_configcaps.cpp). */
+static inline bool kms_dp_rev_at_least(uint8_t rev, uint8_t major, uint8_t minor)
+{
+	uint8_t maj = (uint8_t)((rev >> 4) & 0x0fU);
+	uint8_t min = (uint8_t)(rev & 0x0fU);
+
+	return maj > major || (maj == major && min >= minor);
+}
+
+/* Stock DPCDHALImpl::setPowerState (dp_configcaps.cpp:1841-1893): DP 1.0 sinks
+ * cannot be put to sleep via DPCD 0x00600; fake/empty slots inherit DP 1.1 from
+ * populateFakeDpcd(). Unpopulated rev 0 on a live slot is treated as >= 1.1. */
+static inline bool kms_dp_supports_power_state(uint8_t state, uint8_t dpcd_rev)
+{
+	if (state == KMS_DP_SINK_LIVE && dpcd_rev != 0U)
+		return kms_dp_rev_at_least(dpcd_rev, 1U, 1U);
+	return true;
+}
+
+/* Stock dp_configcaps.cpp:443-450: 0x2211 == 0 means 1 ms default, else raw * 20 ms. */
+static inline uint16_t kms_dp_parse_wake_timeout_ms(uint8_t raw)
+{
+	if (raw == 0U)
+		return 1U;
+	return (uint16_t)raw * 20U;
+}
+
+/* Stock dp_configcaps.cpp:1826-1831: D0 uses extendedSleepWakeTimeoutRequestMs
+ * clamped to >= 2 ms; D3 uses the 2 ms minimum. */
+static inline uint16_t kms_dp_power_timeout_ms(bool on, uint16_t wake_timeout_ms)
+{
+	uint16_t ms = on ? wake_timeout_ms : 0U;
+
+	return ms < 2U ? 2U : ms;
 }
 
 #endif
