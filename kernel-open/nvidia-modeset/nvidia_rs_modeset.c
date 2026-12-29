@@ -1088,7 +1088,7 @@ struct nv_rs_kms_device {
 	int hotplug_irq_slot;
 	struct work_struct hotplug_work;
 	atomic_t hotplug_dpy_mask;       /* plug mask not yet taken by hotplug_work */
-	atomic_t hotplug_unplug_seq;     /* bumped on unplug IRQs (dpy_mask == 0) */
+	atomic_t dp_unplug_seq[32];      /* per-displayId unplug sequence bumped on unplug IRQs */
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	struct list_head mem_list;
 	spinlock_t retained_mem_lock;
@@ -1880,10 +1880,11 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	}
 }
 
-static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
+static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head, u32 unplug_mask)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
 
+	(void)unplug_mask;
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
 	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
@@ -1985,19 +1986,27 @@ static void kms_register_hotplug_event(u32 h_client)
 }
 
 /* Runs on the GPU's interrupt thread or the RM event worker, which also deliver the
- * vblanks of every head: the work item waits for dp_aux_lock instead. An unplug arrives with an
- * empty plug mask and is queued too. The queue is freezable: a system suspend
- * waits for a running item and holds a queued one until the GPU has resumed,
+ * vblanks of every head: the work item waits for dp_aux_lock instead. `unplug_mask`
+ * carries every displayId unplugged in this batch (including coalesced unplug+plug
+ * callbacks), bumping only those displays' dp_unplug_seq[] counters so unrelated
+ * sleeping sinks keep their cached capabilities. The queue is freezable: a system
+ * suspend waits for a running item and holds a queued one until the GPU has resumed,
  * as stock holds its deferred work with nvkms_pm_lock. */
-static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
+static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask,
+				       u32 unplug_mask)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+	u32 mask = unplug_mask;
 
 	if (!dev)
 		return;
-	if (dpy_mask == 0U)
-		atomic_inc(&dev->hotplug_unplug_seq);
-	else
+	while (mask != 0U) {
+		u32 bit = __ffs(mask);
+
+		atomic_inc(&dev->dp_unplug_seq[bit]);
+		mask &= ~(1U << bit);
+	}
+	if (dpy_mask != 0U)
 		atomic_or((int)dpy_mask, &dev->hotplug_dpy_mask);
 	queue_work(system_freezable_wq, &dev->hotplug_work);
 }
@@ -8952,18 +8961,20 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 }
 
 /* Loads the previous live sink slot when the display is currently asleep in DPMS D3
- * (dp_link_down_mask set) and no hotplug unplug IRQ has occurred since that slot was
- * sampled, so probe/hotplug AUX failures during sleep do not overwrite cached receiver
- * capabilities with fake defaults without merging stale caps across a monitor swap
- * (stock divergence SD-22). */
+ * (dp_link_down_mask set) and no hotplug unplug IRQ has hit this displayId since that
+ * slot was sampled, so probe/hotplug AUX failures during sleep do not overwrite cached
+ * receiver capabilities with fake defaults without merging stale caps across a monitor
+ * swap or invalidating unrelated sleeping displays (stock divergence SD-22). */
 static bool kms_dp_load_asleep_live_sink(struct nv_rs_kms_device *dev, u32 dpy_id,
 					 struct nv_rs_kms_dp_sink *out)
 {
-	if (!kms_dp_link_down_test(dev, dpy_id))
+	int idx = kms_dp_sink_index(dpy_id);
+
+	if (!dev || idx < 0 || !kms_dp_link_down_test(dev, dpy_id))
 		return false;
 	kms_dp_sink_load(dev, dpy_id, out);
 	return out->state == KMS_DP_SINK_LIVE &&
-	       out->unplug_seq == (u32)atomic_read(&dev->hotplug_unplug_seq);
+	       out->unplug_seq == (u32)atomic_read(&dev->dp_unplug_seq[idx]);
 }
 
 static bool kms_dp_keep_live_caps_while_asleep(struct nv_rs_kms_device *dev,
@@ -9023,6 +9034,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 {
 	struct nv_rs_kms_dp_sink slot, prev;
 	bool keep_asleep = false;
+	int idx = kms_dp_sink_index(dpy_id);
 	u32 unplug_seq;
 	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
@@ -9030,11 +9042,11 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 	u32 bw, lanes;
 
 	kms_dp_sink_make_fake(&slot);
-	if (!dev || !dev->h_client || dpy_id == 0U || !connected) {
+	if (!dev || !dev->h_client || idx < 0 || !connected) {
 		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
-	unplug_seq = (u32)atomic_read(&dev->hotplug_unplug_seq);
+	unplug_seq = (u32)atomic_read(&dev->dp_unplug_seq[idx]);
 	slot.connected = 1U;
 
 	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,

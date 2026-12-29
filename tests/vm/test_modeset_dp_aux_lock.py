@@ -69,7 +69,7 @@ struct nv_rs_kms_device {
     bool rm_disp_ready, has_physical_connectors;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
-    atomic_t hotplug_unplug_seq;
+    atomic_t dp_unplug_seq[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };
@@ -166,27 +166,27 @@ int main(void) {
     /* An output is training: the callback returns without a sequence, and two plugs merge into one run. */
     sequences = seen_mask = 0U;
     mutex_lock(&dev.dp_aux_lock[13]);
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U);
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0801U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U, 0U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0801U, 0U);
     assert(sequences == 0U && broadcasts == 0U && drm_events == 0U);
     mutex_unlock(&dev.dp_aux_lock[13]);
     run_work();
     assert(sequences == 2U && seen_mask == 0x2800U); /* bit 0 is not DisplayPort */
     assert(broadcasts == 1U && drm_events == 1U && event_mask == 0x2801U);
 
-    /* An unplug has an empty plug mask: bumps hotplug_unplug_seq, no refresh, both listeners hear of it. */
-    assert(dev.hotplug_unplug_seq == 0);
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
-    assert(dev.hotplug_unplug_seq == 1);
+    /* An unplug has an empty plug mask: bumps only that display's dp_unplug_seq, no refresh, both listeners hear of it. */
+    assert(dev.dp_unplug_seq[13] == 0 && dev.dp_unplug_seq[11] == 0);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0U, 0x2000U);
+    assert(dev.dp_unplug_seq[13] == 1 && dev.dp_unplug_seq[11] == 0);
     run_work();
     assert(sequences == 2U && broadcasts == 2U && drm_events == 2U && event_mask == 0U);
 
     /* Plugs around a system suspend wait for the GPU, and run once after it has resumed. */
     sequences = seen_mask = 0U;
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U, 0U);
     gpu_asleep = true;
     run_work();
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0800U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0800U, 0U);
     run_work();
     assert(dev.hotplug_work.pending && sequences == 0U && broadcasts == 2U && drm_events == 2U);
     gpu_asleep = false;

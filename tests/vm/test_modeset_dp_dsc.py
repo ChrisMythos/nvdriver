@@ -111,7 +111,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dp_link_down_mask;
-    int hotplug_unplug_seq;
+    int dp_unplug_seq[32];
     u64 dsc_teardown_gen;
 };
 
@@ -5392,7 +5392,7 @@ struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     u32 dp_link_down_mask;
-    int hotplug_unplug_seq;
+    int dp_unplug_seq[32];
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];

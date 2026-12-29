@@ -2530,11 +2530,12 @@ Existing entries keep their original numbers.
   (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
 - **nvdriver:** probe and hotplug try the cap read once. A failed read of DPCD `0x000e` or of the 16-byte receiver
   capability block stores fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous
-  slot, except while `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged unplug IRQ sequence: in D3, a
+  slot, except while `dp_link_down_mask` is set (DPMS D3 sleep) with an unchanged per-display unplug sequence
+  (`dp_unplug_seq[bit]`, bumped from the hotplug callback's `unplug_mask`): in D3, a
   failed primary read preserves the previously live slot intact, and failed optional reads (`0x02211` wake timeout,
   DSC/FEC, UHBR, EDID-WAR) keep their previously live values only when the sink identity (16-byte primary DPCD block
   plus readable EDID bytes `8..15`) matches, so sleeping-sink probes preserve caps without merging stale capabilities
-  into a replacement monitor. Outside D3, a failed DSC, FEC, UHBR or
+  into a replacement monitor or disturbing unrelated sleeping displays. Outside D3, a failed DSC, FEC, UHBR or
   LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink counts as having no DSC. A
   disconnected DP display is stored as fake without an AUX read. Validation and training
   use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
@@ -2591,6 +2592,12 @@ Existing entries keep their original numbers.
      and relies on `dp_link_down_mask` and `kms_dp_link_is_lost_locked()` to decide whether to retrain.
   5. **Adaptive-Sync post-wake re-enable omitted:** nvdriver does not program VRR or DPCD `0x107` yet, so
      `nvDPLibSetAdaptiveSync` is not called after D0 wake.
+
+  Additionally, when post-detach or device-close DSC cleanup (`kms_dp_teardown_dsc_gsp`) temporarily wakes a
+  DPMS-OFF sink to clear DPCD `0x00160`/`0x00120`, `kms_dp_restore_sleep_locked()` restores DPCD `0x00600` D3
+  and eDP `MAIN_LINK_CTRL(POWERDOWN)`. Because the DPMS attribute is already OFF and the head is already detached,
+  `kms_dp_restore_sleep_locked()` still sends eDP `POWERDOWN` even if the D3 write fails (matching stock
+  `dp_deviceimpl.cpp:1240-1370`) without requiring an active-head shared-SOR guard.
 - **Why:** returning `-EIO` prevents userspace from believing DPMS succeeded when the sink stayed off or DSC
   retraining failed (and keeps attribute state aligned with hardware); the shared-SOR guard prevents blanking a
   second active output on the same SOR; keeping `u16` avoids truncating valid extended wake-timeout encodings and

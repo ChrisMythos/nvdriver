@@ -268,7 +268,7 @@ struct nv_rs_kms_device {
     u32 dp_sink_gen[32];
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
-    atomic_t hotplug_unplug_seq;
+    atomic_t dp_unplug_seq[32];
     struct mutex conn_probe_lock;
     struct mutex commit_lock;
     struct mutex dp_aux_lock[32];
@@ -1452,12 +1452,30 @@ int main(void) {
         assert(send_dpms(&mf, DP, 3) == 0);
         assert(dev.dp_sink[11].dsc_ok == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
     }
-    /* 8d: Coalesced unplug+plug hotplug IRQs (dpy_mask == 0 then DP via real
-     *     kms_hotplug_irq_trampoline) MUST invalidate asleep cap preservation on BOTH
-     *     primary-read failure and optional-read failure: */
+    /* 8d: Single coalesced unplug+plug hotplug callback (both dpy_mask == DP AND
+     *     unplug_mask == DP in one kms_hotplug_irq_trampoline call) MUST invalidate asleep
+     *     cap preservation on BOTH primary-read failure and optional-read failure; meanwhile
+     *     unplugging a different display (DP2) MUST keep sleeping Monitor A (DP) intact: */
     {
-        kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
-        kms_hotplug_irq_trampoline((unsigned long)&dev, DP);
+        /* Unplugging unrelated display DP2 does NOT disturb sleeping Monitor A on DP: */
+        kms_hotplug_irq_trampoline((unsigned long)&dev, 0U, DP2);
+        mock_dpcd_probe_fail = true;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+        assert(dev.dp_sink[11].wake_timeout_ms == 100U);
+        mock_dpcd_probe_fail = false;
+        mock_edid_ok = false;
+        mock_dpcd_dsc_ok = false;
+        mock_dpcd_2211_ok = false;
+        seed_sink(&dev, DP);
+        assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
+        assert(dev.dp_sink[11].fec_cap == 1U && dev.dp_sink[11].wake_timeout_ms == 100U);
+        mock_edid_ok = true;
+        mock_dpcd_dsc_ok = true;
+        mock_dpcd_2211_ok = true;
+
+        /* Single coalesced callback carrying both plug=DP and unplug=DP invalidates primary-fail preservation: */
+        kms_hotplug_irq_trampoline((unsigned long)&dev, DP, DP);
         mock_dpcd_probe_fail = true;
         seed_sink(&dev, DP);
         assert(dev.dp_sink[11].state == KMS_DP_SINK_FAKE && dev.dp_sink[11].dsc_ok == 0U);
@@ -1465,8 +1483,9 @@ int main(void) {
         seed_sink(&dev, DP);
         assert(send_dpms(&mf, DP, 3) == 0);
         assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].dsc_ok == 1U);
-        kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
-        kms_hotplug_irq_trampoline((unsigned long)&dev, DP);
+
+        /* Single coalesced callback carrying both plug=DP and unplug=DP invalidates optional-fail preservation: */
+        kms_hotplug_irq_trampoline((unsigned long)&dev, DP, DP);
         mock_edid_ok = false;
         mock_dpcd_dsc_ok = false;
         mock_dpcd_2211_ok = false;

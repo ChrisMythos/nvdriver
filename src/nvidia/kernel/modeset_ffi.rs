@@ -714,9 +714,11 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
-/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
-/// null) tells the caller whether the GPU raises it.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback with signature
+/// `extern "C" fn(user_data: usize, head_or_dpy: u32, unplug_mask: u32)` (`unplug_mask` carries
+/// the hotplug unplug displayId mask for `Hotplug` and `0` for `Vblank`/`RgLine`). A vblank
+/// registration succeeds also on a GPU that cannot raise the interrupt, so that a device open does
+/// not depend on it; `out_armed` (may be null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -978,11 +980,18 @@ unsafe fn dispatch_irq_locked(
             }
             drop(guard);
         }
+        let unplug = if ev == DispIrqEventKind::Hotplug {
+            extra_unplug_mask
+        } else {
+            0
+        };
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+                // SAFETY: `callback_fn` was registered via `nv_rs_modeset_register_irq_callback`
+                // with the 3-argument ABI `extern "C" fn(user_data, head_or_dpy, unplug_mask)`.
+                let cb: extern "C" fn(usize, u32, u32) = core::mem::transmute(batch[i].callback_fn);
+                cb(batch[i].user_data, head_or_dpy, unplug);
             }
             IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
@@ -4508,7 +4517,66 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
 mod tests {
     use super::*;
 
-    extern "C" fn no_op(_: usize, _: u32) {}
+    extern "C" fn no_op(_: usize, _: u32, _: u32) {}
+
+    #[test]
+    fn hotplug_dispatch_passes_plug_and_unplug_masks_and_vblank_passes_zero_unplug() {
+        use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_USER: AtomicUsize = AtomicUsize::new(0);
+        static LAST_HEAD_OR_DPY: AtomicU32 = AtomicU32::new(0);
+        static LAST_UNPLUG: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn record_cb(user_data: usize, head_or_dpy: u32, unplug_mask: u32) {
+            LAST_USER.store(user_data, Ordering::Relaxed);
+            LAST_HEAD_OR_DPY.store(head_or_dpy, Ordering::Relaxed);
+            LAST_UNPLUG.store(unplug_mask, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Release);
+        }
+
+        const HOTPLUG: u32 = DispIrqEventKind::Hotplug as u32;
+        const VBLANK: u32 = DispIrqEventKind::Vblank as u32;
+        let gpu_id = 0x7e09;
+        let cb_fn = record_cb as *const () as usize;
+
+        // SAFETY: `record_cb` matches the 3-argument IRQ callback signature; slots are
+        // unregistered before returning.
+        let (hp_slot, vb_slot) = unsafe {
+            (
+                nv_rs_modeset_register_irq_callback(HOTPLUG, gpu_id, 0x3800, 0, cb_fn, 0x1111, ptr::null_mut()),
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 1, 0, cb_fn, 0x2222, ptr::null_mut()),
+            )
+        };
+        assert!(hp_slot >= 0 && vb_slot >= 0);
+
+        CALLS.store(0, Ordering::Release);
+        // Single coalesced hotplug callback delivers both plug and unplug masks.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Hotplug, gpu_id, 0x0800, 0x2800, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(LAST_USER.load(Ordering::Relaxed), 0x1111);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 0x0800);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0x2800);
+
+        // Unplug-only hotplug callback delivers plug=0 and unplug!=0.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Hotplug, gpu_id, 0, 0x1000, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 0);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0x1000);
+
+        // Vblank callback always receives unplug_mask == 0.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Vblank, gpu_id, 1, 0xdead_beef, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 3);
+        assert_eq!(LAST_USER.load(Ordering::Relaxed), 0x2222);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0);
+
+        // SAFETY: slots were registered above.
+        unsafe {
+            assert!(nv_rs_modeset_unregister_irq_callback(hp_slot as u32));
+            assert!(nv_rs_modeset_unregister_irq_callback(vb_slot as u32));
+        }
+    }
 
     #[test]
     fn vblank_registration_reports_an_unarmed_interrupt() {
