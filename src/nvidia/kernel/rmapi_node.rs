@@ -18576,18 +18576,12 @@ pub(crate) unsafe fn with_unlocked_owed_ctrl(
     // SAFETY: caller holds `nv_rs_rmapi_lock` once, no other lock, and no reference into `node`;
     // `pause_without_lock` unlocks, sleeps 20 us, and re-locks with no Rust borrows live.
     unsafe {
-        if !valid(node) || top.0.is_null() || top.1 < 32 {
-            let result = run(None);
-            if evict_mapped && result == 0 {
-                note_context_ready(node, top, params);
-            }
-            return result;
-        }
         let mut sink = crate::gsp_route::OwedCtrlSink {
             evict_mapped,
             owed: None,
         };
-        let result = run(Some(&mut sink));
+        let can_owe = valid(node) && !top.0.is_null() && top.1 >= 32;
+        let result = run(can_owe.then_some(&mut sink));
         let Some(owed) = sink.owed.take() else {
             if evict_mapped && result == 0 {
                 note_context_ready(node, top, params);

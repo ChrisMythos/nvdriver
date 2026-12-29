@@ -26019,6 +26019,12 @@ mod tests {
                 test.take().expect("fixture runs once")(node.node, extra);
                 assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
                 assert!(park_gsp().test_owed_empty(), "owed_ctrl slot left empty");
+                if second_gpu {
+                    assert!(
+                        ga10x::get(PARK_OTHER_GPU).unwrap().test_gsp().test_owed_empty(),
+                        "second GPU owed_ctrl slot left empty"
+                    );
+                }
                 assert!(
                     !has_inflight_owed_for_gpu(gpu) && !has_inflight_owed_for_gpu(PARK_OTHER_GPU),
                     "INFLIGHT_OWED must be empty before dropping mirrors"
@@ -26757,18 +26763,20 @@ mod tests {
             }));
         };
 
-        // 1) Two independent GSP-RM transports (both A and B run owed; B completes first).
+        // 1) Two independent GSP-RM transports (both A and B run owed and yield; B completes first).
         with_owed_perf_fixture(
             true,
             |run| {
                 crate::ga10x_gsp::with_test_rm_replies(&[(control, &ok)], |gsp_a| {
                     let written_a = gsp_a.test_replies_written(0);
                     crate::ga10x_gsp::with_test_rm_replies(&[(control, &ok)], |gsp_b| {
-                        run(gsp_a, Some(gsp_b), written_a);
+                        let written_b = gsp_b.test_replies_written(0);
+                        run(gsp_a, Some(gsp_b), (written_a, written_b));
                     });
                 });
             },
-            |node, written_a| {
+            |node, (written_a, written_b)| {
+                use crate::rmapi_node::test_locks::UNLOCKS;
                 // SAFETY: single-threaded test fixture switch.
                 unsafe { fixture_evict_mapped(true) };
                 let _evict = EvictGuard;
@@ -26777,9 +26785,20 @@ mod tests {
                 while_unlocked(move || {
                     // While A is yielded, client allocates 20 for B and enables B first (owed on gsp_b).
                     alloc_test_local_mem(node, owner, client, DEV_B, 20);
+                    let u_b0 = UNLOCKS.get();
+                    while_unlocked(move || {
+                        ga10x::get(PARK_OTHER_GPU)
+                            .unwrap()
+                            .test_gsp()
+                            .test_replies_written(written_b);
+                    });
                     assert_eq!(
                         owed_cuda_limit_with_flags(node, owner, client, DEV_B, 1, 0),
                         0
+                    );
+                    assert!(
+                        UNLOCKS.get() > u_b0,
+                        "B must take the unlocked owed path on independent gsp_b"
                     );
                     // Client allocates 30 (program memory) after B completes.
                     alloc_test_local_mem(node, owner, client, DEV_B, 30);
@@ -26804,6 +26823,7 @@ mod tests {
         // 2) A runs owed; B runs synchronously (EBUSY fallback on shared slot -> note_context_ready)
         // and completes first; A completes second -> handle 20 still stays library memory.
         with_owed_perf_programs(&[(control, &ok), (control, &ok)], |node, written| {
+            use crate::rmapi_node::test_locks::UNLOCKS;
             // SAFETY: single-threaded test fixture switch.
             unsafe { fixture_evict_mapped(true) };
             let _evict = EvictGuard;
@@ -26812,9 +26832,15 @@ mod tests {
             while_unlocked(move || {
                 alloc_test_local_mem(node, owner, client, DEV_B, 20);
                 park_gsp().test_replies_written(written);
+                let u_b0 = UNLOCKS.get();
                 assert_eq!(
                     owed_cuda_limit_with_flags(node, owner, client, DEV_B, 1, 0),
                     0
+                );
+                assert_eq!(
+                    UNLOCKS.get(),
+                    u_b0,
+                    "B must take the EBUSY synchronous fallback without yielding"
                 );
                 alloc_test_local_mem(node, owner, client, DEV_B, 30);
             });
@@ -26833,14 +26859,56 @@ mod tests {
     /// `NOT_SUPPORTED` across free slot, occupied slot, and 2nd-caller-after-drain.
     #[test]
     fn cuda_limit_serialized_not_supported_consistent_across_free_busy_and_second_caller() {
-        use crate::rmapi_node::test_locks::UNLOCKS;
-        const SER: u32 = nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED;
         const MISMATCH: u32 = nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0;
         let control = fw::function::GSP_RM_CONTROL;
         let not_sup = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(ST_NOT_SUPPORTED);
         let ok = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0);
         let err_reply = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0x1f);
         let (owner0, client0, dev0, _) = OWED_PROGRAMS[0];
+
+        fn snapshot_serialized(node: *mut Node) -> (u32, u32, u32, bool, u32) {
+            use crate::rmapi_node::test_locks::UNLOCKS;
+            let (owner0, client0, dev0, _) = OWED_PROGRAMS[0];
+            let sends_before = park_gsp().test_cmdq_writes();
+            let u0 = UNLOCKS.get();
+            let st = owed_cuda_limit_with_flags(
+                node,
+                owner0,
+                client0,
+                dev0,
+                1,
+                nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED,
+            );
+            assert_eq!(UNLOCKS.get(), u0, "serialized CUDA_LIMIT never yielded lock");
+            let slot = find_slot(client0, dev0).unwrap();
+            // SAFETY: single-threaded test owns `node`.
+            let n = unsafe { &mut *node };
+            (
+                st,
+                n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
+                table()[slot].cuda_limit_refcnt,
+                n.server.has_cuda_context(client0),
+                park_gsp().test_cmdq_writes() - sends_before,
+            )
+        }
+
+        let run_serialized_while_unlocked =
+            |prior_reply: &[u8], outer: fn(*mut Node)| -> (u32, u32, u32, bool, u32) {
+                let out = std::rc::Rc::new(core::cell::Cell::new((0u32, 0u32, 0u32, false, 0u32)));
+                let out_hook = std::rc::Rc::clone(&out);
+                with_owed_perf_programs(&[(control, prior_reply), (control, &not_sup)], |node, written| {
+                    // SAFETY: single-threaded test fixture switch.
+                    unsafe { fixture_evict_mapped(true) };
+                    let _evict = EvictGuard;
+                    alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
+                    while_unlocked(move || {
+                        park_gsp().test_replies_written(written);
+                        out_hook.set(snapshot_serialized(node));
+                    });
+                    outer(node);
+                });
+                out.get()
+            };
 
         // 1) Free slot: stays synchronous (0 unlocks), rolls back, native returns 0x6a, no context_ready.
         let free_res = {
@@ -26851,92 +26919,24 @@ mod tests {
                 let _evict = EvictGuard;
                 alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
                 park_gsp().test_replies_written(written);
-                let u0 = UNLOCKS.get();
-                let st = owed_cuda_limit_with_flags(node, owner0, client0, dev0, 1, SER);
-                assert_eq!(UNLOCKS.get(), u0, "serialized CUDA_LIMIT never yielded lock");
-                let slot = find_slot(client0, dev0).unwrap();
-                // SAFETY: single-threaded test owns `node`.
-                let n = unsafe { &mut *node };
-                out = (
-                    st,
-                    n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
-                    table()[slot].cuda_limit_refcnt,
-                    n.server.has_cuda_context(client0),
-                    park_gsp().test_cmdq_writes(),
-                );
+                out = snapshot_serialized(node);
             });
             out
         };
 
         // 2) Occupied slot (concurrent PERF_BOOST holds the slot): identical 0x6a result.
-        let busy_res = {
-            let mut out = (0u32, 0u32, 0u32, false, 0u32);
-            with_owed_perf_programs(&[(control, &ok), (control, &not_sup)], |node, written| {
-                // SAFETY: single-threaded test fixture switch.
-                unsafe { fixture_evict_mapped(true) };
-                let _evict = EvictGuard;
-                alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
-                let out_ref = &mut out as *mut (u32, u32, u32, bool, u32);
-                while_unlocked(move || {
-                    park_gsp().test_replies_written(written);
-                    let sends_before = park_gsp().test_cmdq_writes();
-                    let u0 = UNLOCKS.get();
-                    let st = owed_cuda_limit_with_flags(node, owner0, client0, dev0, 1, SER);
-                    assert_eq!(UNLOCKS.get(), u0, "busy serialized CUDA_LIMIT never yielded lock");
-                    let slot = find_slot(client0, dev0).unwrap();
-                    // SAFETY: single-threaded test owns `node`, and `out_ref` stays live across `owed_perf_boost`.
-                    unsafe {
-                        let n = &mut *node;
-                        *out_ref = (
-                            st,
-                            n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
-                            table()[slot].cuda_limit_refcnt,
-                            n.server.has_cuda_context(client0),
-                            park_gsp().test_cmdq_writes() - sends_before,
-                        );
-                    }
-                });
-                assert_eq!(
-                    owed_perf_boost(node, 1, 0x12, fw::PERF_BOOST_DURATION_INFINITE),
-                    0
-                );
-            });
-            out
-        };
+        let busy_res = run_serialized_while_unlocked(&ok, |node| {
+            assert_eq!(
+                owed_perf_boost(node, 1, 0x12, fw::PERF_BOOST_DURATION_INFINITE),
+                0
+            );
+        });
 
         // 3) 2nd caller on the same device: drains a failing prior owed enable (leaving count 0),
         // then sends the serialized call synchronously and observes the exact same 0x6a refusal.
-        let second_res = {
-            let mut out = (0u32, 0u32, 0u32, false, 0u32);
-            with_owed_perf_programs(&[(control, &err_reply), (control, &not_sup)], |node, written| {
-                // SAFETY: single-threaded test fixture switch.
-                unsafe { fixture_evict_mapped(true) };
-                let _evict = EvictGuard;
-                alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
-                let out_ref = &mut out as *mut (u32, u32, u32, bool, u32);
-                while_unlocked(move || {
-                    park_gsp().test_replies_written(written);
-                    let sends_before = park_gsp().test_cmdq_writes();
-                    let u0 = UNLOCKS.get();
-                    let st = owed_cuda_limit_with_flags(node, owner0, client0, dev0, 1, SER);
-                    assert_eq!(UNLOCKS.get(), u0, "2nd-caller serialized CUDA_LIMIT never yielded lock");
-                    let slot = find_slot(client0, dev0).unwrap();
-                    // SAFETY: single-threaded test owns `node`, and `out_ref` stays live across `owed_cuda_limit`.
-                    unsafe {
-                        let n = &mut *node;
-                        *out_ref = (
-                            st,
-                            n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
-                            table()[slot].cuda_limit_refcnt,
-                            n.server.has_cuda_context(client0),
-                            park_gsp().test_cmdq_writes() - sends_before,
-                        );
-                    }
-                });
-                assert_eq!(owed_cuda_limit(node, 0, 1), 0x1f);
-            });
-            out
-        };
+        let second_res = run_serialized_while_unlocked(&err_reply, |node| {
+            assert_eq!(owed_cuda_limit(node, 0, 1), 0x1f);
+        });
 
         assert_eq!(free_res, (MISMATCH, 0, 0, false, 1));
         assert_eq!(busy_res, free_res, "busy serialized refusal must match free slot");

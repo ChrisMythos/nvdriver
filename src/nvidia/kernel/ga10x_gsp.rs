@@ -1066,6 +1066,21 @@ enum OwedReply {
     },
 }
 
+impl OwedReply {
+    /// Returns the waiting `ticket` if this slot is currently waiting on `(function, seq)`.
+    const fn matching_waiting(&self, function: u32, seq: u32) -> Option<u64> {
+        match *self {
+            Self::Waiting {
+                ticket,
+                function: f,
+                seq: s,
+                ..
+            } if f == function && s == seq => Some(ticket),
+            _ => None,
+        }
+    }
+}
+
 /// One GA10x GPU's GSP-RM: boot state, system memory, queues.
 pub(crate) struct Ga10xGsp {
     pub pci: *mut c_void,
@@ -4077,18 +4092,9 @@ impl Ga10xGsp {
     /// Captures a matching `(function, seq)` reply into `self.owed_ctrl` before `take_stale` can drop it.
     #[inline(never)]
     fn keep_owed(&mut self, function: u32, seq: u32, result: u32, reply: &[u8]) -> bool {
-        let OwedReply::Waiting {
-            ticket,
-            function: f,
-            seq: s,
-            ..
-        } = self.owed_ctrl
-        else {
+        let Some(ticket) = self.owed_ctrl.matching_waiting(function, seq) else {
             return false;
         };
-        if function != f || seq != s {
-            return false;
-        }
         let res = crate::ga10x::rm_control_status(result, reply).ok_or(EIO);
         self.owed_ctrl = OwedReply::Done { ticket, seq, res };
         true
@@ -4096,10 +4102,7 @@ impl Ga10xGsp {
 
     /// 580 MSGQ adapter for [`Self::keep_owed`]: avoids reading `self.elem` when no owed reply matches.
     fn keep_owed_580(&mut self, m: &fw::RpcReply) -> bool {
-        if !matches!(
-            self.owed_ctrl,
-            OwedReply::Waiting { function, seq, .. } if m.function == function && m.sequence == seq
-        ) {
+        if self.owed_ctrl.matching_waiting(m.function, m.sequence).is_none() {
             return false;
         }
         let n = m.payload_len();
@@ -4158,16 +4161,8 @@ impl Ga10xGsp {
     /// Settles a waiting owed control whose `(function, seq)` matches a retired malformed wire
     /// record, without marking stale or charging a firmware timeout.
     fn fail_matching_owed(&mut self, function: u32, seq: u32, errno: i32) {
-        if let OwedReply::Waiting {
-            ticket,
-            function: f,
-            seq: s,
-            ..
-        } = self.owed_ctrl
-            && function == f
-            && seq == s
-        {
-            let _ = self.settle_owed_err(ticket, f, s, errno, false, false, false);
+        if let Some(ticket) = self.owed_ctrl.matching_waiting(function, seq) {
+            let _ = self.settle_owed_err(ticket, function, seq, errno, false, false, false);
         }
     }
 
@@ -4273,6 +4268,37 @@ impl Ga10xGsp {
         Ok((ticket, deadline_ns))
     }
 
+    /// Schedules the deferred event worker and returns [`OwedStop::BehindPost`] when draining for
+    /// an owed control is blocked on an `EVENT_POST_EVENT` with no ring or overflow room.
+    fn owed_stop_behind_post(&mut self) -> OwedStop {
+        // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
+        unsafe { nv_rs_rmapi_engine_events_later() };
+        OwedStop::BehindPost
+    }
+
+    /// Finalizes a [`Self::drain_for_owed`] pass: marks [`OwedStop::Unread`] if the batch limit
+    /// was reached while `ticket` is still waiting, flushes deferred async work, and schedules
+    /// the deferred event worker whenever `stop != OwedStop::BehindPost` and `more_pending(self)`.
+    fn finish_drain_for_owed(
+        &mut self,
+        ticket: u64,
+        mut stop: OwedStop,
+        hit_limit: bool,
+        more_pending: impl FnOnce(&Self) -> bool,
+    ) -> OwedStop {
+        if hit_limit
+            && matches!(self.owed_ctrl, OwedReply::Waiting { ticket: t, .. } if t == ticket)
+        {
+            stop = OwedStop::Unread;
+        }
+        self.flush_async_deferred();
+        if stop != OwedStop::BehindPost && more_pending(self) {
+            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+        stop
+    }
+
     /// Non-blocking drain step for [`Self::advance_owed_ctrl`]: reads up to 64 records, stopping
     /// immediately once `ticket` is captured into `OwedReply::Done` (leaving unrelated later
     /// records for the deferred pass). Uses spill-aware [`Self::posted_room`] on both 580 and GMC;
@@ -4317,9 +4343,7 @@ impl Ga10xGsp {
                             break;
                         }
                         Ok(GmcRoomCheck::BehindPost) => {
-                            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
-                            unsafe { nv_rs_rmapi_engine_events_later() };
-                            stop = OwedStop::BehindPost;
+                            stop = self.owed_stop_behind_post();
                             hit_limit = false;
                             break;
                         }
@@ -4353,20 +4377,9 @@ impl Ga10xGsp {
                     break;
                 }
             }
-            if hit_limit
-                && matches!(self.owed_ctrl, OwedReply::Waiting { ticket: t, .. } if t == ticket)
-            {
-                stop = OwedStop::Unread;
-            }
-            self.flush_async_deferred();
-            if stop != OwedStop::BehindPost
-                && self.has_pending_msgq()
-                && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES
-            {
-                // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
-                unsafe { nv_rs_rmapi_engine_events_later() };
-            }
-            return stop;
+            return self.finish_drain_for_owed(ticket, stop, hit_limit, |s| {
+                s.has_pending_msgq() && s.gmc_rx_stalls < GMC_RX_STALL_RETRIES
+            });
         }
         let mut hit_limit = true;
         for _ in 0..64 {
@@ -4382,9 +4395,7 @@ impl Ga10xGsp {
                 match self.next_is_post() {
                     Ok(Some(false)) => {}
                     Ok(Some(true)) => {
-                        // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
-                        unsafe { nv_rs_rmapi_engine_events_later() };
-                        stop = OwedStop::BehindPost;
+                        stop = self.owed_stop_behind_post();
                         hit_limit = false;
                         break;
                     }
@@ -4420,17 +4431,9 @@ impl Ga10xGsp {
                 }
             }
         }
-        if hit_limit
-            && matches!(self.owed_ctrl, OwedReply::Waiting { ticket: t, .. } if t == ticket)
-        {
-            stop = OwedStop::Unread;
-        }
-        self.flush_async_deferred();
-        if stop != OwedStop::BehindPost && self.running && self.msgq_used() >= 1 {
-            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
-            unsafe { nv_rs_rmapi_engine_events_later() };
-        }
-        stop
+        self.finish_drain_for_owed(ticket, stop, hit_limit, |s| {
+            s.running && s.msgq_used() >= 1
+        })
     }
 
     /// Consumes (when `consume`) or observes `OwedReply::Done` for `ticket`. Returns `None` only
@@ -7359,10 +7362,7 @@ impl Ga10xGsp {
                 }
             }
         };
-        if matches!(
-            self.owed_ctrl,
-            OwedReply::Waiting { function: f, seq: s, .. } if m.function == f && m.sequence == s
-        ) {
+        if self.owed_ctrl.matching_waiting(m.function, m.sequence).is_some() {
             let payload_start = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
             let payload_len = m.payload_len();
             // SAFETY: `m.length <= record <= MAX_ELEMENT_BYTES - ELEM_PAYLOAD`; `keep_owed` does not touch `self.elem`.

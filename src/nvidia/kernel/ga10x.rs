@@ -8445,11 +8445,16 @@ fn rm_control_reply(
     Ok((status, copied_back))
 }
 
+/// Installs a test [`Ga10xGpu`] backed by raw transport pointer `gsp` into `SLOTS[slot_idx]`.
+///
+/// # Safety
+/// `gsp` must point to a valid, live [`Ga10xGsp`] for the entire duration of `run`, and callers
+/// must not hold overlapping `&mut Ga10xGsp` borrows while `run` executes.
 #[cfg(test)]
-fn with_test_control_gpu_in_slot<T>(
+unsafe fn with_test_control_gpu_in_slot_raw<T>(
     slot_idx: usize,
     gpu_id: u32,
-    gsp: &mut Ga10xGsp,
+    gsp: *mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
     // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
@@ -8508,6 +8513,19 @@ pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
 }
 
 #[cfg(test)]
+fn with_test_control_gpu_in_slot<T>(
+    slot_idx: usize,
+    gpu_id: u32,
+    gsp: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let gsp_ptr: *mut Ga10xGsp = gsp;
+    // SAFETY: `gsp_ptr` derives once from the owning `&mut Ga10xGsp`, which stays live through
+    // `run`, and single-threaded test operations create short non-overlapping exclusive accesses.
+    unsafe { with_test_control_gpu_in_slot_raw(slot_idx, gpu_id, gsp_ptr, run) }
+}
+
+#[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
     let _guard = crate::gsp_quarantine::test_quarantine_lock();
     with_test_control_gpu_in_slot(0, gpu_id, gsp, run)
@@ -8534,9 +8552,16 @@ pub(crate) fn with_two_test_control_gpus<T>(
     gsp: &mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
-    let gsp_ptr = gsp as *mut Ga10xGsp;
-    // SAFETY: `gsp` is live for `run`, and both test GPU slots are only accessed sequentially on one thread.
-    with_two_test_control_gpus_pair(gpu_a, unsafe { &mut *gsp_ptr }, gpu_b, unsafe { &mut *gsp_ptr }, run)
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
+    let gsp_ptr: *mut Ga10xGsp = gsp;
+    // SAFETY: `gsp_ptr` derives once from the single owning `&mut Ga10xGsp`, which remains live
+    // across both slot guards; no second `&mut Ga10xGsp` is formed simultaneously, and single-
+    // threaded test operations only create short sequential exclusive accesses through `gpu.gsp`.
+    unsafe {
+        with_test_control_gpu_in_slot_raw(0, gpu_a, gsp_ptr, || {
+            with_test_control_gpu_in_slot_raw(1, gpu_b, gsp_ptr, run)
+        })
+    }
 }
 
 #[cfg(test)]
