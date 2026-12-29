@@ -488,6 +488,84 @@ const fn standard_dmt(hdisplay: u32, vdisplay: u32, refresh_hz: u32) -> Option<N
     ))
 }
 
+// Stock getCVTVSync (`nvt_cvt.c:100-130`).
+fn cvt_vsync(width: u32, height: u32) -> u32 {
+    let (w, h) = (u64::from(width), u64::from(height));
+    if w * 3 == h * 4 {
+        4
+    } else if w * 9 <= h * 16 && w * 30 >= h * 53 {
+        5
+    } else if w * 5 == h * 8
+        || (width == 1224 && height == 768)
+        || (width == 2456 && height == 1536)
+    {
+        6
+    } else if (width == 1280 && height == 1024) || (width == 1280 && height == 768) {
+        7
+    } else {
+        10
+    }
+}
+
+// Stock NvTiming_CalcCVT / NvTiming_CalcCVT_RB (`nvt_cvt.c:41-53,140-338`) for progressive modes.
+fn calc_cvt_timing(
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    reduced_blanking: bool,
+) -> Option<NvkmsModeTiming> {
+    if width < 300 || height < 200 || refresh_hz < 10 {
+        return None;
+    }
+    let width = width & !7;
+    let x_cells = u64::from(width / 8);
+    let h = u64::from(height);
+    let rate = u64::from(refresh_hz);
+    let vsync = u64::from(cvt_vsync(width, height));
+
+    if reduced_blanking {
+        let denom = 50_000u64.checked_sub(23 * rate)?;
+        if denom == 0 {
+            return None;
+        }
+        let vbi = ((23 * h * rate) / denom + 1).max(3 + vsync + 6);
+        let total_cells = x_cells + 20;
+        let htotal = (total_cells * 8) as u32;
+        let vtotal = (h + vbi) as u32;
+        let pclk_10khz = ((rate * (h + vbi) * total_cells) / 1250 / 25) * 25;
+        return Some(edid_raster(
+            (pclk_10khz * 10) as u32,
+            [width, width + 48, width + 80, htotal],
+            [height, height + 3, height + 3 + vsync as u32, vtotal],
+            MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC,
+        ));
+    }
+
+    let hperiod_num = 20_000u64.checked_sub(11 * rate)?;
+    if hperiod_num == 0 {
+        return None;
+    }
+    let hperiod_den = rate * (h + 3);
+    let vsync_bp = ((11 * hperiod_den) / hperiod_num + 1).max(vsync + 6);
+    let duty_num = (30 * hperiod_den)
+        .saturating_sub(15 * hperiod_num)
+        .max(20 * hperiod_den);
+    let hblank_cells = ((x_cells * duty_num) / (200 * hperiod_den - 2 * duty_num)) * 2;
+    let total_cells = x_cells + hblank_cells;
+    let pclk_10khz = (((total_cells * 8 * hperiod_den * 2) / hperiod_num) / 25) * 25;
+    let hsync_cells = (total_cells * 8) / 100;
+    let htotal = (total_cells * 8) as u32;
+    let hfp = ((hblank_cells / 2).saturating_sub(hsync_cells) * 8) as u32;
+    let hsync = (hsync_cells * 8) as u32;
+    let vtotal = (h + vsync_bp + 3) as u32;
+    Some(edid_raster(
+        (pclk_10khz * 10) as u32,
+        [width, width + hfp, width + hfp + hsync, htotal],
+        [height, height + 3, height + 3 + vsync as u32, vtotal],
+        MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC,
+    ))
+}
+
 // Progressive GTF and CVT normal blanking for EDID's eight-pixel cells.
 // Both reserve 550 us for vertical sync and back porch and center horizontal
 // sync at the midpoint of blanking. Their rounding and clock steps differ.
@@ -497,69 +575,47 @@ fn formula_standard_timing(
     refresh_hz: u32,
     use_cvt: bool,
 ) -> Option<NvkmsModeTiming> {
+    if use_cvt {
+        return calc_cvt_timing(width, height, refresh_hz, false);
+    }
     let (w, h, rate) = (u64::from(width), u64::from(height), u64::from(refresh_hz));
     // Time left in one second after reserving 550 us for each frame.
     let available_us = 1_000_000 - 550 * rate;
-    let front = if use_cvt { 3 } else { 1 };
+    let front = 1;
     let active_lines_per_second = (h + front) * rate;
     let sync_back_numerator = 550 * active_lines_per_second;
     let nearest = |n: u64, d: u64| (n + d / 2) / d;
 
-    let (htotal, hsync, vtotal, vsync, clock) = if use_cvt {
-        // CVT's sync width depends on the resulting aspect ratio. Only
-        // 1280x1024 uses the seven-line pulse among EDID standard codes.
-        let vsync = if w * 3 == h * 4 {
-            4
-        } else if w * 9 == h * 16 {
-            5
-        } else if w * 5 == h * 8 {
-            6
-        } else if (width, height) == (1280, 1024) {
-            7
-        } else {
-            10
-        };
-        let vtotal = h + front + (sync_back_numerator / available_us + 1).max(vsync + 6);
-        // Duty cycle is at least 20%. Keep it as a ratio to preserve the
-        // 16-pixel blanking granularity and the 250 kHz clock step.
-        let duty = (30 * active_lines_per_second)
-            .saturating_sub(3 * available_us / 10)
-            .max(20 * active_lines_per_second);
-        let blank = 16 * (w * duty / (16 * (100 * active_lines_per_second - duty)));
-        let total = w + blank;
-        let clock = 250 * (4 * total * active_lines_per_second / available_us);
-        (total, 8 * (total / 100), vtotal, vsync, clock)
-    } else {
-        let vtotal = h + front + nearest(sync_back_numerator, available_us);
-        let line_hz = rate * vtotal;
-        // GTF uses the final line frequency for its blanking duty cycle.
-        let duty = (30 * line_hz).checked_sub(300_000)?;
-        let blank = 16 * nearest(w * duty, 16 * (100 * line_hz - duty));
-        let total = w + blank;
-        let clock = 10 * nearest(total * line_hz, 10_000);
-        (total, 8 * nearest(total, 100), vtotal, 3, clock)
-    };
-    let hsync_end = (w + htotal) / 2;
+    let vtotal = h + front + nearest(sync_back_numerator, available_us);
+    let line_hz = rate * vtotal;
+    // GTF uses the final line frequency for its blanking duty cycle.
+    let duty = (30 * line_hz).checked_sub(300_000)?;
+    let blank = 16 * nearest(w * duty, 16 * (100 * line_hz - duty));
+    let total = w + blank;
+    let clock = 10 * nearest(total * line_hz, 10_000);
+    let hsync = 8 * nearest(total, 100);
+    let hsync_end = (w + total) / 2;
     Some(edid_raster(
         clock as u32,
         [
             width,
             (hsync_end - hsync) as u32,
             hsync_end as u32,
-            htotal as u32,
+            total as u32,
         ],
         [
             height,
             (h + front) as u32,
-            (h + front + vsync) as u32,
+            (h + front + 3) as u32,
             vtotal as u32,
         ],
         MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC,
     ))
 }
 
-// Stock tries DMT first, then CVT for EDID 1.4 or GTF for older revisions.
-fn synthesize_standard_timing(
+// Stock tries DMT first, then CVT for EDID 1.4 or GTF for older revisions,
+// prior to per-mode acceptance validation (nvt_edid.c:409-454).
+fn synthesize_standard_timing_raw(
     hdisplay: u32,
     vdisplay: u32,
     refresh_hz: u32,
@@ -574,6 +630,20 @@ fn synthesize_standard_timing(
         .or_else(|| formula_standard_timing(hdisplay, vdisplay, refresh_hz, use_cvt))?;
     timing.width_mm = w_mm;
     timing.height_mm = h_mm;
+    Some(timing)
+}
+
+// Selectable-mode Standard Timing synthesis with per-mode raster validation.
+fn synthesize_standard_timing(
+    hdisplay: u32,
+    vdisplay: u32,
+    refresh_hz: u32,
+    use_cvt: bool,
+    w_mm: u32,
+    h_mm: u32,
+) -> Option<NvkmsModeTiming> {
+    let timing =
+        synthesize_standard_timing_raw(hdisplay, vdisplay, refresh_hz, use_cvt, w_mm, h_mm)?;
     if validate_mode_timing(
         &timing,
         MAX_DISPLAY_WIDTH,
@@ -1260,6 +1330,7 @@ fn decode_standard_timing(
     edid: &[u8; 128],
     w_mm: u32,
     h_mm: u32,
+    filter_mode: bool,
 ) -> Option<NvkmsModeTiming> {
     let h = ((b0 as u32) + 31) * 8;
     let v = match (b1 >> 6) & 0x3 {
@@ -1271,7 +1342,11 @@ fn decode_standard_timing(
         _ => (h * 9) / 16,
     };
     let refresh = ((b1 & 0x3f) as u32) + 60;
-    synthesize_standard_timing(h, v, refresh, edid[19] >= 4, w_mm, h_mm)
+    if filter_mode {
+        synthesize_standard_timing(h, v, refresh, edid[19] >= 4, w_mm, h_mm)
+    } else {
+        synthesize_standard_timing_raw(h, v, refresh, edid[19] >= 4, w_mm, h_mm)
+    }
 }
 
 impl<'a> EdidTimings<'a> {
@@ -1465,11 +1540,46 @@ impl<'a> EdidTimings<'a> {
                         }
                         i += 1;
                     }
-                    off += 3 * num_cvt;
+                    let mut c = 0usize;
+                    while c < num_cvt {
+                        // Stock parseVTBExtension (nvt_edid.c:2747-2753,231-315) casts raw
+                        // VTB bytes to little-endian NVT_EDID_DD_CVT_3BYTE_BLOCK
+                        // (nvtiming.h:2019-2027,2034-2048).
+                        let raw = crate::le::idx::u16(&blk[off..off + 2], 0);
+                        let height = u32::from(raw & 0x3fff);
+                        if height != 0 {
+                            let width = match (raw >> 14) & 0x03 {
+                                0 => height * 4 / 3,
+                                1 => height * 16 / 9,
+                                2 => height * 16 / 10,
+                                _ => height * 15 / 9,
+                            } & !7;
+                            let supported = (blk[off + 2] >> 3) & 0x1f;
+                            for &(bit, rr, rb) in &[
+                                (0x01u8, 60u32, true),
+                                (0x02u8, 85u32, false),
+                                (0x04u8, 75u32, false),
+                                (0x08u8, 60u32, false),
+                                (0x10u8, 50u32, false),
+                            ] {
+                                if (supported & bit) != 0
+                                    && let Some(mut m) = calc_cvt_timing(width, height, rr, rb)
+                                {
+                                    m.width_mm = w_mm;
+                                    m.height_mm = h_mm;
+                                    if offer(m) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        off += 3;
+                        c += 1;
+                    }
                     let mut j = 0usize;
                     while j < num_std {
                         if let Some(m) =
-                            decode_standard_timing(blk[off], blk[off + 1], edid, w_mm, h_mm)
+                            decode_standard_timing(blk[off], blk[off + 1], edid, w_mm, h_mm, false)
                         {
                             if offer(m) {
                                 return true;
@@ -1537,7 +1647,7 @@ impl<'a> EdidTimings<'a> {
             let b1 = pair[1];
             if !(b0 == 0x01 && b1 == 0x01)
                 && b0 != 0x00
-                && let Some(m) = decode_standard_timing(b0, b1, edid, w_mm, h_mm)
+                && let Some(m) = decode_standard_timing(b0, b1, edid, w_mm, h_mm, !for_limits)
                 && offer(m)
             {
                 return true;
@@ -1677,22 +1787,33 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
     let mut min_v = u32::MAX;
     let mut max_v = 0u32;
 
+    // Stock NVT_EDID_INFO::timing[] holds at most 128 parsed timings across all sources
+    // (nvtiming.h:198,2194,2935; nvt_edid.c:2822-2834), counted before mode-list dedup.
+    const NVT_EDID_MAX_TOTAL_TIMING: usize = 128;
+    let mut collected = 0usize;
     timings.visit_timings(true, |m| {
-        if m.source == MODE_SOURCE_EDID && m.htotal != 0 && m.pixel_clock_khz != 0 {
-            let h_hz = (((m.pixel_clock_khz as u64) * 1_000 + (m.htotal as u64) / 2)
-                / (m.htotal as u64)) as u32;
-            if h_hz < min_h {
-                min_h = h_hz;
+        if m.source == MODE_SOURCE_EDID {
+            if collected >= NVT_EDID_MAX_TOTAL_TIMING {
+                return true;
             }
-            if h_hz > max_h {
-                max_h = h_hz;
+            collected += 1;
+            if m.htotal != 0 && m.pixel_clock_khz != 0 {
+                let h_hz = (((m.pixel_clock_khz as u64) * 1_000 + (m.htotal as u64) / 2)
+                    / (m.htotal as u64)) as u32;
+                if h_hz < min_h {
+                    min_h = h_hz;
+                }
+                if h_hz > max_h {
+                    max_h = h_hz;
+                }
+                if m.refresh_mhz < min_v {
+                    min_v = m.refresh_mhz;
+                }
+                if m.refresh_mhz > max_v {
+                    max_v = m.refresh_mhz;
+                }
             }
-            if m.refresh_mhz < min_v {
-                min_v = m.refresh_mhz;
-            }
-            if m.refresh_mhz > max_v {
-                max_v = m.refresh_mhz;
-            }
+            return collected >= NVT_EDID_MAX_TOTAL_TIMING;
         }
         false
     });
@@ -3947,6 +4068,104 @@ mod tests {
         assert_eq!(
             extract_edid_sync_limits(&vtb_over),
             Some([67_500, 67_500, 60_000, 60_000])
+        );
+
+        // 10. VTB CVT 3-byte entries (stock raw NVT_EDID_DD_CVT_3BYTE_BLOCK view):
+        //     - Normal CVT: 10 01 00 01 00 00 04 10 -> 1360x1024@85 (168.5 MHz, 1840x1078)
+        //       extends limits to [67,500, 91,576, 60,000, 84,950].
+        //     - Reduced blanking CVT-RB: 1920x1080@60 RB (0x4438, b2=0x08 -> 138.5 MHz, 2080x1111)
+        //       extends limits to [66,587, 67,500, 59,934, 60,000].
+        //     - CVT-RB followed by a VTB Standard Timing (81 C0 = 1280x720@60 -> 45,000 Hz)
+        //       advances cursor by 3 bytes and yields [45,000, 67,500, 59,934, 60,000].
+        let mut vtb_cvt = [0u8; 256];
+        vtb_cvt[..128].copy_from_slice(&vtb_edid[..128]);
+        vtb_cvt[128..136].copy_from_slice(&[0x10, 0x01, 0x00, 0x01, 0x00, 0x00, 0x04, 0x10]);
+        update_block_checksum((&mut vtb_cvt[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_cvt),
+            Some([67_500, 91_576, 60_000, 84_950])
+        );
+
+        let mut vtb_rb = [0u8; 256];
+        vtb_rb[..128].copy_from_slice(&vtb_edid[..128]);
+        vtb_rb[128..136].copy_from_slice(&[0x10, 0x01, 0x00, 0x01, 0x00, 0x38, 0x44, 0x08]);
+        update_block_checksum((&mut vtb_rb[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_rb),
+            Some([66_587, 67_500, 59_934, 60_000])
+        );
+
+        let mut vtb_rb_std = [0u8; 256];
+        vtb_rb_std[..128].copy_from_slice(&vtb_edid[..128]);
+        vtb_rb_std[128..138]
+            .copy_from_slice(&[0x10, 0x01, 0x00, 0x01, 0x01, 0x38, 0x44, 0x08, 0x81, 0xc0]);
+        update_block_checksum((&mut vtb_rb_std[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_rb_std),
+            Some([45_000, 67_500, 59_934, 60_000])
+        );
+
+        // 11. Raw Standard Timing synthesis bypasses validate_mode_timing() on the limits path
+        //     while cmd-7 enumeration keeps its existing filter (DMT 2Dh: 1400x1050@120, 90 7C,
+        //     208 MHz, 1560x1050 -> [67,500, 133,333, 60,000, 126,984]).
+        let mut vtb_dmt2d = [0u8; 256];
+        vtb_dmt2d[..128].copy_from_slice(&vtb_edid[..128]);
+        vtb_dmt2d[128..135].copy_from_slice(&[0x10, 0x01, 0x00, 0x00, 0x01, 0x90, 0x7c]);
+        update_block_checksum((&mut vtb_dmt2d[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&vtb_dmt2d),
+            Some([67_500, 133_333, 60_000, 126_984])
+        );
+        // Same DMT 2Dh in base Standard Timings contributes to limits but is filtered from cmd-7.
+        let mut base_dmt2d = [0u8; 128];
+        base_dmt2d.copy_from_slice(&vtb_edid[..128]);
+        base_dmt2d[126] = 0;
+        base_dmt2d[38] = 0x90;
+        base_dmt2d[39] = 0x7c;
+        update_block_checksum(&mut base_dmt2d);
+        assert_eq!(
+            extract_edid_sync_limits(&base_dmt2d),
+            Some([67_500, 133_333, 60_000, 126_984])
+        );
+        assert_eq!(validate_mode_index_from_edid(&base_dmt2d, 0, &mut mode), 0);
+        assert_eq!((mode.hdisplay, mode.vdisplay), (1920, 1080));
+        assert_eq!(validate_mode_index_from_edid(&base_dmt2d, 1, &mut mode), 1);
+
+        // 12. Stock 128-timing capacity cap (NVT_EDID_MAX_TOTAL_TIMING = 128) across sources:
+        //     1 base DTD + 3 VTB blocks (61 + 61 + 6 STs): 127x D1 C0 (1080p60) + 1x 81 C0
+        //     (720p60) as entry #129 stops at [67,500, 67,500, 60,000, 60,000]; putting 81 C0
+        //     at entry #128 lowers min_h to 45,000.
+        let mut cap_edid = [0u8; 512];
+        cap_edid[..128].copy_from_slice(&vtb_edid[..128]);
+        cap_edid[126] = 3;
+        update_block_checksum((&mut cap_edid[..128]).try_into().unwrap());
+        for &(blk_idx, count) in &[(1usize, 61usize), (2, 61), (3, 6)] {
+            let b = &mut cap_edid[blk_idx * 128..(blk_idx + 1) * 128];
+            b[0..5].copy_from_slice(&[0x10, 0x01, 0x00, 0x00, count as u8]);
+            for k in 0..count {
+                b[5 + k * 2] = 0xd1;
+                b[5 + k * 2 + 1] = 0xc0;
+            }
+            if blk_idx == 3 {
+                // Entry #129 overall (index 5 of block 3): 1280x720@60 (45,000 Hz)
+                b[5 + 5 * 2] = 0x81;
+                b[5 + 5 * 2 + 1] = 0xc0;
+            }
+            update_block_checksum(b.try_into().unwrap());
+        }
+        assert_eq!(
+            extract_edid_sync_limits(&cap_edid),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+        // Move 81 C0 to entry #128 (index 4 of block 3): now included -> min_h drops to 45,000.
+        cap_edid[3 * 128 + 5 + 4 * 2] = 0x81;
+        cap_edid[3 * 128 + 5 + 4 * 2 + 1] = 0xc0;
+        cap_edid[3 * 128 + 5 + 5 * 2] = 0xd1;
+        cap_edid[3 * 128 + 5 + 5 * 2 + 1] = 0xc0;
+        update_block_checksum((&mut cap_edid[384..512]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&cap_edid),
+            Some([45_000, 67_500, 60_000, 60_000])
         );
     }
 }
