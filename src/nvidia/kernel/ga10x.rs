@@ -2833,6 +2833,36 @@ impl Ga10xGpu {
         }))
     }
 
+    /// [`Ga10xGsp::start_owed_rm_control`].
+    pub fn start_owed_rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        payload: &[u8],
+    ) -> Result<u32, (i32, bool)> {
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.start_owed_rm_control(client, object, cmd, payload)
+    }
+
+    /// [`Ga10xGsp::poll_owed_ctrl`].
+    pub fn poll_owed_ctrl(&mut self, seq: u32) -> Option<Result<u32, i32>> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.poll_owed_ctrl(seq)
+    }
+
+    /// [`Ga10xGsp::wait_owed_ctrl_ready`].
+    pub fn wait_owed_ctrl_ready(&mut self, seq: u32) -> Result<u32, i32> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.wait_owed_ctrl_ready(seq)
+    }
+
+    /// [`Ga10xGsp::timeout_owed_ctrl`].
+    pub fn timeout_owed_ctrl(&mut self, seq: u32) -> Result<u32, i32> {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.timeout_owed_ctrl(seq)
+    }
+
     #[inline(never)]
     fn rm_control_with_reply(
         &mut self,

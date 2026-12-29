@@ -15694,6 +15694,41 @@ mod scrub_wait_tests {
             assert_eq!(wait_for(&mut top, u32::MAX, 1, 0), (1, true));
         }
     }
+
+    #[test]
+    fn owed_perf_ctrl_filter_and_wrapper_keep_non_owed_controls_locked() {
+        use nv_rs_core::le::idx::put_u32;
+        let mut top = [0u8; 32];
+        // SAFETY: `is_owed_perf_ctrl` rejects null pointers and short lengths before dereferencing.
+        assert!(!unsafe { is_owed_perf_ctrl(ptr::null(), 32) });
+        // SAFETY: `top` is a live 32-byte buffer; passing length 8 tests the short-buffer guard.
+        assert!(!unsafe { is_owed_perf_ctrl(top.as_ptr(), 8) });
+        for (cmd, expected) in [
+            (nv_rs_core::gpu::ga10x_gsp::CMD_PERF_BOOST, true),
+            (nv_rs_core::rmapi::gpu::CMD_PERF_SET_CUDA_LIMIT, true),
+            (0x2080_0142, false),
+            (0x2080_a0d1, false),
+        ] {
+            put_u32(&mut top, 8, cmd);
+            // SAFETY: `top` is a live 32-byte buffer.
+            assert_eq!(unsafe { is_owed_perf_ctrl(top.as_ptr(), top.len()) }, expected, "{cmd:#x}");
+        }
+        let test = test_rmapi_node();
+        put_u32(&mut top, 8, nv_rs_core::gpu::ga10x_gsp::CMD_PERF_BOOST);
+        let before = UNLOCKS.get();
+        let mut rc = 0;
+        let mut inner_unlocks = 0;
+        with_lock(|| {
+            let u0 = UNLOCKS.get();
+            // SAFETY: `with_lock` holds the node lock once and `test.node`/`top` are live for this call.
+            rc = unsafe { with_unlocked_owed_ctrl(test.node, (top.as_mut_ptr(), top.len()), || 11) };
+            inner_unlocks = UNLOCKS.get() - u0;
+        });
+        assert_eq!(rc, 11);
+        assert_eq!(inner_unlocks, 0, "no unlock inside wrapper when nothing was stashed");
+        assert_eq!(UNLOCKS.get() - before, 1, "only with_lock's own unlock");
+        assert!(crate::gsp_route::take_owed_ctrl().is_none());
+    }
 }
 
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
@@ -18325,7 +18360,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let evict = |short, most| evict_mapped(short, most);
                 return with_mapped_eviction(node, (top, top_length), (params, params_length), run, evict);
             }
-            let result = run();
+            let result = if is_owed_perf_ctrl(top, top_length) {
+                with_unlocked_owed_ctrl(node, (top, top_length), run)
+            } else {
+                run()
+            };
             if result == 0 {
                 note_context_ready(node, (top, top_length), (params, params_length));
             }
@@ -18336,8 +18375,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             return with_unlocked_scrub_wait(node, (top, top_length), run, crate::gsp_route::scrub_wait_over);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        if escape == nv_rs_core::rmapi::escape::RM_CONTROL && nv_rs_rmapi_lock_park_enabled() {
-            return with_unlocked_control_wait(node, (top, top_length), run);
+        if escape == nv_rs_core::rmapi::escape::RM_CONTROL {
+            if is_owed_perf_ctrl(top, top_length) {
+                return with_unlocked_owed_ctrl(node, (top, top_length), run);
+            }
+            if nv_rs_rmapi_lock_park_enabled() {
+                return with_unlocked_control_wait(node, (top, top_length), run);
+            }
         }
         run()
     }
@@ -18460,6 +18504,76 @@ unsafe fn with_unlocked_control_wait(node: *mut Node, top: (*mut u8, usize), run
         if mem::take(&mut (*node).classes.control_wait) == owed {
             crate::gsp_route::control_wait_abandon(gpu, ticket);
         }
+        result
+    }
+}
+
+/// True when `top` carries an input-only clock/perf control (`0x2080_200a` `PERF_BOOST` or
+/// `0x0080_1909` `PERF_CUDA_LIMIT_SET_CONTROL`) eligible for unlocked owed-reply polling.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+unsafe fn is_owed_perf_ctrl(top: *const u8, top_length: usize) -> bool {
+    if top.is_null() || top_length < 12 {
+        return false;
+    }
+    // SAFETY: caller supplies a live kernel buffer of `top_length >= 12` bytes.
+    let bytes = unsafe { slice::from_raw_parts(top, top_length) };
+    let cmd = nv_rs_core::le::idx::u32(bytes, 8);
+    cmd == nv_rs_core::gpu::ga10x_gsp::CMD_PERF_BOOST
+        || cmd == nv_rs_core::rmapi::gpu::CMD_PERF_SET_CUDA_LIMIT
+}
+
+/// `run` for userspace `0x2080_200a` (`PERF_BOOST`) and `0x0080_1909` (`PERF_CUDA_LIMIT_SET_CONTROL`):
+/// pushes the GSP-RM RPC under `nv_rs_rmapi_lock`, then yields the lock in `pause_without_lock`
+/// while waiting for GSP-RM's reply so other RM calls (`GPU_GET_ID`, allocations, frees) do not
+/// stall behind the multi-millisecond P-state transition.
+///
+/// # Safety
+/// As [`with_unlocked_scrub_wait`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn with_unlocked_owed_ctrl(
+    node: *mut Node,
+    top: (*mut u8, usize),
+    run: impl Fn() -> i32,
+) -> i32 {
+    struct OwedCtrlGuard;
+    impl Drop for OwedCtrlGuard {
+        fn drop(&mut self) {
+            crate::gsp_route::allow_owed_ctrl(false);
+        }
+    }
+    use crate::ga10x_gsp::{poll_pausing, RPC_TIMEOUT_US};
+    // SAFETY: caller holds `nv_rs_rmapi_lock` once, no other lock, and no reference into `node`;
+    // `pause_without_lock` unlocks, sleeps 20 us, and re-locks with no Rust borrows live.
+    unsafe {
+        if !valid(node) || top.0.is_null() || top.1 < 32 {
+            return run();
+        }
+        crate::gsp_route::allow_owed_ctrl(true);
+        let result = {
+            let _guard = OwedCtrlGuard;
+            run()
+        };
+        let Some(owed) = crate::gsp_route::take_owed_ctrl() else {
+            return result;
+        };
+        let (gpu, seq) = (owed.gpu(), owed.seq());
+        let mut reply: Option<Result<u32, i32>> = None;
+        let done = poll_pausing(
+            RPC_TIMEOUT_US,
+            || {
+                reply = crate::gsp_route::poll_owed_ctrl(gpu, seq);
+                reply.is_some()
+            },
+            || pause_without_lock(),
+        );
+        let final_reply = if done {
+            reply.unwrap_or(Err(crate::ga10x_gsp::ENODEV))
+        } else {
+            crate::gsp_route::timeout_owed_ctrl(gpu, seq)
+        };
+        crate::gsp_route::finish_owed_ctrl(&mut *node, owed, final_reply, block(top.0, top.1));
         result
     }
 }
