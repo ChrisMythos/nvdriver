@@ -1345,7 +1345,7 @@ fn displayid_detailed_timing_raw(
     } else {
         0
     };
-    Some(NvkmsModeTiming {
+    let mut timing = NvkmsModeTiming {
         width_mm: w_mm,
         height_mm: h_mm,
         // Type VII revision 2 reuses bit 7 for YCbCr 4:2:0 support.
@@ -1366,7 +1366,19 @@ fn displayid_detailed_timing_raw(
             ],
             hpol | vpol | scan,
         )
-    })
+    };
+    if scan != 0 {
+        // Stock NvTiming_CalcRRx1k (`nvt_util.c:255-266`) forms HTotal * (2 * VTotal + 1)
+        // in NvU32 with a zero guard before rounded 64-bit division (`axb_div_c_64`).
+        let denom = u32::from(htotal).wrapping_mul(u32::from(vtotal) * 2 + 1);
+        timing.refresh_mhz = if denom != 0 {
+            let num = (u64::from(clock) * 2) * 1_000_000;
+            ((num + u64::from(denom) / 2) / u64::from(denom)) as u32
+        } else {
+            0
+        };
+    }
+    Some(timing)
 }
 
 /// DisplayID Type I and Type VII share the 20-byte raster layout. Type I
@@ -1765,6 +1777,12 @@ impl<'a> EdidTimings<'a> {
     }
 }
 
+/// Stock `get861ExtInfo` header validity (`nvt_edidext_861.c:1653-1664`):
+/// revision >= 1 and DTD offset not in 1..=3.
+fn cta_ext_header_valid(blk: &[u8; 128]) -> bool {
+    blk[1] >= 1 && !(1..=3).contains(&blk[2])
+}
+
 /// Checks whole-EDID eligibility matching stock 580.178.04 `ValidateEdid()`
 /// (`nvkms-dpy.c:1299-1412`) and `NvTiming_EDIDValidationMask(..., TRUE)`
 /// (`nvt_edid.c:2088-2244`), masking off `NVT_EDID_VALIDATION_ERR_EXT_DTD`.
@@ -1825,8 +1843,7 @@ fn edid_eligible_for_limits(edid: &[u8]) -> bool {
         let ext = &edid[ext_idx * 128..(ext_idx + 1) * 128];
         match ext[0] {
             // get861ExtInfo(ext, 128, NULL) + CTA checksum; invalid ext DTDs are masked.
-            0x02 if ext[1] < 1
-                || (ext[2] >= 1 && ext[2] <= 3)
+            0x02 if !ext.first_chunk::<128>().is_some_and(cta_ext_header_valid)
                 || !edid_block_checksum_valid(ext) =>
             {
                 return false;
@@ -2007,15 +2024,103 @@ fn limits_collect_base_dtds(base: &[u8; 128], acc: &mut SyncLimitsAcc) {
     }
 }
 
-// Stock CTA-861 descriptor array capacities (`nvtiming.h:458,556-557,1380`).
+// Stock CTA-861 descriptor array capacities (`nvtiming.h:458,556-557,812,865,889,1380`).
 const NVT_CEA861_VIDEO_MAX_DESCRIPTOR: usize = 119;
+const NVT_CEA861_AUDIO_MAX_DESCRIPTOR: usize = 38;
+const NVT_CEA861_SPEAKER_MAX_DESCRIPTOR: usize = 38;
 const NVT_CEA861_Y420VDB_MAX_DESCRIPTOR: usize = 60;
 
 #[derive(Clone, Copy)]
 struct CtaSliceRef {
-    blk_idx: usize,
-    start: usize,
-    len: usize,
+    blk_idx: u8,
+    start: u8,
+    len: u8,
+}
+
+impl CtaSliceRef {
+    fn phys(self, extensions: &[[u8; 128]]) -> &[u8] {
+        &extensions[usize::from(self.blk_idx)][usize::from(self.start)..127]
+    }
+
+    fn exact(self, extensions: &[[u8; 128]]) -> &[u8] {
+        let s = usize::from(self.start);
+        &extensions[usize::from(self.blk_idx)][s..s + usize::from(self.len)]
+    }
+}
+
+/// Bounded retained state of one stock `NVT_EDID_CEA861_INFO` destination (`ext861`,
+/// `ext861_2`, or `ext_displayid20.cta.cta861_info`): standalone CTA extensions call
+/// `reset()` before parsing (`nvt_edidext_861.c:1671`), whereas embedded DisplayID Tag `0x81`
+/// blocks preserve `svd_src` / `y420_src` unless that block kind appears and preserve
+/// `total_vsdb` when a short vendor block returns an error after overwriting earlier slots.
+#[derive(Clone, Copy)]
+struct CtaLimitsDest {
+    svd_src: Option<CtaSliceRef>,
+    y420_src: Option<CtaSliceRef>,
+    vsdb_slots: [Option<CtaSliceRef>; 4],
+    total_vsdb: u8,
+}
+
+impl CtaLimitsDest {
+    const fn empty() -> Self {
+        Self {
+            svd_src: None,
+            y420_src: None,
+            vsdb_slots: [None; 4],
+            total_vsdb: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::empty();
+    }
+
+    fn update_from_collection(
+        &mut self,
+        extensions: &[[u8; 128]],
+        col: CtaSliceRef,
+    ) -> CtaScanResult {
+        let mut saw_svd = false;
+        let mut saw_y420 = false;
+        let mut vendors = 0u8;
+        let scan =
+            walk_cta_limits_blocks(
+                col.phys(extensions),
+                usize::from(col.len),
+                |blk| match blk {
+                    CtaParsedBlock::Video(_) => saw_svd = true,
+                    CtaParsedBlock::Y420Video(_) => saw_y420 = true,
+                    CtaParsedBlock::Vendor { slot, offset, len } => {
+                        self.vsdb_slots[slot] = Some(CtaSliceRef {
+                            blk_idx: col.blk_idx,
+                            start: col.start.wrapping_add(offset as u8),
+                            len: len as u8,
+                        });
+                        vendors = (slot + 1) as u8;
+                    }
+                },
+            );
+        if saw_svd {
+            self.svd_src = Some(col);
+        }
+        if saw_y420 {
+            self.y420_src = Some(col);
+        }
+        if scan.ok {
+            self.total_vsdb = vendors;
+        }
+        scan
+    }
+}
+
+enum CtaParsedBlock<'a> {
+    Video(&'a [u8]),
+    Y420Video(&'a [u8]),
+    Vendor {
+        slot: usize,
+        offset: usize,
+        len: usize,
+    },
 }
 
 struct CtaScanResult {
@@ -2030,18 +2135,54 @@ enum LimitsEmitOutcome {
     Overflow,
 }
 
+/// Immediate destination adapter for standalone CTA and DisplayID 1.3 (`pInfo->timing[]`).
+fn limits_push_immediate(acc: &mut SyncLimitsAcc, m: &NvkmsModeTiming) -> LimitsEmitOutcome {
+    if acc.push_timing(m) {
+        LimitsEmitOutcome::Continue
+    } else {
+        LimitsEmitOutcome::CapReached
+    }
+}
+
+/// Deferred destination adapter for DisplayID 2.0 (`pDisplayID20->timing[]` -> `pInfo->timing[]`).
+fn limits_push_did20_staged(
+    staged: &mut usize,
+    acc: &mut SyncLimitsAcc,
+    m: &NvkmsModeTiming,
+) -> LimitsEmitOutcome {
+    if *staged >= NVT_EDID_MAX_TOTAL_TIMING {
+        LimitsEmitOutcome::CapReached
+    } else {
+        *staged += 1;
+        if acc.push_timing(m) {
+            LimitsEmitOutcome::Continue
+        } else {
+            LimitsEmitOutcome::Overflow
+        }
+    }
+}
+
 /// Shared stock `parseCta861DataBlockInfo` walker (`nvt_edidext_861.c:1726-2180`) used across
-/// CTA-861 extensions, DisplayID 1.3 Tag `0x81`, DisplayID 2.0 Tag `0x81`, and HDMI VSDB replay.
-/// Checks pre-header `i + payload` against `size` and 122 plus physical bounds `i + 1 + payload <=
-/// phys.len()`, returns `ok = false` on a short vendor block (`tag == 3 && payload < 3` within the
-/// first 4 VSDBs) before publishing `total_vsdb`, and enforces stock extended-block length breaks.
+/// CTA-861 extensions and DisplayID 1.3 / 2.0 Tag `0x81` collections.
+/// Matches stock pre-header bounds (`i + payload <= size && <= 122`), physical bounds
+/// (`i + 1 + payload <= phys.len()`), per-handler byte consumption (including 3-byte audio and
+/// speaker triples, 4-VSDB retention cap where a 5th vendor header advances by 1, short vendor
+/// block `tag == 3 && payload < 3` returning `ok = false` before `total_vsdb` publication),
+/// and extended-tag length breaks (NVRDB tag `8`, CTA DisplayID tags `34`/`35`/`42`).
 fn walk_cta_limits_blocks<'a>(
     phys: &'a [u8],
     size: usize,
-    mut on_block: impl FnMut(u8, &'a [u8]),
+    mut on_block: impl FnMut(CtaParsedBlock<'a>),
 ) -> CtaScanResult {
     let mut i = 0usize;
+    let mut video_index = 0usize;
+    let mut audio_index = 0usize;
+    let mut speaker_index = 0usize;
     let mut vendors = 0usize;
+    let mut vsvdb_index = 0usize;
+    let mut svr_index = 0usize;
+    let mut y420_index = 0usize;
+    let mut y420cmdb_index = 0usize;
     let mut hfeeodb = None;
     while i < size && i < phys.len() {
         let header = phys[i];
@@ -2051,116 +2192,167 @@ fn walk_cta_limits_blocks<'a>(
             break;
         }
         i += 1;
-        let data = &phys[i..i + payload];
-        if tag == 3 && vendors < 4 {
-            if payload < 3 {
-                return CtaScanResult { ok: false, hfeeodb };
+        match tag {
+            2 => {
+                let take = payload.min(NVT_CEA861_VIDEO_MAX_DESCRIPTOR - video_index);
+                on_block(CtaParsedBlock::Video(&phys[i..i + take]));
+                video_index += take;
+                i += take;
             }
-            vendors += 1;
-            on_block(tag, data);
-        } else if tag == 7 && payload >= 1 {
-            let ext_tag = data[0];
-            if (ext_tag == 32 && !(payload == 2 || payload == 3 || payload == 7))
-                || (ext_tag == 34 && payload != 22)
-                || (ext_tag == 35 && payload <= 2)
-                || (ext_tag == 42
-                    && (payload < 8 || ((payload - 2) % 6 != 0 && (payload - 2) % 7 != 0)))
-            {
-                break;
+            1 => {
+                let entries = (payload / 3).min(NVT_CEA861_AUDIO_MAX_DESCRIPTOR - audio_index);
+                audio_index += entries;
+                i += entries * 3;
             }
-            if ext_tag == 0x78 && payload == 2 {
-                hfeeodb = Some(data[1]);
+            4 => {
+                let entries = (payload / 3).min(NVT_CEA861_SPEAKER_MAX_DESCRIPTOR - speaker_index);
+                speaker_index += entries;
+                i += entries * 3;
             }
-            on_block(tag, data);
-        } else {
-            on_block(tag, data);
+            3 => {
+                if vendors < 4 {
+                    if payload < 3 {
+                        return CtaScanResult { ok: false, hfeeodb };
+                    }
+                    on_block(CtaParsedBlock::Vendor {
+                        slot: vendors,
+                        offset: i,
+                        len: payload,
+                    });
+                    vendors += 1;
+                    i += payload;
+                }
+            }
+            6 => {
+                if payload > 0 {
+                    let vfd_len = usize::from(phys[i] & 0x03) + 1;
+                    let total_vfd = (payload - 1) / vfd_len;
+                    i += 1;
+                    if total_vfd != 0 {
+                        i += payload - 1;
+                    }
+                }
+            }
+            7 => {
+                if payload >= 1 {
+                    let ext_tag = phys[i];
+                    match ext_tag {
+                        0 if payload >= 2 => i += payload,
+                        5 if payload >= 3 => i += payload,
+                        13 if payload >= 2 => {
+                            i += 1;
+                            let take = (payload - 1).min(16 - svr_index);
+                            svr_index += take;
+                            i += take;
+                        }
+                        14 if payload >= 2 => {
+                            i += 1;
+                            let take =
+                                (payload - 1).min(NVT_CEA861_Y420VDB_MAX_DESCRIPTOR - y420_index);
+                            on_block(CtaParsedBlock::Y420Video(&phys[i..i + take]));
+                            y420_index += take;
+                            i += take;
+                        }
+                        15 => {
+                            i += 1;
+                            let take = (payload - 1).min(60 - y420cmdb_index);
+                            y420cmdb_index += take;
+                            i += take;
+                        }
+                        6 if payload >= 3 => i += payload.min(6),
+                        1 => {
+                            if vsvdb_index < 2 && payload >= 4 {
+                                let ieee = u32::from(phys[i + 1])
+                                    | (u32::from(phys[i + 2]) << 8)
+                                    | (u32::from(phys[i + 3]) << 16);
+                                if ieee == 0x00d046 || ieee == 0x90848b {
+                                    vsvdb_index += 1;
+                                }
+                            }
+                            i += payload;
+                        }
+                        // NVT_CTA861_EXT_TAG_NATIVE_VIDEO_RESOLUTION == 8 (`nvtiming.h:493`,
+                        // `nvt_edidext_861.c:2043-2059`).
+                        8 => {
+                            if payload != 2 && payload != 3 && payload != 7 {
+                                break;
+                            }
+                            i += 2;
+                            if payload > 2 {
+                                let img_size = phys[i] & 0x01;
+                                i += 1;
+                                if img_size == 1 {
+                                    i += payload - 3;
+                                }
+                            }
+                        }
+                        34 => {
+                            if payload != 22 {
+                                break;
+                            }
+                            i += payload;
+                        }
+                        35 => {
+                            if payload <= 2 {
+                                break;
+                            }
+                            i += payload;
+                        }
+                        42 => {
+                            if payload < 8 || ((payload - 2) % 6 != 0 && (payload - 2) % 7 != 0) {
+                                break;
+                            }
+                            i += payload;
+                        }
+                        120 if payload == 2 => {
+                            hfeeodb = Some(phys[i + 1]);
+                            i += payload;
+                        }
+                        _ => i += payload,
+                    }
+                }
+            }
+            _ => i += payload,
         }
-        i += payload;
     }
     CtaScanResult { ok: true, hfeeodb }
 }
 
-/// Shared CTA-861 ordinary + Y420-only SVD emitter across CTA extensions, DisplayID 1.3 Tag
-/// `0x81`, and DisplayID 2.0 Tag `0x81` (`nvt_edidext_861.c:630-707,844-961`).
-/// - When `abort_on_err` is true (DisplayID 2.0), a malformed collection aborts before emitting
-///   any SVDs (`nvt_displayid20.c:1399-1404`).
-/// - `emit` receives each decoded timing and returns whether to continue, stop at the destination
-///   list's capacity, or fail with deferred-transfer overflow.
-/// - `list_nonempty` reports whether the destination list (`pInfo->total_timings` for CTA/1.3,
-///   `pDisplayID20->total_timings` for 2.0) was already nonempty before this block; any ordinary
-///   SVD emitted in Pass 1 marks it nonempty before running the Y420-only pass.
+/// Emits ordinary SVDs then Y420-only SVDs from a retained `CtaLimitsDest`
+/// (`nvt_edidext_861.c:610-707,838-972`):
+/// - `break_on_y420_success` matches stock `nvt_edidext_861.c:965-971`, where DisplayID 2.0
+///   breaks after its first new Y420 insertion (after skipping invalid/merged entries) while
+///   standalone CTA and DisplayID 1.3 break only on capacity failure.
+/// - Returns `true` if emitting overflowed a deferred transfer into `acc`.
 #[inline(never)]
-fn limits_emit_cta_collection(
-    phys: &[u8],
-    size: usize,
-    abort_on_err: bool,
+fn limits_emit_from_cta_dest(
+    extensions: &[[u8; 128]],
+    dest: &CtaLimitsDest,
     mut list_nonempty: bool,
+    break_on_y420_success: bool,
     mut emit: impl FnMut(&NvkmsModeTiming) -> LimitsEmitOutcome,
-) -> (CtaScanResult, bool) {
-    if abort_on_err {
-        let pre = walk_cta_limits_blocks(phys, size, |_, _| {});
-        if !pre.ok {
-            return (pre, false);
-        }
-    }
+) -> bool {
     let mut ordinary_raw_inserted = [0u64; 4];
-    let mut svd_seen = 0usize;
     let mut stop_svd = false;
     let mut overflow = false;
-    let scan = walk_cta_limits_blocks(phys, size, |tag, data| {
-        if tag != 2 || stop_svd || overflow {
-            return;
-        }
-        for &svd in data {
-            if svd_seen >= NVT_CEA861_VIDEO_MAX_DESCRIPTOR {
-                stop_svd = true;
-                break;
-            }
-            svd_seen += 1;
-            let vic = cta_8bit_vic(svd);
-            if let Some(m) = cta_vic_table_with_clock(vic, false, 0, 0) {
-                match emit(&m) {
-                    LimitsEmitOutcome::Continue => {
-                        list_nonempty = true;
-                        ordinary_raw_inserted[usize::from(svd / 64)] |= 1u64 << (svd % 64);
-                    }
-                    LimitsEmitOutcome::CapReached => {
-                        stop_svd = true;
-                        break;
-                    }
-                    LimitsEmitOutcome::Overflow => {
-                        overflow = true;
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    if overflow {
-        return (scan, true);
-    }
-    if list_nonempty {
-        let mut y420_seen = 0usize;
-        let mut stop_y420 = false;
-        let _ = walk_cta_limits_blocks(phys, size, |tag, data| {
-            if stop_y420 || overflow || tag != 7 || data.len() < 2 || data[0] != 14 {
+    if let Some(svd_ref) = dest.svd_src {
+        let _ = walk_cta_limits_blocks(svd_ref.phys(extensions), usize::from(svd_ref.len), |blk| {
+            let CtaParsedBlock::Video(svds) = blk else {
+                return;
+            };
+            if stop_svd || overflow {
                 return;
             }
-            for &raw in &data[1..] {
-                if y420_seen >= NVT_CEA861_Y420VDB_MAX_DESCRIPTOR {
-                    stop_y420 = true;
-                    break;
-                }
-                y420_seen += 1;
-                let vic = cta_8bit_vic(raw);
-                if (ordinary_raw_inserted[usize::from(vic / 64)] & (1u64 << (vic % 64))) != 0 {
-                    continue;
-                }
-                if let Some(m) = cta_vic_table_with_clock(vic, true, 0, 0) {
+            for &svd in svds {
+                let vic = cta_8bit_vic(svd);
+                if let Some(m) = cta_vic_table_with_clock(vic, false, 0, 0) {
                     match emit(&m) {
-                        LimitsEmitOutcome::Continue => {}
+                        LimitsEmitOutcome::Continue => {
+                            list_nonempty = true;
+                            ordinary_raw_inserted[usize::from(svd / 64)] |= 1u64 << (svd % 64);
+                        }
                         LimitsEmitOutcome::CapReached => {
-                            stop_y420 = true;
+                            stop_svd = true;
                             break;
                         }
                         LimitsEmitOutcome::Overflow => {
@@ -2172,30 +2364,79 @@ fn limits_emit_cta_collection(
             }
         });
     }
-    (scan, overflow)
+    if overflow {
+        return true;
+    }
+    if list_nonempty && let Some(y420_ref) = dest.y420_src {
+        let mut stop_y420 = false;
+        let _ = walk_cta_limits_blocks(
+            y420_ref.phys(extensions),
+            usize::from(y420_ref.len),
+            |blk| {
+                let CtaParsedBlock::Y420Video(y420s) = blk else {
+                    return;
+                };
+                if stop_y420 || overflow {
+                    return;
+                }
+                for &raw in y420s {
+                    let vic = cta_8bit_vic(raw);
+                    if (ordinary_raw_inserted[usize::from(vic / 64)] & (1u64 << (vic % 64))) != 0 {
+                        continue;
+                    }
+                    if let Some(m) = cta_vic_table_with_clock(vic, true, 0, 0) {
+                        match emit(&m) {
+                            LimitsEmitOutcome::Continue => {
+                                if break_on_y420_success {
+                                    stop_y420 = true;
+                                    break;
+                                }
+                            }
+                            LimitsEmitOutcome::CapReached => {
+                                stop_y420 = true;
+                                break;
+                            }
+                            LimitsEmitOutcome::Overflow => {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+    overflow
 }
 
 /// Stock CTA-861 limits order (`nvt_edid.c:1042-1087`, `nvt_edidext_861.c:567-593,630-698,861-961`):
-/// ordinary SVDs (raw table, cap 119, 10 kHz clock) -> Y420-only SVDs (Ext Tag 14, cap 60, merged
-/// when raw ordinary SVD == vic, 1 kHz clock) -> CTA DTDs (stopping at first zero clock).
+/// resets destination `ext861`/`ext861_2`, parses the collection (if rev >= 3 and offset > 4),
+/// emits ordinary SVDs -> Y420-only SVDs -> CTA DTDs (stopping at first zero clock).
 #[inline(never)]
-fn limits_collect_cta_block(blk: &[u8; 128], acc: &mut SyncLimitsAcc) -> CtaScanResult {
-    if blk[1] < 1 || (blk[2] >= 1 && blk[2] <= 3) {
+fn limits_collect_cta_block(
+    extensions: &[[u8; 128]],
+    blk_idx: usize,
+    dest: &mut CtaLimitsDest,
+    acc: &mut SyncLimitsAcc,
+) -> CtaScanResult {
+    let blk = &extensions[blk_idx];
+    if !cta_ext_header_valid(blk) {
         return CtaScanResult {
             ok: false,
             hfeeodb: None,
         };
     }
+    dest.reset();
     let scan = if blk[1] >= 3 && blk[2] > 4 {
-        let size = usize::from(blk[2]) - 4;
-        let (res, _) =
-            limits_emit_cta_collection(&blk[4..127], size, false, acc.collected > 0, |m| {
-                if acc.push_timing(m) {
-                    LimitsEmitOutcome::Continue
-                } else {
-                    LimitsEmitOutcome::CapReached
-                }
-            });
+        let col = CtaSliceRef {
+            blk_idx: blk_idx as u8,
+            start: 4,
+            len: blk[2] - 4,
+        };
+        let res = dest.update_from_collection(extensions, col);
+        let _ = limits_emit_from_cta_dest(extensions, dest, acc.collected > 0, false, |m| {
+            limits_push_immediate(acc, m)
+        });
         res
     } else {
         CtaScanResult {
@@ -2263,17 +2504,25 @@ fn limits_collect_vtb_block(blk: &[u8; 128], base: &[u8; 128], acc: &mut SyncLim
     }
 }
 
+enum DisplayIdBlockStep {
+    Block {
+        tag: u8,
+        rev: u8,
+        len: usize,
+        payload_off: usize,
+    },
+    EndOk,
+    EndErr,
+}
+
 /// Shared DisplayID 1.3 / 2.0 section block stepper (`nvt_edidext_displayid.c:226-256`,
 /// `nvt_edidext_displayid20.c:135-190`): verifies trailing zero padding on type-0 padding,
-/// rejects truncated headers or out-of-range block types, and returns `(tag, rev, len, payload_off)`.
-fn displayid_next_block(
-    data: &[u8],
-    loc: &mut usize,
-    min_type: u8,
-) -> Option<(u8, u8, usize, usize)> {
+/// distinguishes valid end (`EndOk`) from padding/truncation/tag errors (`EndErr`), and
+/// returns the next block header and payload offset.
+fn displayid_next_block(data: &[u8], loc: &mut usize, min_type: u8) -> DisplayIdBlockStep {
     let cur = *loc;
     if cur >= data.len() {
-        return None;
+        return DisplayIdBlockStep::EndOk;
     }
     let rem = data.len() - cur;
     let db_type = data[cur];
@@ -2285,31 +2534,40 @@ fn displayid_next_block(
     };
     let is_first_zero = rem > 3 && cur == 0 && db_type == 0 && db_len > 0;
     if db_type == 0 && !is_first_zero {
-        // Verify trailing padding bytes are zero; either way the section terminates here
-        // while keeping any timings parsed from earlier blocks.
-        let _padding_ok = data[cur + 1..].iter().all(|&b| b == 0);
+        let ok = data[cur + 1..].iter().all(|&b| b == 0);
         *loc = data.len();
-        return None;
+        return if ok {
+            DisplayIdBlockStep::EndOk
+        } else {
+            DisplayIdBlockStep::EndErr
+        };
     }
     if rem <= 3 || db_len > rem - 3 || db_type < min_type {
         *loc = data.len();
-        return None;
+        return DisplayIdBlockStep::EndErr;
     }
     let payload_off = cur + 3;
     *loc = payload_off + db_len;
-    Some((db_type, db_rev, db_len, payload_off))
+    DisplayIdBlockStep::Block {
+        tag: db_type,
+        rev: db_rev,
+        len: db_len,
+        payload_off,
+    }
 }
 
 /// Stock DisplayID 1.3 extension limits parser (`nvt_edidext_displayid.c:78-94,212-260,350-351,
 /// 469-498,1273-1308`): checks product type (`<= 6`) and section length (`<= 122`) without an
-/// inner section checksum, inserting Type I (`0x03`) and embedded CTA (`0x81`) timings immediately.
+/// inner section checksum, inserting Type I (`0x03`) and embedded CTA (`0x81`, reusing `ext861`
+/// without clearing) immediately.
 #[inline(never)]
 fn limits_collect_displayid13_block(
-    blk: &[u8; 128],
+    extensions: &[[u8; 128]],
     blk_idx: usize,
-    cta_slot0: &mut Option<CtaSliceRef>,
+    ext861: &mut CtaLimitsDest,
     acc: &mut SyncLimitsAcc,
 ) {
+    let blk = &extensions[blk_idx];
     if blk[3] > 6 {
         return;
     }
@@ -2317,9 +2575,13 @@ fn limits_collect_displayid13_block(
         return;
     };
     let mut loc = 0usize;
-    while let Some((db_type, db_rev, db_len, payload_off)) = displayid_next_block(data, &mut loc, 0)
+    while let DisplayIdBlockStep::Block {
+        tag: db_type,
+        rev: db_rev,
+        len: db_len,
+        payload_off,
+    } = displayid_next_block(data, &mut loc, 0)
     {
-        let start = 5 + payload_off;
         match db_type {
             0x03 if db_len % 20 == 0 => {
                 let (timings, _) = data[payload_off..payload_off + db_len].as_chunks::<20>();
@@ -2332,109 +2594,128 @@ fn limits_collect_displayid13_block(
                 }
             }
             0x81 => {
-                let (scan, _) = limits_emit_cta_collection(
-                    &blk[start..127],
-                    db_len,
-                    false,
-                    acc.collected > 0,
-                    |m| {
-                        if acc.push_timing(m) {
-                            LimitsEmitOutcome::Continue
-                        } else {
-                            LimitsEmitOutcome::CapReached
-                        }
-                    },
-                );
-                if scan.ok {
-                    *cta_slot0 = Some(CtaSliceRef {
-                        blk_idx,
-                        start,
-                        len: db_len,
+                let col = CtaSliceRef {
+                    blk_idx: blk_idx as u8,
+                    start: (5 + payload_off) as u8,
+                    len: db_len as u8,
+                };
+                let _ = ext861.update_from_collection(extensions, col);
+                let _ =
+                    limits_emit_from_cta_dest(extensions, ext861, acc.collected > 0, false, |m| {
+                        limits_push_immediate(acc, m)
                     });
-                }
             }
             _ => {}
         }
     }
 }
 
-/// Deferred DisplayID 2.0 transfer pass (`nvt_edidext_displayid20.c:91-215`,
-/// `nvt_displayid20.c:433-435,602-659,1379-1418,1542-1647`, `nvt_edid.c:1159-1166`).
-/// Stages Type VII (`0x22`) and embedded CTA (`0x81`) timings in wire order using DisplayID 2.0's
-/// own nonempty check for Y420-only SVDs, stops a section on stock block errors while keeping
-/// earlier staged timings, and returns `false` if transferring any staged timing overflows 128.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DisplayId20SectionOutcome {
+    Ok,
+    SectionErr,
+    TransferOverflow,
+}
+
+/// Parses one DisplayID 2.0 EDID extension section (`nvt_edidext_displayid20.c:91-215`,
+/// `nvt_displayid20.c:433-435,602-659,1379-1418,1542-1647`) into the shared DisplayID 2.0
+/// staged state (`did20_cta`, `staged`) and transfers staged timings directly into `acc`.
+/// Distinguishes clean completion (`Ok`), section/padding/block errors (`SectionErr`, keeping
+/// earlier staged timings), and 128-entry transfer overflow (`TransferOverflow`).
 #[inline(never)]
-fn limits_transfer_displayid20(extensions: &[[u8; 128]], acc: &mut SyncLimitsAcc) -> bool {
-    let mut staged = 0usize;
-    for blk in extensions {
-        if blk[0] != 0x70 || (blk[1] & 0xf0) != 0x20 || blk[2] != 121 {
-            continue;
-        }
-        let Some(data) = displayid_section_payload(blk, true) else {
-            continue;
-        };
-        let mut loc = 0usize;
-        while let Some((db_type, db_rev, db_len, payload_off)) =
-            displayid_next_block(data, &mut loc, 0x20)
-        {
-            let start = 5 + payload_off;
-            match db_type {
+fn limits_collect_displayid20_section(
+    extensions: &[[u8; 128]],
+    blk_idx: usize,
+    did20_cta: &mut CtaLimitsDest,
+    staged: &mut usize,
+    acc: &mut SyncLimitsAcc,
+) -> DisplayId20SectionOutcome {
+    let blk = &extensions[blk_idx];
+    if blk[2] != 121 {
+        return DisplayId20SectionOutcome::SectionErr;
+    }
+    let Some(data) = displayid_section_payload(blk, true) else {
+        return DisplayId20SectionOutcome::SectionErr;
+    };
+    let mut loc = 0usize;
+    loop {
+        match displayid_next_block(data, &mut loc, 0x20) {
+            DisplayIdBlockStep::EndOk => return DisplayId20SectionOutcome::Ok,
+            DisplayIdBlockStep::EndErr => return DisplayId20SectionOutcome::SectionErr,
+            DisplayIdBlockStep::Block {
+                tag: db_type,
+                rev: db_rev,
+                len: db_len,
+                payload_off,
+            } => match db_type {
                 0x22 => {
-                    // Stock parseDisplayId20Timing7 (nvt_displayid20.c:599-615): when
-                    // payload_bytes_len == 0, length must be a multiple of 20 with 1..=12 entries;
-                    // otherwise the block returns NVT_STATUS_ERR and aborts this section.
                     if (db_rev & 0x70) == 0 {
                         let count = db_len / 20;
                         if db_len % 20 != 0 || count == 0 || count > 12 {
-                            break;
+                            return DisplayId20SectionOutcome::SectionErr;
                         }
                         let (timings, _) =
                             data[payload_off..payload_off + db_len].as_chunks::<20>();
                         for d in timings {
                             if let Some(m) = displayid_detailed_timing_raw(d, 1, db_rev & 7, 0, 0) {
-                                if staged >= NVT_EDID_MAX_TOTAL_TIMING {
-                                    break;
-                                }
-                                staged += 1;
-                                if !acc.push_timing(&m) {
-                                    return false;
+                                match limits_push_did20_staged(staged, acc, &m) {
+                                    LimitsEmitOutcome::Continue => {}
+                                    LimitsEmitOutcome::CapReached => break,
+                                    LimitsEmitOutcome::Overflow => {
+                                        return DisplayId20SectionOutcome::TransferOverflow;
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 0x81 => {
-                    let (scan, overflow) = limits_emit_cta_collection(
-                        &blk[start..127],
-                        db_len,
-                        true,
-                        staged > 0,
-                        |m| {
-                            if staged >= NVT_EDID_MAX_TOTAL_TIMING {
-                                LimitsEmitOutcome::CapReached
-                            } else {
-                                staged += 1;
-                                if acc.push_timing(m) {
-                                    LimitsEmitOutcome::Continue
-                                } else {
-                                    LimitsEmitOutcome::Overflow
-                                }
-                            }
-                        },
-                    );
-                    if overflow {
-                        return false;
-                    }
+                    let col = CtaSliceRef {
+                        blk_idx: blk_idx as u8,
+                        start: (5 + payload_off) as u8,
+                        len: db_len as u8,
+                    };
+                    let scan = did20_cta.update_from_collection(extensions, col);
                     if !scan.ok {
-                        break;
+                        return DisplayId20SectionOutcome::SectionErr;
+                    }
+                    if limits_emit_from_cta_dest(extensions, did20_cta, *staged > 0, true, |m| {
+                        limits_push_did20_staged(staged, acc, m)
+                    }) {
+                        return DisplayId20SectionOutcome::TransferOverflow;
                     }
                 }
                 // Known non-timing / intentionally omitted DisplayID 2.0 tags (`SD-4863`).
                 0x20 | 0x21 | 0x23..=0x2e | 0x7e => {}
                 // Unknown DisplayID 2.0 block type returns NVT_STATUS_ERR and stops the section.
-                _ => break,
-            }
+                _ => return DisplayId20SectionOutcome::SectionErr,
+            },
         }
+    }
+}
+
+/// Deferred DisplayID 2.0 transfer pass (`nvt_edid.c:1159-1166`).
+/// Returns `false` if transferring any staged timing overflows the 128-entry cap.
+#[inline(never)]
+fn limits_transfer_displayid20(extensions: &[[u8; 128]], acc: &mut SyncLimitsAcc) -> bool {
+    let mut staged = 0usize;
+    let mut did20_cta = CtaLimitsDest::empty();
+    let mut blk_idx = 0usize;
+    while blk_idx < extensions.len() {
+        let blk = &extensions[blk_idx];
+        if blk[0] == 0x70
+            && (blk[1] & 0xf0) == 0x20
+            && limits_collect_displayid20_section(
+                extensions,
+                blk_idx,
+                &mut did20_cta,
+                &mut staged,
+                acc,
+            ) == DisplayId20SectionOutcome::TransferOverflow
+        {
+            return false;
+        }
+        blk_idx += 1;
     }
     true
 }
@@ -2541,34 +2822,33 @@ fn limits_collect_established_timings(base: &[u8; 128], acc: &mut SyncLimitsAcc)
     }
 }
 
-/// Stock `getEdidHDM1_4bVsdbTiming` (`nvt_edidext_861.c:1614-1633,3551-3569`): replays HDMI 1.4b
-/// VSDB extended VICs (`1..=4`) in wire order from retained `ext861` / `ext861_2` collections
-/// whose `parseCta861DataBlockInfo` call succeeded (delaying replay past collection validation).
+/// Stock `getEdidHDM1_4bVsdbTiming` (`nvt_edidext_861.c:1614-1639,3551-3569`): replays HDMI 1.4b
+/// VSDB extended VICs (`1..=4`) in wire order from retained `ext861` / `ext861_2` vendor slots
+/// `0..total_vsdb` (reflecting partial slot overwrites before a short-vendor error).
 #[inline(never)]
 fn limits_collect_hdmi_vsdb(
     extensions: &[[u8; 128]],
-    cta_slots: [Option<CtaSliceRef>; 2],
+    cta_dests: &[CtaLimitsDest; 2],
     acc: &mut SyncLimitsAcc,
 ) {
-    for r in cta_slots.into_iter().flatten() {
-        let blk = &extensions[r.blk_idx];
-        let mut cap_hit = false;
-        let _ = walk_cta_limits_blocks(&blk[r.start..127], r.len, |tag, data| {
-            if tag != 3 || cap_hit {
-                return;
-            }
-            for &code in hdmi_vsdb_vic_slice(data) {
-                let Some(vic) = hdmi_code_to_cta_vic(code) else {
-                    continue;
-                };
-                if let Some(m) = hdmi_vic_timing(vic, false, 0, 0)
-                    && !acc.push_timing(&m)
-                {
-                    cap_hit = true;
-                    break;
+    for dest in cta_dests {
+        let count = usize::from(dest.total_vsdb).min(dest.vsdb_slots.len());
+        let mut s = 0usize;
+        while s < count {
+            if let Some(vsdb_ref) = dest.vsdb_slots[s] {
+                for &code in hdmi_vsdb_vic_slice(vsdb_ref.exact(extensions)) {
+                    let Some(vic) = hdmi_code_to_cta_vic(code) else {
+                        continue;
+                    };
+                    if let Some(m) = hdmi_vic_timing(vic, false, 0, 0)
+                        && !acc.push_timing(&m)
+                    {
+                        return;
+                    }
                 }
             }
-        });
+            s += 1;
+        }
     }
 }
 
@@ -2588,8 +2868,8 @@ fn normalize_sync_pair(min: u32, max: u32) -> (u32, u32) {
 /// Whole-EDID eligibility runs before endpoint extraction so invalid EDIDs cannot displace
 /// a `CLIENT_AFTER_EDID` fallback; once an EDID is eligible, individual nonzero endpoints
 /// are returned without an extra `min <= max` rejection (`nvkms-dpy.c:1083-1091`).
-/// Stock divergence `SD-4863`: omits CTA-861-H VFDB/Type-VII..X and DisplayID non-Type-I/VII
-/// timing blocks (Type II–V, VESA/CEA standard, Type VIII–X).
+/// Stock divergence `SD-4863`: omits CTA-861-H VFDB/Type-VII..X/NVRDB (ext tag 8) and DisplayID
+/// non-Type-I/VII timing blocks (Type II–V, VESA/CEA standard, Type VIII–X).
 #[inline(never)]
 pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
     if !edid_eligible_for_limits(edid) {
@@ -2605,7 +2885,7 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
 
     // 2. Extension blocks in wire order (CTA with EDID 1.3 HF-EEODB extension-count override,
     //    VTB-EXT, DisplayID 1.3; DisplayID 2.0 deferred).
-    let mut cta_slots: [Option<CtaSliceRef>; 2] = [None, None];
+    let mut cta_dests = [CtaLimitsDest::empty(); 2];
     let mut cta_seen = 0usize;
     let mut has_did20 = false;
     let mut idx = 0usize;
@@ -2615,8 +2895,8 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
             0x02 => {
                 let slot = usize::from(cta_seen > 0);
                 cta_seen += 1;
-                cta_slots[slot] = None;
-                let scan = limits_collect_cta_block(blk, &mut acc);
+                let scan =
+                    limits_collect_cta_block(all_extensions, idx, &mut cta_dests[slot], &mut acc);
                 if idx == 0
                     && base[18] == 1
                     && base[19] == 3
@@ -2624,17 +2904,12 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
                 {
                     ext_limit = usize::from(override_cnt).min(all_extensions.len());
                 }
-                if scan.ok && blk[1] >= 3 && blk[2] > 4 {
-                    cta_slots[slot] = Some(CtaSliceRef {
-                        blk_idx: idx,
-                        start: 4,
-                        len: usize::from(blk[2]) - 4,
-                    });
-                }
             }
             0x10 => limits_collect_vtb_block(blk, base, &mut acc),
             0x70 if (blk[1] & 0xf0) == 0x20 => has_did20 = true,
-            0x70 => limits_collect_displayid13_block(blk, idx, &mut cta_slots[0], &mut acc),
+            0x70 => {
+                limits_collect_displayid13_block(all_extensions, idx, &mut cta_dests[0], &mut acc);
+            }
             _ => {}
         }
         idx += 1;
@@ -2650,7 +2925,7 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
     limits_collect_base_cvt(base, &mut acc);
     limits_collect_standard_timings(base, &mut acc);
     limits_collect_established_timings(base, &mut acc);
-    limits_collect_hdmi_vsdb(effective_exts, cta_slots, &mut acc);
+    limits_collect_hdmi_vsdb(effective_exts, &cta_dests, &mut acc);
 
     // 5. First 0xFD Display Range Limits descriptor overrides each nonzero endpoint independently.
     if let Some(d) = base_long_descriptors(base, 0xfd, false).next() {
@@ -5495,6 +5770,222 @@ mod tests {
         assert_eq!(
             extract_edid_sync_limits(&prog_wrap),
             Some([67_500, 93_750, 14_544, 60_000])
+        );
+        // cmd-7 shares parse_dtd_raw(), so this selectable progressive DTD also reports 14,544 mHz.
+        assert_eq!(validate_mode_index_from_edid(&prog_wrap, 1, &mut mode), 0);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay, mode.refresh_mhz),
+            (3200, 3200, 14_544)
+        );
+
+        // 25. DisplayID 2.0 Y420 break-on-success (recheck 6 Finding 1):
+        //     - 70 20 79 02 00 81 00 06 41 1F E3 0E 5F 60 stages VIC 31 + Y420 VIC 95 and stops
+        //       before VIC 96 -> [56,250, 67,500, 29,970, 60,000].
+        //     - With 125 VTB STs (2 slots left), transfers 2 timings and keeps the range (not None).
+        //     - A merged Y420 entry before the first new Y420 entry does not stop early.
+        let mut did20_y420_two = [0u8; 128];
+        did20_y420_two[0..14].copy_from_slice(&[
+            0x70, 0x20, 0x79, 0x02, 0x00, 0x81, 0x00, 0x06, 0x41, 0x1f, 0xe3, 0x0e, 0x5f, 0x60,
+        ]);
+        finalize_did20_block(&mut did20_y420_two);
+        let mut did20_y420_two_edid = [0u8; 256];
+        did20_y420_two_edid[..128].copy_from_slice(&vtb_edid[..128]);
+        did20_y420_two_edid[128..256].copy_from_slice(&did20_y420_two);
+        assert_eq!(
+            extract_edid_sync_limits(&did20_y420_two_edid),
+            Some([56_250, 67_500, 29_970, 60_000])
+        );
+
+        let mut did20_y420_125 = [0u8; 640];
+        did20_y420_125[..128].copy_from_slice(&vtb_edid[..128]);
+        did20_y420_125[126] = 4;
+        update_block_checksum((&mut did20_y420_125[..128]).try_into().unwrap());
+        did20_y420_125[128..256].copy_from_slice(&did20_y420_two);
+        fill_vtb_std_blocks(&mut did20_y420_125, &[(2, 61), (3, 61), (4, 3)], None);
+        assert_eq!(
+            extract_edid_sync_limits(&did20_y420_125),
+            Some([56_250, 67_500, 29_970, 60_000])
+        );
+
+        let mut did20_y420_merge_first = [0u8; 128];
+        did20_y420_merge_first[0..15].copy_from_slice(&[
+            0x70, 0x20, 0x79, 0x02, 0x00, 0x81, 0x00, 0x07, 0x41, 0x5f, 0xe4, 0x0e, 0x5f, 0x1f,
+            0x60,
+        ]);
+        finalize_did20_block(&mut did20_y420_merge_first);
+        did20_y420_two_edid[128..256].copy_from_slice(&did20_y420_merge_first);
+        assert_eq!(
+            extract_edid_sync_limits(&did20_y420_two_edid),
+            Some([56_250, 67_500, 29_970, 60_000])
+        );
+
+        // 26. Successive embedded CTA blocks retain descriptor arrays (recheck 6 Finding 2):
+        //     - DisplayID 2.0 81(41 1F) then 81(E2 0E 60) + 125 VTB STs stages 31, then 31 again
+        //       + 96 (3 entries > 2 slots) -> None.
+        //     - Bare base + DisplayID 1.3 81(41 5F) then 81(E2 0E 5F) replays ordinary VIC 95
+        //       and merges Y420 VIC 95 -> [67,432, 67,432, 29,970, 29,970].
+        let mut did20_succ_cta = [0u8; 128];
+        did20_succ_cta[0..16].copy_from_slice(&[
+            0x70, 0x20, 0x79, 0x02, 0x00, 0x81, 0x00, 0x02, 0x41, 0x1f, 0x81, 0x00, 0x03, 0xe2,
+            0x0e, 0x60,
+        ]);
+        finalize_did20_block(&mut did20_succ_cta);
+        let mut did20_succ_125 = did20_y420_125;
+        did20_succ_125[128..256].copy_from_slice(&did20_succ_cta);
+        assert_eq!(extract_edid_sync_limits(&did20_succ_125), None);
+
+        let mut did13_succ_cta = [0u8; 256];
+        did13_succ_cta[..128].copy_from_slice(&cta_merge_95_bare[..128]);
+        did13_succ_cta[128..144].copy_from_slice(&[
+            0x70, 0x13, 0x0b, 0x02, 0x00, 0x81, 0x03, 0x02, 0x41, 0x5f, 0x81, 0x03, 0x03, 0xe2,
+            0x0e, 0x5f,
+        ]);
+        let did13_succ_sum = did13_succ_cta[129..144]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
+        did13_succ_cta[144] = 0u8.wrapping_sub(did13_succ_sum);
+        update_block_checksum((&mut did13_succ_cta[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&did13_succ_cta),
+            Some([67_432, 67_432, 29_970, 29_970])
+        );
+
+        // 27. NVRDB extended tag is 8, not InfoFrame tag 32 (recheck 6 Finding 3):
+        let mut cta_ext32 = [0u8; 256];
+        cta_ext32[..128].copy_from_slice(&vtb_edid[..128]);
+        cta_ext32[128..136].copy_from_slice(&[0x02, 0x03, 0x08, 0x00, 0xe1, 0x20, 0x41, 0x1f]);
+        update_block_checksum((&mut cta_ext32[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&cta_ext32),
+            Some([56_250, 67_500, 50_000, 60_000])
+        );
+        let mut cta_ext08 = [0u8; 256];
+        cta_ext08[..128].copy_from_slice(&vtb_edid[..128]);
+        cta_ext08[128..136].copy_from_slice(&[0x02, 0x03, 0x08, 0x00, 0xe1, 0x08, 0x41, 0x1f]);
+        update_block_checksum((&mut cta_ext08[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&cta_ext08),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+
+        // 28. CTA cursor consumption (audio triples), 4-VSDB retention cap, and DisplayID 1.3
+        //     slot-0 vendor overwrite before short-block error (recheck 6 Finding 4):
+        let mut cta_5th_vsdb = [0u8; 256];
+        cta_5th_vsdb[..128].copy_from_slice(&vtb_edid[..128]);
+        cta_5th_vsdb[128..161].copy_from_slice(&[
+            0x02, 0x03, 0x21, 0x00, 0x63, 0x00, 0x00, 0x00, 0x63, 0x00, 0x00, 0x00, 0x63, 0x00,
+            0x00, 0x00, 0x63, 0x00, 0x00, 0x00, 0x6c, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x00,
+            0x20, 0x00, 0x40, 0x02, 0x04,
+        ]);
+        update_block_checksum((&mut cta_5th_vsdb[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&cta_5th_vsdb),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+
+        let mut cta_short_audio = [0u8; 256];
+        cta_short_audio[..128].copy_from_slice(&vtb_edid[..128]);
+        cta_short_audio[128..136]
+            .copy_from_slice(&[0x02, 0x03, 0x08, 0x00, 0x21, 0x1f, 0x41, 0x1f]);
+        update_block_checksum((&mut cta_short_audio[128..256]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&cta_short_audio),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+
+        let mut did13_vsdb_overwrite = [0u8; 384];
+        did13_vsdb_overwrite[..128].copy_from_slice(&vtb_edid[..128]);
+        did13_vsdb_overwrite[126] = 2;
+        update_block_checksum((&mut did13_vsdb_overwrite[..128]).try_into().unwrap());
+        did13_vsdb_overwrite[128..145].copy_from_slice(&[
+            0x02, 0x03, 0x11, 0x00, 0x6c, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x40, 0x02, 0x04,
+        ]);
+        update_block_checksum((&mut did13_vsdb_overwrite[128..256]).try_into().unwrap());
+        did13_vsdb_overwrite[256..270].copy_from_slice(&[
+            0x70, 0x13, 0x09, 0x02, 0x00, 0x81, 0x03, 0x06, 0x63, 0x00, 0x00, 0x00, 0x61, 0x00,
+        ]);
+        let did13_ov_sum = did13_vsdb_overwrite[257..270]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
+        did13_vsdb_overwrite[270] = 0u8.wrapping_sub(did13_ov_sum);
+        update_block_checksum((&mut did13_vsdb_overwrite[256..384]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&did13_vsdb_overwrite),
+            Some([67_500, 67_500, 60_000, 60_000])
+        );
+
+        // 29. Interlaced DisplayID u32 denominator wrap before wide division (recheck 6 Finding 5):
+        //     1,000,000 kHz, interlaced, 50000 x 50000 -> 50000 * 100001 wraps to 705,082,704 ->
+        //     [20,000, 67,500, 2,837, 60,000].
+        let mut did20_i_wrap_t7 = did20_t7;
+        did20_i_wrap_t7[0..4].copy_from_slice(&[0x3f, 0x42, 0x0f, 0x14]);
+        did20_i_wrap_t7[6..8].copy_from_slice(&[0x4f, 0xbe]);
+        did20_i_wrap_t7[14..16].copy_from_slice(&[0x7f, 0xc0]);
+        let mut did20_i_wrap_blk = [0u8; 128];
+        did20_i_wrap_blk[0..8].copy_from_slice(&[0x70, 0x20, 0x79, 0x02, 0x00, 0x22, 0x00, 0x14]);
+        did20_i_wrap_blk[8..28].copy_from_slice(&did20_i_wrap_t7);
+        finalize_did20_block(&mut did20_i_wrap_blk);
+        let mut did20_i_wrap_edid = [0u8; 256];
+        did20_i_wrap_edid[..128].copy_from_slice(&vtb_edid[..128]);
+        did20_i_wrap_edid[128..256].copy_from_slice(&did20_i_wrap_blk);
+        assert_eq!(
+            extract_edid_sync_limits(&did20_i_wrap_edid),
+            Some([20_000, 67_500, 2_837, 60_000])
+        );
+
+        // 30. DisplayID 2.0 bad trailing padding status + retention and short-vendor error
+        //     inside DisplayID 2.0 Tag 0x81 (recheck 6 Finding 6):
+        let mut did20_bad_pad = [0u8; 128];
+        did20_bad_pad[0..8].copy_from_slice(&[0x70, 0x20, 0x79, 0x02, 0x00, 0x22, 0x00, 0x14]);
+        did20_bad_pad[8..28].copy_from_slice(&did20_t7); // 720p60 (45,000 Hz)
+        did20_bad_pad[28..30].copy_from_slice(&[0x00, 0x01]); // type-0 padding with nonzero byte
+        did20_bad_pad[30..35].copy_from_slice(&[0x81, 0x00, 0x02, 0x41, 0x1f]); // skipped 50 Hz
+        finalize_did20_block(&mut did20_bad_pad);
+        let mut pad_acc = SyncLimitsAcc::new();
+        let mut pad_cta = CtaLimitsDest::empty();
+        let mut pad_staged = 0usize;
+        assert_eq!(
+            limits_collect_displayid20_section(
+                &[did20_full],
+                0,
+                &mut pad_cta,
+                &mut pad_staged,
+                &mut pad_acc,
+            ),
+            DisplayId20SectionOutcome::Ok
+        );
+        assert_eq!(
+            limits_collect_displayid20_section(
+                &[did20_bad_pad],
+                0,
+                &mut pad_cta,
+                &mut pad_staged,
+                &mut pad_acc,
+            ),
+            DisplayId20SectionOutcome::SectionErr
+        );
+        let mut did20_bad_pad_edid = [0u8; 256];
+        did20_bad_pad_edid[..128].copy_from_slice(&vtb_edid[..128]);
+        did20_bad_pad_edid[128..256].copy_from_slice(&did20_bad_pad);
+        assert_eq!(
+            extract_edid_sync_limits(&did20_bad_pad_edid),
+            Some([45_000, 67_500, 60_000, 60_000])
+        );
+
+        let mut did20_short_vsdb = [0u8; 128];
+        did20_short_vsdb[0..15].copy_from_slice(&[
+            0x70, 0x20, 0x79, 0x02, 0x00, 0x81, 0x00, 0x04, 0x41, 0x1f, 0x61, 0x00, 0x22, 0x00,
+            0x14,
+        ]);
+        did20_short_vsdb[15..35].copy_from_slice(&did20_t7);
+        finalize_did20_block(&mut did20_short_vsdb);
+        let mut did20_short_vsdb_edid = [0u8; 256];
+        did20_short_vsdb_edid[..128].copy_from_slice(&vtb_edid[..128]);
+        did20_short_vsdb_edid[128..256].copy_from_slice(&did20_short_vsdb);
+        assert_eq!(
+            extract_edid_sync_limits(&did20_short_vsdb_edid),
+            Some([67_500, 67_500, 60_000, 60_000])
         );
     }
 }
