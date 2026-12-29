@@ -19,12 +19,15 @@ MOCK = r'''
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
 #define U32_MAX UINT32_MAX
+#define div_u64(a, b) ((a) / (b))
 #define __user
 #define READ_ONCE(x) (x)
+#include "nvkms_mode_reply.h"
 /* No user copy may run while the query holds a KMS reference: the GPU's removal waits for every one of them. */
 static int kms_refs;
 #define copy_from_user(d, s, n) (assert(kms_refs == 0), memcpy(d, s, n), 0)
@@ -58,7 +61,7 @@ static size_t nv_rs_nvkms_edid_name(const u8 *edid, u32 len, u8 *name, size_t ma
 }
 '''
 FIXTURE = r'''
-struct nv_rs_kms_device { int unused; };
+struct nv_rs_kms_device { int unused; struct { u32 core_channel_class; } caps; };
 static struct nv_rs_kms_device mock_kms;
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_device *kms_dev; struct nv_rs_kms_connector_info conns[8]; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; u32 abi; };
@@ -202,6 +205,7 @@ class ConnectorNamesTests(unittest.TestCase):
         client_disp = code.index("static u32 nv_rs_kms_client_disp(")
         modes = code.index("struct nv_rs_nvkms_mode_timing {")
         get_dpy = code.index("static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(")
+        copy_reply = code.index("static long nv_rs_modeset_copy_validate_reply(")
         index_query = code.index("static long nv_rs_modeset_validate_mode_index(")
         parts = [MOCK, abi[start:end], releases, FIXTURE, code[helper:static_query],
                  code[since_615:code.index("\n}", since_615) + 2],
@@ -209,12 +213,13 @@ class ConnectorNamesTests(unittest.TestCase):
                  code[lookup:code.index("\n}", lookup) + 2],
                  code[modes:code.index("\n};", modes) + 3],
                  code[get_dpy:code.index("\n}", get_dpy) + 2],
+                 code[copy_reply:code.index("\n}", copy_reply) + 2],
                  code[index_query:code.index("\n}", index_query) + 2],
                  code[static_query:code.index("\n}", static_query) + 2],
                  code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", f"-I{ROOT}", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join(parts), text=True, check=True, timeout=60)
             run_probe(probe, "connector_ordinal_and_display_name", cwd=tmp)
 

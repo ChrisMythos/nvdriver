@@ -33,19 +33,20 @@ typedef uint64_t u64;
 #define div_u64(a, b) ((a) / (b))
 static int allocated;
 #define kzalloc(n, flags) (++allocated, calloc(1, n))
-#define kfree(ptr) do { --allocated; free(ptr); } while (0)
+#define kfree(ptr) do { if (ptr) { --allocated; free(ptr); } } while (0)
 static int nv_rs_kms_lock;
 #define mutex_lock(l) (++*(l))
 #define mutex_unlock(l) (--*(l))
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 struct nv_rs_kms_dp_sink { int state; };
-struct nv_rs_kms_device { int refs; };
+struct nv_rs_kms_device { int refs; struct { u32 core_channel_class; } caps; };
 static struct nv_rs_kms_device kms;
 #define kms_dev_get(dev) (++(dev)->refs, (dev))
 #define kms_close_device(dev) (--(dev)->refs)
 /* No user copy may run while a KMS reference is held. */
 #define copy_from_user(d, s, n) (assert(!kms.refs), memcpy(d, s, n), 0)
 #define copy_to_user copy_from_user
+#include "nvkms_mode_reply.h"
 """
 FIXTURE = r"""
 struct nv_rs_kms_device_slot {
@@ -176,7 +177,7 @@ class OutputColorTests(unittest.TestCase):
             "static int nv_rs_modeset_dpy_index_locked(",
             "static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(",
             "static bool nv_rs_modeset_output_color_valid(",
-            "static int nv_rs_modeset_dpy_color_valid(",
+            "static long nv_rs_modeset_copy_validate_reply(",
             "static long nv_rs_modeset_validate_mode(",
         ))
         parts = (MOCK, block(abi, "enum nv_rs_kms_connector_type {"), block(abi, "struct nv_rs_kms_connector_info {"),
@@ -184,7 +185,7 @@ class OutputColorTests(unittest.TestCase):
                  defines, FIXTURE, functions, CASES)
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", f"-I{DRIVER}", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join(parts), text=True, check=True)
             run_probe(probe, "nvkms_output_color", cwd=directory)
 

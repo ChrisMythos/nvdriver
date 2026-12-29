@@ -50,6 +50,7 @@
 
 #include "nv_rs_kms_abi.h"
 #include "dp_sink_caps.h"
+#include "nvkms_mode_reply.h"
 #include "nv_rs_trace_emit.h"
 
 /* A display path that fails says why, named by the failing function. */
@@ -13860,16 +13861,32 @@ static bool nv_rs_modeset_output_color_valid(struct nv_rs_kms_device *kms_dev,
 	return rc == 0;
 }
 
+static long nv_rs_modeset_copy_validate_reply(u64 req_addr, u32 req_len,
+					      const u8 *reply, u32 reply_len,
+					      u64 p_info, const char *info_buf,
+					      u32 info_len)
+{
+	if (info_buf && info_len > 0u &&
+	    copy_to_user((void __user *)(uintptr_t)p_info, info_buf, info_len))
+		return -EFAULT;
+	if (copy_to_user((u8 __user *)(uintptr_t)req_addr + req_len, reply, reply_len))
+		return -EFAULT;
+	return 0;
+}
+
 static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 					      const struct nv_rs_kms_ioctl_params *p)
 {
 	u8 *req_buf = NULL;
 	u32 dev_h = 0, disp_h = 0, dpy_id = 0, mode_idx = 0;
+	u32 info_size = 0, info_len_written = 0, core_class = 0;
+	u64 p_info = 0;
 	struct nv_rs_kms_connector_info ci;
 	struct nv_rs_kms_device *kms_dev;
 	struct nv_rs_nvkms_mode_timing mt;
 	u8 *edid_buf = NULL;
 	u8 *reply = NULL;
+	char *info_buf = NULL;
 	u32 edid_len = 0;
 	int mrc, rc;
 	bool color_ok;
@@ -13900,6 +13917,11 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		kfree(req_buf);
 		return rc;
 	}
+	rc = nvkms_parse_info_string_req(req_buf, req_len, &info_size, &p_info);
+	if (rc) {
+		kfree(req_buf);
+		return rc;
+	}
 	kms_dev = nv_rs_modeset_get_dpy(f, dev_h, disp_h, dpy_id, &ci);
 	if (!kms_dev) {
 		kfree(req_buf);
@@ -13920,6 +13942,7 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		return -ENOMEM;
 	}
 
+	core_class = kms_dev->caps.core_channel_class;
 	(void)kms_get_edid(kms_dev, ci.dpy_id, edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
 	memset(&mt, 0, sizeof(mt));
 	mrc = nv_rs_nvkms_mode_from_edid(edid_buf, edid_len, mode_idx, &mt);
@@ -13928,62 +13951,63 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		    nv_rs_modeset_output_color_valid(kms_dev, &ci, edid_buf, edid_len,
 						     req_buf + NV_RS_KMS_OUTPUT_COLOR_AT, &mt));
 	kms_close_device(kms_dev);
-	kfree(edid_buf);
 
-	/* Exact 580 NvKmsValidateModeIndexReply at +0xd0 (512 bytes):
+	/* Exact 580/615/620 NvKmsValidateModeIndexReply (512 bytes):
 	 * +0 end(u8), +1 valid(u8), +8 NvKmsMode { timings(48 B), name[32] },
-	 * +236 preferredMode(u8), +237 description[64], +304 source(u32: NvKmsModeSource). */
+	 * +88 validSyncs(148 B), +236 preferredMode(u8), +237 description[64],
+	 * +304 source(u32), +308 infoStringLenWritten(u32), +312 modeUsage(192 B). */
 	if (mrc == 0) {
 		u32 source = mt.source;
+		bool valid = color_ok && nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt);
+		u32 fb_h_hz = (source == 1u && mt.htotal != 0u && mt.pixel_clock_khz != 0u) ?
+			      (u32)div_u64((u64)mt.pixel_clock_khz * 1000u + mt.htotal / 2u,
+					   mt.htotal) : 0u;
+		u32 fb_v_mhz = (source == 1u) ? mt.refresh_mhz : 0u;
 
+		if (info_size > 0u) {
+			info_buf = kzalloc(info_size, GFP_KERNEL);
+			if (!info_buf) {
+				kfree(edid_buf);
+				kfree(req_buf);
+				kfree(reply);
+				return -ENOMEM;
+			}
+		}
 		reply[0] = 0u; /* end = FALSE */
+		reply[1] = valid ? 1u : 0u;
 		reply[236] = mt.preferred ? 1u : 0u;
 		memcpy(reply + 304u, &source, sizeof(source));
-		if (color_ok && nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt)) {
-			reply[1] = 1u; /* valid = TRUE */
+		if (valid) {
 			nv_rs_modeset_encode_nv_mode_timings(reply + 8u, &mt);
 			scnprintf((char *)(reply + 8u + 48u), 32, "%ux%u",
 				  mt.hdisplay, mt.vdisplay);
 			scnprintf((char *)(reply + 237u), 64, "%ux%u@%u.%03uHz",
 				  mt.hdisplay, mt.vdisplay,
 				  mt.refresh_mhz / 1000u, mt.refresh_mhz % 1000u);
-		} else {
-			reply[1] = 0u; /* candidate exists, but failed validation constraints */
 		}
+		nvkms_fill_validate_reply_common(
+			reply, NVKMS_VAL_IDX_REP_VALID_SYNCS,
+			NVKMS_VAL_IDX_REP_INFO_LEN, NVKMS_VAL_IDX_REP_MODE_USAGE,
+			req_buf + 12u, edid_buf, edid_len, core_class, valid,
+			fb_h_hz, fb_v_mhz,
+			mt.pixel_clock_khz, mt.refresh_mhz,
+			mt.hdisplay, mt.hsync_start, mt.hsync_end, mt.htotal,
+			mt.vdisplay, mt.vsync_start, mt.vsync_end, mt.vtotal,
+			mt.flags, info_buf, info_size, true,
+			!color_ok ? "Requested output color is unsupported" :
+				    "Mode validation constraints failed",
+			&info_len_written);
 	} else {
 		reply[0] = 1u; /* end = TRUE */
 		reply[1] = 0u; /* valid = FALSE */
 	}
 
+	kfree(edid_buf);
 	kfree(req_buf);
-	rc = copy_to_user((u8 __user *)(uintptr_t)p->address + req_len, reply, 0x200u) ? -EFAULT : 0;
+	rc = (int)nv_rs_modeset_copy_validate_reply(p->address, req_len, reply, 0x200u,
+						    p_info, info_buf, info_len_written);
+	kfree(info_buf);
 	kfree(reply);
-	return rc;
-}
-
-/* nv_rs_modeset_output_color_valid() for a mode that is not from the display's EDID: 0 or 1, or a negative errno. */
-static int nv_rs_modeset_dpy_color_valid(struct nv_rs_modeset_file *f, u32 device_handle, u32 disp_handle,
-					 u32 dpy_id, const u8 color[16],
-					 const struct nv_rs_nvkms_mode_timing *mt)
-{
-	struct nv_rs_kms_connector_info ci;
-	struct nv_rs_kms_device *kms_dev;
-	u32 edid_len = 0;
-	u8 *edid;
-	int rc = -ENOMEM;
-
-	if (!color[4] && !color[12])
-		return 1; /* no color asked for */
-	kms_dev = nv_rs_modeset_get_dpy(f, device_handle, disp_handle, dpy_id, &ci);
-	if (!kms_dev)
-		return -EINVAL;
-	edid = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
-	if (edid) {
-		(void)kms_get_edid(kms_dev, ci.dpy_id, edid, NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
-		rc = nv_rs_modeset_output_color_valid(kms_dev, &ci, edid, edid_len, color, mt);
-		kfree(edid);
-	}
-	kms_close_device(kms_dev);
 	return rc;
 }
 
@@ -13991,7 +14015,13 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 					const struct nv_rs_kms_ioctl_params *p)
 {
 	u8 *req_buf = NULL;
-	u32 dev_h = 0, disp_h = 0, dpy_id = 0;
+	u8 *edid_buf = NULL;
+	char *info_buf = NULL;
+	u32 dev_h = 0, disp_h = 0, dpy_id = 0, edid_len = 0, core_class = 0;
+	u32 info_size = 0, info_len_written = 0;
+	u64 p_info = 0;
+	struct nv_rs_kms_connector_info ci;
+	struct nv_rs_kms_device *kms_dev;
 	struct nv_rs_nvkms_mode_timing mt;
 	u64 pclk_hz = 0;
 	u16 hv = 0, hss = 0, hse = 0, ht = 0, vv = 0, vss = 0, vse = 0, vt = 0;
@@ -14002,7 +14032,7 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	const u32 mode_at = abi == NV_RS_KMS_CLIENT_580 ? 0xc0u : 0xd0u;
 	const u32 req_len = mode_at + 0x60u;
 	const u32 reply_len = abi == NV_RS_KMS_CLIENT_620 ? 0x168u : 0x160u;
-	bool valid;
+	bool timings_valid, color_valid, valid;
 	int rc;
 
 	if (!p->address || p->size != req_len + reply_len)
@@ -14023,9 +14053,39 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 		kfree(req_buf);
 		return rc;
 	}
-	if (!nv_rs_modeset_has_disp(f, dev_h, disp_h)) {
+	rc = nvkms_parse_info_string_req(req_buf, req_len, &info_size, &p_info);
+	if (rc) {
+		kfree(req_buf);
+		return rc;
+	}
+	kms_dev = nv_rs_modeset_get_dpy(f, dev_h, disp_h, dpy_id, &ci);
+	if (!kms_dev) {
 		kfree(req_buf);
 		return -EINVAL;
+	}
+
+	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
+	if (!edid_buf) {
+		kfree(req_buf);
+		kms_close_device(kms_dev);
+		return -ENOMEM;
+	}
+	reply = kzalloc(reply_len, GFP_KERNEL);
+	if (!reply) {
+		kfree(edid_buf);
+		kfree(req_buf);
+		kms_close_device(kms_dev);
+		return -ENOMEM;
+	}
+	if (info_size > 0u) {
+		info_buf = kzalloc(info_size, GFP_KERNEL);
+		if (!info_buf) {
+			kfree(reply);
+			kfree(edid_buf);
+			kfree(req_buf);
+			kms_close_device(kms_dev);
+			return -ENOMEM;
+		}
 	}
 
 	/* Stock NvKmsValidateModeRequest: modeValidation at +12 (176 B), mode (NvKmsMode: 48 B
@@ -14065,22 +14125,42 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	if (req_buf[mode_at + 39u])
 		mt.flags |= 0x08u;
 
-	valid = (mt.pixel_clock_khz != 0u) &&
-		nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt);
-	rc = 1;
-	if (valid && abi != NV_RS_KMS_CLIENT_580)
-		rc = nv_rs_modeset_dpy_color_valid(f, dev_h, disp_h, dpy_id,
-						   req_buf + NV_RS_KMS_OUTPUT_COLOR_AT, &mt);
-	kfree(req_buf);
-	if (rc < 0)
-		return rc;
-	valid = valid && rc;
+	core_class = kms_dev->caps.core_channel_class;
+	(void)kms_get_edid(kms_dev, ci.dpy_id, edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len);
+	timings_valid = (mt.pixel_clock_khz != 0u) &&
+			nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt);
+	color_valid = true;
+	if (timings_valid && abi != NV_RS_KMS_CLIENT_580 &&
+	    (req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 4u] ||
+	     req_buf[NV_RS_KMS_OUTPUT_COLOR_AT + 12u]))
+		color_valid = nv_rs_modeset_output_color_valid(
+			kms_dev, &ci, edid_buf, edid_len,
+			req_buf + NV_RS_KMS_OUTPUT_COLOR_AT, &mt);
+	kms_close_device(kms_dev);
 
-	reply = kzalloc(reply_len, GFP_KERNEL);
-	if (!reply)
-		return -ENOMEM;
+	/* Exact 580/615/620 NvKmsValidateModeReply:
+	 * +0 valid(u8), +4 validSyncs(148 B), +152 infoStringLenWritten(u32),
+	 * +160 modeUsage(192 B). */
+	valid = timings_valid && color_valid;
 	reply[0] = valid ? 1u : 0u;
-	rc = copy_to_user((u8 __user *)(uintptr_t)p->address + req_len, reply, reply_len) ? -EFAULT : 0;
+	nvkms_fill_validate_reply_common(
+		reply, NVKMS_VAL_MODE_REP_VALID_SYNCS,
+		NVKMS_VAL_MODE_REP_INFO_LEN, NVKMS_VAL_MODE_REP_MODE_USAGE,
+		req_buf + 12u, edid_buf, edid_len, core_class, valid,
+		0u, 0u,
+		mt.pixel_clock_khz, mt.refresh_mhz,
+		mt.hdisplay, mt.hsync_start, mt.hsync_end, mt.htotal,
+		mt.vdisplay, mt.vsync_start, mt.vsync_end, mt.vtotal,
+		mt.flags, info_buf, info_size, false,
+		!timings_valid ? "Mode validation constraints failed" :
+				 "Requested output color is unsupported",
+		&info_len_written);
+
+	kfree(edid_buf);
+	kfree(req_buf);
+	rc = (int)nv_rs_modeset_copy_validate_reply(p->address, req_len, reply, reply_len,
+						    p_info, info_buf, info_len_written);
+	kfree(info_buf);
 	kfree(reply);
 	return rc;
 }
