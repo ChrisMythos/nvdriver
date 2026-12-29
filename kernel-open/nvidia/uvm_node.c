@@ -1012,9 +1012,7 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 
     if (!cpu_ptr || offset > PAGE_SIZE - sizeof(u64))
         return;
-    if (dev && !coherent)
-        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
-                                sizeof(u64), DMA_BIDIRECTIONAL);
+    nv_rs_uvm_sync_pt_for_cpu(dev_ptr, dma_addr, coherent, offset, sizeof(u64));
     smp_wmb();
     WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
     if (dev && !coherent)
@@ -1047,9 +1045,7 @@ static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dm
     bytes = (size_t)count * sizeof(u64);
     if (first_offset > PAGE_SIZE - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
         return;
-    if (dev && !coherent)
-        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + first_offset),
-                                bytes, DMA_BIDIRECTIONAL);
+    nv_rs_uvm_sync_pt_for_cpu(dev_ptr, dma_addr, coherent, first_offset, (u32)bytes);
     smp_wmb();
     dst = (u64 *)((u8 *)cpu_ptr + first_offset);
     if (vals) {
