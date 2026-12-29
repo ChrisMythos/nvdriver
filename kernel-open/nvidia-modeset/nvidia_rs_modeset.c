@@ -7863,7 +7863,7 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 	case NV_DRM_FMT_XBGR16161616F:
 		return 0xcaU;
 	default:
-		return 0xe6U; /* X8R8G8B8 */
+		return 0U;
 	}
 }
 
@@ -8705,12 +8705,18 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x
 static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commit,
 				       u32 *out_point_in, u32 *out_crop_wh)
 {
-	u32 src_x = commit->src_x;
-	u32 src_y = commit->src_y;
-	u32 src_w = commit->src_w ? commit->src_w : commit->fb_width;
-	u32 src_h = commit->src_h ? commit->src_h : commit->fb_height;
+	u32 src_x, src_y, src_w, src_h;
 
-	if (src_w == 0U || src_h == 0U ||
+	if (!commit || !out_point_in || !out_crop_wh)
+		return -EINVAL;
+	src_x = commit->src_x;
+	src_y = commit->src_y;
+	src_w = commit->src_w ? commit->src_w : commit->fb_width;
+	src_h = commit->src_h ? commit->src_h : commit->fb_height;
+
+	if (commit->fb_width == 0U || commit->fb_height == 0U ||
+	    commit->fb_width > 0xffffU || commit->fb_height > 0xffffU ||
+	    src_w == 0U || src_h == 0U ||
 	    src_x >= commit->fb_width || src_y >= commit->fb_height ||
 	    src_w > commit->fb_width - src_x || src_h > commit->fb_height - src_y ||
 	    src_x > 0xffffU || src_y > 0xffffU ||
@@ -8760,7 +8766,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
-	u32 crop_xy = 0U, crop_wh = 0U;
+	u32 crop_xy = 0U, crop_wh = 0U, hw_fmt = 0U;
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
@@ -8858,8 +8864,36 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
-	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))
-		return -EINVAL;
+	if (have_surface) {
+		/* Stock 580 nvkms-hal.c (ENTRY_NVD), nvkms-hw-flip.c (ValidateSurfaceSize),
+		 * nvkms-evo3.c (EvoValidateWindowFormat*), and nvkms-surface.c
+		 * (ValidatePlaneProperties): validate format, class-specific dimensions
+		 * (0x7fff on Volta NVC37E, 0xffff on Turing+ NVC57E..NVCC7E), crop rect,
+		 * 64B-aligned byte pitch <= 0x7ffc0 covering fb_width * bpp, 1KB offset
+		 * alignment (NV_SURFACE_OFFSET_ALIGNMENT_SHIFT = 10), and block-linear
+		 * storage modifier before modifying Core/Window state. */
+		u32 max_dim = (dev->caps.window_channel_class == 0xc37eU) ?
+			      0x7fffU : 0xffffU;
+		u32 bpp;
+
+		hw_fmt = nvdisp_fourcc_to_hw_fmt(dev->caps.window_channel_class,
+						 commit->fb_format);
+		if (hw_fmt == 0U ||
+		    commit->fb_width > max_dim || commit->fb_height > max_dim ||
+		    nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh) != 0)
+			return -EINVAL;
+		bpp = (hw_fmt == 0xe8U) ? 2U : ((hw_fmt == 0xcaU) ? 8U : 4U);
+		if (commit->fb_pitch == 0U || (commit->fb_pitch & 0x3fU) != 0U ||
+		    commit->fb_pitch > (0x1fffU << 6) ||
+		    (u64)commit->fb_pitch < (u64)commit->fb_width * bpp ||
+		    (commit->fb_offset & 0x3ffU) != 0U)
+			return -EINVAL;
+		if ((commit->fb_modifier >> 56) == 0x03ULL &&
+		    (commit->fb_modifier & 0x10ULL) != 0ULL &&
+		    ((commit->fb_modifier & 0xfULL) > 5U ||
+		     ((commit->fb_modifier >> 23) & 0x7ULL) != 0ULL))
+			return -EINVAL;
+	}
 	win_usable = kms_hw_window_usable(dev, head);
 	will_flip = win_usable && have_surface;
 	/* Only once: a later commit without a surface, such as a cursor change, does not need the window. */
@@ -9270,10 +9304,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 	/* 2. Program Window[head] channel surface geometry, format, storage & address (fast flip path). */
 	if (will_flip) {
-		u32 fmt = nvdisp_fourcc_to_hw_fmt(dev->caps.window_channel_class,
-						  commit->fb_format);
-		u32 wh = ((commit->fb_height & 0x7fffU) << 16) |
-			 (commit->fb_width & 0x7fffU);
+		u32 wh = ((commit->fb_height & 0xffffU) << 16) |
+			 (commit->fb_width & 0xffffU);
 		bool is_bl = (commit->fb_modifier == 0ULL) ? false :
 			     (((commit->fb_modifier >> 56) == 0x03ULL) ?
 			      ((commit->fb_modifier & 0x10ULL) != 0ULL) :
@@ -9303,7 +9335,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_STORAGE, storage);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_PARAMS, fmt);
+				NVDISP_WIN_SET_PARAMS, hw_fmt);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_PLANAR_STRG0,
 				(commit->fb_pitch >> 6) & 0x1fffU);

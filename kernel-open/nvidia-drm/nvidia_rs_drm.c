@@ -5500,13 +5500,23 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		}
 	}
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+		bool has_window = nv_rs_has_window(nv_dev);
 		u32 pitch = new_state->fb->pitches[0];
+		u32 max_dim = (nv_dev->caps.window_channel_class == 0xc37eU) ?
+			      0x7fffU : 0xffffU;
 
-		/* R580 ValidateSurfaceSize checks the byte pitch against
-		 * maxWidthInBytes. SET_PLANAR_STORAGE.PITCH has 13 bits
-		 * in units of 64 bytes, including block-linear GOBs. */
+		/* R580 ValidateSurfaceSize checks surface dimensions and byte pitch
+		 * against maxWidthInPixels / maxHeight / maxWidthInBytes, and
+		 * ValidatePlaneProperties enforces 1KB offset alignment
+		 * (NV_SURFACE_OFFSET_ALIGNMENT_SHIFT = 10). SET_PLANAR_STORAGE.PITCH
+		 * has 13 bits in units of 64 bytes, including block-linear GOBs. */
 		if (!nv_rs_pitch_aligned_64b(pitch) ||
-		    (nv_rs_has_window(to_nv_drm_dev(plane->dev)) && pitch > (0x1fffU << 6)))
+		    (has_window &&
+		     (pitch > (0x1fffU << 6) ||
+		      new_state->fb->width > max_dim ||
+		      new_state->fb->height > max_dim ||
+		      (new_state->fb->offsets[0] & 0x3ffU) != 0U)))
 			return -EINVAL;
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)

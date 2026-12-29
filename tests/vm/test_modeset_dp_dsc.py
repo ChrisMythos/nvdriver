@@ -4811,6 +4811,7 @@ int main(void) {{
                 c.primary_mem = shown ? fb : NULL;
                 c.fb_width = shown ? 1920U : 0U;
                 c.fb_height = shown ? 1080U : 0U;
+                c.fb_pitch = shown ? 1920U * 4U : 0U;
                 c.fb_format = !shown ? 0U : step == 1U ? 8U : 10U;
                 win_log_n = 0U;
                 trained = link_train_calls;
@@ -4847,13 +4848,14 @@ int main(void) {{
                 c.primary_mem = fb;
                 c.fb_width = 1920U;
                 c.fb_height = 1080U;
+                c.fb_pitch = 1920U * 4U;
                 fb_entry.scanout_vram_valid = 0U;
                 win_log_n = 0U;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
                 assert(win_log_n == 0U && kick_log_n == kicks && dev.core_put == core_put);
                 fb_entry.scanout_vram_valid = 1U;
                 c.primary_mem = NULL;
-                c.fb_width = c.fb_height = 0U;
+                c.fb_width = c.fb_height = c.fb_pitch = 0U;
             }}
             /* So does a disable and a modeset without a framebuffer: neither gives the window a surface. */
             c.enable = 0U;
@@ -4870,9 +4872,9 @@ int main(void) {{
                 armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
                 dev.num_heads = 4U;
-                c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0 && poll_sleeps == 0U); /* a flip does not wait */
-                c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+                c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
                 win_log_n = 0U;
                 mock_win_room_ok = false;
                 assert(kms_commit_head(&dev, &c) == -EBUSY && win_log_n == 0U && poll_sleeps == 0U);
@@ -4916,7 +4918,7 @@ int main(void) {{
                 struct nv_rs_kms_head_state *hs = &dev.heads[0];
 
                 core_pb_watch = &dev.core_pb;
-                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0 && !hs->hw_win_off && !hs->hw_win_off_unconfirmed);
                 c.enable = 0U;
                 clear_logs();
@@ -4969,12 +4971,12 @@ int main(void) {{
             /* A modeset that detaches a DSC head first: with a surface the reserved space is enough for the window-off
              * and the flip, without one the window is not turned off twice. */
             for (step = 0; step < 2U; step++) {{
-                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0);
                 dev.heads[0].hw_dsc_enabled = true;
                 dev.heads[0].hw_mode.hdisplay++;
                 if (step != 0U) {{
-                    c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+                    c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
                 }}
                 clear_logs();
                 assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
@@ -4991,7 +4993,7 @@ int main(void) {{
                    core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].d == 0x0fU);
             /* After a mode of this driver its window shows our surface, even if the next link training fails. */
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
-            c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+            c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
             assert(kms_commit_head(&dev, &c) == 0);
             c.fb_format = 8U;
             mock_link_train_ok = false;
@@ -5005,7 +5007,7 @@ int main(void) {{
                 assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
             }}
             dev.ca_boot_dpy = 0U;
-            c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+            c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
             armed_reg = NULL;
         }}
         /* a head without a window channel has nothing to turn off */

@@ -109,6 +109,7 @@ struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer {
     u32 width, height;
     u32 pitches[4];
+    u32 offsets[4];
     struct drm_gem_object *obj[4];
 };
 struct scatterlist { u64 len; };
@@ -164,6 +165,7 @@ static void drm_helper_mode_fill_fb_struct(struct drm_device *dev,
     fb->width = cmd->width;
     fb->height = cmd->height;
     memcpy(fb->pitches, cmd->pitches, sizeof(fb->pitches));
+    memcpy(fb->offsets, cmd->offsets, sizeof(fb->offsets));
 }
 static int drm_framebuffer_init(struct drm_device *dev,
                                 struct drm_framebuffer *fb,
@@ -499,6 +501,55 @@ int main(void) {
     assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
     fb.base.pitches[0] = 0U;
     assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+
+    /* 7. Primary plane 1KB offset alignment (NV_SURFACE_OFFSET_ALIGNMENT_SHIFT = 10)
+     *    and class-specific max surface dimensions (0x7fff on Volta C37E, 0xffff on others). */
+    fb.base.pitches[0] = 15360U;
+    fb.base.width = 3840U;
+    fb.base.height = 2160U;
+    ps.src_w = 1920U << 16;
+    ps.src_h = 1080U << 16;
+    fb.base.offsets[0] = 0U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    fb.base.offsets[0] = 1024U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    fb.base.offsets[0] = 4096U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    fb.base.offsets[0] = 512U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    fb.base.offsets[0] = 256U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    fb.base.offsets[0] = 64U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    fb.base.offsets[0] = 1023U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    /* Virtual display (window_channel_class == 0) has no hardware window check. */
+    dev.nv.caps.window_channel_class = 0U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    fb.base.offsets[0] = 0U;
+
+    /* Volta C37E rejects fb->width / fb->height >= 32768; Turing+/EVO2 accept up to 65535
+     * and reject >= 65536. */
+    dev.nv.caps.window_channel_class = 0xc37eU;
+    fb.base.width = 0x7fffU; fb.base.height = 1080U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    fb.base.width = 0x8000U; fb.base.height = 1080U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    fb.base.width = 1920U; fb.base.height = 0x8000U;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+
+    const u32 wide_classes[] = { 0x917cU, 0x927cU, 0xc57eU, 0xc67eU, 0xc97eU, 0xca7eU };
+    for (size_t i = 0; i < ARRAY_SIZE(wide_classes); i++) {
+        dev.nv.caps.window_channel_class = wide_classes[i];
+        fb.base.width = 0x8000U; fb.base.height = 1080U;
+        assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+        fb.base.width = 0xffffU; fb.base.height = 0xffffU;
+        assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+        fb.base.width = 0x10000U; fb.base.height = 1080U;
+        assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+        fb.base.width = 1920U; fb.base.height = 0x10000U;
+        assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    }
     return 0;
 }
 """

@@ -38,7 +38,7 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { u32 width, height, pitches[4]; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { u32 width, height, pitches[4], offsets[4]; struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
@@ -81,6 +81,7 @@ static void nv_rs_kms_exit(int idx) { (void)idx; }
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) do { \
     (fb)->width = (cmd)->width; (fb)->height = (cmd)->height; \
     (fb)->pitches[0] = (cmd)->pitches[0]; \
+    (fb)->offsets[0] = (cmd)->offsets[0]; \
 } while (0)
 #define drm_framebuffer_init(dev, fb, funcs) 0
 #define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
