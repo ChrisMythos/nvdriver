@@ -2039,7 +2039,7 @@ struct CtaSliceRef {
 
 impl CtaSliceRef {
     fn phys(self, extensions: &[[u8; 128]]) -> &[u8] {
-        &extensions[usize::from(self.blk_idx)][usize::from(self.start)..127]
+        &extensions[usize::from(self.blk_idx)][usize::from(self.start)..]
     }
 
     fn exact(self, extensions: &[[u8; 128]]) -> &[u8] {
@@ -2050,11 +2050,13 @@ impl CtaSliceRef {
 
 /// Bounded retained state of one stock `NVT_EDID_CEA861_INFO` destination (`ext861`,
 /// `ext861_2`, or `ext_displayid20.cta.cta861_info`): standalone CTA extensions call
-/// `reset()` before parsing (`nvt_edidext_861.c:1671`), whereas embedded DisplayID Tag `0x81`
-/// blocks preserve `svd_src` / `y420_src` unless that block kind appears and preserve
-/// `total_vsdb` when a short vendor block returns an error after overwriting earlier slots.
+/// `reset()` only after header validation succeeds (`nvt_edidext_861.c:1653-1675`), whereas
+/// embedded DisplayID Tag `0x81` blocks preserve `svd_src` / `y420_src` unless that block kind
+/// appears and preserve `total_vsdb` when a short vendor block returns an error after
+/// overwriting earlier slots.
 #[derive(Clone, Copy)]
 struct CtaLimitsDest {
+    revision: u8,
     svd_src: Option<CtaSliceRef>,
     y420_src: Option<CtaSliceRef>,
     vsdb_slots: [Option<CtaSliceRef>; 4],
@@ -2064,6 +2066,7 @@ struct CtaLimitsDest {
 impl CtaLimitsDest {
     const fn empty() -> Self {
         Self {
+            revision: 0,
             svd_src: None,
             y420_src: None,
             vsdb_slots: [None; 4],
@@ -2073,6 +2076,21 @@ impl CtaLimitsDest {
 
     fn reset(&mut self) {
         *self = Self::empty();
+    }
+
+    fn update_from_displayid_block(
+        &mut self,
+        extensions: &[[u8; 128]],
+        blk_idx: usize,
+        payload_off: usize,
+        db_len: usize,
+    ) -> CtaScanResult {
+        let col = CtaSliceRef {
+            blk_idx: blk_idx as u8,
+            start: (5 + payload_off) as u8,
+            len: db_len as u8,
+        };
+        self.update_from_collection(extensions, col)
     }
 
     fn update_from_collection(
@@ -2199,14 +2217,14 @@ fn walk_cta_limits_blocks<'a>(
                 video_index += take;
                 i += take;
             }
-            1 => {
-                let entries = (payload / 3).min(NVT_CEA861_AUDIO_MAX_DESCRIPTOR - audio_index);
-                audio_index += entries;
-                i += entries * 3;
-            }
-            4 => {
-                let entries = (payload / 3).min(NVT_CEA861_SPEAKER_MAX_DESCRIPTOR - speaker_index);
-                speaker_index += entries;
+            1 | 4 => {
+                let (idx, cap) = if tag == 1 {
+                    (&mut audio_index, NVT_CEA861_AUDIO_MAX_DESCRIPTOR)
+                } else {
+                    (&mut speaker_index, NVT_CEA861_SPEAKER_MAX_DESCRIPTOR)
+                };
+                let entries = (payload / 3).min(cap - *idx);
+                *idx += entries;
                 i += entries * 3;
             }
             3 => {
@@ -2409,42 +2427,38 @@ fn limits_emit_from_cta_dest(
     overflow
 }
 
-/// Stock CTA-861 limits order (`nvt_edid.c:1042-1087`, `nvt_edidext_861.c:567-593,630-698,861-961`):
-/// resets destination `ext861`/`ext861_2`, parses the collection (if rev >= 3 and offset > 4),
-/// emits ordinary SVDs -> Y420-only SVDs -> CTA DTDs (stopping at first zero clock).
+/// Stock CTA-861 limits order (`nvt_edid.c:1039-1087`, `nvt_edidext_861.c:560-593,630-698,
+/// 861-961,1653-1695`): updates destination `ext861`/`ext861_2` only when `get861ExtInfo` header
+/// validation succeeds (retaining prior destination state on header failure, e.g. beyond the
+/// declared span via HF-EEODB), emits SVDs when the retained revision >= 3, and then parses
+/// extension DTDs independently whenever `blk[1] != 0 && blk[2] != 0`.
 #[inline(never)]
 fn limits_collect_cta_block(
     extensions: &[[u8; 128]],
     blk_idx: usize,
     dest: &mut CtaLimitsDest,
     acc: &mut SyncLimitsAcc,
-) -> CtaScanResult {
+) -> Option<u8> {
     let blk = &extensions[blk_idx];
-    if !cta_ext_header_valid(blk) {
-        return CtaScanResult {
-            ok: false,
-            hfeeodb: None,
-        };
+    let mut hfeeodb = None;
+    if cta_ext_header_valid(blk) {
+        dest.reset();
+        dest.revision = blk[1];
+        if blk[1] >= 3 && blk[2] > 4 {
+            let col = CtaSliceRef {
+                blk_idx: blk_idx as u8,
+                start: 4,
+                len: blk[2] - 4,
+            };
+            hfeeodb = dest.update_from_collection(extensions, col).hfeeodb;
+        }
     }
-    dest.reset();
-    let scan = if blk[1] >= 3 && blk[2] > 4 {
-        let col = CtaSliceRef {
-            blk_idx: blk_idx as u8,
-            start: 4,
-            len: blk[2] - 4,
-        };
-        let res = dest.update_from_collection(extensions, col);
+    if dest.revision >= 3 {
         let _ = limits_emit_from_cta_dest(extensions, dest, acc.collected > 0, false, |m| {
             limits_push_immediate(acc, m)
         });
-        res
-    } else {
-        CtaScanResult {
-            ok: true,
-            hfeeodb: None,
-        }
-    };
-    if blk[2] >= 4 {
+    }
+    if blk[1] != 0 && blk[2] != 0 {
         let mut off = usize::from(blk[2]);
         while off + 18 < 128 {
             if crate::le::idx::u16(&blk[off..off + 2], 0) == 0 {
@@ -2458,7 +2472,7 @@ fn limits_collect_cta_block(
             off += 18;
         }
     }
-    scan
+    hfeeodb
 }
 
 #[inline(never)]
@@ -2594,12 +2608,9 @@ fn limits_collect_displayid13_block(
                 }
             }
             0x81 => {
-                let col = CtaSliceRef {
-                    blk_idx: blk_idx as u8,
-                    start: (5 + payload_off) as u8,
-                    len: db_len as u8,
-                };
-                let _ = ext861.update_from_collection(extensions, col);
+                ext861.revision = db_rev;
+                let _ =
+                    ext861.update_from_displayid_block(extensions, blk_idx, payload_off, db_len);
                 let _ =
                     limits_emit_from_cta_dest(extensions, ext861, acc.collected > 0, false, |m| {
                         limits_push_immediate(acc, m)
@@ -2670,13 +2681,10 @@ fn limits_collect_displayid20_section(
                     }
                 }
                 0x81 => {
-                    let col = CtaSliceRef {
-                        blk_idx: blk_idx as u8,
-                        start: (5 + payload_off) as u8,
-                        len: db_len as u8,
-                    };
-                    let scan = did20_cta.update_from_collection(extensions, col);
-                    if !scan.ok {
+                    if !did20_cta
+                        .update_from_displayid_block(extensions, blk_idx, payload_off, db_len)
+                        .ok
+                    {
                         return DisplayId20SectionOutcome::SectionErr;
                     }
                     if limits_emit_from_cta_dest(extensions, did20_cta, *staged > 0, true, |m| {
@@ -2895,12 +2903,12 @@ pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
             0x02 => {
                 let slot = usize::from(cta_seen > 0);
                 cta_seen += 1;
-                let scan =
+                let hfeeodb =
                     limits_collect_cta_block(all_extensions, idx, &mut cta_dests[slot], &mut acc);
                 if idx == 0
                     && base[18] == 1
                     && base[19] == 3
-                    && let Some(override_cnt) = scan.hfeeodb
+                    && let Some(override_cnt) = hfeeodb
                 {
                     ext_limit = usize::from(override_cnt).min(all_extensions.len());
                 }
@@ -5771,12 +5779,37 @@ mod tests {
             extract_edid_sync_limits(&prog_wrap),
             Some([67_500, 93_750, 14_544, 60_000])
         );
-        // cmd-7 shares parse_dtd_raw(), so this selectable progressive DTD also reports 14,544 mHz.
+        // cmd-7 shares parse_dtd_raw(), so this selectable progressive DTD also reports 14,544 mHz
+        // and stays distinct in duplicate suppression from a matching DisplayID Type VII at 14,648 mHz.
         assert_eq!(validate_mode_index_from_edid(&prog_wrap, 1, &mut mode), 0);
         assert_eq!(
             (mode.hdisplay, mode.vdisplay, mode.refresh_mhz),
             (3200, 3200, 14_544)
         );
+        let prog_did20_t7: [u8; 20] = [
+            0xbf, 0x27, 0x09, 0x00, 0x7f, 0x0c, 0x7f, 0x0c, 0x57, 0x80, 0x2b, 0x00, 0x7f, 0x0c,
+            0x7f, 0x0c, 0x03, 0x80, 0x04, 0x00,
+        ];
+        let mut prog_pair_did20 = [0u8; 128];
+        prog_pair_did20[0..8].copy_from_slice(&[0x70, 0x20, 0x79, 0x02, 0x00, 0x22, 0x00, 0x14]);
+        prog_pair_did20[8..28].copy_from_slice(&prog_did20_t7);
+        finalize_did20_block(&mut prog_pair_did20);
+        let mut prog_pair = [0u8; 256];
+        prog_pair[..128].copy_from_slice(&prog_wrap);
+        prog_pair[126] = 1;
+        update_block_checksum((&mut prog_pair[..128]).try_into().unwrap());
+        prog_pair[128..256].copy_from_slice(&prog_pair_did20);
+        assert_eq!(validate_mode_index_from_edid(&prog_pair, 1, &mut mode), 0);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay, mode.refresh_mhz),
+            (3200, 3200, 14_544)
+        );
+        assert_eq!(validate_mode_index_from_edid(&prog_pair, 2, &mut mode), 0);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay, mode.refresh_mhz),
+            (3200, 3200, 14_648)
+        );
+        assert_eq!(validate_mode_index_from_edid(&prog_pair, 3, &mut mode), 1);
 
         // 25. DisplayID 2.0 Y420 break-on-success (recheck 6 Finding 1):
         //     - 70 20 79 02 00 81 00 06 41 1F E3 0E 5F 60 stages VIC 31 + Y420 VIC 95 and stops
@@ -5986,6 +6019,59 @@ mod tests {
         assert_eq!(
             extract_edid_sync_limits(&did20_short_vsdb_edid),
             Some([67_500, 67_500, 60_000, 60_000])
+        );
+
+        // 31. Invalid CTA header reached through EDID 1.3 HF-EEODB retains destination state and
+        //     checks extension DTDs independently (recheck 7 Finding 1):
+        //     - 1024-byte EDID 1.3 (byte 126 = 1): Ext 1 E2 78 07, Ext 2 41 1F, Ext 3 02 00 00 00
+        //       (retains ext861_2 -> re-emits VIC 31), Ext 4-6 125 VTB STs (total 128), Ext 7
+        //       720p60 DisplayID 2.0 Type VII -> deferred transfer overflows -> None.
+        let mut eeodb_bad_cta = [0u8; 1024];
+        eeodb_bad_cta[..128].copy_from_slice(&eeodb_edid[..128]);
+        eeodb_bad_cta[128..135].copy_from_slice(&[0x02, 0x03, 0x07, 0x00, 0xe2, 0x78, 0x07]);
+        update_block_checksum((&mut eeodb_bad_cta[128..256]).try_into().unwrap());
+        eeodb_bad_cta[256..262].copy_from_slice(&[0x02, 0x03, 0x06, 0x00, 0x41, 0x1f]);
+        update_block_checksum((&mut eeodb_bad_cta[256..384]).try_into().unwrap());
+        eeodb_bad_cta[384..388].copy_from_slice(&[0x02, 0x00, 0x00, 0x00]);
+        update_block_checksum((&mut eeodb_bad_cta[384..512]).try_into().unwrap());
+        fill_vtb_std_blocks(&mut eeodb_bad_cta, &[(4, 61), (5, 61), (6, 3)], None);
+        eeodb_bad_cta[896..1024].copy_from_slice(&did20_full);
+        assert_eq!(extract_edid_sync_limits(&eeodb_bad_cta), None);
+
+        //     - Control: HF-EEODB count 2 with Ext 2 `02 03 03` + 720p50 DTD at offset 3 parses
+        //       the DTD independently -> [37,500, 67,500, 50,000, 60,000]; the same `02 03 03`
+        //       inside the declared byte-126 span still fails strong validation -> None.
+        let mut eeodb_off3_dtd = [0u8; 384];
+        eeodb_off3_dtd[..256].copy_from_slice(&eeodb_edid[..256]);
+        eeodb_off3_dtd[256..259].copy_from_slice(&[0x02, 0x03, 0x03]);
+        eeodb_off3_dtd[259..277].copy_from_slice(&vtb_edid[133..151]);
+        update_block_checksum((&mut eeodb_off3_dtd[256..384]).try_into().unwrap());
+        assert_eq!(
+            extract_edid_sync_limits(&eeodb_off3_dtd),
+            Some([37_500, 67_500, 50_000, 60_000])
+        );
+        let mut declared_off3_dtd = [0u8; 256];
+        declared_off3_dtd[..128].copy_from_slice(&eeodb_edid[..128]);
+        declared_off3_dtd[128..256].copy_from_slice(&eeodb_off3_dtd[256..384]);
+        assert_eq!(extract_edid_sync_limits(&declared_off3_dtd), None);
+
+        // 32. DisplayID 1.3 embedded CTA final-byte SVD at bytes 126..=127 (recheck 7 Finding 2):
+        //     70 13 7A 02 00 81 03 77 01 A5 + zeros 10..125 + 41 1F at 126..127 (byte sum 768)
+        //     -> [56,250, 67,500, 50,000, 60,000].
+        let mut did13_end_svd = [0u8; 256];
+        did13_end_svd[..128].copy_from_slice(&vtb_edid[..128]);
+        did13_end_svd[128..138]
+            .copy_from_slice(&[0x70, 0x13, 0x7a, 0x02, 0x00, 0x81, 0x03, 0x77, 0x01, 0xa5]);
+        did13_end_svd[254..256].copy_from_slice(&[0x41, 0x1f]);
+        assert_eq!(
+            did13_end_svd[128..256]
+                .iter()
+                .fold(0u8, |a, &b| a.wrapping_add(b)),
+            0
+        );
+        assert_eq!(
+            extract_edid_sync_limits(&did13_end_svd),
+            Some([56_250, 67_500, 50_000, 60_000])
         );
     }
 }
