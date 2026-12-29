@@ -1685,6 +1685,128 @@ fn s5_pool_empty_falls_back_to_sysmem_remote_map_and_refill_kick() {
 }
 
 #[test]
+fn s5_plan_masks_copied_counts_zero_and_copy_pages() {
+    let full = PageMask::of_region(BlockRegion::new(0, PAGES_PER_BLOCK));
+
+    // Empty masks report zero copied pages, even when non-CE masks are populated.
+    let mut masks = PlanMasks::empty();
+    assert_eq!(masks.copied(), 0);
+    masks.cpu_unmap = full;
+    masks.gpu_revoke = full;
+    masks.residency_migrated = full;
+    masks.gpu_map_vid = full;
+    masks.gpu_map_sys = full;
+    masks.cpu_insert = full;
+    assert_eq!(masks.copied(), 0);
+
+    // Partial zero-only mask spanning multiple u64 words.
+    masks.clear_in_place();
+    for page in [0, 63, 64, 191, 511] {
+        masks.zero_pages.set(page);
+    }
+    assert_eq!(masks.copied(), 5);
+
+    // Partial copy-only mask.
+    masks.clear_in_place();
+    masks.copy_pages = PageMask::of_region(BlockRegion::new(10, 47));
+    assert_eq!(masks.copied(), 37);
+
+    // Disjoint zero + copy masks sum cleanly.
+    masks.zero_pages = PageMask::of_region(BlockRegion::new(100, 220));
+    assert_eq!(masks.copied(), 37 + 120);
+
+    // Full block via zero_pages only, copy_pages only, and a 50/50 split.
+    masks.clear_in_place();
+    masks.zero_pages = full;
+    assert_eq!(masks.copied(), PAGES_PER_BLOCK as u32);
+
+    masks.clear_in_place();
+    masks.copy_pages = full;
+    assert_eq!(masks.copied(), PAGES_PER_BLOCK as u32);
+
+    masks.clear_in_place();
+    masks.zero_pages = PageMask::of_region(BlockRegion::new(0, 256));
+    masks.copy_pages = PageMask::of_region(BlockRegion::new(256, PAGES_PER_BLOCK));
+    assert_eq!(masks.copied(), PAGES_PER_BLOCK as u32);
+
+    masks.clear_in_place();
+    assert_eq!(masks.copied(), 0);
+}
+
+#[test]
+fn s5_plan_make_resident_gpu_masks_copied_matches_ce_writes() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: SlotState::Empty,
+        target_mapped: false,
+        is_fault_service: false,
+        can_sys_2m: true,
+    };
+    let mut masks = PlanMasks::empty();
+
+    // Already GPU-resident (needs VID map only, zero CE writes): copied() is 0 despite 512 mapped pages.
+    let mut gpu_only = BlockResidency::empty();
+    gpu_only.vram_chunk = Some(VramChunk::new(0, 1, 0x1000_0000));
+    gpu_only.gpu_resident = live;
+    assert_eq!(gpu_only.check_invariants(), Ok(()));
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &gpu_only, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.gpu_map_vid.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(masks.copied(), 0);
+
+    // Partial target: 128 already in VRAM, 64 on CPU (copied), 32 nowhere (zeroed).
+    let mut mixed = BlockResidency::empty();
+    mixed.vram_chunk = Some(VramChunk::new(0, 2, 0x1020_0000));
+    mixed.has_cpu_chunk = true;
+    mixed.gpu_resident = PageMask::of_region(BlockRegion::new(0, 128));
+    mixed.cpu_resident = PageMask::of_region(BlockRegion::new(128, 192));
+    assert_eq!(mixed.check_invariants(), Ok(()));
+    let target = PageMask::of_region(BlockRegion::new(0, 224));
+    let plan = plan_make_resident_gpu(&blk, &live, &target, &mixed, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.gpu_map_vid.weight(), 224);
+    assert_eq!(masks.copy_pages.weight(), 64);
+    assert_eq!(masks.zero_pages.weight(), 32);
+    assert_eq!(masks.copied(), 96);
+
+    // Full block zeroed from nowhere.
+    let empty_state = BlockResidency::empty();
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &empty_state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.zero_pages.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(masks.copy_pages.weight(), 0);
+    assert_eq!(masks.copied(), PAGES_PER_BLOCK as u32);
+
+    // Full block copied from CPU.
+    let mut cpu_only = BlockResidency::empty();
+    cpu_only.has_cpu_chunk = true;
+    cpu_only.cpu_chunk_order9 = true;
+    cpu_only.cpu_resident = live;
+    assert_eq!(cpu_only.check_invariants(), Ok(()));
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &cpu_only, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.zero_pages.weight(), 0);
+    assert_eq!(masks.copy_pages.weight(), PAGES_PER_BLOCK as u32);
+    assert_eq!(masks.copied(), PAGES_PER_BLOCK as u32);
+
+    // Full block split between CPU-resident (copied) and nowhere (zeroed).
+    let mut split = BlockResidency::empty();
+    split.has_cpu_chunk = true;
+    split.cpu_chunk_order9 = true;
+    split.cpu_resident = PageMask::of_region(BlockRegion::new(0, 200));
+    assert_eq!(split.check_invariants(), Ok(()));
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &split, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.copy_pages.weight(), 200);
+    assert_eq!(masks.zero_pages.weight(), 312);
+    assert_eq!(masks.copied(), PAGES_PER_BLOCK as u32);
+}
+
+#[test]
 fn s5_plan_make_resident_cpu_skips_zero_when_copied_and_sigbuses_on_invalid_or_lost() {
     let g = geometry(0x7f00_0000_0000, 2 * MIB);
     let blk = g.block(0).unwrap();

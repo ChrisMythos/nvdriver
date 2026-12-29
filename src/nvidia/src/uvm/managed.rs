@@ -2584,6 +2584,11 @@ pub struct PlanMasks {
 }
 
 impl PlanMasks {
+    /// How many pages the copy engine writes in video memory.
+    pub fn copied(&self) -> u32 {
+        self.zero_pages.weight() + self.copy_pages.weight()
+    }
+
     pub const fn empty() -> Self {
         Self {
             cpu_unmap: PageMask::empty(),
