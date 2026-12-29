@@ -15721,13 +15721,23 @@ mod scrub_wait_tests {
         with_lock(|| {
             let u0 = UNLOCKS.get();
             // SAFETY: `with_lock` holds the node lock once and `test.node`/`top` are live for this call.
-            rc = unsafe { with_unlocked_owed_ctrl(test.node, (top.as_mut_ptr(), top.len()), || 11) };
+            rc = unsafe {
+                with_unlocked_owed_ctrl(
+                    test.node,
+                    (top.as_mut_ptr(), top.len()),
+                    (ptr::null_mut(), 0),
+                    false,
+                    |sink| {
+                        assert!(sink.is_some());
+                        11
+                    },
+                )
+            };
             inner_unlocks = UNLOCKS.get() - u0;
         });
         assert_eq!(rc, 11);
         assert_eq!(inner_unlocks, 0, "no unlock inside wrapper when nothing was stashed");
         assert_eq!(UNLOCKS.get() - before, 1, "only with_lock's own unlock");
-        assert!(crate::gsp_route::take_owed_ctrl().is_none());
     }
 }
 
@@ -18349,6 +18359,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
 ) -> i32 {
     // SAFETY: The caller holds the node mutex and supplies live kernel buffers as documented.
     unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        let run_owed = |owed_sink: Option<&mut crate::gsp_route::OwedCtrlSink>| {
+            execute(
+                node, owner, file_owner, admin, control_node, gpu_access, escape, top, top_length, params, params_length, nested, nested_length, writes, write_count, os_desc, build_major, owed_sink,
+            )
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        let run = || run_owed(None);
+        #[cfg(nv_rs_edu_guest)]
         let run = || {
             execute(
                 node, owner, file_owner, admin, control_node, gpu_access, escape, top, top_length, params, params_length, nested, nested_length, writes, write_count, os_desc, build_major,
@@ -18360,11 +18379,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let evict = |short, most| evict_mapped(short, most);
                 return with_mapped_eviction(node, (top, top_length), (params, params_length), run, evict);
             }
-            let result = if is_owed_perf_ctrl(top, top_length) {
-                with_unlocked_owed_ctrl(node, (top, top_length), run)
-            } else {
-                run()
-            };
+            if is_owed_perf_ctrl(top, top_length) {
+                // stock divergence SD-4864: `note_context_ready` is tied to the owed enable's
+                // validated reconciliation (or runs synchronously when no owed RPC was started).
+                return with_unlocked_owed_ctrl(
+                    node,
+                    (top, top_length),
+                    (params, params_length),
+                    true,
+                    run_owed,
+                );
+            }
+            let result = run();
             if result == 0 {
                 note_context_ready(node, (top, top_length), (params, params_length));
             }
@@ -18377,7 +18403,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         if escape == nv_rs_core::rmapi::escape::RM_CONTROL {
             if is_owed_perf_ctrl(top, top_length) {
-                return with_unlocked_owed_ctrl(node, (top, top_length), run);
+                // stock divergence SD-4864
+                return with_unlocked_owed_ctrl(
+                    node,
+                    (top, top_length),
+                    (params, params_length),
+                    false,
+                    run_owed,
+                );
             }
             if nv_rs_rmapi_lock_park_enabled() {
                 return with_unlocked_control_wait(node, (top, top_length), run);
@@ -18526,7 +18559,7 @@ unsafe fn is_owed_perf_ctrl(top: *const u8, top_length: usize) -> bool {
 /// `run` for userspace `0x2080_200a` (`PERF_BOOST`) and `0x0080_1909` (`PERF_CUDA_LIMIT_SET_CONTROL`):
 /// pushes the GSP-RM RPC under `nv_rs_rmapi_lock`, then yields the lock in `pause_without_lock`
 /// while waiting for GSP-RM's reply so other RM calls (`GPU_GET_ID`, allocations, frees) do not
-/// stall behind the multi-millisecond P-state transition.
+/// stall behind the multi-millisecond P-state transition (stock divergence SD-4864).
 ///
 /// # Safety
 /// As [`with_unlocked_scrub_wait`].
@@ -18535,35 +18568,38 @@ unsafe fn is_owed_perf_ctrl(top: *const u8, top_length: usize) -> bool {
 unsafe fn with_unlocked_owed_ctrl(
     node: *mut Node,
     top: (*mut u8, usize),
-    run: impl Fn() -> i32,
+    params: (*mut u8, usize),
+    evict_mapped: bool,
+    run: impl Fn(Option<&mut crate::gsp_route::OwedCtrlSink>) -> i32,
 ) -> i32 {
-    struct OwedCtrlGuard;
-    impl Drop for OwedCtrlGuard {
-        fn drop(&mut self) {
-            crate::gsp_route::allow_owed_ctrl(false);
-        }
-    }
-    use crate::ga10x_gsp::{poll_pausing, RPC_TIMEOUT_US};
+    use crate::ga10x_gsp::poll_pausing_until;
     // SAFETY: caller holds `nv_rs_rmapi_lock` once, no other lock, and no reference into `node`;
     // `pause_without_lock` unlocks, sleeps 20 us, and re-locks with no Rust borrows live.
     unsafe {
         if !valid(node) || top.0.is_null() || top.1 < 32 {
-            return run();
+            let result = run(None);
+            if evict_mapped && result == 0 {
+                note_context_ready(node, top, params);
+            }
+            return result;
         }
-        crate::gsp_route::allow_owed_ctrl(true);
-        let result = {
-            let _guard = OwedCtrlGuard;
-            run()
+        let mut sink = crate::gsp_route::OwedCtrlSink {
+            evict_mapped,
+            owed: None,
         };
-        let Some(owed) = crate::gsp_route::take_owed_ctrl() else {
+        let result = run(Some(&mut sink));
+        let Some(owed) = sink.owed.take() else {
+            if evict_mapped && result == 0 {
+                note_context_ready(node, top, params);
+            }
             return result;
         };
-        let (gpu, seq) = (owed.gpu(), owed.seq());
+        let (gpu, ticket, deadline_ns) = (owed.gpu(), owed.ticket(), owed.deadline_ns());
         let mut reply: Option<Result<u32, i32>> = None;
-        let done = poll_pausing(
-            RPC_TIMEOUT_US,
+        let done = poll_pausing_until(
+            deadline_ns,
             || {
-                reply = crate::gsp_route::poll_owed_ctrl(gpu, seq);
+                reply = crate::gsp_route::poll_owed_ctrl(gpu, ticket);
                 reply.is_some()
             },
             || pause_without_lock(),
@@ -18571,7 +18607,7 @@ unsafe fn with_unlocked_owed_ctrl(
         let final_reply = if done {
             reply.unwrap_or(Err(crate::ga10x_gsp::ENODEV))
         } else {
-            crate::gsp_route::timeout_owed_ctrl(gpu, seq)
+            crate::gsp_route::timeout_owed_ctrl(gpu, ticket)
         };
         crate::gsp_route::finish_owed_ctrl(&mut *node, owed, final_reply, block(top.0, top.1));
         result
@@ -19008,6 +19044,7 @@ pub(crate) unsafe fn finish_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
 }
 
 /// [`nv_rs_rmapi_execute`] once.
+#[allow(clippy::too_many_arguments)]
 unsafe fn execute(
     node: *mut Node,
     owner: u64,
@@ -19026,6 +19063,7 @@ unsafe fn execute(
     write_count: *mut u32,
     os_desc: *mut OsDescPin,
     build_major: *mut u32,
+    #[cfg(not(nv_rs_edu_guest))] owed_sink: Option<&mut crate::gsp_route::OwedCtrlSink>,
 ) -> i32 {
     // SAFETY: Caller holds the RMAPI node lock, passes a valid initialized `node` (checked below),
     // valid kernel-copied input/output buffers for the declared lengths, and valid `writes`,
@@ -19150,6 +19188,7 @@ unsafe fn execute(
                     top,
                     params_slice,
                     block(nested, nested_length),
+                    owed_sink,
                 ) {
                     return v;
                 }

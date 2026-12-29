@@ -734,7 +734,8 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 runs a control with `RMCTRL_FLAGS_API_LOCK_READONLY` (0x100) or `ROUTE_TO_PHYSICAL` (0x40)
   under its API lock in READ mode (`_rmapiControlGetLockAccess`, `RmRouteToPhysicalLockBypass`). While GSP-RM answers,
   other readers run; an allocation or a free waits.
-- **nvdriver:** by default every control keeps the one node lock while it waits. With the module parameter
+- **nvdriver:** by default every control except the two clock/perf controls of SD-4864 keeps the one node lock while it
+  waits. With the module parameter
   `lock_park=1` a control of the list `PARKED_CONTROLS` keeps it for up to 1 ms, or 50 us when somebody wants it, and
   then gives it to anybody, writers too. After the reply it runs again from the start, with every check made anew, and
   takes the reply in place of sending. The list holds one control, `0x2080a0d1`. A control may join it only if
@@ -753,6 +754,43 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/ga10x_gsp.rs` (`park_send`, `park_over`, `park_collect`), `src/nvidia/src/rmapi/server.rs`
   (`PARKED_CONTROLS`).
 - **Status:** open, off by default. The numbers are from an older local version on one RTX 3090, not from this one.
+
+### SD-4864: `PERF_CUDA_LIMIT_SET_CONTROL` and `PERF_BOOST` wait for GSP-RM without the RM API node's lock
+
+- **Stock:** 580.178.04 exports `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`, flags `0x118`,
+  `src/nvidia/generated/g_device_nvoc.c:916-921`) and `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080_200a`, flags `0x10318`,
+  `src/nvidia/generated/g_subdevice_nvoc.c:6944-6949`). Both carry `RMCTRL_FLAGS_API_LOCK_READONLY` (`0x100`,
+  `src/nvidia/inc/kernel/rmapi/control.h:247`). `_rmapiControlGetLockAccess`
+  (`src/nvidia/src/kernel/rmapi/control.c:912-941`) selects `LOCK_ACCESS_READ` where supported and `LOCK_ACCESS_WRITE`
+  otherwise, so concurrent readers may run while writers (allocations and frees) wait. Both handlers invoke physical
+  `Control` synchronously: `deviceCtrlCmdKPerfCudaLimitSetControl_IMPL`
+  (`src/nvidia/src/kernel/gpu/perf/kern_cuda_limit.c:116-136`) updates the device refcount and synchronously sends
+  `0x0080_2009` on `0 <-> 1` transitions (returning the physical status directly without explicit local rollback), and
+  `kperfBoostSet_IMPL` (`src/nvidia/src/kernel/gpu/perf/kern_perf_boost.c:72-94`) synchronously sends `0x2080_0a9a`.
+- **nvdriver:** by default on both the 580 MSGQ and 615+/620 GMCAPI transports (including when `gtt_evict_mapped=1`),
+  userspace `0x0080_1909` (`0 <-> 1` transitions) and `0x2080_200a` publish their internal GSP-RM RPC into a single
+  per-GPU `OwedReply` slot (mutually exclusive with SD-3145's `parked` slot) keyed by a monotonic host ticket and
+  absolute submission deadline, then yield `nv_rs_rmapi_lock` while polling. Writers—including allocations and
+  frees—are admitted during the wait. Same-object callers, device/client teardowns, and sleep boost pauses drain and
+  reconcile the in-flight request synchronously in FIFO order before proceeding; an occupied slot falls back
+  synchronously under the lock; kernel RM ops, sleep pause/resume boosts, and teardown disables stay synchronous.
+  Mapped-eviction `context_ready` publication uses the pre-enable memory handle boundary and validated original object
+  instance, and firmware `NOT_SUPPORTED` on `0x0080_2009` applies the existing native fallback once for a still-live
+  validated original object across free, busy, and drained paths.
+- **Why:** both controls trigger multi-millisecond P-state/clock transitions in GSP-RM (2–10 ms) and accounted for
+  65.3% of >1 ms RM API lock stalls during context churn on desktop GPUs, blocking unrelated RM calls such as
+  compositor `GPU_GET_ID` queries and allocations.
+- **Stock's likely reason:** guess: its reader/writer API lock lets read-only controls overlap without splitting send
+  and completion while keeping frees and allocations serialized against them.
+- **Suspect it when:** a concurrent `RM_FREE` of a device, subdevice, or client completes while `0x0080_1909` or
+  `0x2080_200a` is in flight (stock would make the free wait), a second `0x0080_1909`/`0x2080_200a` on another object
+  runs under the lock because the single per-GPU slot is occupied, or a locked same-object drain blocked on an
+  `EVENT_POST_EVENT` with a full ring and failed overflow allocation ends immediately with `INVALID_STATE` (`ENOMEM`).
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`with_unlocked_owed_ctrl`), `src/nvidia/kernel/ga10x_gsp.rs`
+  (`start_owed_rm_control`, `poll_owed_ctrl`, `wait_owed_ctrl_ready`, `timeout_owed_ctrl`),
+  `src/nvidia/kernel/gsp_route.rs` (`try_start_owed_perf_boost`, `try_start_owed_cuda_limit`, `finish_owed_ctrl`),
+  comment `stock divergence SD-4864`.
+- **Status:** open, on by default on both 580 and 615+/620 GSP-RM transports.
 
 ### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
 - **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA

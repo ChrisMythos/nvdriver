@@ -3475,6 +3475,19 @@ impl GpuProps {
         }
     }
 
+    /// Native `0x0080_1909` (`CMD_PERF_SET_CUDA_LIMIT`) refcount transition (`_nv022243rm`).
+    pub fn apply_cuda_limit(&mut self, enable: u8) -> NvStatus {
+        if enable == 0 {
+            if self.cuda_limit_refs == 0 {
+                return status::INVALID_REQUEST;
+            }
+            self.cuda_limit_refs -= 1;
+        } else {
+            self.cuda_limit_refs = self.cuda_limit_refs.saturating_add(1);
+        }
+        status::OK
+    }
+
     /// Derives GPU+0x4de6 (`passthru`) following `_nv031028rm`:
     /// `true` on physical PCI GPUs (`!is_virtual && !simulation[4]`) when the
     /// host hypervisor exposes `is_hvm && is_passthru_capable`.
@@ -17651,17 +17664,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.uses_gsp_rm(),
             ),
             // 0x801909 `_nv022243rm` [D]: per-device CUDA limit refcount.
-            CMD_PERF_SET_CUDA_LIMIT => {
-                if params[0] == 0 {
-                    if gpu.props.cuda_limit_refs == 0 {
-                        return NvStatus(0x3f);
-                    }
-                    gpu.props.cuda_limit_refs -= 1;
-                } else {
-                    gpu.props.cuda_limit_refs = gpu.props.cuda_limit_refs.saturating_add(1);
-                }
-                status::OK
-            }
+            CMD_PERF_SET_CUDA_LIMIT => gpu.props.apply_cuda_limit(params[0]),
             // 0x2080200a `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` (8 B).
             CMD_PERF_BOOST => perf_boost(params),
             CMD_DEBUG_SET_EXCEPTION_MASK => {

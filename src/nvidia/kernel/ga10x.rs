@@ -2840,27 +2840,33 @@ impl Ga10xGpu {
         object: u32,
         cmd: u32,
         payload: &[u8],
-    ) -> Result<u32, (i32, bool)> {
+    ) -> Result<(u64, u64), (i32, bool)> {
         // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
         unsafe { &mut *self.gsp }.start_owed_rm_control(client, object, cmd, payload)
     }
 
     /// [`Ga10xGsp::poll_owed_ctrl`].
-    pub fn poll_owed_ctrl(&mut self, seq: u32) -> Option<Result<u32, i32>> {
+    pub fn poll_owed_ctrl(&mut self, ticket: u64) -> Option<Result<u32, i32>> {
         // SAFETY: as in [`Self::start_owed_rm_control`].
-        unsafe { &mut *self.gsp }.poll_owed_ctrl(seq)
+        unsafe { &mut *self.gsp }.poll_owed_ctrl(ticket)
     }
 
     /// [`Ga10xGsp::wait_owed_ctrl_ready`].
-    pub fn wait_owed_ctrl_ready(&mut self, seq: u32) -> Result<u32, i32> {
+    pub fn wait_owed_ctrl_ready(&mut self, ticket: u64) -> Result<u32, i32> {
         // SAFETY: as in [`Self::start_owed_rm_control`].
-        unsafe { &mut *self.gsp }.wait_owed_ctrl_ready(seq)
+        unsafe { &mut *self.gsp }.wait_owed_ctrl_ready(ticket)
     }
 
     /// [`Ga10xGsp::timeout_owed_ctrl`].
-    pub fn timeout_owed_ctrl(&mut self, seq: u32) -> Result<u32, i32> {
+    pub fn timeout_owed_ctrl(&mut self, ticket: u64) -> Result<u32, i32> {
         // SAFETY: as in [`Self::start_owed_rm_control`].
-        unsafe { &mut *self.gsp }.timeout_owed_ctrl(seq)
+        unsafe { &mut *self.gsp }.timeout_owed_ctrl(ticket)
+    }
+
+    /// [`Ga10xGsp::override_owed_ctrl_done`].
+    pub fn override_owed_ctrl_done(&mut self, ticket: u64, res: Result<u32, i32>) {
+        // SAFETY: as in [`Self::start_owed_rm_control`].
+        unsafe { &mut *self.gsp }.override_owed_ctrl_done(ticket, res);
     }
 
     #[inline(never)]
@@ -8406,7 +8412,7 @@ pub(crate) fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
     matches!(r, Ok(TIMEOUT) | Err((_, true)))
 }
 
-fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
+pub(crate) fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     if res != 0 {
         return Some(res);
     }
