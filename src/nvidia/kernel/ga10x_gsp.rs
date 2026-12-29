@@ -4018,6 +4018,18 @@ impl Ga10xGsp {
         }
     }
 
+    /// Whether the 580 MSGQ still has unread messages for the deferred event worker.
+    /// Checks `running` before reading queue usage.
+    fn has_pending_580_drain_work(&self) -> bool {
+        self.running && self.msgq_used() >= 1
+    }
+
+    /// Whether the GMC status queue still has pending work within the bounded stall-retry budget.
+    /// Probes [`Self::has_pending_msgq`] before comparing `gmc_rx_stalls`.
+    fn has_pending_gmc_drain_work(&self) -> bool {
+        self.has_pending_msgq() && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES
+    }
+
     /// Non-blocking drain of unsolicited async events in GSP-RM's message queue
     /// (called under `nv_rs_rmapi_lock` when the GSP stall interrupt fires).
     /// Stops before `posted_events` fills so distinct completions are never dropped.
@@ -4048,7 +4060,8 @@ impl Ga10xGsp {
             }
         }
         self.flush_async_deferred();
-        if self.running && self.msgq_used() >= 1 {
+        if self.has_pending_580_drain_work() {
+            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
@@ -4083,7 +4096,8 @@ impl Ga10xGsp {
         }
         self.flush_async_deferred();
         // a record that cannot be read is retried by a few deferred passes, not every millisecond for ever
-        if self.has_pending_msgq() && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
+        if self.has_pending_gmc_drain_work() {
+            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and schedules delayed work locklessly.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
@@ -4243,13 +4257,11 @@ impl Ga10xGsp {
             if self.rpc_refused() {
                 return Err((ENODEV, false));
             }
-            let seq = self.rpc_seq;
-            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            let seq = fw::LargeRpcIo::take_seq(self);
             self.push_gmc_record(function::GSP_RM_CONTROL, &req[..req_len], seq, max, None, false)?;
             seq
         } else {
-            let seq = self.rpc_seq;
-            self.rpc_seq = self.rpc_seq.wrapping_add(1);
+            let seq = fw::LargeRpcIo::take_seq(self);
             self.push(function::GSP_RM_CONTROL, &req[..req_len], seq)
                 .map_err(|e| (e, false))?;
             seq
@@ -4377,9 +4389,12 @@ impl Ga10xGsp {
                     break;
                 }
             }
-            return self.finish_drain_for_owed(ticket, stop, hit_limit, |s| {
-                s.has_pending_msgq() && s.gmc_rx_stalls < GMC_RX_STALL_RETRIES
-            });
+            return self.finish_drain_for_owed(
+                ticket,
+                stop,
+                hit_limit,
+                Self::has_pending_gmc_drain_work,
+            );
         }
         let mut hit_limit = true;
         for _ in 0..64 {
@@ -4431,9 +4446,12 @@ impl Ga10xGsp {
                 }
             }
         }
-        self.finish_drain_for_owed(ticket, stop, hit_limit, |s| {
-            s.running && s.msgq_used() >= 1
-        })
+        self.finish_drain_for_owed(
+            ticket,
+            stop,
+            hit_limit,
+            Self::has_pending_580_drain_work,
+        )
     }
 
     /// Consumes (when `consume`) or observes `OwedReply::Done` for `ticket`. Returns `None` only
