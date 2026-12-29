@@ -8,9 +8,9 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .cc_helper import cc_cmd
+    from .cc_helper import cc_cmd, extract_block
 else:
-    from cc_helper import cc_cmd
+    from cc_helper import cc_cmd, extract_block
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -2190,12 +2190,6 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {
     return true;
 }
 """
-
-
-def extract_block(source: str, start_marker: str, end_marker: str) -> str:
-    start = source.index(start_marker)
-    end = source.index(end_marker, start) + len(end_marker)
-    return source[start:end]
 
 
 def extract_function(source: str, signature: str) -> str:

@@ -217,4 +217,18 @@ static inline bool nv_rs_surface_pitch_valid_for_layer(bool is_block_linear,
 	       pitch_bytes <= NV_RS_SURFACE_MAX_LIN_PITCH_BYTES;
 }
 
+/* Hardware cursor surface validation (stock nvkms-evo3.c:6511-6567, 6705-6709 +
+ * nvkms-surface.c:1254-1265 + nvkms-evo1.c:455-474):
+ * - Must be pitch-linear (block-linear cursors are always rejected).
+ * - Nonzero 256-byte multiple covering min_row_bytes with (pitch >> 8) <= 0x1fff. */
+static inline bool nv_rs_surface_pitch_valid_for_cursor(bool is_block_linear,
+							u32 pitch_bytes,
+							u64 min_row_bytes)
+{
+	if (is_block_linear || pitch_bytes == 0U || (u64)pitch_bytes < min_row_bytes)
+		return false;
+	return (pitch_bytes & NV_RS_SURFACE_LINEAR_PITCH_MASK) == 0U &&
+	       (pitch_bytes >> 8) <= NV_RS_SURFACE_MAX_PITCH_BLOCKS;
+}
+
 #endif /* _NV_RS_SURFACE_VALID_H_ */

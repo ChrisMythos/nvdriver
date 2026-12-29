@@ -1,11 +1,11 @@
 """Shared C compiler command resolution for offline tests under tests/vm."""
 from __future__ import annotations
 
-from collections.abc import Mapping
 import os
 import shlex
 import shutil
 import subprocess
+from collections.abc import Mapping
 
 
 def _resolve_relative_executable(argv: list[str]) -> list[str]:
@@ -53,3 +53,10 @@ def run_probe(
         )
     except subprocess.TimeoutExpired as exc:
         raise AssertionError(f"{case_name} probe timed out after {timeout}s") from exc
+
+
+def extract_block(source: str, start_marker: str, end_marker: str) -> str:
+    """Extract an inclusive substring between start_marker and end_marker."""
+    start = source.index(start_marker)
+    end = source.index(end_marker, start) + len(end_marker)
+    return source[start:end]

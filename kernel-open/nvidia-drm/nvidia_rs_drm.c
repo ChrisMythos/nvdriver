@@ -5593,21 +5593,39 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
-		const struct drm_framebuffer *fb = new_state->fb;
-		const struct nv_rs_gem_object *gem = to_nv_fb(new_state->fb)->nv_gem;
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+		struct drm_framebuffer *fb = new_state->fb;
+		struct nv_rs_drm_fb *nv_fb = to_nv_fb(fb);
+		const struct nv_rs_gem_object *gem = nv_fb->nv_gem;
 		u32 w = fb->width;
 
 		if (new_state->crtc_w > 256 || new_state->crtc_h > 256)
 			return -EINVAL;
-		if (nv_rs_has_window(to_nv_drm_dev(plane->dev))) {
+		if (nv_rs_has_window(nv_dev)) {
+			struct nv_rs_surface_resolved surf;
+			int ret;
+
 			/* The cursor uses the whole NVKMS image from offset 0 (stock divergence
 			 * SD-4866c). R580 nvEvoGetHeadSetControlCursorValueC3 requires a square
-			 * hardware size and 256-byte rows even for 32x32. */
-			if (gem->kind != NV_RS_GEM_NVKMS || w != fb->height ||
+			 * pitch-linear image, 256-byte rows even for 32x32, and a valid storage
+			 * pitch (nvkms-evo3.c:6511-6567, 6705-6709; nvkms-evo1.c:455-474). */
+			if (!gem || gem->kind != NV_RS_GEM_NVKMS || w != fb->height ||
 			    fb->offsets[0] != 0U ||
 			    (w != 32 && w != 64 && w != 128 && w != 256) ||
 			    new_state->crtc_w != w || new_state->crtc_h != w ||
 			    gem->base.size < (w == 32 ? 8192 : w * w * 4))
+				return -EINVAL;
+			ret = nv_rs_drm_resolve_fb_layout(nv_dev, gem,
+							  nv_fb->has_modifier, fb->modifier,
+							  0U, w, w, fb->pitches[0], &surf);
+			if (ret)
+				return ret;
+			if (!nv_rs_surface_pitch_valid_for_cursor(surf.is_block_linear,
+								  surf.pitch_bytes,
+								  (u64)w * 4ULL) ||
+			    !nv_rs_surface_extent_fits(w, surf.pitch_bytes,
+						       (u64)fb->offsets[0],
+						       gem->base.size))
 				return -EINVAL;
 		}
 	}

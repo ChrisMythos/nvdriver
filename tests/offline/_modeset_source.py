@@ -10,9 +10,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODESET_INCLUDE_DIR = REPO_ROOT / "kernel-open/nvidia-modeset"
-if str(REPO_ROOT / "tests/vm") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "tests/vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: F401
+VM_TEST_INCLUDE_DIR = REPO_ROOT / "tests/vm"
+if str(VM_TEST_INCLUDE_DIR) not in sys.path:
+    sys.path.insert(0, str(VM_TEST_INCLUDE_DIR))
+from cc_helper import cc_cmd, extract_block, run_probe  # noqa: F401
 
 
 def extract_function(source: str, signature_prefix: str) -> str:
@@ -48,13 +49,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
         pos = close_paren + 1
 
 
-def extract_block(source: str, start_marker: str, end_marker: str) -> str:
-    """Extract an inclusive substring between start_marker and end_marker."""
-    start = source.index(start_marker)
-    end = source.index(end_marker, start) + len(end_marker)
-    return source[start:end]
-
-
 def compile_and_run_c(
     case: unittest.TestCase,
     name: str,
@@ -74,6 +68,7 @@ def compile_and_run_c(
                 "-Wextra",
                 "-Werror",
                 f"-I{MODESET_INCLUDE_DIR}",
+                f"-I{VM_TEST_INCLUDE_DIR}",
                 *extra_cflags,
                 str(src_path),
                 "-o",

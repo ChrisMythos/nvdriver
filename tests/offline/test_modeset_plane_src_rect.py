@@ -151,26 +151,7 @@ static struct {
 } nv_kms = { .prepare_scanout = NULL };
 static const int nv_rs_fb_funcs = 0;
 static struct nv_rs_kms_device live_kms_dev = { 1 };
-static int kms_enter_calls = 0;
-static int kms_exit_calls = 0;
-static int kms_depth = 0;
-static void reset_kms_counters(void) {
-    assert(kms_depth == 0);
-    kms_enter_calls = 0;
-    kms_exit_calls = 0;
-}
-static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
-    assert(kms_depth == 0);
-    kms_depth++;
-    kms_enter_calls++;
-    *idx = kms_enter_calls;
-    return nv_dev->kms_dev;
-}
-static void nv_rs_kms_exit(int idx) {
-    assert(kms_depth == 1 && idx == kms_enter_calls);
-    kms_depth--;
-    kms_exit_calls++;
-}
+#include "drm_kms_srcu_test.h"
 static void drm_helper_mode_fill_fb_struct(struct drm_device *dev,
                                            struct drm_framebuffer *fb,
                                            const struct drm_format_info *info,
@@ -249,12 +230,13 @@ static struct drm_device make_turing_plus_dev(u32 win_cls) {
     return dev;
 }
 
-static void check_fb_create_ext(u32 width, u32 height, u32 pitch, u32 offset,
-                                u64 obj_size, u32 flags, u64 mod,
-                                const struct nv_rs_kms_memory *kmem_in,
-                                int expect_fb_err, int expect_primary_err,
-                                int expect_cursor_err) {
-    struct drm_device dev = make_turing_plus_dev(0xc97eU);
+static void check_fb_create_ext_class(u32 win_cls, u32 width, u32 height,
+                                      u32 pitch, u32 offset, u64 obj_size,
+                                      u32 flags, u64 mod,
+                                      const struct nv_rs_kms_memory *kmem_in,
+                                      int expect_fb_err, int expect_primary_err,
+                                      int expect_cursor_err) {
+    struct drm_device dev = make_turing_plus_dev(win_cls);
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1, .cpp = 4 };
     struct nv_rs_kms_memory kmem = *kmem_in;
     struct nv_rs_gem_object gem = {
@@ -295,6 +277,16 @@ static void check_fb_create_ext(u32 width, u32 height, u32 pitch, u32 offset,
     drm_gem_object_put(fb->obj[0]);
     free(fb);
     assert(gem.base.refs == 0);
+}
+
+static void check_fb_create_ext(u32 width, u32 height, u32 pitch, u32 offset,
+                                u64 obj_size, u32 flags, u64 mod,
+                                const struct nv_rs_kms_memory *kmem_in,
+                                int expect_fb_err, int expect_primary_err,
+                                int expect_cursor_err) {
+    check_fb_create_ext_class(0xc97eU, width, height, pitch, offset, obj_size,
+                              flags, mod, kmem_in, expect_fb_err,
+                              expect_primary_err, expect_cursor_err);
 }
 
 static void check_fb_create_case(u32 width, u32 height, u32 pitch, u32 flags,
@@ -491,20 +483,23 @@ int main(void) {
     check_fb_create_case(8U, 4U, 63U, DRM_MODE_FB_MODIFIERS,
                          DRM_FORMAT_MOD_NV_BL, 1U, -EINVAL, 0, 0);
 
-    /* Explicit BL max is 0x7ffc0 (8191 * 64); 0x80000 fails primary atomic check. */
+    /* Explicit BL max is 0x7ffc0 (8191 * 64); 0x80000 fails primary atomic check.
+     * Hardware cursor rejects block-linear surfaces regardless of pitch (nvkms-evo3.c:6511). */
     check_fb_create_case(64U, 64U, 0x7ffc0U, DRM_MODE_FB_MODIFIERS,
-                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, 0);
+                         DRM_FORMAT_MOD_NV_BL, 1U, 0, 0, -EINVAL);
     check_fb_create_case(64U, 64U, 0x80000U, DRM_MODE_FB_MODIFIERS,
-                         DRM_FORMAT_MOD_NV_BL, 1U, 0, -EINVAL, 0);
-    /* Linear max is 0x7ff00 (256B-aligned <= 0x7ffc0); 0x7ffc0 (mod 256 == 192)
-     * succeeds fb_create and fails linear primary atomic check. */
+                         DRM_FORMAT_MOD_NV_BL, 1U, 0, -EINVAL, -EINVAL);
+    /* Linear primary max is 0x7ff00 (256B-aligned <= 0x7ffc0); 0x7ffc0 and 0x80040
+     * are not 256B-aligned so both primary and cursor reject them. Linear 0x80000
+     * exceeds the primary layer byte cap but satisfies cursor storage pitch
+     * ((0x80000 >> 8) = 0x800 <= 0x1fff, nvkms-evo1.c:455-474). */
     check_fb_create_case(64U, 64U, 0x7ff00U, DRM_MODE_FB_MODIFIERS,
                          0ULL, 0U, 0, 0, 0);
     check_fb_create_case(64U, 64U, 0x7ffc0U, DRM_MODE_FB_MODIFIERS,
-                         0ULL, 0U, 0, -EINVAL, 0);
+                         0ULL, 0U, 0, -EINVAL, -EINVAL);
     check_fb_create_case(64U, 64U, 0x80000U, DRM_MODE_FB_MODIFIERS,
                          0ULL, 0U, 0, -EINVAL, 0);
-    check_fb_create_case(64U, 64U, 0x80040U, 0U, 0ULL, 0U, 0, -EINVAL, 0);
+    check_fb_create_case(64U, 64U, 0x80040U, 0U, 0ULL, 0U, 0, -EINVAL, -EINVAL);
 
     /* Same non-256B multiple (15424 = 3840*4 + 64, mod 256 == 64):
      * REJECTED on pitch-linear primary, ACCEPTED on explicit BL primary. */
@@ -578,10 +573,10 @@ int main(void) {
         imp_bl.pitch_in_blocks = 119U;
         check_fb_create_ext(1920U, 1080U, 7680U, 0U, 16ULL * 1024ULL * 1024ULL,
                             0U, 0ULL, &imp_bl, -EINVAL, 0, 0);
-        /* Imported pitch_in_blocks > 0x1fff (0x2000 = 524288 B): fails primary atomic check. */
+        /* Imported pitch_in_blocks > 0x1fff (0x2000 = 524288 B): fails primary AND cursor (BL). */
         imp_bl.pitch_in_blocks = 0x2000U;
         check_fb_create_ext(64U, 64U, 256U, 0U, 64ULL * 0x80000ULL,
-                            0U, 0ULL, &imp_bl, 0, -EINVAL, 0);
+                            0U, 0ULL, &imp_bl, 0, -EINVAL, -EINVAL);
         /* Invalid imported surface_layout or log2_gobs_per_block_y fails fb_create. */
         imp_bl.pitch_in_blocks = 121U;
         imp_bl.log2_gobs_per_block_y = 6U;
@@ -607,6 +602,33 @@ int main(void) {
                             0U, 0ULL, &imp_bl, 0, 0, -EINVAL);
         check_fb_create_ext(1920U, 1080U, 7744U, 4096U, 1080ULL * 7680ULL + 4095ULL,
                             0U, 0ULL, &imp_bl, -EINVAL, 0, 0);
+
+        /* Hardware cursor must reject implicit block-linear FBs even when exact-fit
+         * registration succeeds (stock nvkms-evo3.c:6511,6705): 64x64 ARGB8888,
+         * 16,384 B, offset 0, Y=2, 4 blocks/row (256 B), DRM pitch 320 -> primary
+         * PASSES, hardware cursor REJECTS with -EINVAL on C67E and C97E+. */
+        imp_bl.surface_layout = NV_RS_SURFACE_LAYOUT_BLOCK_LINEAR;
+        imp_bl.log2_gobs_per_block_y = 2U;
+        imp_bl.pitch_in_blocks = 4U; /* 4 * 64 = 256 B; 64 * 256 = 16384 B */
+        check_fb_create_ext_class(0xc67eU, 64U, 64U, 320U, 0U, 16384ULL,
+                                  0U, 0ULL, &imp_bl, 0, 0, -EINVAL);
+        check_fb_create_ext_class(0xc97eU, 64U, 64U, 320U, 0U, 16384ULL,
+                                  0U, 0ULL, &imp_bl, 0, 0, -EINVAL);
+    }
+
+    /* Hardware cursor linear pitch boundaries (stock nvkms-evo1.c:455-474):
+     * 256B-aligned linear up to (0x1fff << 8) = 0x1fff00 passes cursor; 0x200000
+     * and non-256B linear 320 fail cursor; normalized 32x32 linear pitch 128 passes. */
+    {
+        struct nv_rs_kms_memory linear_m = { 0 };
+        check_fb_create_ext_class(0xc67eU, 64U, 64U, 256U, 0U, 16384ULL,
+                                  0U, 0ULL, &linear_m, 0, 0, 0);
+        check_fb_create_ext_class(0xc67eU, 64U, 64U, 320U, 0U, 64ULL * 320ULL,
+                                  0U, 0ULL, &linear_m, 0, -EINVAL, -EINVAL);
+        check_fb_create_ext_class(0xc67eU, 64U, 64U, 0x1fff00U, 0U, 64ULL * 0x1fff00ULL,
+                                  DRM_MODE_FB_MODIFIERS, 0ULL, &linear_m, 0, -EINVAL, 0);
+        check_fb_create_ext_class(0xc67eU, 64U, 64U, 0x200000U, 0U, 64ULL * 0x200000ULL,
+                                  DRM_MODE_FB_MODIFIERS, 0ULL, &linear_m, 0, -EINVAL, -EINVAL);
     }
 
     /* Detached KMS device SRCU-lifetime check (poisoned kms_mem must never be read). */
@@ -633,10 +655,24 @@ int main(void) {
             .handles = { 1U }, .pitches = { 7680U },
         };
         struct drm_plane det_primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &detached_dev };
+        struct drm_plane det_cursor = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &detached_dev };
         struct nv_rs_drm_fb det_implicit_fb = {
             .base = { .width = 1920U, .height = 1080U, .pitches = { 7680U }, .format = &fmt },
             .nv_gem = &nvkms,
             .has_modifier = false,
+        };
+        struct nv_rs_drm_fb det_cursor_implicit_fb = {
+            .base = { .width = 64U, .height = 64U, .pitches = { 256U }, .format = &fmt },
+            .nv_gem = &nvkms,
+            .has_modifier = false,
+        };
+        struct nv_rs_drm_fb det_cursor_explicit_fb = {
+            .base = {
+                .width = 64U, .height = 64U, .pitches = { 256U },
+                .modifier = 0ULL, .format = &fmt,
+            },
+            .nv_gem = &nvkms,
+            .has_modifier = true,
         };
         struct nv_rs_drm_fb det_explicit_fb = {
             .base = {
@@ -651,7 +687,13 @@ int main(void) {
             .src_w = 1920U << 16, .src_h = 1080U << 16,
             .crtc_w = 1920U, .crtc_h = 1080U,
         };
+        struct drm_plane_state det_cs = {
+            .crtc = &crtc, .fb = &det_cursor_implicit_fb.base,
+            .src_w = 64U << 16, .src_h = 64U << 16,
+            .crtc_w = 64U, .crtc_h = 64U,
+        };
         nv_rs_drm_atomic_state_t det_st = { .ps = &det_ps, .cs = &cs };
+        nv_rs_drm_atomic_state_t det_cst = { .ps = &det_cs, .cs = &cs };
         struct drm_framebuffer *dfb;
 
         detached_dev.nv.kms_dev = NULL;
@@ -666,6 +708,15 @@ int main(void) {
         reset_kms_counters();
         assert(nv_rs_plane_atomic_check(&det_primary, &det_st) == -ENODEV);
         assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+
+        reset_kms_counters();
+        assert(nv_rs_plane_atomic_check(&det_cursor, &det_cst) == -ENODEV);
+        assert(kms_depth == 0 && kms_enter_calls == 1 && kms_exit_calls == 1);
+
+        det_cs.fb = &det_cursor_explicit_fb.base;
+        reset_kms_counters();
+        assert(nv_rs_plane_atomic_check(&det_cursor, &det_cst) == 0);
+        assert(kms_depth == 0 && kms_enter_calls == 0 && kms_exit_calls == 0);
 
         /* Explicit modifier never enters SRCU in layout resolution or touches poisoned kms_mem. */
         cmd.flags = DRM_MODE_FB_MODIFIERS;
