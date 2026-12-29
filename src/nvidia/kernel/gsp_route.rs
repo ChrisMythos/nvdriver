@@ -8549,8 +8549,10 @@ fn handle_mem_mapper_ctrl(
         }
     }
     wr(params, 0x3_8008, processed);
-    // Also for a fast waiter: a wait that is already over has raised the fence's threshold for RM's own waiters only,
-    // and this lowers it again.
+    // stock divergence SD-4347: when any fast semaphore-surface waiter is active, even an idle or zero-operation
+    // submit enters `poll_semsurf_waiters_and_queue(..., None, ...)` so a wait that already finished and raised a
+    // fence threshold for RM waiters alone is lowered again; that helper also pumps all eligible mapper queues and
+    // can schedule a delayed retry under the node mutex.
     if signaled_any
         || queueing
         || FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
