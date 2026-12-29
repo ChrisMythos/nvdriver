@@ -742,8 +742,9 @@ Existing entries keep their original numbers.
   stock takes the read lock for it and no host state or kept answer follows its reply. A request is never sent twice:
   when its reply is lost, or its object was freed during the wait, the control fails, also if a new object has the
   handle by then. The file's owner and its access to GPUs are those from before the wait, as in SD-278.
-  One request per GPU waits this way; others wait under the lock, as do all on the R620 firmware interface and with
-  `gtt_evict_mapped=1`. An owed `ECC_NOTIFIER_WRITE_ACK` keeps its eight counted tries, made by the same RPCs, but
+  One request per GPU parks this way; others wait under the lock, as do all ordinarily parked controls on the R620
+  firmware interface and with `gtt_evict_mapped=1` (only the two clock/perf controls of SD-4864 wait unlocked there). An
+  owed `ECC_NOTIFIER_WRITE_ACK` keeps its eight counted tries, made by the same RPCs, but
   an RPC that runs during the wait makes its try before the waiting control's, not after it.
 - **Why:** each Vulkan process sends `0x2080a0d1` ten times a second. On one GA102 it made up 40 % of the time that the
   lock was held (0.67 ms on average, 2 ms at most), and the display tick waited behind it for up to 6.6 ms (#1866).
@@ -771,12 +772,16 @@ Existing entries keep their original numbers.
   userspace `0x0080_1909` (`0 <-> 1` transitions) and `0x2080_200a` publish their internal GSP-RM RPC into a single
   per-GPU `OwedReply` slot (mutually exclusive with SD-3145's `parked` slot) keyed by a monotonic host ticket and
   absolute submission deadline, then yield `nv_rs_rmapi_lock` while polling. Writers—including allocations and
-  frees—are admitted during the wait. Same-object callers, device/client teardowns, and sleep boost pauses drain and
-  reconcile the in-flight request synchronously in FIFO order before proceeding; an occupied slot falls back
-  synchronously under the lock; kernel RM ops, sleep pause/resume boosts, and teardown disables stay synchronous.
-  Mapped-eviction `context_ready` publication uses the pre-enable memory handle boundary and validated original object
-  instance, and firmware `NOT_SUPPORTED` on `0x0080_2009` applies the existing native fallback once for a still-live
-  validated original object across free, busy, and drained paths.
+  frees—are admitted during the wait. Same-object callers, CUDA-limit device/client teardowns, and sleep boost pauses
+  (`pause_perf_boosts`) drain and reconcile the in-flight request synchronously in FIFO order before proceeding; a
+  subdevice/client `RM_FREE` discards any in-flight `PERF_BOOST` routing entry (so its reply may be captured during
+  `FREE` without applying host boost state). An occupied slot falls back synchronously under the lock; kernel RM ops,
+  serialized (`CONTROL_FLAG_SERIALIZED`) `0x0080_1909` calls, sleep pause/resume boosts, and teardown disables stay
+  synchronous.
+  Mapped-eviction `context_ready` publication uses the pre-enable memory handle boundary, per-client submission
+  generation ordering (preventing an older enable on another device from overwriting a newer client boundary), and
+  validated original object instance, and firmware `NOT_SUPPORTED` on `0x0080_2009` applies the existing native
+  fallback once for a still-live validated original object across free, busy, and drained paths.
 - **Why:** both controls trigger multi-millisecond P-state/clock transitions in GSP-RM (2–10 ms) and accounted for
   65.3% of >1 ms RM API lock stalls during context churn on desktop GPUs, blocking unrelated RM calls such as
   compositor `GPU_GET_ID` queries and allocations.

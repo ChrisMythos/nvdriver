@@ -3367,7 +3367,7 @@ pub(crate) enum OwedCtrl {
         object: u32,
         prev_refcnt: u32,
         enable: u8,
-        context_ready_last: Option<u32>,
+        context_ready: Option<(u32, u64)>,
         ticket: u64,
         deadline_ns: u64,
     },
@@ -3529,7 +3529,7 @@ fn apply_owed_ctrl_state(
             object,
             prev_refcnt,
             enable,
-            context_ready_last,
+            context_ready,
             ..
         } => {
             if !table()[slot].cuda_limit_inflight {
@@ -3544,10 +3544,10 @@ fn apply_owed_ctrl_state(
                 err(reply),
             );
             if reply == Ok(0) {
-                if let (Some(n), Some(last)) = (node, context_ready_last)
+                if let (Some(n), Some((last, generation))) = (node, context_ready)
                     && entry.instance.is_some()
                 {
-                    n.server.context_ready(client, last);
+                    n.server.context_ready_at(client, last, generation);
                 }
                 return Ok(0);
             }
@@ -3566,8 +3566,8 @@ fn apply_owed_ctrl_state(
                         .map_or(ST_NOT_SUPPORTED, |f| f.props.apply_cuda_limit(enable).0);
                     if native_st == 0 {
                         reconcile_cuda_limit_native_fallback(client, object, enable);
-                        if let Some(last) = context_ready_last {
-                            n.server.context_ready(client, last);
+                        if let Some((last, generation)) = context_ready {
+                            n.server.context_ready_at(client, last, generation);
                         }
                     }
                     return Ok(native_st);
@@ -3680,7 +3680,7 @@ enum OwedCudaStart {
 /// Starts an unlocked owed `0x0080_2009` RPC into the per-GPU slot (stock divergence SD-4864).
 #[inline(never)]
 fn try_start_owed_cuda_limit(
-    node: &Node,
+    node: &mut Node,
     g: &mut Ga10xGpu,
     slot: usize,
     prev: u32,
@@ -3698,15 +3698,19 @@ fn try_start_owed_cuda_limit(
         Ok((ticket, deadline_ns)) => {
             table()[slot].cuda_limit_inflight = true;
             let instance = node.server.resource_instance_id(client, object);
-            let context_ready_last = (sink.evict_mapped && enable != 0)
-                .then(|| node.classes.memory.last_handle(client));
+            let context_ready = (sink.evict_mapped && enable != 0).then(|| {
+                (
+                    node.classes.memory.last_handle(client),
+                    node.server.begin_context_ready(client),
+                )
+            });
             let ctrl = OwedCtrl::CudaLimit {
                 gpu,
                 client,
                 object,
                 prev_refcnt: prev,
                 enable,
-                context_ready_last,
+                context_ready,
                 ticket,
                 deadline_ns,
             };
@@ -5626,6 +5630,7 @@ pub(crate) fn pre_for_file(
         cmd
     };
     if is_cuda_limit_ctrl
+        && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
         && let Some((slot, prev)) = cuda_limit_rollback
         && let Some(sink) = owed_sink.filter(|s| s.owed.is_none())
     {
@@ -25925,19 +25930,53 @@ mod tests {
         }
     }
 
-    fn with_owed_perf_programs(replies: &[(u32, &[u8])], test: impl FnOnce(*mut Node, u32)) {
+    struct EvictGuard;
+    impl Drop for EvictGuard {
+        fn drop(&mut self) {
+            // SAFETY: single-threaded test fixture switch.
+            unsafe { fixture_evict_mapped(false) };
+        }
+    }
+
+    fn alloc_test_local_mem(node: *mut Node, owner: u64, client: u32, dev: u32, handle: u32) {
+        use nv_rs_core::rmapi::memory::CLASS_LOCAL_PRIVILEGED;
+        // SAFETY: single-threaded test owns `node`.
+        unsafe {
+            assert_eq!(
+                crate::rmapi_node::test_alloc(
+                    node,
+                    owner,
+                    &[(0, client), (4, dev), (8, handle), (12, CLASS_LOCAL_PRIVILEGED)],
+                    &mut [],
+                ),
+                handle
+            );
+        }
+    }
+
+    fn with_owed_perf_fixture<T>(
+        gsp_regs: bool,
+        setup: impl FnOnce(
+            &mut dyn FnMut(&mut crate::ga10x_gsp::Ga10xGsp, Option<&mut crate::ga10x_gsp::Ga10xGsp>, T),
+        ),
+        test: impl FnOnce(*mut Node, T),
+    ) {
         use crate::rmapi_node::test_locks::{AFTER_UNLOCK, DEPTH};
-        struct Cleanup;
+        struct Cleanup(bool);
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 clear_inflight_owed_for_gpu(OWED_GPU);
+                clear_inflight_owed_for_gpu(PARK_OTHER_GPU);
                 for (_, client, _, _) in OWED_PROGRAMS {
                     drop_client(OWED_GPU, client);
+                    drop_client(PARK_OTHER_GPU, client);
                 }
                 // SAFETY: fixture switches; the kernel-unit tests run on one thread.
                 unsafe {
                     nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
-                    fixture_gsp_regs(false);
+                    if self.0 {
+                        fixture_gsp_regs(false);
+                    }
                 }
             }
         }
@@ -25946,89 +25985,85 @@ mod tests {
         AFTER_UNLOCK.set(None);
         WHILE_UNLOCKED.set(None);
         clear_inflight_owed_for_gpu(OWED_GPU);
+        clear_inflight_owed_for_gpu(PARK_OTHER_GPU);
         // SAFETY: fixture switches; the kernel-unit tests run on one thread.
         unsafe {
-            fixture_gsp_regs(true);
+            if gsp_regs {
+                fixture_gsp_regs(true);
+            }
             fixture_lock_park(false);
             nv_rs_test_set_current_task(true, 4244, 1, 1000, 0, false);
         }
-        let _cleanup = Cleanup;
-        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
-            let written = gsp.test_replies_written(0);
-            ga10x::with_two_test_control_gpus(OWED_GPU, PARK_OTHER_GPU, gsp, || {
+        let _cleanup = Cleanup(gsp_regs);
+        let mut test = Some(test);
+        setup(&mut |gsp_a, gsp_b, extra| {
+            let run_body = |second_gpu: bool| {
                 let gpu = OWED_GPU;
                 let g = ga10x::get(gpu).unwrap();
                 g.mem.info.client = 0xc1e0_0001;
                 g.mem.info.device = 0x0080_0001;
+                if second_gpu {
+                    let gb = ga10x::get(PARK_OTHER_GPU).unwrap();
+                    gb.mem.info.client = 0xc1e0_0002;
+                    gb.mem.info.device = 0x0080_0002;
+                }
                 let node = crate::rmapi_node::test_rmapi_node();
-                let added =
-                    crate::rmapi_node::add_test_gpu(node.node, (gpu >> 8) as u8, 0x2684, 0x1920_00a1);
+                let added = crate::rmapi_node::add_test_gpu(
+                    node.node,
+                    (gpu >> 8) as u8,
+                    0x2684,
+                    0x1920_00a1,
+                );
                 assert_eq!(added, gpu);
                 seed_owed_programs(node.node, gpu);
-                test(node.node, written);
+                test.take().expect("fixture runs once")(node.node, extra);
                 assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
                 assert!(park_gsp().test_owed_empty(), "owed_ctrl slot left empty");
                 assert!(
-                    !has_inflight_owed_for_gpu(gpu),
+                    !has_inflight_owed_for_gpu(gpu) && !has_inflight_owed_for_gpu(PARK_OTHER_GPU),
                     "INFLIGHT_OWED must be empty before dropping mirrors"
                 );
                 for (_, client, _, _) in OWED_PROGRAMS {
                     drop_client(gpu, client);
+                    drop_client(PARK_OTHER_GPU, client);
                 }
-            });
+            };
+            if let Some(gsp_b) = gsp_b {
+                ga10x::with_two_test_control_gpus_pair(OWED_GPU, gsp_a, PARK_OTHER_GPU, gsp_b, || {
+                    run_body(true);
+                });
+            } else {
+                ga10x::with_two_test_control_gpus(OWED_GPU, PARK_OTHER_GPU, gsp_a, || {
+                    run_body(false);
+                });
+            }
         });
     }
 
+    fn with_owed_perf_programs(replies: &[(u32, &[u8])], test: impl FnOnce(*mut Node, u32)) {
+        with_owed_perf_fixture(
+            true,
+            |run| {
+                crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+                    let written = gsp.test_replies_written(0);
+                    run(gsp, None, written);
+                });
+            },
+            test,
+        );
+    }
+
     fn with_owed_perf_programs_gmc(records: &[(u8, &[u8])], test: impl FnOnce(*mut Node)) {
-        use crate::rmapi_node::test_locks::{AFTER_UNLOCK, DEPTH};
-        struct Cleanup;
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                clear_inflight_owed_for_gpu(OWED_GPU);
-                for (_, client, _, _) in OWED_PROGRAMS {
-                    drop_client(OWED_GPU, client);
-                }
-                // SAFETY: fixture switches; the kernel-unit tests run on one thread.
-                unsafe {
-                    nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
-                }
-            }
-        }
-        let _engines = crate::rmapi_node::lock_test_engine_pool();
-        DEPTH.set(0);
-        AFTER_UNLOCK.set(None);
-        WHILE_UNLOCKED.set(None);
-        clear_inflight_owed_for_gpu(OWED_GPU);
-        // SAFETY: fixture switches; the kernel-unit tests run on one thread.
-        unsafe {
-            fixture_lock_park(false);
-            nv_rs_test_set_current_task(true, 4244, 1, 1000, 0, false);
-        }
-        let _cleanup = Cleanup;
-        crate::ga10x_gsp::with_test_gmc_pci(records, |gsp| {
-            while gsp.take_posted_event().is_some() {}
-            ga10x::with_two_test_control_gpus(OWED_GPU, PARK_OTHER_GPU, gsp, || {
-                let gpu = OWED_GPU;
-                let g = ga10x::get(gpu).unwrap();
-                g.mem.info.client = 0xc1e0_0001;
-                g.mem.info.device = 0x0080_0001;
-                let node = crate::rmapi_node::test_rmapi_node();
-                let added =
-                    crate::rmapi_node::add_test_gpu(node.node, (gpu >> 8) as u8, 0x2684, 0x1920_00a1);
-                assert_eq!(added, gpu);
-                seed_owed_programs(node.node, gpu);
-                test(node.node);
-                assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
-                assert!(park_gsp().test_owed_empty(), "owed_ctrl slot left empty");
-                assert!(
-                    !has_inflight_owed_for_gpu(gpu),
-                    "INFLIGHT_OWED must be empty before dropping mirrors"
-                );
-                for (_, client, _, _) in OWED_PROGRAMS {
-                    drop_client(gpu, client);
-                }
-            });
-        });
+        with_owed_perf_fixture(
+            false,
+            |run| {
+                crate::ga10x_gsp::with_test_gmc_pci(records, |gsp| {
+                    while gsp.take_posted_event().is_some() {}
+                    run(gsp, None, ());
+                });
+            },
+            |node, ()| test(node),
+        );
     }
 
     fn owed_perf_boost(node: *mut Node, who: usize, flags: u32, duration: u32) -> u32 {
@@ -26045,16 +26080,28 @@ mod tests {
         rd(&top, 28)
     }
 
-    fn owed_cuda_limit(node: *mut Node, who: usize, enable: u8) -> u32 {
-        let (owner, client, dev, _) = OWED_PROGRAMS[who];
+    fn owed_cuda_limit_with_flags(
+        node: *mut Node,
+        owner: u64,
+        client: u32,
+        dev: u32,
+        enable: u8,
+        flags: u32,
+    ) -> u32 {
         let (mut top, mut params) = ([0u8; 32], [enable]);
         wr(&mut top, 0, client);
         wr(&mut top, 4, dev);
         wr(&mut top, 8, 0x0080_1909);
+        wr(&mut top, 12, flags);
         wr(&mut top, 16, 0x1000);
         wr(&mut top, 24, 1);
         park_ioctl(node, owner, 0x2a, &mut top, &mut params);
         rd(&top, 28)
+    }
+
+    fn owed_cuda_limit(node: *mut Node, who: usize, enable: u8) -> u32 {
+        let (owner, client, dev, _) = OWED_PROGRAMS[who];
+        owed_cuda_limit_with_flags(node, owner, client, dev, enable, 0)
     }
 
     fn owed_gpu_get_id(node: *mut Node, who: usize) -> (u32, u32) {
@@ -26564,29 +26611,6 @@ mod tests {
     /// synchronous path (busy slot) keeps calling `note_context_ready`.
     #[test]
     fn mapped_eviction_context_ready_handles_recreate_and_post_enable_allocs() {
-        struct EvictGuard;
-        impl Drop for EvictGuard {
-            fn drop(&mut self) {
-                // SAFETY: single-threaded test fixture switch.
-                unsafe { fixture_evict_mapped(false) };
-            }
-        }
-        let alloc_mem = |node: *mut Node, owner: u64, client: u32, dev: u32, handle: u32| {
-            use nv_rs_core::rmapi::memory::CLASS_LOCAL_PRIVILEGED;
-            // SAFETY: single-threaded test owns `node`.
-            unsafe {
-                assert_eq!(
-                    crate::rmapi_node::test_alloc(
-                        node,
-                        owner,
-                        &[(0, client), (4, dev), (8, handle), (12, CLASS_LOCAL_PRIVILEGED)],
-                        &mut [],
-                    ),
-                    handle
-                );
-            }
-        };
-
         let control = fw::function::GSP_RM_CONTROL;
         let free = fw::function::FREE;
         let ok = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0);
@@ -26600,7 +26624,7 @@ mod tests {
                 unsafe { fixture_evict_mapped(true) };
                 let _evict = EvictGuard;
                 let (owner, client, dev, subdev) = OWED_PROGRAMS[0];
-                alloc_mem(node, owner, client, dev, 0x4000_0001);
+                alloc_test_local_mem(node, owner, client, dev, 0x4000_0001);
                 while_unlocked(move || {
                     park_gsp().test_replies_written(written);
                     // Free client 0 (drains enable + emits 0x0080_2004 + frees client).
@@ -26623,7 +26647,7 @@ mod tests {
                     assert!(add(root));
                     assert!(add(Mirror { object: dev, parent: client, class: 0x80, ..root }));
                     assert!(add(Mirror { object: subdev, parent: dev, class: 0x2080, ..root }));
-                    alloc_mem(node, owner, client, dev, 0x4000_0002);
+                    alloc_test_local_mem(node, owner, client, dev, 0x4000_0002);
                 });
                 assert_eq!(owed_cuda_limit(node, 0, 1), 0);
                 // SAFETY: single-threaded test owns `node`.
@@ -26642,10 +26666,10 @@ mod tests {
             unsafe { fixture_evict_mapped(true) };
             let _evict = EvictGuard;
             let (owner, client, dev, _) = OWED_PROGRAMS[0];
-            alloc_mem(node, owner, client, dev, 0x4000_0010);
+            alloc_test_local_mem(node, owner, client, dev, 0x4000_0010);
             while_unlocked(move || {
                 // Allocate post-enable memory while enable is still in flight.
-                alloc_mem(node, owner, client, dev, 0x4000_0020);
+                alloc_test_local_mem(node, owner, client, dev, 0x4000_0020);
                 park_gsp().test_replies_written(written);
             });
             assert_eq!(owed_cuda_limit(node, 0, 1), 0);
@@ -26665,7 +26689,7 @@ mod tests {
             unsafe { fixture_evict_mapped(true) };
             let _evict = EvictGuard;
             let (owner, client1, dev1, _) = OWED_PROGRAMS[1];
-            alloc_mem(node, owner, client1, dev1, 0x4000_0030);
+            alloc_test_local_mem(node, owner, client1, dev1, 0x4000_0030);
             while_unlocked(move || {
                 park_gsp().test_replies_written(written);
                 // Slot is occupied by program 0's PERF_BOOST -> program 1's CUDA_LIMIT runs sync.
@@ -26679,6 +26703,244 @@ mod tests {
             let n = unsafe { &*node };
             assert!(n.server.has_cuda_context(client1), "sync fallback preserved note_context_ready");
         });
+    }
+
+    /// R1: with `gtt_evict_mapped=1`, a single client enabling CUDA limit on two devices (A on
+    /// GPU 0 and B on GPU 1) in reverse completion order must not let A's older boundary (10)
+    /// overwrite B's newer published boundary (20) — across both owed+owed and owed+sync paths.
+    #[test]
+    fn mapped_eviction_cross_device_reverse_completion_preserves_later_boundary() {
+        let control = fw::function::GSP_RM_CONTROL;
+        let ok = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0);
+        let (owner, client, dev_a, _) = OWED_PROGRAMS[0];
+        const DEV_B: u32 = 0x0080_b001;
+        let add_dev_b = |node: *mut Node| {
+            let added_b = crate::rmapi_node::add_test_gpu(
+                node,
+                (PARK_OTHER_GPU >> 8) as u8,
+                0x2684,
+                0x1920_00a1,
+            );
+            assert_eq!(added_b, PARK_OTHER_GPU);
+            // SAFETY: single-threaded test owns `node`.
+            unsafe { (*node).gpu_open(1).unwrap() };
+            let mut params = [0u8; 56];
+            wr(&mut params, 0, 1);
+            wr(&mut params, 4, client);
+            wr(&mut params, 48, 2);
+            // SAFETY: single-threaded test owns `node`.
+            unsafe {
+                assert_eq!(
+                    crate::rmapi_node::test_alloc(
+                        node,
+                        owner,
+                        &[(0, client), (4, client), (8, DEV_B), (12, 0x80)],
+                        &mut params,
+                    ),
+                    DEV_B
+                );
+            }
+            let root_b = Mirror {
+                gpu: PARK_OTHER_GPU,
+                owner,
+                client,
+                object: client,
+                class: CLASS_ROOT,
+                ..EMPTY
+            };
+            assert!(add(root_b));
+            assert!(add(Mirror {
+                object: DEV_B,
+                parent: client,
+                class: 0x80,
+                ..root_b
+            }));
+        };
+
+        // 1) Two independent GSP-RM transports (both A and B run owed; B completes first).
+        with_owed_perf_fixture(
+            true,
+            |run| {
+                crate::ga10x_gsp::with_test_rm_replies(&[(control, &ok)], |gsp_a| {
+                    let written_a = gsp_a.test_replies_written(0);
+                    crate::ga10x_gsp::with_test_rm_replies(&[(control, &ok)], |gsp_b| {
+                        run(gsp_a, Some(gsp_b), written_a);
+                    });
+                });
+            },
+            |node, written_a| {
+                // SAFETY: single-threaded test fixture switch.
+                unsafe { fixture_evict_mapped(true) };
+                let _evict = EvictGuard;
+                add_dev_b(node);
+                alloc_test_local_mem(node, owner, client, dev_a, 10);
+                while_unlocked(move || {
+                    // While A is yielded, client allocates 20 for B and enables B first (owed on gsp_b).
+                    alloc_test_local_mem(node, owner, client, DEV_B, 20);
+                    assert_eq!(
+                        owed_cuda_limit_with_flags(node, owner, client, DEV_B, 1, 0),
+                        0
+                    );
+                    // Client allocates 30 (program memory) after B completes.
+                    alloc_test_local_mem(node, owner, client, DEV_B, 30);
+                    // Now publish A's reply so A completes second.
+                    park_gsp().test_replies_written(written_a);
+                });
+                assert_eq!(owed_cuda_limit(node, 0, 1), 0);
+                // SAFETY: single-threaded test owns `node`.
+                let n = unsafe { &*node };
+                assert!(n.server.has_cuda_context(client));
+                assert!(
+                    !n.server.is_program_memory(client, 20),
+                    "handle 20 must remain library memory after older A completes"
+                );
+                assert!(
+                    n.server.is_program_memory(client, 30),
+                    "later handle 30 must remain program memory"
+                );
+            },
+        );
+
+        // 2) A runs owed; B runs synchronously (EBUSY fallback on shared slot -> note_context_ready)
+        // and completes first; A completes second -> handle 20 still stays library memory.
+        with_owed_perf_programs(&[(control, &ok), (control, &ok)], |node, written| {
+            // SAFETY: single-threaded test fixture switch.
+            unsafe { fixture_evict_mapped(true) };
+            let _evict = EvictGuard;
+            add_dev_b(node);
+            alloc_test_local_mem(node, owner, client, dev_a, 10);
+            while_unlocked(move || {
+                alloc_test_local_mem(node, owner, client, DEV_B, 20);
+                park_gsp().test_replies_written(written);
+                assert_eq!(
+                    owed_cuda_limit_with_flags(node, owner, client, DEV_B, 1, 0),
+                    0
+                );
+                alloc_test_local_mem(node, owner, client, DEV_B, 30);
+            });
+            assert_eq!(owed_cuda_limit(node, 0, 1), 0);
+            // SAFETY: single-threaded test owns `node`.
+            let n = unsafe { &*node };
+            assert!(n.server.has_cuda_context(client));
+            assert!(!n.server.is_program_memory(client, 20));
+            assert!(n.server.is_program_memory(client, 30));
+        });
+    }
+
+    /// R2: serialized (`CONTROL_FLAG_SERIALIZED`, `flags = 4`) `0x0080_1909` calls stay on the
+    /// synchronous path and return identical `LIB_RM_VERSION_MISMATCH` (`0x6a`) with unchanged
+    /// native/mirror counts, no `context_ready` publication, and 1 wire send when firmware returns
+    /// `NOT_SUPPORTED` across free slot, occupied slot, and 2nd-caller-after-drain.
+    #[test]
+    fn cuda_limit_serialized_not_supported_consistent_across_free_busy_and_second_caller() {
+        use crate::rmapi_node::test_locks::UNLOCKS;
+        const SER: u32 = nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED;
+        const MISMATCH: u32 = nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0;
+        let control = fw::function::GSP_RM_CONTROL;
+        let not_sup = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(ST_NOT_SUPPORTED);
+        let ok = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0);
+        let err_reply = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0x1f);
+        let (owner0, client0, dev0, _) = OWED_PROGRAMS[0];
+
+        // 1) Free slot: stays synchronous (0 unlocks), rolls back, native returns 0x6a, no context_ready.
+        let free_res = {
+            let mut out = (0u32, 0u32, 0u32, false, 0u32);
+            with_owed_perf_programs(&[(control, &not_sup)], |node, written| {
+                // SAFETY: single-threaded test fixture switch.
+                unsafe { fixture_evict_mapped(true) };
+                let _evict = EvictGuard;
+                alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
+                park_gsp().test_replies_written(written);
+                let u0 = UNLOCKS.get();
+                let st = owed_cuda_limit_with_flags(node, owner0, client0, dev0, 1, SER);
+                assert_eq!(UNLOCKS.get(), u0, "serialized CUDA_LIMIT never yielded lock");
+                let slot = find_slot(client0, dev0).unwrap();
+                // SAFETY: single-threaded test owns `node`.
+                let n = unsafe { &mut *node };
+                out = (
+                    st,
+                    n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
+                    table()[slot].cuda_limit_refcnt,
+                    n.server.has_cuda_context(client0),
+                    park_gsp().test_cmdq_writes(),
+                );
+            });
+            out
+        };
+
+        // 2) Occupied slot (concurrent PERF_BOOST holds the slot): identical 0x6a result.
+        let busy_res = {
+            let mut out = (0u32, 0u32, 0u32, false, 0u32);
+            with_owed_perf_programs(&[(control, &ok), (control, &not_sup)], |node, written| {
+                // SAFETY: single-threaded test fixture switch.
+                unsafe { fixture_evict_mapped(true) };
+                let _evict = EvictGuard;
+                alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
+                let out_ref = &mut out as *mut (u32, u32, u32, bool, u32);
+                while_unlocked(move || {
+                    park_gsp().test_replies_written(written);
+                    let sends_before = park_gsp().test_cmdq_writes();
+                    let u0 = UNLOCKS.get();
+                    let st = owed_cuda_limit_with_flags(node, owner0, client0, dev0, 1, SER);
+                    assert_eq!(UNLOCKS.get(), u0, "busy serialized CUDA_LIMIT never yielded lock");
+                    let slot = find_slot(client0, dev0).unwrap();
+                    // SAFETY: single-threaded test owns `node`, and `out_ref` stays live across `owed_perf_boost`.
+                    unsafe {
+                        let n = &mut *node;
+                        *out_ref = (
+                            st,
+                            n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
+                            table()[slot].cuda_limit_refcnt,
+                            n.server.has_cuda_context(client0),
+                            park_gsp().test_cmdq_writes() - sends_before,
+                        );
+                    }
+                });
+                assert_eq!(
+                    owed_perf_boost(node, 1, 0x12, fw::PERF_BOOST_DURATION_INFINITE),
+                    0
+                );
+            });
+            out
+        };
+
+        // 3) 2nd caller on the same device: drains a failing prior owed enable (leaving count 0),
+        // then sends the serialized call synchronously and observes the exact same 0x6a refusal.
+        let second_res = {
+            let mut out = (0u32, 0u32, 0u32, false, 0u32);
+            with_owed_perf_programs(&[(control, &err_reply), (control, &not_sup)], |node, written| {
+                // SAFETY: single-threaded test fixture switch.
+                unsafe { fixture_evict_mapped(true) };
+                let _evict = EvictGuard;
+                alloc_test_local_mem(node, owner0, client0, dev0, 0x4000_0100);
+                let out_ref = &mut out as *mut (u32, u32, u32, bool, u32);
+                while_unlocked(move || {
+                    park_gsp().test_replies_written(written);
+                    let sends_before = park_gsp().test_cmdq_writes();
+                    let u0 = UNLOCKS.get();
+                    let st = owed_cuda_limit_with_flags(node, owner0, client0, dev0, 1, SER);
+                    assert_eq!(UNLOCKS.get(), u0, "2nd-caller serialized CUDA_LIMIT never yielded lock");
+                    let slot = find_slot(client0, dev0).unwrap();
+                    // SAFETY: single-threaded test owns `node`, and `out_ref` stays live across `owed_cuda_limit`.
+                    unsafe {
+                        let n = &mut *node;
+                        *out_ref = (
+                            st,
+                            n.gpus.facts_mut(OWED_GPU).unwrap().props.cuda_limit_refs,
+                            table()[slot].cuda_limit_refcnt,
+                            n.server.has_cuda_context(client0),
+                            park_gsp().test_cmdq_writes() - sends_before,
+                        );
+                    }
+                });
+                assert_eq!(owed_cuda_limit(node, 0, 1), 0x1f);
+            });
+            out
+        };
+
+        assert_eq!(free_res, (MISMATCH, 0, 0, false, 1));
+        assert_eq!(busy_res, free_res, "busy serialized refusal must match free slot");
+        assert_eq!(second_res, free_res, "2nd-caller serialized refusal must match free slot");
     }
 
     /// M3: identical firmware `NOT_SUPPORTED` replies on `0x0080_1909` enable and disable produce
@@ -26878,11 +27140,14 @@ mod tests {
         });
     }
 
-    /// m2: real kernel RM op `0x36` (`NVOS54` / `execute_kernel_rmapi_op`) for `0x2080_200a` and
-    /// `0x0080_1909` executes synchronously without touching an active outer userspace owed scope.
+    /// m2 / R4: real kernel RM op `0x36` (`NVOS54` / `execute_kernel_rmapi_op`) for `0x2080_200a`
+    /// and `0x0080_1909` executes synchronously even inside `with_unlocked_owed_ctrl`'s outer
+    /// dispatch closure with the simulated node lock held (`DEPTH == 1`) and a FREE transport slot
+    /// before the outer userspace submission (leaving both slot and outer sink untouched), and also
+    /// stays synchronous when invoked under a simulated lock while an outer owed request is yielded.
     #[test]
     fn kernel_rmapi_op_0x36_stays_sync_during_active_userspace_owed_scope() {
-        use crate::rmapi_node::test_locks::UNLOCKS;
+        use crate::rmapi_node::test_locks::{DEPTH, UNLOCKS};
         let control = fw::function::GSP_RM_CONTROL;
         let ok = crate::ga10x_gsp::test_rm_ctrl_reply_hdr(0);
         const K_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
@@ -26890,83 +27155,159 @@ mod tests {
         const K_DEV: u32 = K_CLIENT ^ 0x80_0000;
         const K_SUB: u32 = 0x2080_3901;
 
-        with_owed_perf_programs(&[(control, &ok), (control, &ok), (control, &ok)], |node, written| {
-            // Seed a kernel-modeset client/device/subdevice in `node` and mirror table.
-            let root = Mirror {
-                gpu: OWED_GPU,
-                owner: K_OWNER,
-                client: K_CLIENT,
-                object: K_CLIENT,
-                class: CLASS_ROOT,
-                ..EMPTY
-            };
-            assert!(add(root));
-            assert!(add(Mirror { object: K_DEV, parent: K_CLIENT, class: 0x80, ..root }));
-            assert!(add(Mirror { object: K_SUB, parent: K_DEV, class: 0x2080, ..root }));
-            // SAFETY: single-threaded test owns `node`.
-            unsafe { crate::rmapi_node::test_client(node, 0, K_OWNER, K_CLIENT, K_SUB) };
+        let run_kernel_op_0x36 = |client: u32, object: u32, cmd: u32, params: &mut [u8]| -> u32 {
+            assert_eq!(DEPTH.get(), 1, "caller holds simulated RMAPI node lock");
+            let addr = params.as_mut_ptr() as u64;
+            let mut op: [u32; 10] = [
+                0x36,
+                0,
+                client,
+                object,
+                cmd,
+                0,
+                addr as u32,
+                (addr >> 32) as u32,
+                params.len() as u32,
+                0xffff,
+            ];
+            // SAFETY: simulated RMAPI node lock is held (`DEPTH == 1` asserted above); `op` holds
+            // opcode `0x36` followed by a valid 0x20-byte NVOS54 block referencing live `params`.
+            unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op.as_mut_ptr().cast()) };
+            op[9]
+        };
 
-            while_unlocked(move || {
-                park_gsp().test_replies_written(written);
-                let u_before = UNLOCKS.get();
+        with_owed_perf_programs(
+            &[(control, &ok), (control, &ok), (control, &ok), (control, &ok)],
+            |node, written| {
+                // Seed a kernel-modeset client/device/subdevice in `node` and mirror table.
+                let root = Mirror {
+                    gpu: OWED_GPU,
+                    owner: K_OWNER,
+                    client: K_CLIENT,
+                    object: K_CLIENT,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                };
+                assert!(add(root));
+                assert!(add(Mirror { object: K_DEV, parent: K_CLIENT, class: 0x80, ..root }));
+                assert!(add(Mirror { object: K_SUB, parent: K_DEV, class: 0x2080, ..root }));
+                // SAFETY: single-threaded test owns `node`.
+                unsafe { crate::rmapi_node::test_client(node, 0, K_OWNER, K_CLIENT, K_SUB) };
 
-                // Real kernel op 0x36 (NVOS54) for PERF_BOOST (0x2080_200a).
-                let mut boost_params = [0u8; 8];
-                wr(&mut boost_params, 0, 0x12);
-                wr(&mut boost_params, 4, fw::PERF_BOOST_DURATION_INFINITE);
-                let bp_addr = boost_params.as_mut_ptr() as u64;
-                let mut op_boost: [u32; 10] = [
-                    0x36,
-                    0,
-                    K_CLIENT,
-                    K_SUB,
-                    fw::CMD_PERF_BOOST,
-                    0,
-                    bp_addr as u32,
-                    (bp_addr >> 32) as u32,
-                    boost_params.len() as u32,
-                    0xffff,
-                ];
-                // SAFETY: `op_boost` holds opcode 0x36 + valid 0x20-byte NVOS54 block with live `boost_params`.
-                unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op_boost.as_mut_ptr().cast()) };
-                assert_eq!(op_boost[9], 0, "kernel op 0x36 PERF_BOOST succeeded");
+                // Prepare outer userspace PERF_BOOST buffers.
+                let (u_owner, u_client, _, u_subdev) = OWED_PROGRAMS[0];
+                let (mut top, mut u_params) = ([0u8; 32], [0u8; 8]);
+                wr(&mut top, 0, u_client);
+                wr(&mut top, 4, u_subdev);
+                wr(&mut top, 8, fw::CMD_PERF_BOOST);
+                wr(&mut top, 16, 0x1000);
+                wr(&mut top, 24, 8);
+                wr(&mut u_params, 0, 0x12);
+                wr(&mut u_params, 4, fw::PERF_BOOST_DURATION_INFINITE);
 
-                // Real kernel op 0x36 (NVOS54) for CUDA_LIMIT (0x0080_1909).
-                let mut cuda_params = [1u8; 1];
-                let cp_addr = cuda_params.as_mut_ptr() as u64;
-                let mut op_cuda: [u32; 10] = [
-                    0x36,
-                    0,
-                    K_CLIENT,
-                    K_DEV,
-                    0x0080_1909,
-                    0,
-                    cp_addr as u32,
-                    (cp_addr >> 32) as u32,
-                    1,
-                    0xffff,
-                ];
-                // SAFETY: `op_cuda` holds opcode 0x36 + valid 0x20-byte NVOS54 block with live `cuda_params`.
-                unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op_cuda.as_mut_ptr().cast()) };
-                assert_eq!(op_cuda[9], 0, "kernel op 0x36 CUDA_LIMIT succeeded");
+                // While the outer userspace request is yielded, publish replies 2 & 3 and also run
+                // a competing kernel op 0x36 (CUDA_LIMIT disable 1 -> 0) under simulated lock.
+                while_unlocked(move || {
+                    park_gsp().test_replies_written(written);
+                    assert_eq!(DEPTH.replace(1), 0, "acquire simulated lock for competing op 0x36");
+                    let u_before = UNLOCKS.get();
+                    let mut dis = [0u8; 1];
+                    assert_eq!(run_kernel_op_0x36(K_CLIENT, K_DEV, 0x0080_1909, &mut dis), 0);
+                    assert_eq!(UNLOCKS.get(), u_before, "competing kernel op 0x36 never unlocked");
+                    assert_eq!(DEPTH.replace(0), 1, "release simulated lock after competing op 0x36");
+                });
 
-                assert_eq!(UNLOCKS.get(), u_before, "kernel op 0x36 never unlocked");
-            });
+                let top_ptr = top.as_mut_ptr();
+                let top_len = top.len();
+                let params_ptr = u_params.as_mut_ptr();
+                let params_len = u_params.len();
+                let u_start = UNLOCKS.get();
+                let run_outer = |owed_sink: Option<&mut OwedCtrlSink>| {
+                    let sink = owed_sink.expect("outer userspace wrapper supplies sink");
+                    assert_eq!(DEPTH.get(), 1, "outer dispatch runs with lock held");
+                    assert!(park_gsp().test_owed_empty(), "transport slot free before outer submit");
+                    assert!(sink.owed.is_none(), "outer sink empty before outer submit");
+                    // Expose only the 2 replies for the two pre-submit kernel ops.
+                    park_gsp().test_replies_written(2);
 
-            // Outer userspace owed PERF_BOOST completes with its own reply untouched.
-            assert_eq!(
-                owed_perf_boost(node, 0, 0x12, fw::PERF_BOOST_DURATION_INFINITE),
-                0
-            );
-            let s0 = find_slot(OWED_PROGRAMS[0].1, OWED_PROGRAMS[0].3).unwrap();
-            let ks = find_slot(K_CLIENT, K_SUB).unwrap();
-            let kd = find_slot(K_CLIENT, K_DEV).unwrap();
-            assert_eq!(table()[s0].perf_boosts.held, 1);
-            assert_eq!(table()[ks].perf_boosts.held, 1);
-            assert_eq!(table()[kd].cuda_limit_refcnt, 1);
-            assert_eq!(park_gsp().test_cmdq_writes(), 3);
-            drop_client(OWED_GPU, K_CLIENT);
-        });
+                    // 1) Kernel op 0x36 PERF_BOOST with free transport slot + live outer sink.
+                    let u_before = UNLOCKS.get();
+                    let mut boost_params = [0u8; 8];
+                    wr(&mut boost_params, 0, 0x12);
+                    wr(&mut boost_params, 4, fw::PERF_BOOST_DURATION_INFINITE);
+                    assert_eq!(
+                        run_kernel_op_0x36(K_CLIENT, K_SUB, fw::CMD_PERF_BOOST, &mut boost_params),
+                        0
+                    );
+                    assert!(park_gsp().test_owed_empty(), "kernel PERF_BOOST did not claim owed slot");
+                    assert!(!has_inflight_owed_for_gpu(OWED_GPU));
+                    assert!(sink.owed.is_none(), "kernel PERF_BOOST left outer sink empty");
+                    assert_eq!(UNLOCKS.get(), u_before);
+
+                    // 2) Kernel op 0x36 CUDA_LIMIT with free transport slot + live outer sink.
+                    let mut cuda_params = [1u8; 1];
+                    assert_eq!(
+                        run_kernel_op_0x36(K_CLIENT, K_DEV, 0x0080_1909, &mut cuda_params),
+                        0
+                    );
+                    assert!(park_gsp().test_owed_empty(), "kernel CUDA_LIMIT did not claim owed slot");
+                    assert!(!has_inflight_owed_for_gpu(OWED_GPU));
+                    assert!(sink.owed.is_none(), "kernel CUDA_LIMIT left outer sink empty");
+                    assert_eq!(UNLOCKS.get(), u_before);
+
+                    // 3) Now publish the outer userspace PERF_BOOST into the free slot.
+                    let mut no_engine = nv_rs_core::rmapi::channel::NoEngine;
+                    // SAFETY: simulated lock is held (`DEPTH == 1`); single-threaded test
+                    // owns `node`, `top`, and `u_params` for this call.
+                    let out = unsafe {
+                        let top_s = core::slice::from_raw_parts_mut(top_ptr, top_len);
+                        let par_s = core::slice::from_raw_parts_mut(params_ptr, params_len);
+                        pre_for_file(
+                            &mut *node,
+                            &mut no_engine,
+                            u_owner,
+                            u_owner,
+                            false,
+                            0x2a,
+                            top_s,
+                            par_s,
+                            &mut [],
+                            Some(sink),
+                        )
+                    };
+                    assert_eq!(out, Some(0));
+                    assert!(sink.owed.is_some(), "outer userspace request populated sink");
+                    assert!(!park_gsp().test_owed_empty(), "outer userspace request owns slot");
+                    0
+                };
+                assert_eq!(DEPTH.replace(1), 0, "acquire simulated lock for outer wrapper");
+                // SAFETY: simulated RMAPI node lock is held once (`DEPTH == 1`), `node`, `top`, and
+                // `u_params` are live for the duration of `with_unlocked_owed_ctrl`, and no Rust
+                // borrows into `node` survive across unlock.
+                let rc = unsafe {
+                    crate::rmapi_node::with_unlocked_owed_ctrl(
+                        node,
+                        (top_ptr, top_len),
+                        (params_ptr, params_len),
+                        false,
+                        run_outer,
+                    )
+                };
+                assert_eq!(DEPTH.replace(0), 1, "outer wrapper returned with simulated lock held");
+                assert_eq!(rc, 0);
+                assert_eq!(rd(&top, 28), 0, "outer userspace PERF_BOOST succeeded");
+                assert!(UNLOCKS.get() > u_start, "outer userspace request yielded the lock");
+
+                let s0 = find_slot(u_client, u_subdev).unwrap();
+                let ks = find_slot(K_CLIENT, K_SUB).unwrap();
+                let kd = find_slot(K_CLIENT, K_DEV).unwrap();
+                assert_eq!(table()[s0].perf_boosts.held, 1);
+                assert_eq!(table()[ks].perf_boosts.held, 1);
+                assert_eq!(table()[kd].cuda_limit_refcnt, 0, "kernel enable + competing disable balanced");
+                assert_eq!(park_gsp().test_cmdq_writes(), 4);
+                drop_client(OWED_GPU, K_CLIENT);
+            },
+        );
     }
 
     /// m4: `pause_perf_boosts` drains an actual in-flight owed `PERF_BOOST` before pausing it

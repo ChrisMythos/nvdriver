@@ -18565,7 +18565,7 @@ unsafe fn is_owed_perf_ctrl(top: *const u8, top_length: usize) -> bool {
 /// As [`with_unlocked_scrub_wait`].
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn with_unlocked_owed_ctrl(
+pub(crate) unsafe fn with_unlocked_owed_ctrl(
     node: *mut Node,
     top: (*mut u8, usize),
     params: (*mut u8, usize),

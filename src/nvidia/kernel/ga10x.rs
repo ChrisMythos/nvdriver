@@ -8514,17 +8514,29 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
 }
 
 #[cfg(test)]
+pub(crate) fn with_two_test_control_gpus_pair<T>(
+    gpu_a: u32,
+    gsp_a: &mut Ga10xGsp,
+    gpu_b: u32,
+    gsp_b: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
+    with_test_control_gpu_in_slot(0, gpu_a, gsp_a, || {
+        with_test_control_gpu_in_slot(1, gpu_b, gsp_b, run)
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn with_two_test_control_gpus<T>(
     gpu_a: u32,
     gpu_b: u32,
     gsp: &mut Ga10xGsp,
     run: impl FnOnce() -> T,
 ) -> T {
-    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     let gsp_ptr = gsp as *mut Ga10xGsp;
-    with_test_control_gpu_in_slot(0, gpu_a, unsafe { &mut *gsp_ptr }, || {
-        with_test_control_gpu_in_slot(1, gpu_b, unsafe { &mut *gsp_ptr }, run)
-    })
+    // SAFETY: `gsp` is live for `run`, and both test GPU slots are only accessed sequentially on one thread.
+    with_two_test_control_gpus_pair(gpu_a, unsafe { &mut *gsp_ptr }, gpu_b, unsafe { &mut *gsp_ptr }, run)
 }
 
 #[cfg(test)]
