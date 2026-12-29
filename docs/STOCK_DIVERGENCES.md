@@ -498,6 +498,34 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`0x2080_01b2`).
 - **Status**: Open.
 
+### SD-4349: fast non-stall OS event posting keeps using the previous snapshot table during `RM_ALLOC` and `RM_FREE`
+
+- **Stock:** 580.178.04 `src/nvidia/src/kernel/rmapi/event_notification.c:239-245,258-273,292-306`
+  (`_gpuEngineEventNotificationInsert` and siblings) inserts, removes, and traverses individual engine-event
+  listeners under the engine list's own spinlock, so each newly added or removed listener becomes visible on
+  that exact list operation without a batch snapshot window.
+- **nvdriver:** `nv_rs_rmapi_nonstall_fast_invalidate(false)` keeps `nv_rs_fast_nonstall_ready = true` while
+  `RM_ALLOC` / `RM_FREE` mutate Rust event state under `nv_rs_rmapi_lock` and sets `nv_rs_fast_nonstall_has_async = true`
+  until `nv_rs_rmapi_nonstall_fast_sync` publishes the replacement snapshot (only teardown passes `off = true`).
+  Hardirqs therefore keep posting OS-event files from the previous snapshot across that window: a newly
+  registered OS listener can miss a concurrent hardirq post until `sync_fast_nonstall_table` finishes (the
+  forced IRQ thread services kernel callbacks and async waiters, and the ready path sets no unposted bit for
+  general OS-notification replay), and a retiring listener can continue to be selected and posted (data-less)
+  on each hardirq until replacement or release-time purge (`nv_rs_rmapi_release` purges under the spinlock
+  before `kfree_rcu`; the file pending bit coalesces only unconsumed wakeups, not repeated consumed wakeups).
+- **Why:** disabling the snapshot table for the entire duration of `RM_ALLOC` / `RM_FREE` stalled unrelated
+  processes' engine-event wakeups behind long allocations (e.g. ~70 ms 4 GiB VRAM zeroing, collapsing a
+  concurrent Vulkan program from ~20,000 to 800 submissions/s on RTX 4090).
+- **Stock's likely reason:** stock maintains a live spinlock-protected linked list rather than a
+  Rust-owned table mirrored into a C hardirq snapshot.
+- **Suspect it when:** a brand-new OS non-stall event misses an interrupt that arrived before its `RM_ALLOC`
+  returned, or a recently freed non-stall event on a still-open fd receives spurious data-less wakeups before
+  its `RM_FREE` finishes.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_nonstall_fast_invalidate`,
+  `nv_rs_rmapi_fast_post_nonstall`, comment `stock divergence SD-4349`), `src/nvidia/kernel/gsp_route.rs`
+  (`invalidate_fast_nonstall_table`, `stop_fast_nonstall_table`, `nv_rs_gpu_events`).
+- **Status:** open.
+
 ---
 
 ## Clocks and P0 Restore

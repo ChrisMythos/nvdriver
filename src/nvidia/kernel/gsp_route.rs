@@ -10044,7 +10044,8 @@ fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
 }
 
 /// Rust event/action/async-waiter state is about to be mutated under `nv_rs_rmapi_lock`: until
-/// [`sync_fast_nonstall_table`] the hard interrupt posts the files of the last table and starts the thread as well.
+/// [`sync_fast_nonstall_table`] the hard interrupt keeps posting the previous snapshot table and starts the thread as
+/// well (stock divergence SD-4349).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 pub(crate) fn invalidate_fast_nonstall_table() {
@@ -21042,13 +21043,22 @@ mod tests {
 
         // 6) An interrupt during another program's allocation or free: its file is posted at once, the thread runs as
         //    well (a waiter may be new) and does not post it again.
-        let posted = || unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) };
+        let posted = || {
+            // SAFETY: `_lock` (`lock_test_engine_pool`) serializes all accesses to the C test fixture.
+            unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }
+        };
+        let run_gpu_events = |node: &mut Node, mask: u32| {
+            // SAFETY: `_lock` (`lock_test_engine_pool`) serializes the C test fixture, and `node` refers to the
+            // exclusively held, initialized local `Node` for the duration of this synchronous call.
+            unsafe { nv_rs_gpu_events(core::ptr::from_mut(node).cast(), gpu, mask) };
+        };
+        // SAFETY: `_lock` (`lock_test_engine_pool`) serializes all accesses to the C test fixture.
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         invalidate_fast_nonstall_table();
         let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
         assert_eq!((rem, posted()), (ce0_bit, 1));
         sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
+        run_gpu_events(&mut node, rem);
         assert_eq!(posted(), 1);
         // the change has ended: no thread for this slot any more, although no event has changed
         assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
@@ -21059,7 +21069,7 @@ mod tests {
         let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
         assert_eq!((rem, posted()), (ce0_bit, 2));
         sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
+        run_gpu_events(&mut node, rem);
         assert_eq!(posted(), 3);
     }
 
