@@ -21513,6 +21513,25 @@ mod tests {
         assert_eq!(backing.rd64(248), 0x1234_5678_99aa_bbcc);
     }
 
+    static COUNTING_SEMSURF_CB_CALLS: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    extern "C" fn counting_semsurf_waiter_cb(
+        _arg: *mut core::ffi::c_void,
+        _ev: *mut core::ffi::c_void,
+        _h: u32,
+        _d: u32,
+        _s: u32,
+    ) {
+        COUNTING_SEMSURF_CB_CALLS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn reset_counting_semsurf_cb(_serial: &FastSemSurfTestGuard) -> u64 {
+        COUNTING_SEMSURF_CB_CALLS.store(0, core::sync::atomic::Ordering::Release);
+        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        counting_semsurf_waiter_cb as *const () as usize as u64
+    }
+
     /// A submit to a memory mapper looks after real published fast waiters on shared backing
     /// without starting a 1 ms retry loop for interrupt-armed waiters:
     /// - Valid armed monitored waiter with raised threshold: submit lowers threshold to `wait_val`
@@ -21523,24 +21542,12 @@ mod tests {
     /// - Satisfied callback waiter: submit pumps it, retires it, and delivers the callback once.
     #[test]
     fn a_mapper_submit_looks_after_the_fast_waiters() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::sync::atomic::Ordering;
         use nv_rs_core::rmapi::channel::NoEngine;
-
-        static SUBMIT_CB_CALLS: AtomicUsize = AtomicUsize::new(0);
-        extern "C" fn submit_waiter_cb(
-            _arg: *mut core::ffi::c_void,
-            _ev: *mut core::ffi::c_void,
-            _h: u32,
-            _d: u32,
-            _s: u32,
-        ) {
-            SUBMIT_CB_CALLS.fetch_add(1, Ordering::AcqRel);
-        }
 
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _serial = FastSemSurfTestGuard::acquire();
-        SUBMIT_CB_CALLS.store(0, Ordering::Release);
-        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        let cb_fn = reset_counting_semsurf_cb(&_serial);
 
         let (gpu, client, object, owner) = (0x206, 1, 2, 3);
         let tok = 0x1001u64;
@@ -21613,12 +21620,7 @@ mod tests {
                 // 1) Valid published monitored waiter with raised threshold (u64::MAX) and
                 //    `threshold_pending = true`: submit lowers threshold synchronously to 10,
                 //    clears `threshold_pending`, and schedules 0 delayed retries.
-                install_fast_waiter_slot0(
-                    &entry,
-                    10,
-                    true,
-                    submit_waiter_cb as *const () as usize as u64,
-                );
+                install_fast_waiter_slot0(&entry, 10, true, cb_fn);
                 assert_eq!(submit_nothing(), (Some(0), 0));
                 assert_eq!(backing.rd64(16), 10);
                 {
@@ -21627,7 +21629,7 @@ mod tests {
                     let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
                     assert!(!waiters[0].threshold_pending);
                 }
-                assert_eq!(SUBMIT_CB_CALLS.load(Ordering::Acquire), 0);
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 0);
 
                 // 2) Transient BUSY_RETRY on read -> schedules 1 retry, then recovers cleanly.
                 backing.set_busy(1, 0);
@@ -21659,7 +21661,7 @@ mod tests {
                 assert_eq!(later_after_fire, 0);
                 assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
                 ga10x::get(gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(SUBMIT_CB_CALLS.load(Ordering::Acquire), 1);
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
                 assert_eq!(submit_nothing(), (Some(0), 0));
             })
         });
@@ -22040,27 +22042,15 @@ mod tests {
     /// continuing timer.
     #[test]
     fn silent_rm_semsurf_update_wakes_unmonitored_fast_waiter() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::sync::atomic::Ordering;
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::gpu::SemSurfWaiter;
         use nv_rs_core::rmapi::memory::Backing;
         use nv_rs_core::rmapi::status;
 
-        static TURING_SILENT_CB_CALLS: AtomicUsize = AtomicUsize::new(0);
-        extern "C" fn silent_rm_fast_cb(
-            _arg: *mut core::ffi::c_void,
-            _ev: *mut core::ffi::c_void,
-            _h: u32,
-            _d: u32,
-            _s: u32,
-        ) {
-            TURING_SILENT_CB_CALLS.fetch_add(1, Ordering::AcqRel);
-        }
-
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _serial = FastSemSurfTestGuard::acquire();
-        TURING_SILENT_CB_CALLS.store(0, Ordering::Release);
-        crate::ga10x_events::SEMSURF_KCB.dispatch();
+        let cb_fn = reset_counting_semsurf_cb(&_serial);
 
         let tok = 0x2000u64;
         let backing = SharedSemBackingGuard::new(tok);
@@ -22102,12 +22092,7 @@ mod tests {
         assert!(publish_fast_semsurf_entry(&fast_entry));
 
         // Register fast callback waiter waiting for 10 on slot 0 (value currently 5).
-        install_fast_waiter_slot0(
-            &fast_entry,
-            10,
-            false,
-            silent_rm_fast_cb as *const () as usize as u64,
-        );
+        install_fast_waiter_slot0(&fast_entry, 10, false, cb_fn);
 
         crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             ga10x::with_test_control_gpu(rec.gpu, gsp, || {
@@ -22118,7 +22103,7 @@ mod tests {
                     (false, false)
                 );
                 ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(TURING_SILENT_CB_CALLS.load(Ordering::Acquire), 0);
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 0);
 
                 // Now register silent RM value-only waiter (wait=5 -> new_val=10, notify_handle=0).
                 let rm_waiter = SemSurfWaiter {
@@ -22153,7 +22138,7 @@ mod tests {
                 assert!(!node.classes.has_semsurf_waiters());
                 assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
                 ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(TURING_SILENT_CB_CALLS.load(Ordering::Acquire), 1);
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
 
                 // Follow-up poll + dispatch confirms no continuing timer and no duplicate callback.
                 assert_eq!(
@@ -22161,7 +22146,7 @@ mod tests {
                     (false, false)
                 );
                 ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
-                assert_eq!(TURING_SILENT_CB_CALLS.load(Ordering::Acquire), 1);
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
             })
         });
     }
