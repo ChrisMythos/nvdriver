@@ -204,14 +204,19 @@ impl PageMask {
     }
 
     /// Like [`Self::next_contiguous_run`], joining consecutive set runs whenever every intervening
-    /// zero page is set in `may_bridge` (i.e. inside `live_mask` and not mapped on CPU), so
-    /// alternating runs become one `unmap_mapping_range` without ever crossing a closed hole
-    /// (which could belong to another mapping of the file and SIGBUS) or a kept CPU PTE.
+    /// zero page is set in `may_bridge` (stock divergence SD-4354, helper-only — no production caller yet).
+    ///
+    /// Caller obligation: `may_bridge` may contain ONLY live pages that are not mapped on the CPU
+    /// (i.e. inside `live_mask` and outside `cpu_mapped`), so coalescing alternating runs into one
+    /// `unmap_mapping_range` never crosses a closed hole (which could belong to another mapping of
+    /// the file and SIGBUS) or a kept CPU PTE.
     pub fn next_coalesced_run(
         &self,
         from_page: usize,
         may_bridge: &PageMask,
     ) -> Option<BlockRegion> {
+        // stock divergence SD-4354: spans unset pages permitted by `may_bridge` instead of emitting
+        // one run per contiguous set subregion.
         let first_run = self.next_contiguous_run(from_page)?;
         let first = usize::from(first_run.first);
         let mut outer = usize::from(first_run.outer);

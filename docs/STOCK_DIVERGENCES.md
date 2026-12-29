@@ -1142,6 +1142,27 @@ Existing entries keep their original numbers.
 
 ## UVM
 
+### SD-4354: `PageMask::next_coalesced_run` bridges unset pages across contiguous runs for CPU unmaps (helper-only)
+
+- **Stock:** 580.178.04 `kernel-open/nvidia-uvm/uvm_va_block.h:1982-1993` (`for_each_va_block_subregion_in_mask`)
+  iterates contiguous set subregions of a page mask, and `kernel-open/nvidia-uvm/uvm_va_block.c:6046-6055`
+  unmaps CPU pages one contiguous subregion at a time without spanning unset gaps.
+- **nvdriver:** `PageMask::next_coalesced_run(&self, from_page, may_bridge)` (helper-only; no production caller
+  on `master` yet) merges consecutive set runs into one `BlockRegion` whenever every intervening unset page is
+  present in `may_bridge` (for example, bits `{0, 2}` with bridge `{1}` yield `[0, 3)` instead of `[0, 1)` and
+  `[2, 3)`). Callers must supply only live, CPU-unmapped pages in `may_bridge` so a coalesced
+  `unmap_mapping_range` never crosses a closed hole or a kept CPU PTE.
+- **Why:** alternating CPU-unmap patterns across a 2 MiB block otherwise incur one `unmap_mapping_range` call
+  per contiguous run; coalescing across already-unmapped live gaps reduces VMA unmap overhead when the managed
+  CPU unmap path is wired.
+- **Stock's likely reason:** Guess: stock's common `for_each_va_block_subregion_in_mask` helper serves all
+  per-subregion loops and unmap batching across unset gaps was not added separately.
+- **Suspect it when:** a future caller passes an over-broad `may_bridge` mask into `next_coalesced_run`,
+  causing an `unmap_mapping_range` to zap a kept CPU PTE or cross a closed VMA hole into an unrelated mapping.
+- **Code:** `src/nvidia/src/uvm/managed.rs` (`PageMask::next_coalesced_run`, comment `stock divergence SD-4354`),
+  `src/nvidia/src/uvm/managed_tests.rs` (`page_mask_next_coalesced_run_bridges_only_allowed_gaps`).
+- **Status:** open (helper-only; no production caller on `master` yet).
+
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
 
 - **Stock**: 580.178.04 `kernel-open/nvidia-uvm/uvm.c` [A]. `uvm_vm_open_managed` splits the VA range and points the
