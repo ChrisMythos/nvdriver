@@ -368,6 +368,40 @@ static inline void nvkms_fill_valid_syncs(uint8_t dst[NVKMS_MODE_VAL_VALID_SYNCS
 }
 
 /*
+ * Unaligned-safe reader for the ten scalar timing fields at offsets 0..28 of
+ * the 48-byte stock NvModeTimings wire struct. Shared by mode validation
+ * (which clamps pixel clock at 2,400,000 kHz) and info-string formatting
+ * (which formats the raw wire pixel clock).
+ */
+struct nvkms_wire_mode_timings {
+	uint64_t pclk_hz;
+	uint32_t refresh_mhz;
+	uint16_t hvisible;
+	uint16_t hsync_start;
+	uint16_t hsync_end;
+	uint16_t htotal;
+	uint16_t vvisible;
+	uint16_t vsync_start;
+	uint16_t vsync_end;
+	uint16_t vtotal;
+};
+
+static inline void nvkms_read_wire_mode_timings(const uint8_t wire[48],
+						struct nvkms_wire_mode_timings *out)
+{
+	memcpy(&out->pclk_hz, wire + 0U, sizeof(out->pclk_hz));
+	memcpy(&out->refresh_mhz, wire + 8U, sizeof(out->refresh_mhz));
+	memcpy(&out->hvisible, wire + 12U, sizeof(out->hvisible));
+	memcpy(&out->hsync_start, wire + 14U, sizeof(out->hsync_start));
+	memcpy(&out->hsync_end, wire + 16U, sizeof(out->hsync_end));
+	memcpy(&out->htotal, wire + 18U, sizeof(out->htotal));
+	memcpy(&out->vvisible, wire + 22U, sizeof(out->vvisible));
+	memcpy(&out->vsync_start, wire + 24U, sizeof(out->vsync_start));
+	memcpy(&out->vsync_end, wire + 26U, sizeof(out->vsync_end));
+	memcpy(&out->vtotal, wire + 28U, sizeof(out->vtotal));
+}
+
+/*
  * Formats stock LogModeValidationBegin + nvEvoLogModeValidationModeTimings +
  * LogModeValidationEnd (nvkms-modepool.c:901-987, nv_mode_timings.h:154,
  * nv_mode_timings_utils.h:55-56) from the canonical 48-byte NvModeTimings wire
@@ -382,38 +416,28 @@ static inline uint32_t nvkms_format_mode_info_string(char *buf, uint32_t buf_siz
 						     bool write_if_empty,
 						     const char *reject_reason)
 {
-	uint64_t pclk_hz = 0ULL, pclk_khz, pclk_adj, pclk_mhz;
-	uint32_t refresh_mhz = 0U, hz, pclk_frac;
-	uint16_t hv = 0U, hss = 0U, hse = 0U, ht = 0U;
-	uint16_t vv = 0U, vss = 0U, vse = 0U, vt = 0U;
+	struct nvkms_wire_mode_timings wt;
+	uint64_t pclk_khz, pclk_adj, pclk_mhz;
+	uint32_t hz, pclk_frac;
 	bool interlaced, double_scan, hdmi3d;
 	const char *extra = NULL;
 	size_t off = 0U;
 
 	if (!buf || buf_size == 0U || !wire)
 		return 0U;
-	memcpy(&pclk_hz, wire + 0U, sizeof(pclk_hz));
-	memcpy(&refresh_mhz, wire + 8U, sizeof(refresh_mhz));
-	memcpy(&hv, wire + 12U, sizeof(hv));
-	memcpy(&hss, wire + 14U, sizeof(hss));
-	memcpy(&hse, wire + 16U, sizeof(hse));
-	memcpy(&ht, wire + 18U, sizeof(ht));
-	memcpy(&vv, wire + 22U, sizeof(vv));
-	memcpy(&vss, wire + 24U, sizeof(vss));
-	memcpy(&vse, wire + 26U, sizeof(vse));
-	memcpy(&vt, wire + 28U, sizeof(vt));
+	nvkms_read_wire_mode_timings(wire, &wt);
 	interlaced = wire[34] != 0U;
 	double_scan = wire[35] != 0U;
 	hdmi3d = wire[40] != 0U;
 
 	/* Stock HzToKHz ((hz + 500) / 1000) + NV_VA_DIV_1000_POINT_2 ((khz + 4) / 1000, ((khz + 4) % 1000) / 10). */
-	pclk_khz = nvkms_hz_to_khz(pclk_hz);
+	pclk_khz = nvkms_hz_to_khz(wt.pclk_hz);
 	if (hdmi3d)
 		pclk_khz >>= 1;
 	pclk_adj = (pclk_khz <= (~(uint64_t)0) - 4ULL) ? (pclk_khz + 4ULL) : pclk_khz;
 	pclk_mhz = nvkms_reply_div_u64(pclk_adj, 1000U);
 	pclk_frac = (uint32_t)((pclk_adj - pclk_mhz * 1000ULL) / 10ULL);
-	hz = (uint32_t)nvkms_reply_div_u64((uint64_t)refresh_mhz + 500ULL, 1000U);
+	hz = (uint32_t)nvkms_reply_div_u64((uint64_t)wt.refresh_mhz + 500ULL, 1000U);
 
 	if (interlaced && double_scan)
 		extra = "Interlace DoubleScan";
@@ -431,14 +455,14 @@ static inline uint32_t nvkms_format_mode_info_string(char *buf, uint32_t buf_siz
 				     "  VRes, VSyncStart : %4u, %4u\n"
 				     "  VSyncEnd, VTotal : %4u, %4u\n"
 				     "  Sync Polarity    : %s%s%s%s\n",
-				     (unsigned int)hv, (unsigned int)vv, hz,
+				     (unsigned int)wt.hvisible, (unsigned int)wt.vvisible, hz,
 				     hdmi3d ? " (HDMI 3D)" : "",
 				     (unsigned long long)pclk_mhz, pclk_frac,
 				     hdmi3d ? " (HDMI 3D)" : "",
-				     (unsigned int)hv, (unsigned int)hss,
-				     (unsigned int)hse, (unsigned int)ht,
-				     (unsigned int)vv, (unsigned int)vss,
-				     (unsigned int)vse, (unsigned int)vt,
+				     (unsigned int)wt.hvisible, (unsigned int)wt.hsync_start,
+				     (unsigned int)wt.hsync_end, (unsigned int)wt.htotal,
+				     (unsigned int)wt.vvisible, (unsigned int)wt.vsync_start,
+				     (unsigned int)wt.vsync_end, (unsigned int)wt.vtotal,
 				     wire[36] ? "+H " : "",
 				     wire[37] ? "-H " : "",
 				     wire[38] ? "+V " : "",

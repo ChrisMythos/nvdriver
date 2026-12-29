@@ -14143,8 +14143,7 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 {
 	struct nv_rs_modeset_validate_ctx ctx;
 	struct nv_rs_nvkms_mode_timing mt;
-	u64 pclk_hz = 0;
-	u16 hv = 0, hss = 0, hse = 0, ht = 0, vv = 0, vss = 0, vse = 0, vt = 0;
+	struct nvkms_wire_mode_timings wt;
 	/* 615 inserts a 16-byte dpyOutputColor between modeValidation and mode; 620 adds yuv420Mode at the end of the
 	 * reply, 0 (NONE) here. */
 	const u32 abi = READ_ONCE(f->abi);
@@ -14167,29 +14166,21 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	/* Stock NvKmsValidateModeRequest: modeValidation at +12 (176 B), mode (NvKmsMode: 48 B
 	 * NvModeTimings + 32 B name) at mode_at, infoStringSize and pInfoString after it. */
 	memset(&mt, 0, sizeof(mt));
-	memcpy(&pclk_hz, ctx.req_buf + mode_at + 0u, 8);
-	memcpy(&mt.refresh_mhz, ctx.req_buf + mode_at + 8u, 4);
-	memcpy(&hv, ctx.req_buf + mode_at + 12u, 2);
-	memcpy(&hss, ctx.req_buf + mode_at + 14u, 2);
-	memcpy(&hse, ctx.req_buf + mode_at + 16u, 2);
-	memcpy(&ht, ctx.req_buf + mode_at + 18u, 2);
-	memcpy(&vv, ctx.req_buf + mode_at + 22u, 2);
-	memcpy(&vss, ctx.req_buf + mode_at + 24u, 2);
-	memcpy(&vse, ctx.req_buf + mode_at + 26u, 2);
-	memcpy(&vt, ctx.req_buf + mode_at + 28u, 2);
+	nvkms_read_wire_mode_timings(ctx.req_buf + mode_at, &wt);
 	{
-		u64 pclk_khz = nvkms_hz_to_khz(pclk_hz);
+		u64 pclk_khz = nvkms_hz_to_khz(wt.pclk_hz);
 
 		mt.pixel_clock_khz = (pclk_khz > 2400000ULL) ? 0u : (u32)pclk_khz;
 	}
-	mt.hdisplay = hv;
-	mt.hsync_start = hss;
-	mt.hsync_end = hse;
-	mt.htotal = ht;
-	mt.vdisplay = vv;
-	mt.vsync_start = vss;
-	mt.vsync_end = vse;
-	mt.vtotal = vt;
+	mt.refresh_mhz = wt.refresh_mhz;
+	mt.hdisplay = wt.hvisible;
+	mt.hsync_start = wt.hsync_start;
+	mt.hsync_end = wt.hsync_end;
+	mt.htotal = wt.htotal;
+	mt.vdisplay = wt.vvisible;
+	mt.vsync_start = wt.vsync_start;
+	mt.vsync_end = wt.vsync_end;
+	mt.vtotal = wt.vtotal;
 	if (ctx.req_buf[mode_at + 34u])
 		mt.flags |= 0x10u;
 	if (ctx.req_buf[mode_at + 36u])
@@ -14210,7 +14201,7 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 		timings_valid = (mt.pixel_clock_khz != 0u) &&
 				nv_rs_modeset_check_mode_validation(ctx.req_buf + 12u,
 								    ctx.reply + NVKMS_VAL_MODE_REP_VALID_SYNCS,
-								    &mt, pclk_hz, mt.refresh_mhz,
+								    &mt, wt.pclk_hz, mt.refresh_mhz,
 								    ctx.req_buf[mode_at + 40u] != 0u,
 								    &reject_reason);
 		color_valid = true;

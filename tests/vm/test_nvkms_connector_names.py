@@ -6,8 +6,10 @@ import tempfile
 import unittest
 
 if __package__:
+    from ._nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
     from .cc_helper import cc_cmd, run_probe
 else:
+    from _nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
     from cc_helper import cc_cmd, run_probe
 
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
@@ -45,10 +47,14 @@ static bool retiring;
 #define kms_close_device(x) ((void)(x), assert(kms_refs > 0), kms_refs--)
 static u32 edid_dpy;
 #define kms_get_edid(kms, dpy, ...) (edid_dpy = (dpy), 0)
-#define nv_rs_nvkms_validate_mode_index(...) 0
+static int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, bool since_615,
+                                           u32 dev_h, u32 disp_h, u32 dpy_id) {
+    return (!address || size != (since_615 ? 736u : 720u) || !dev_h || !disp_h || !dpy_id)
+        ? -EINVAL : 0;
+}
 #define nv_rs_nvkms_validate_mode(...) 0
 #define nv_rs_nvkms_mode_from_edid(buf,len,...) ((void)(len), -EINVAL)
-#define nv_rs_nvkms_edid_sync_limits(buf,len,out) ((void)(buf), (void)(len), memset((out), 0, 16), (u8)0)
+''' + ZERO_EDID_SYNC_LIMITS_STUB + r'''
 #define nv_rs_modeset_check_mode_validation(...) false
 #define nv_rs_modeset_output_color_valid(...) true
 #define nv_rs_modeset_encode_nv_mode_timings(...) ((void)0)
@@ -124,7 +130,10 @@ static void check_dpy_lookup(struct nv_rs_modeset_file *file, u32 abi,
 
     p.size = abi != NV_RS_KMS_CLIENT_580 ? 736 : 720;
     edid_dpy = 0;
-    assert(nv_rs_modeset_validate_mode_index(file, &p) == (expected == 0 ? 0 : -EPERM));
+    const u32 eff_disp = abi == NV_RS_KMS_CLIENT_620 ? 1u : disp;
+    const int val_expected = expected == 0 ? 0
+        : (!device || !eff_disp || !dpy) ? -EINVAL : -EPERM;
+    assert(nv_rs_modeset_validate_mode_index(file, &p) == val_expected);
     assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
     /* Only a known display with no more modes returns a successful end. */
     assert(buf[p.size - 512] == (expected == 0));

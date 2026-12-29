@@ -6,9 +6,11 @@ import unittest
 from pathlib import Path
 
 if __package__:
+    from ._nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
     from .cc_helper import cc_cmd, run_probe
     from .test_drm_wayland_syncobj import extract_function
 else:
+    from _nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
     from cc_helper import cc_cmd, run_probe
     from test_drm_wayland_syncobj import extract_function
 
@@ -57,7 +59,7 @@ struct nv_rs_modeset_file { int lock; struct nv_rs_kms_device_slot dev; u32 abi;
 #define nv_rs_modeset_has_disp(f, h, disp) ((h) == 1 && (disp) == 1)
 #define nv_rs_nvkms_validate_mode_index(...) 0
 #define nv_rs_nvkms_validate_mode(...) 0
-#define nv_rs_nvkms_edid_sync_limits(buf, len, out) ((void)(buf), (void)(len), memset((out), 0, 16), (u8)0)
+""" + ZERO_EDID_SYNC_LIMITS_STUB + r"""
 static bool timings_ok = true;
 #define nv_rs_modeset_check_mode_validation(...) timings_ok
 #define nv_rs_connector_signal(ci) ((ci)->type == NV_RS_KMS_CONN_DP ? 3u : 2u)
