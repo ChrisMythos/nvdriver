@@ -525,19 +525,17 @@ const fn standard_dmt(hdisplay: u32, vdisplay: u32, refresh_hz: u32) -> Option<N
     ))
 }
 
-// Stock getCVTVSync (`nvt_cvt.c:100-130`).
-fn cvt_vsync(width: u32, height: u32) -> u32 {
+// Stock getCVTVSync (`nvt_cvt.c:100-130`, 580.178.04 `_nv002495kms`) uses the aligned width
+// and includes the eight-pixel cell approximations to 16:9 and 16:10.
+fn cvt_vsync_width(width: u32, height: u32) -> u32 {
     let (w, h) = (u64::from(width), u64::from(height));
     if w * 3 == h * 4 {
         4
     } else if w * 9 <= h * 16 && w * 30 >= h * 53 {
         5
-    } else if w * 5 == h * 8
-        || (width == 1224 && height == 768)
-        || (width == 2456 && height == 1536)
-    {
+    } else if w * 5 == h * 8 || matches!((width, height), (1224, 768) | (2456, 1536)) {
         6
-    } else if (width == 1280 && height == 1024) || (width == 1280 && height == 768) {
+    } else if matches!((width, height), (1280, 768 | 1024)) {
         7
     } else {
         10
@@ -557,7 +555,7 @@ fn calc_cvt_timing(
     }
     let width = width & !7;
     let x_cells = width / 8;
-    let vsync = cvt_vsync(width, height);
+    let vsync = cvt_vsync_width(width, height);
 
     if reduced_blanking {
         let denom = 50_000u32.checked_sub(23u32.checked_mul(refresh_hz)?)?;
@@ -756,6 +754,16 @@ fn synthesize_standard_timing(
     }
     synthesize_standard_timing_raw(hdisplay, vdisplay, refresh_hz, use_cvt, w_mm, h_mm)
         .and_then(accept_selectable_timing)
+}
+
+fn validated_edid_mode(
+    mut timing: NvkmsModeTiming,
+    w_mm: u32,
+    h_mm: u32,
+) -> Option<NvkmsModeTiming> {
+    timing.width_mm = w_mm;
+    timing.height_mm = h_mm;
+    accept_selectable_timing(timing)
 }
 
 /// The CTA-861-G timing for `vic` when it fits the limits the other EDID timing sources are
@@ -1288,11 +1296,15 @@ fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
 
 const MODE_BATCH: usize = 48;
 // A base descriptor contains one DTD or up to six standard timings. Each
-// extension holds at most six detailed timings. visit() offers each one-byte
-// CTA VIC at most once, plus four HDMI codes per retained CTA extension.
+// CTA or DisplayID 1.x extension holds at most six detailed timings. Stock
+// stages up to 128 DisplayID 2.x records across all sections before dedup.
+// visit() offers each one-byte CTA VIC at most once, plus four HDMI codes
+// per retained CTA extension.
 const BASE_OFFERS: usize = 4 * 6 + 8 + ESTABLISHED_DMT.len();
 const MAX_VIDEO_CODES: usize = 256 + 2 * HDMI_TO_CTA.len();
-const MAX_OFFERS: usize = BASE_OFFERS + 6 * u8::MAX as usize + MAX_VIDEO_CODES;
+const MAX_DISPLAYID2_TIMINGS: usize = 128;
+const MAX_OFFERS: usize =
+    BASE_OFFERS + 6 * u8::MAX as usize + MAX_VIDEO_CODES + MAX_DISPLAYID2_TIMINGS;
 
 fn batch_contains(keys: &[u64], clocks: &[u32], key: u64, clock: u32) -> bool {
     // The original selector cached fingerprints for the first 48 modes and
@@ -1415,8 +1427,110 @@ fn displayid_section_payload(blk: &[u8; 128], check_checksum: bool) -> Option<&[
     Some(&blk[5..end])
 }
 
+// DisplayID 2.x Type IX and X share the first six bytes. In Type X,
+// byte 7 extends the refresh field and supplies RB3 blanking adjustments.
+// Byte 8 selects a shorter minimum blanking interval for RB2 and RB3.
+fn displayid_formula_timing(d: &[u8], type_x: bool) -> Option<NvkmsModeTiming> {
+    let formula = d[0] & 7;
+    let extra = u32::from(d.get(6).copied().unwrap_or(0));
+    let alternate = d.get(7).is_some_and(|b| b & 1 != 0);
+    let width = u32::from(crate::le::idx::u16(d, 1)) + 1;
+    let h = u32::from(crate::le::idx::u16(d, 3)) + 1;
+    let rate = u32::from(d[5]) + ((extra & 3) << 8) + 1;
+    // RB2 alone preserves a width between character cell boundaries.
+    let w = if formula == 2 { width } else { width & !7 };
+    if formula < 3 && (width < 300 || h < 200 || rate < 10) {
+        return None;
+    }
+    match formula {
+        // An explicit CVT / RB1 request bypasses DMT lookup and reuses
+        // stock NvTiming_CalcCVT / NvTiming_CalcCVT_RB (including `_nv002437kms`
+        // split-word refresh division via `stock_axb_div_c`).
+        0 => calc_cvt_timing(width, h, rate, false),
+        1 => calc_cvt_timing(width, h, rate, true),
+        3 if !type_x => None,
+        _ => cvt_reduced_blanking(w, h, rate, d[0], extra, alternate),
+    }
+}
+
+fn cvt_reduced_blanking(
+    w: u32,
+    h: u32,
+    rate: u32,
+    options: u8,
+    extra: u32,
+    alternate: bool,
+) -> Option<NvkmsModeTiming> {
+    // CVT RB2 and RB3 reduced blanking (RB1 shares `calc_cvt_timing(..., true)`).
+    // At most 1024 Hz and 705 us of blanking leave a positive active interval.
+    // RB2 counts individual microseconds and pixels with 32-bit products; RB3 uses wide products.
+    // Both reject totals that cannot fit the stock timing record.
+    let totals = |hblank, vblank| {
+        let ht = w + hblank;
+        let vt = h + vblank;
+        (ht <= u32::from(u16::MAX) && vt <= u32::from(u16::MAX)).then_some((ht, vt))
+    };
+    let (htotal, hfront, vtotal, vstart, vsync, clock) = match options & 7 {
+        2 => {
+            let blank = rate * if alternate { 300 } else { 460 };
+            let vblank = (h.wrapping_mul(blank) / (1_000_000 - blank) + 1).max(15);
+            let (ht, vt) = totals(80, vblank)?;
+            // The 1000/1001 option scales the clock after computing totals.
+            let divisor = if options & 0x10 != 0 { 1001 } else { 1000 };
+            let clock = (rate * vt).wrapping_mul(ht) / divisor;
+            (ht, 8, vt, vt - 14, 8, clock)
+        }
+        3 if h.is_multiple_of(8) => {
+            // RB3 repurposes bit 4 to select the wider blanking range.
+            let delta = (extra >> 2) & 7;
+            let hblank = match (options & 0x10 != 0, delta) {
+                (false, _) => 80 + delta * 8,
+                (true, 0..=5) => 160 + delta * 8,
+                (true, _) => 160 - (delta - 5) * 8,
+            };
+            let increment = u64::from(extra >> 5);
+            let us = if alternate {
+                300 + 20 * increment
+            } else {
+                460 + 35 * increment
+            };
+            // Apply the 350 ppm adjustment before rounding up blank lines.
+            let adjusted = u64::from(rate) * 1_000_350;
+            let blank = adjusted * us;
+            let lines = (u64::from(h) * blank).div_ceil(1_000_000_000_000 - blank) as u32;
+            let (ht, vt) = totals(hblank, lines.max(15))?;
+            let back = if options & 8 != 0 {
+                (lines / 2).min(vt - h - 9)
+            } else {
+                6
+            };
+            let hz = adjusted * u64::from(ht) * u64::from(vt) / 1_000_000;
+            (ht, 8, vt, vt - back - 8, 8, hz.div_ceil(1000) as u32)
+        }
+        _ => return None,
+    };
+    Some(edid_raster(
+        clock,
+        [w, w + hfront, w + hfront + 32, htotal],
+        [h, vstart, vstart + vsync, vtotal],
+        MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC,
+    ))
+}
+
+// Type VII shares staging slots with the formula records. _nv003325kms
+// checks 16-bit fields and permits an empty back porch here. KMS applies
+// stricter bounds to the full raster in displayid_detailed_timing.
+fn displayid2_detailed_slot(d: &[u8; 20]) -> bool {
+    let count = |offset| crate::le::idx::u16(d, offset).wrapping_add(1);
+    let active = count(4);
+    let total = active.wrapping_add(count(6));
+    let front = (crate::le::idx::u16(d, 8) & 0x7fff) + 1;
+    u32::from(total) >= u32::from(active) + u32::from(front) + u32::from(count(10))
+}
+
 fn offer_displayid_modes(
     blk: &[u8; 128],
+    remaining_v2: &mut usize,
     w_mm: u32,
     h_mm: u32,
     offer: &mut impl FnMut(NvkmsModeTiming) -> bool,
@@ -1424,23 +1538,64 @@ fn offer_displayid_modes(
     let Some(mut payload) = displayid_section_payload(blk, true) else {
         return false;
     };
+    let version = blk[1] >> 4;
     while let [tag, revision, len, rest @ ..] = payload {
         let Some((data, next)) = rest.split_at_checked(usize::from(*len)) else {
             break;
         };
         payload = next;
-        let clock_unit = match (blk[1] >> 4, tag) {
-            (1, 0x03) => 10,
-            // Handle the original 20-byte Type VII descriptor format.
-            (2, 0x22) if revision & 0x70 == 0 => 1,
+        // _nv003328kms and _nv003322kms count complete formula records,
+        // ignoring a partial final record.
+        let (stride, limit) = match (version, *tag) {
+            (1, 0x03) => (20, 6),
+            (2, 0..=0x1f) => break, // Padding or invalid DisplayID 2.x block.
+            (2, 0x22) if revision & 0x70 == 0 => (20, 6),
+            // Accept Type IX and X in short payloads too (stock divergence SD-3857).
+            (2, 0x24) => (6, 10),
+            (2, 0x2a) => match (revision >> 4) & 7 {
+                0 => (6, 18),
+                1 => (7, 16),
+                2 => (8, 14),
+                _ => continue,
+            },
             _ => continue,
         };
-        let (timings, remainder) = data.as_chunks::<20>();
-        if !remainder.is_empty() {
+        let records = data.chunks_exact(stride);
+        if stride == 20 {
+            if !records.remainder().is_empty() {
+                continue;
+            }
+        } else if records.len() > limit {
+            // Stock stops in a full payload. In a short one, skip just this
+            // block so a following detailed timing remains visible.
+            if blk[2] == 121 {
+                break;
+            }
             continue;
         }
-        for d in timings {
-            if let Some(m) = displayid_detailed_timing(d, clock_unit, revision & 7, w_mm, h_mm)
+        for d in records {
+            if version == 2 && *remaining_v2 == 0 {
+                return false;
+            }
+            let mode = if let Some(record) = d.first_chunk::<20>() {
+                let unit = if version == 1 { 10 } else { 1 };
+                let timing = displayid_detailed_timing(record, unit, revision & 7, w_mm, h_mm);
+                if version == 2 && timing.is_none() && !displayid2_detailed_slot(record) {
+                    continue;
+                }
+                timing
+            } else {
+                let Some(timing) = displayid_formula_timing(d, *tag == 0x2a) else {
+                    continue;
+                };
+                validated_edid_mode(timing, w_mm, h_mm)
+            };
+            // Stock stages a decoded record before applying KMS limits
+            // and before collapsing duplicate modes.
+            if version == 2 {
+                *remaining_v2 -= 1;
+            }
+            if let Some(m) = mode
                 && offer(m)
             {
                 return true;
@@ -1559,7 +1714,10 @@ impl<'a> EdidTimings<'a> {
                     upper += (127 - start) / 18;
                 }
             } else if blk[0] == 0x70 {
-                upper += (u32::from(blk[2]) / 20).min(6);
+                // Each section needs a three-byte block header. DisplayID
+                // 2.x can pack up to 19 six-byte formula records.
+                let stride = if blk[1] >> 4 == 2 { 6 } else { 20 };
+                upper += u32::from(blk[2].min(121).saturating_sub(3)) / stride;
             }
         }
         upper + video_bytes.min(MAX_VIDEO_CODES as u32)
@@ -1568,7 +1726,7 @@ impl<'a> EdidTimings<'a> {
     // Each pass consumes 48 distinct timings or finishes the lookup. Mark
     // later occurrences of that batch by ordinal so subsequent passes can
     // skip them. At the kernel entry (2,048 bytes, 15 extensions), at most
-    // BASE_OFFERS + 15 * 6 + 264 = 398 candidates need at most nine passes.
+    // BASE_OFFERS + 15 * 6 + 264 + 128 = 526 candidates need at most 11 passes.
     // This also bounds end-of-list lookups and candidates later rejected by KMS.
     #[inline(never)]
     fn select<const BATCH: usize, const WORDS: usize>(
@@ -1673,9 +1831,13 @@ impl<'a> EdidTimings<'a> {
         // last CTA collections, each with up to four vendor-specific blocks.
         let mut hdmi = [[0; HDMI_TO_CTA.len()]; 2];
         let mut hdmi_slot = 0;
+        let mut remaining_v2 = MAX_DISPLAYID2_TIMINGS;
         for blk in self.extensions {
             let intact = edid_block_intact(blk);
-            if intact && blk[0] == 0x70 && offer_displayid_modes(blk, w_mm, h_mm, &mut offer) {
+            if intact
+                && blk[0] == 0x70
+                && offer_displayid_modes(blk, &mut remaining_v2, w_mm, h_mm, &mut offer)
+            {
                 return true;
             }
             if intact && blk[0] == 0x02 {
@@ -3718,6 +3880,268 @@ mod tests {
         let mut name = [0u8; 32];
         let nlen = extract_edid_monitor_name(&edid, &mut name);
         assert_eq!(&name[..nlen], b"NVDRIVER DP");
+    }
+
+    fn displayid2_extension(blocks: &[u8]) -> [u8; 128] {
+        let mut ext = [0; 128];
+        let end = 5 + blocks.len();
+        ext[..5].copy_from_slice(&[0x70, 0x20, blocks.len() as u8, 2, 0]);
+        ext[5..end].copy_from_slice(blocks);
+        ext[end] = ext[1..end].iter().fold(0u8, |a, b| a.wrapping_sub(*b));
+        update_block_checksum(&mut ext);
+        ext
+    }
+
+    fn formula_base(extensions: u8) -> [u8; 128] {
+        let mut base = established_edid([0; 3]);
+        base[19] = 4;
+        base[126] = extensions;
+        update_block_checksum(&mut base);
+        base
+    }
+
+    #[test]
+    fn displayid_formula_accepts_single_record_sections() {
+        for tag in [0x24, 0x2a] {
+            let ext = displayid2_extension(&[tag, 0, 6, 2, 0xff, 9, 0x9f, 5, 239]);
+            let edid = [formula_base(1), ext].concat();
+            let mut mode = NvkmsModeTiming::default();
+            assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+            assert_eq!(mode.refresh_mhz, 240_000);
+        }
+    }
+
+    #[test]
+    fn displayid_formula_rasters_are_available_by_mode_index() {
+        // 580.178.04 _nv000681kms with synthetic DisplayID 2.x sections.
+        // The first four Type IX descriptors describe 2560x1440 at 240 Hz.
+        // Type X adds RB3, 10-bit refresh rates and alternate blanking.
+        #[rustfmt::skip]
+        let ext = displayid2_extension(&[
+            0x24, 0, 24,
+            0, 0xff, 9, 0x9f, 5, 239,
+            1, 0xff, 9, 0x9f, 5, 239,
+            2, 0xff, 9, 0x9f, 5, 239,
+            0x12, 0xff, 9, 0x9f, 5, 239,
+            0x2a, 0, 6, 3, 0xff, 9, 0x9f, 5, 239,
+            0x2a, 0x10, 7, 2, 0x7f, 7, 0x37, 4, 103, 1,
+            0x2a, 0x20, 16,
+            0x1b, 0x7f, 7, 0x37, 4, 103, 0x7d, 1,
+            0x12, 0x7f, 7, 0x37, 4, 239, 0, 1,
+        ]);
+        let edid = [formula_base(1), ext].concat();
+        let normal = MODE_FLAG_NHSYNC | MODE_FLAG_PVSYNC;
+        let reduced = MODE_FLAG_PHSYNC | MODE_FLAG_NVSYNC;
+        #[rustfmt::skip]
+        let expected = [
+            (1_442_500, 239_881, [2560, 2800, 3088, 3616], [1440, 1443, 1448, 1663], normal),
+            (1_056_750, 239_970, [2560, 2608, 2640, 2720], [1440, 1443, 1448, 1619], reduced),
+            (1_025_798, 240_000, [2560, 2568, 2600, 2640], [1440, 1605, 1613, 1619], reduced),
+            (1_024_773, 239_760, [2560, 2568, 2600, 2640], [1440, 1605, 1613, 1619], reduced),
+            (1_026_158, 240_084, [2560, 2568, 2600, 2640], [1440, 1605, 1613, 1619], reduced),
+            (932_400, 360_000, [1920, 1928, 1960, 2000], [1080, 1281, 1289, 1295], reduced),
+            (922_436, 360_126, [1920, 1928, 1960, 2064], [1080, 1153, 1161, 1241], reduced),
+            (558_161, 239_760, [1920, 1928, 1960, 2000], [1080, 1150, 1158, 1164], reduced),
+        ];
+        let mut mode = NvkmsModeTiming::default();
+        for (i, (clock, refresh, horizontal, vertical, flags)) in expected.into_iter().enumerate() {
+            assert_eq!(validate_mode_index_from_edid(&edid, i as u32, &mut mode), 0);
+            let mut reference = edid_raster(clock, horizontal, vertical, flags);
+            reference.width_mm = 370;
+            reference.height_mm = 230;
+            assert_eq!(mode, reference, "index {i}");
+            assert_eq!(mode.refresh_mhz, refresh);
+        }
+        assert_eq!(
+            validate_mode_index_from_edid(&edid, expected.len() as u32, &mut mode),
+            1
+        );
+    }
+
+    #[test]
+    fn displayid_formula_rejects_bad_records_without_losing_valid_neighbors() {
+        #[rustfmt::skip]
+        let ext = displayid2_extension(&[
+            0x24, 0, 13,
+            3, 0xff, 9, 0x9f, 5, 239, // RB3 requires Type X.
+            2, 0xff, 9, 0x9f, 5, 239, 0, // A trailing byte cannot start another record.
+            0x2a, 0x30, 9, 2, 0x7f, 7, 0x37, 4, 143, 0, 0, 0, // Unsupported stride.
+            0x2a, 0x10, 28,
+            2, 0x7f, 7, 0x37, 4, 255, 3, // Above the clock limit.
+            3, 0x7f, 7, 0x38, 4, 143, 0, // RB3 needs a multiple of eight lines.
+            2, 0xff, 0xff, 0xff, 0xff, 255, 3, // Out of range.
+            2, 0x7f, 7, 0x37, 4, 143, 0,
+            0x24, 0, 5, 2, 0xff, 9, 0x9f, 5, // Incomplete block.
+            0x24, 0, 6, 1, 0xff, 9, 0x9f, 5, 239,
+            0x2a, 0, 5, 2, 0xff, 9, 0x9f, 5,
+            0x22, 0, 20, // Type VII 1920x1080 at 60 Hz
+            0x13, 0x44, 2, 0, 0x7f, 7, 0x17, 1, 87, 0x80, 43, 0,
+            0x37, 4, 44, 0, 3, 0x80, 4, 0,
+        ]);
+        let edid = [formula_base(1), ext].concat();
+        let mut mode = NvkmsModeTiming::default();
+        for (index, rate) in [(0, 240_000), (1, 144_000), (2, 239_970), (3, 60_000)] {
+            assert_eq!(validate_mode_index_from_edid(&edid, index, &mut mode), 0);
+            assert_eq!(mode.refresh_mhz, rate);
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 4, &mut mode), 1);
+        let mut bad = ext;
+        bad[5 + usize::from(ext[2])] ^= 1;
+        update_block_checksum(&mut bad);
+        assert_eq!(
+            validate_mode_index_from_edid(&[formula_base(1), bad].concat(), 0, &mut mode),
+            0
+        );
+        assert_eq!(mode, FALLBACK_MODES[0]);
+    }
+
+    #[test]
+    fn displayid_skips_oversized_type_ix_before_type_vii() {
+        let mut blocks = std::vec::Vec::from([0x24, 0, 66]);
+        for _ in 0..11 {
+            blocks.extend_from_slice(&[2, 0xff, 9, 0x9f, 5, 239]); // 2560x1440 at 240 Hz
+        }
+        let mut full = blocks.clone();
+        full.extend_from_slice(&[0x24, 0, 6, 1, 0xff, 9, 0x9f, 5, 239]);
+        full.resize(121, 0);
+        #[rustfmt::skip]
+        blocks.extend_from_slice(&[
+            0x22, 0, 20, // Type VII 1920x1080 at 60 Hz
+            0x13, 0x44, 2, 0, 0x7f, 7, 0x17, 1, 87, 0x80, 43, 0,
+            0x37, 4, 44, 0, 3, 0x80, 4, 0,
+        ]);
+        let edid = [formula_base(1), displayid2_extension(&blocks)].concat();
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!(
+            (mode.hdisplay, mode.vdisplay, mode.refresh_mhz, mode.source),
+            (1920, 1080, 60_000, MODE_SOURCE_EDID)
+        );
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+
+        // 580.178.04 stops before the next Type IX in a full payload.
+        let edid = [formula_base(1), displayid2_extension(&full)].concat();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!(mode, FALLBACK_MODES[0]);
+    }
+
+    #[test]
+    fn displayid_cvt_preserves_stock_rounding_at_high_pixel_clocks() {
+        // _nv000652kms scales the blanking ratio when it exceeds one word.
+        // Both normal CVT and RB1 report refresh through _nv002437kms.
+        #[rustfmt::skip]
+        let ext = displayid2_extension(&[
+            0x24, 0, 18,
+            0, 0x6f, 13, 0x9f, 5, 247, // 3440x1440 at 248 Hz
+            0, 0xff, 14, 0x6f, 8, 143, // 3840x2160 at 144 Hz
+            1, 0xff, 14, 0x6f, 8, 244, // 3840x2160 at 245 Hz
+        ]);
+        let edid = [formula_base(1), ext].concat();
+        for (i, expected) in [
+            (0, (4864, 2_015_500, 247_978)),
+            (1, (5408, 1_829_250, 143_598)),
+            (2, (4000, 2_386_250, 244_554)),
+        ] {
+            let mut mode = NvkmsModeTiming::default();
+            assert_eq!(validate_mode_index_from_edid(&edid, i, &mut mode), 0);
+            assert_eq!(
+                (mode.htotal, mode.pixel_clock_khz, mode.refresh_mhz),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn displayid_formula_reports_the_clock_from_stock_word_arithmetic() {
+        // _nv000652kms and _nv000654kms form the clock numerator in a
+        // 32-bit register. Even when it wraps, validate the resulting raster.
+        #[rustfmt::skip]
+        let ext = displayid2_extension(&[
+            0x24, 0, 6, 0, 0xff, 19, 0x6f, 8, 139,
+            0x2a, 0x10, 7, 2, 0xff, 14, 0x6f, 8, 243, 1,
+        ]);
+        let edid = [formula_base(1), ext].concat();
+        for (i, expected) in [(0, (40_750, 2_409)), (1, (1_204_792, 109_531))] {
+            let mut mode = NvkmsModeTiming::default();
+            assert_eq!(validate_mode_index_from_edid(&edid, i, &mut mode), 0);
+            assert_eq!((mode.pixel_clock_khz, mode.refresh_mhz), expected);
+        }
+    }
+
+    #[test]
+    fn displayid_formula_stops_at_padding_and_reserved_tags() {
+        for tag in [0, 0x1f] {
+            let ext = displayid2_extension(&[tag, 0, 0, 0x24, 0, 6, 2, 0xff, 9, 0x9f, 5, 239]);
+            let mut mode = NvkmsModeTiming::default();
+            assert_eq!(
+                validate_mode_index_from_edid(&[formula_base(1), ext].concat(), 0, &mut mode),
+                0
+            );
+            assert_eq!(mode, FALLBACK_MODES[0]);
+        }
+    }
+
+    #[test]
+    fn displayid_formula_selection_crosses_batches_and_stops_at_128() {
+        let mut edid = std::vec::Vec::from(formula_base(7));
+        for block in 0..7 {
+            let mut data = std::vec::Vec::new();
+            for i in 0..19 {
+                if i == 0 || i == 10 {
+                    data.extend_from_slice(&[0x24, 0, if i == 0 { 60 } else { 54 }]);
+                }
+                data.extend_from_slice(&[2, 0x7f, 7, 0x37, 4, 9 + 19 * block + i]);
+            }
+            edid.extend_from_slice(&displayid2_extension(&data));
+        }
+        let mut mode = NvkmsModeTiming::default();
+        for i in [0, 47, 48, 96, 127] {
+            assert_eq!(validate_mode_index_from_edid(&edid, i, &mut mode), 0);
+            assert_eq!(mode.refresh_mhz, (10 + i) * 1000);
+        }
+        assert_eq!(validate_mode_index_from_edid(&edid, 128, &mut mode), 1);
+
+        // Fill every remaining extension with the same six CTA DTDs.
+        // Each candidate needs a duplicate bit, even on the last pass.
+        let detailed = many_detailed_timings_edid();
+        edid[..128].copy_from_slice(&formula_base(u8::MAX));
+        for _ in 7..u8::MAX {
+            edid.extend_from_slice(&detailed[256..384]);
+        }
+        let (blocks, _) = edid.as_chunks::<128>();
+        let timings = EdidTimings {
+            base: &blocks[0],
+            extensions: &blocks[1..],
+        };
+        let mut offered = 0;
+        timings.visit(|_| {
+            offered += 1;
+            false
+        });
+        assert_eq!(offered, 128 + (255 - 7) * 6);
+        assert!(offered <= MAX_OFFERS && offered as u32 <= timings.upper_bound());
+        assert_eq!(validate_mode_index_from_edid(&edid, 133, &mut mode), 0);
+        assert_eq!(validate_mode_index_from_edid(&edid, 134, &mut mode), 1);
+
+        // Stock stages a decoded record before the KMS limit check. An
+        // unsupported formula skips the record without consuming a slot.
+        edid.truncate(8 * 128);
+        edid[..128].copy_from_slice(&formula_base(7));
+        let mut first = edid[133..254].to_vec();
+        for (descriptor, count) in [
+            ([2, 0xff, 14, 0x6f, 8, 255], 127), // 4K256 exceeds the pixel clock limit.
+            ([2, 0, 64, 0xcf, 2, 59], 127),     // Wider than the display limit.
+            ([7, 0xff, 9, 0x9f, 5, 239], 128),  // Reserved formula.
+            ([2, 0xff, 0xff, 0xff, 0xff, 239], 128), // Unrepresentable RB2 totals.
+        ] {
+            first[3..9].copy_from_slice(&descriptor);
+            edid[128..256].copy_from_slice(&displayid2_extension(&first));
+            assert_eq!(
+                validate_mode_index_from_edid(&edid, count - 1, &mut mode),
+                0
+            );
+            assert_eq!(validate_mode_index_from_edid(&edid, count, &mut mode), 1);
+        }
     }
 
     #[test]
