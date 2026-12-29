@@ -7402,6 +7402,25 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
+/* Wakes a DPMS-powered-down sink (dp_link_down_mask set) back to D0 before AUX
+ * or link-training traffic. Caller holds kms_dp_aux_mutex(dev, dpy_id). */
+static void kms_dp_wake_if_down_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       bool power_up_edp, bool honor_removing)
+{
+	struct nv_rs_kms_dp_sink sink;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if (!kms_dp_link_down_test(dev, dpy_id))
+		return;
+	kms_dp_sink_load(dev, dpy_id, &sink);
+	if (!kms_dp_supports_power_state(sink.state, sink.dpcd_rev))
+		return;
+	if (power_up_edp && (READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U)
+		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
+	(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
+					      sink.wake_timeout_ms, honor_removing);
+}
+
 /* Cleanly disables Sink DPCD 0x00160 DSC decompression, GPU FEC (dp_connectorimpl.cpp:4941),
  * and Sink DPCD 0x00120 FEC_READY. Preserves per-displayId pending cleanup masks on failure
  * so unfinished steps are retried before reusing the link, on head disable retry, or on device
@@ -7425,18 +7444,8 @@ static bool kms_dp_teardown_dsc_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 	/* If the sink was put to sleep via DPMS D3 (possibly with an extended wake
 	 * timeout of up to 5.1 s), wake it to D0 before issuing the 5-try AUX clears
 	 * for DPCD 0x00160 / 0x00120 so head disable and close do not fail -EBUSY. */
-	if ((need_sink || need_fec_ready) &&
-	    kms_dp_link_down_test(dev, dpy_id)) {
-		struct nv_rs_kms_dp_sink sink;
-
-		kms_dp_sink_load(dev, dpy_id, &sink);
-		if (kms_dp_supports_power_state(sink.state, sink.dpcd_rev)) {
-			if (READ_ONCE(dev->edp_dpy_mask) & dpy_id)
-				(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
-			(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
-							      sink.wake_timeout_ms, false);
-		}
-	}
+	if (need_sink || need_fec_ready)
+		kms_dp_wake_if_down_locked(dev, dpy_id, true, false);
 
 	if (need_sink) {
 		sink_ok = kms_dp_set_sink_dsc_enable_gsp(dev, dpy_id, false);
@@ -8111,14 +8120,7 @@ static void kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *dev, u3
 	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
 	if ((READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U)
 		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
-	if (kms_dp_link_down_test(dev, dpy_id)) {
-		struct nv_rs_kms_dp_sink sink;
-
-		kms_dp_sink_load(dev, dpy_id, &sink);
-		if (kms_dp_supports_power_state(sink.state, sink.dpcd_rev))
-			(void)kms_dp_write_power_state_locked(dev, dpy_id, true,
-							      sink.wake_timeout_ms, true);
-	}
+	kms_dp_wake_if_down_locked(dev, dpy_id, false, true);
 }
 
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -8222,12 +8224,6 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	if (kms_dp_sink_index(dpy_id) < 0)
 		return -EINVAL;
 
-	/* Stock nvdp-device.cpp:39-41: a display confirmed disconnected by connector
-	 * probe returns immediately with success and zero AUX/RM traffic, even if a
-	 * head has not been detached yet. */
-	if (kms_dp_is_disconnected(dev, dpy_id))
-		return 0;
-
 	for (h = 0U; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
 		if (kms_dp_head_active_on_dpy(&dev->heads[h], dpy_id))
 			has_active_head = true;
@@ -8236,13 +8232,18 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			has_pending_detach_head = true;
 	}
 
+	/* Load the cached sink state first so a replugged monitor (sink.connected == 1
+	 * refreshed by kms_hotplug_work_fn while dsc_disconnected_mask is still set until
+	 * the next probe/modeset) does not falsely early-return 0 without 0x600/retrain.
+	 * Stock nvdp-device.cpp:39-41: a truly disconnected display returns 0 immediately
+	 * with zero AUX/RM/Core traffic (even if a head is still attached). */
 	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
 	kms_dp_sink_load(dev, dpy_id, &sink);
-	if (!sink.connected && !has_active_head && !has_pending_detach_head) {
-		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
-		return 0;
-	}
 	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+	if (!sink.connected &&
+	    (kms_dp_is_disconnected(dev, dpy_id) ||
+	     (!has_active_head && !has_pending_detach_head)))
+		return 0;
 
 	if (dev->core_ch_ready)
 		(void)kms_wait_core_idle_gsp(dev);
@@ -8257,6 +8258,7 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	else if (can_dpcd_power)
 		dpcd_was_d0 = kms_dp_read_power_state_d0_locked(dev, dpy_id);
 	else
+		/* stock divergence SD-4854: DP 1.0 sinks skip 0x00600 read on ON. */
 		dpcd_was_d0 = true;
 
 	if (!on) {
@@ -8298,8 +8300,11 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			} else {
 				pr_warn("nvidia_rs_modeset: DP_MAIN_LINK_CTRL dpy 0x%x powerdown: st=0x%x\n",
 					dpy_id, st);
-				if (!wrote_dpcd && (!can_dpcd_power || (is_edp && panel_power_on)))
+				if (!wrote_dpcd && (!can_dpcd_power || (is_edp && panel_power_on))) {
+					/* stock divergence SD-4854: propagate MAIN_LINK_CTRL(POWERDOWN)
+					 * failure as -EIO when 0x00600 was not written. */
 					rc = -EIO;
+				}
 			}
 		}
 	} else {
@@ -8901,33 +8906,44 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u restore timed out\n", head);
 }
 
-/* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
- * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
- * come from that same block; the unused side is not read on this path.
- * A failure of either read installs populateFakeDpcd's HBR3 x4 and does not keep a
- * previous sink. DSC, FEC, UHBR and LTTPR land in the same slot, so atomic_check
- * and training do not read capabilities again; a failed read of one of those keeps
- * the slot live. A failed LTTPR read leaves the DPCD count at 0. A
- * failed DFP_GET_INFO leaves the RM count unknown, so training will not set
- * TRAIN_PHY_REPEATER. A store whose generation is older than the latest
- * connection observation is dropped.
- * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
- * dpcdOffline, and notifyHPD(false) reads REV before faking. */
+/* Loads the previous live sink slot when the display is currently asleep in DPMS D3
+ * (dp_link_down_mask set), so probe/hotplug AUX failures during sleep do not overwrite
+ * cached receiver capabilities with fake defaults (stock divergence SD-22). */
+static bool kms_dp_load_asleep_live_sink(struct nv_rs_kms_device *dev, u32 dpy_id,
+					 struct nv_rs_kms_dp_sink *out)
+{
+	if (!kms_dp_link_down_test(dev, dpy_id))
+		return false;
+	kms_dp_sink_load(dev, dpy_id, out);
+	return out->state == KMS_DP_SINK_LIVE;
+}
+
 static bool kms_dp_keep_live_caps_while_asleep(struct nv_rs_kms_device *dev,
 					       u32 dpy_id, u32 gen)
 {
 	struct nv_rs_kms_dp_sink prev;
 
-	if (!kms_dp_link_down_test(dev, dpy_id))
-		return false;
-	kms_dp_sink_load(dev, dpy_id, &prev);
-	if (prev.state != KMS_DP_SINK_LIVE)
+	if (!kms_dp_load_asleep_live_sink(dev, dpy_id, &prev))
 		return false;
 	prev.connected = 1U;
 	kms_dp_sink_store(dev, dpy_id, &prev, gen);
 	return true;
 }
 
+/* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
+ * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
+ * come from that same block; the unused side is not read on this path.
+ * A failure of either read installs populateFakeDpcd's HBR3 x4 and drops a
+ * previous sink, except while dp_link_down_mask is set (DPMS D3 sleep), where a
+ * previously live sink slot and its optional 0x02211/DSC/FEC/UHBR/EDID-WAR fields
+ * are preserved across failed probes. DSC, FEC, UHBR and LTTPR land in the same
+ * slot, so atomic_check and training do not read capabilities again; a failed
+ * read of one of those keeps the slot live. A failed LTTPR read leaves the DPCD
+ * count at 0. A failed DFP_GET_INFO leaves the RM count unknown, so training will
+ * not set TRAIN_PHY_REPEATER. A store whose generation is older than the latest
+ * connection observation is dropped.
+ * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
+ * dpcdOffline, and notifyHPD(false) reads REV before faking. */
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					    bool connected, u32 gen)
 {
@@ -8986,10 +9002,7 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dp
 		return;
 	}
 
-	if (kms_dp_link_down_test(dev, dpy_id)) {
-		kms_dp_sink_load(dev, dpy_id, &prev);
-		keep_asleep = (prev.state == KMS_DP_SINK_LIVE);
-	}
+	keep_asleep = kms_dp_load_asleep_live_sink(dev, dpy_id, &prev);
 	if (keep_asleep && prev.edid_war_valid) {
 		slot.edid_war_valid = 1U;
 		slot.bypass_dpcd_off = prev.bypass_dpcd_off;

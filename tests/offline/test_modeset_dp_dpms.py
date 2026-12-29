@@ -1387,19 +1387,39 @@ int main(void) {
         assert(dev.dp_sink[11].state == KMS_DP_SINK_LIVE && dev.dp_sink[11].connected == 1U);
         assert((dev.dp_link_down_mask & DP) != 0U);
     }
-    /* N4: confirmed-disconnected sink (dsc_disconnected_mask) WITH an active head returns 0
-     *     immediately with zero AUX/RM/Core traffic: */
+    /* N4: truly disconnected sink (connected == 0 & dsc_disconnected_mask set) WITH an active
+     *     head returns 0 immediately with zero AUX/RM/Core traffic for both OFF and ON: */
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_dpy_id = DP;
     dev.heads[0].hw_sor = 0U;
     dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
     dev.heads[0].hw_mode.hdisplay = 1920U;
     dev.heads[0].hw_mode.pixel_clock_khz = 148500U;
+    dev.dp_sink[11].connected = 0U;
     dev.dsc_disconnected_mask |= DP;
     ev_n = 0U;
     mock_core_idle_calls = 0U;
     assert(send_dpms(&mf, DP, 3) == 0);
+    assert(send_dpms(&mf, DP, 0) == 0);
     assert(ev_n == 0U && mock_core_idle_calls == 0U);
+    /* R1: replugged monitor (kms_hotplug_work_fn refreshed sink.connected == 1 while
+     *     dsc_disconnected_mask is still set until next probe/modeset) MUST NOT false-succeed:
+     *     DPMS ON must issue 0x600 D0 traffic and retrain the active head, and DPMS OFF must
+     *     write D3: */
+    dev.dp_sink[11].connected = 1U;
+    mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+    {
+        u32 prev_ctrl = mock_dp_ctrl_calls;
+        ev_n = 0U;
+        assert(send_dpms(&mf, DP, 0) == 0);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+        assert(mock_dp_ctrl_calls == prev_ctrl + 1U);
+        assert((dev.dp_link_down_mask & DP) == 0U);
+        assert(ev_n > 0U);
+        assert(send_dpms(&mf, DP, 3) == 0);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        assert((dev.dp_link_down_mask & DP) != 0U);
+    }
     dev.dsc_disconnected_mask &= ~DP;
     dev.heads[0].hw_active = false;
     /* Unplug during D3 with current gen DOES clear caps & dp_link_down_mask: */
@@ -1457,6 +1477,17 @@ int main(void) {
     assert(mock_dpms_attr == 3);
     assert(dev.heads[0].hw_detach_pending == true);
     assert((dev.dp_link_down_mask & DP) != 0U);
+    /* R4: Once a full modeset clears hw_detach_pending and commits the updated plan,
+     *     DPMS ON succeeds again, retrains the link, and clears dp_link_down_mask: */
+    dev.heads[0].hw_detach_pending = false;
+    dev.heads[0].hw_dsc_plan.bpp_x16 = 144U;
+    {
+        u32 prev_ctrl = mock_dp_ctrl_calls;
+        assert(send_dpms(&mf, DP, 0) == 0);
+        assert(mock_dp_ctrl_calls == prev_ctrl + 1U);
+    }
+    assert(mock_dpms_attr == 0);
+    assert((dev.dp_link_down_mask & DP) == 0U);
     assert_all_locks_released(&dev, &mf);
 
     /*    9b. Failed DSC training on wake tears down sink DSC, sets hw_detach_pending, AND
@@ -1709,6 +1740,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             ),
             extract_function(source, "static bool kms_dp_is_disconnected("),
             extract_function(source, "static void kms_dp_clear_disconnected("),
+            extract_function(source, "static void kms_dp_wake_if_down_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
@@ -1723,6 +1755,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_head_active_on_dpy("),
             extract_function(source, "static int kms_dp_set_power_state_gsp("),
             extract_function(source, "static int kms_set_monitor_power_gsp("),
+            extract_function(source, "static bool kms_dp_load_asleep_live_sink("),
             extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static long nv_rs_modeset_set_dpy_attribute("),

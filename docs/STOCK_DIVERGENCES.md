@@ -2530,8 +2530,11 @@ Existing entries keep their original numbers.
   (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
 - **nvdriver:** probe and hotplug try the cap read once. A failed read of DPCD `0x000e` or of the 16-byte receiver
   capability block stores fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous
-  slot. A failed DSC, FEC, UHBR or LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink
-  counts as having no DSC. A disconnected DP display is stored as fake without an AUX read. Validation and training
+  slot, except while `dp_link_down_mask` is set (DPMS D3 sleep): in D3, a failed primary read preserves the previously
+  live slot intact, and failed optional reads (`0x02211` wake timeout, DSC/FEC, UHBR, EDID-WAR) keep their previously
+  live values so sleeping-sink probes do not discard capabilities before wake. Outside D3, a failed DSC, FEC, UHBR or
+  LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink counts as having no DSC. A
+  disconnected DP display is stored as fake without an AUX read. Validation and training
   use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
   on DPMS and the switch away from the firmware's SST mode, DPCD `0x119` (extended wake-timeout grant) on DPMS OFF,
   DPCD `0x202`..`0x204` (lane status) on DPMS ON lost-link checks, and the DSC and FEC enables.
@@ -2542,7 +2545,8 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a sink that stock trains at its real rate is trained at the fake HBR3 ceiling (or
   rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_locked`,
+  `kms_dp_load_asleep_live_sink`, `kms_dp_refresh_sink_caps_gsp`, comment `stock divergence SD-22`).
 - **Status:** open.
 
 ### SD-4854: DisplayPort/eDP DPMS propagates errors, guards shared SORs, honors full u16 wake timeout in one retry layer, skips DP 1.0 ON reads, and omits post-wake Adaptive-Sync
@@ -2597,7 +2601,7 @@ Existing entries keep their original numbers.
   requires more than 6000 single-layer `0x00600` retries to wake, a DP 1.0 sink expects a `0x00600` read on ON,
   or a VRR monitor loses `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a DPMS cycle once VRR is implemented.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_write_power_state_locked`,
-  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`,
+  `kms_dp_wake_if_down_locked`, `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`,
   `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),
   `kernel-open/nvidia-modeset/dp_sink_caps.h`.
 - **Status:** open.
