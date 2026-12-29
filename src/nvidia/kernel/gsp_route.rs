@@ -8551,8 +8551,8 @@ fn handle_mem_mapper_ctrl(
     wr(params, 0x3_8008, processed);
     // stock divergence SD-4347: when any fast semaphore-surface waiter is active, even an idle or zero-operation
     // submit enters `poll_semsurf_waiters_and_queue(..., None, ...)` so a wait that already finished and raised a
-    // fence threshold for RM waiters alone is lowered again; that helper also pumps all eligible mapper queues and
-    // can schedule a delayed retry under the node mutex.
+    // fence threshold for RM waiters alone is lowered again; that helper also pumps all eligible mapper queues,
+    // and schedules a delayed retry only if work still requires another pass.
     if signaled_any
         || queueing
         || FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
@@ -13050,21 +13050,36 @@ fn update_fast_semsurf_threshold(
 
 /// Re-lowers monitored-fence thresholds for active fast waiters after RM's own
 /// `update_semsurf_threshold` may have raised a slot to `u64::MAX`.
+///
+/// Returns `true` only when at least one matching fast waiter still requires another
+/// retry pass (in-flight firing, already-satisfied KCB rollback, unresolved
+/// `threshold_pending`, transient `ST_BUSY_RETRY`, or semaphore value already `>= wait_val`
+/// observed after lowering). An interrupt-armed waiter with `cur < wait_val` returns `false`
+/// so callers do not spin delayed polling work.
 #[inline(never)]
-fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSurfMem) {
+fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSurfMem) -> bool {
     if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return;
+        return false;
     }
+    let mut needs_retry = false;
     let mut i = 0usize;
     while i < MAX_FAST_SEMSURF_WAITERS {
-        let pin = {
+        let (pin, slot_order, was_thresh_pend) = {
             let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
             let w = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[i] };
-            if !w.active || w.firing || gpu_filter.is_some_and(|g| g != w.gpu) {
-                None
+            if !w.active || gpu_filter.is_some_and(|g| g != w.gpu) {
+                (None, 0, false)
+            } else if w.firing {
+                needs_retry = true;
+                (None, 0, false)
             } else {
+                if w.satisfied {
+                    needs_retry = true;
+                }
                 let s_idx = w.surf_slot as usize;
-                if s_idx < MAX_FAST_SEMSURFS {
+                let pin = if s_idx < MAX_FAST_SEMSURFS {
+                    // SAFETY: `FAST_SEMSURFS` is synchronized by `FastSemSurfLockGuard` and `s_idx < MAX_FAST_SEMSURFS`.
                     let s = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURFS))[s_idx] };
                     if s.active && s.monitored_fence && s.semsurf_id == w.semsurf_id {
                         FAST_SEMSURF_INFLIGHT[s_idx]
@@ -13073,18 +13088,46 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
                         copy_fast_semsurf_fields(&mut rec, s);
                         Some((FastSemSurfPin { idx: s_idx, rec }, w.index, w.wait_val))
                     } else {
+                        if w.threshold_pending {
+                            needs_retry = true;
+                        }
                         None
                     }
                 } else {
+                    if w.threshold_pending {
+                        needs_retry = true;
+                    }
                     None
-                }
+                };
+                (pin, w.order, w.threshold_pending)
             }
         };
         if let Some((pin, index, wait_val)) = pin {
-            let _ = lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os);
+            let st = lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os);
+            if st == ST_BUSY_RETRY {
+                needs_retry = true;
+            } else if st == 0 {
+                if was_thresh_pend {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
+                    let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
+                    if w.active && w.order == slot_order {
+                        w.threshold_pending = false;
+                    }
+                }
+                // Close the lost-IRQ window if the GPU advanced `>= wait_val` while the
+                // monitored fence threshold was raised before lowering became visible.
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                match read_fast_semsurf_value(&pin.rec, index, os) {
+                    Ok(cur) if cur >= wait_val => needs_retry = true,
+                    Err(ST_BUSY_RETRY) => needs_retry = true,
+                    _ => {}
+                }
+            }
         }
         i += 1;
     }
+    needs_retry
 }
 
 #[inline]
@@ -13342,19 +13385,22 @@ fn dispatch_fired_fast_waiters(
 
 /// Evaluates pending lock-decoupled `0x00da` waiters matching `(gpu_filter, sid_filter)`
 /// without acquiring `nv_rs_rm_api_lock` or `nv_rs_rmapi_lock`.
+/// Returns `(fired_any, need_retry)` where `need_retry` is `true` only if transient
+/// contention, KCB-ring backpressure, or chain-pass capping left unfinished work.
 #[inline(never)]
-fn pump_fast_semsurf_waiters_inner(
+fn pump_fast_semsurf_waiters_with_retry(
     gpu_filter: Option<u32>,
     sid_filter: Option<u32>,
     can_invoke_direct: bool,
     kick_async: bool,
     os: &mut dyn FastSemSurfMem,
-) -> bool {
+) -> (bool, bool) {
     if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return false;
+        return (false, false);
     }
     let mut fired_any = false;
     let mut need_rm_kick = false;
+    let mut need_retry = false;
     let mut chain_passes = 0u32;
     let mut batch: [core::mem::MaybeUninit<FiredFastSemWaiter>; 8] =
         [const { core::mem::MaybeUninit::uninit() }; 8];
@@ -13430,10 +13476,17 @@ fn pump_fast_semsurf_waiters_inner(
             let need_write = if already_satisfied {
                 false
             } else {
-                let Ok(cur) = read_fast_semsurf_value(&pin.rec, index, os) else {
-                    drop(pin);
-                    i += 1;
-                    continue;
+                let cur = match read_fast_semsurf_value(&pin.rec, index, os) {
+                    Ok(v) => v,
+                    Err(st) => {
+                        if st == ST_BUSY_RETRY {
+                            need_retry = true;
+                            need_rm_kick = true;
+                        }
+                        drop(pin);
+                        i += 1;
+                        continue;
+                    }
                 };
                 if cur < wait_val {
                     if thresh_pend
@@ -13506,6 +13559,7 @@ fn pump_fast_semsurf_waiters_inner(
                         if rollback_firing_waiter(i, order, false) {
                             update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                         } else if st == ST_BUSY_RETRY {
+                            need_retry = true;
                             need_rm_kick = true;
                         }
                         drop(pin);
@@ -13550,6 +13604,7 @@ fn pump_fast_semsurf_waiters_inner(
                         let retired_on_cancel = rollback_firing_waiter(i, order, true);
                         update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                         if !retired_on_cancel {
+                            need_retry = true;
                             need_rm_kick = true;
                         }
                         drop(pin);
@@ -13595,6 +13650,7 @@ fn pump_fast_semsurf_waiters_inner(
             break;
         }
         if chain_passes >= 4 {
+            need_retry = true;
             need_rm_kick = true;
             break;
         }
@@ -13602,7 +13658,19 @@ fn pump_fast_semsurf_waiters_inner(
     if need_rm_kick && kick_async {
         schedule_engine_events_now();
     }
-    fired_any
+    (fired_any, need_retry)
+}
+
+#[inline]
+fn pump_fast_semsurf_waiters_inner(
+    gpu_filter: Option<u32>,
+    sid_filter: Option<u32>,
+    can_invoke_direct: bool,
+    kick_async: bool,
+    os: &mut dyn FastSemSurfMem,
+) -> bool {
+    pump_fast_semsurf_waiters_with_retry(gpu_filter, sid_filter, can_invoke_direct, kick_async, os)
+        .0
 }
 
 /// Evaluates lock-decoupled `0x00da` SemaphoreSurface waiters for `gpu` outside
@@ -14045,21 +14113,26 @@ fn poll_semsurf_waiters_and_queue(
 ) -> (bool, bool) {
     let mut fired_any = false;
     let mut mm_pending = false;
-    for _pass in 0..8 {
+    let mut fast_retry = false;
+    let mut loop_capped = false;
+    for pass in 0..8 {
+        fast_retry = false;
         let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
         mm_pending = pend;
         let mut pass_fired = false;
-        if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
-            && pump_fast_semsurf_waiters_inner(
+        if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
+            let (fast_fired, retry) = pump_fast_semsurf_waiters_with_retry(
                 gpu_filter,
                 None,
                 false,
                 false,
                 &mut AllocLockedSemMem,
-            )
-        {
-            fired_any = true;
-            pass_fired = true;
+            );
+            fast_retry = retry;
+            if fast_fired {
+                fired_any = true;
+                pass_fired = true;
+            }
         }
         loop {
             let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
@@ -14082,6 +14155,7 @@ fn poll_semsurf_waiters_and_queue(
                     let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
                     let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
                 } else if f.os_file != 0 {
+                    // SAFETY: `f.os_file` is a registered OS-event file handle owned by RM under the node lock.
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
@@ -14092,16 +14166,20 @@ fn poll_semsurf_waiters_and_queue(
         if !mm_sig && !pass_fired {
             break;
         }
+        if pass == 7 {
+            loop_capped = true;
+        }
     }
     if mm_pending {
         mm_pending = rearm_mem_mapper_thresholds(node);
     }
-    rearm_fast_semsurf_thresholds(gpu_filter, &mut AllocLockedSemMem);
+    fast_retry |= rearm_fast_semsurf_thresholds(gpu_filter, &mut AllocLockedSemMem);
     (
         fired_any,
         node.classes.has_semsurf_waiters()
-            || FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
+            || fast_retry
             || mm_pending
+            || loop_capped
             || has_any_deferred_kcbs(gpu_filter),
     )
 }
@@ -21282,8 +21360,14 @@ mod tests {
         }
     }
 
-    /// A submit to a memory mapper looks after the fast waiters, also when it signals and queues nothing: a wait in it
-    /// may have raised a threshold that one of them needs.
+    /// A submit to a memory mapper looks after fast waiters without starting a 1 ms retry
+    /// loop for interrupt-armed waiters:
+    /// - With an armed fast waiter (`!threshold_pending`, `!satisfied`, `!firing`), an idle
+    ///   submit restores any raised monitored-fence threshold synchronously and schedules 0
+    ///   delayed retries.
+    /// - When a fast waiter still requires retry (e.g. `threshold_pending`, `BUSY_RETRY`, or
+    ///   the GPU advanced `>= wait_val` while the threshold was raised), a delayed retry IS
+    ///   scheduled.
     #[test]
     fn a_mapper_submit_looks_after_the_fast_waiters() {
         use core::sync::atomic::Ordering;
@@ -21332,13 +21416,102 @@ mod tests {
         let results = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let without = submit_nothing();
-                FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
-                let with = submit_nothing();
-                FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, Ordering::AcqRel);
-                (without, with)
+                // 1) Armed fast waiter (no pending threshold/retry): synchronous poll runs,
+                //    zero delayed retries scheduled.
+                {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+                    let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+                    waiters[0] = FastSemWaiter::EMPTY;
+                    waiters[0].active = true;
+                    waiters[0].surf_slot = MAX_FAST_SEMSURFS as u16;
+                    waiters[0].gpu = gpu;
+                    waiters[0].semsurf_id = 906;
+                    waiters[0].order = 1;
+                    FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+                }
+                let with_armed = submit_nothing();
+                // 2) Fast waiter needing threshold restoration (`threshold_pending = true`):
+                //    submit polls and schedules a delayed retry.
+                {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+                    let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+                    waiters[0].threshold_pending = true;
+                }
+                let with_pending = submit_nothing();
+                {
+                    let _guard = FastSemSurfLockGuard::acquire();
+                    // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+                    let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+                    retire_fast_semsurf_waiter(&mut waiters[0]);
+                }
+                (without, with_armed, with_pending)
             })
         });
-        assert_eq!(results, ((Some(0), 0), (Some(0), 1)));
+        assert_eq!(results, ((Some(0), 0), (Some(0), 0), (Some(0), 1)));
+
+        // 3) Verify `rearm_fast_semsurf_thresholds` directly against a real monitored-fence
+        //    surface: restores raised threshold synchronously without requesting retry when
+        //    `cur < wait_val`, clears `threshold_pending`, and requests retry only when
+        //    `cur >= wait_val` (lost-IRQ window) or `BUSY_RETRY`.
+        let mut os = MockSemOs::new();
+        let entry = FastSemSurf {
+            active: true,
+            same_as_sem: false,
+            is_64bit: true,
+            monitored_fence: true,
+            atomic_pinned: false,
+            client: 0xc1d6_0001,
+            handle: 0x000b_0601,
+            parent: 0x80002,
+            device: 0x80001,
+            semsurf_id: 907,
+            gpu,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            max_pages: 0,
+            max_size: 0,
+            slots: 8,
+        };
+        assert!(publish_fast_semsurf_entry(&entry));
+        os.wr64(0x1001, 0, 5);
+        os.wr64(0x1001, 16, u64::MAX);
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+            let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            waiters[0] = FastSemWaiter::EMPTY;
+            waiters[0].active = true;
+            waiters[0].threshold_pending = true;
+            waiters[0].surf_slot = 0;
+            waiters[0].gpu = gpu;
+            waiters[0].semsurf_id = 907;
+            waiters[0].index = 0;
+            waiters[0].wait_val = 10;
+            waiters[0].order = 2;
+            FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        assert!(!rearm_fast_semsurf_thresholds(Some(gpu), &mut os));
+        assert_eq!(os.rd64(0x1001, 16), 10);
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            assert!(!waiters[0].threshold_pending);
+        }
+        // Lost-IRQ window: GPU reached `wait_val` while threshold was raised -> retry requested.
+        os.wr64(0x1001, 0, 10);
+        os.wr64(0x1001, 16, u64::MAX);
+        assert!(rearm_fast_semsurf_thresholds(Some(gpu), &mut os));
+        assert_eq!(os.rd64(0x1001, 16), 10);
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
+            let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            retire_fast_semsurf_waiter(&mut waiters[0]);
+        }
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
     }
 
     #[test]
