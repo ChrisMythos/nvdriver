@@ -1685,7 +1685,7 @@ fn s5_pool_empty_falls_back_to_sysmem_remote_map_and_refill_kick() {
 }
 
 #[test]
-fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
+fn s5_migration_plan_ce_populate_pages_counts_only_ce_populate_steps() {
     let g = geometry(0x7f00_0000_0000, 2 * MIB);
     let blk = g.block(0).unwrap();
     let live = blk.window_mask();
@@ -1699,10 +1699,13 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     };
     let mut masks = PlanMasks::empty();
 
-    // Empty plan reports zero CE VRAM pages.
-    assert_eq!(MigrationPlan::empty(PlanOutcome::NoOp).ce_vram_pages(), 0);
+    // Empty plan reports zero CE populate pages.
+    assert_eq!(
+        MigrationPlan::empty(PlanOutcome::NoOp).ce_populate_pages(),
+        0
+    );
 
-    // 1. Already GPU-resident (needs VID map only, zero CE writes): 0 despite 512 mapped pages.
+    // 1. Already GPU-resident (needs VID map only, zero CE populate): 0 despite 512 mapped pages.
     let mut gpu_only = BlockResidency::empty();
     gpu_only.vram_chunk = Some(VramChunk::new(0, 1, 0x1000_0000));
     gpu_only.gpu_resident = live;
@@ -1710,7 +1713,7 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     let plan = plan_make_resident_gpu(&blk, &live, &live, &gpu_only, &ctx, &mut masks);
     assert_eq!(plan.outcome(), PlanOutcome::Planned);
     assert_eq!(masks.gpu_map_vid.weight(), PAGES_PER_BLOCK as u32);
-    assert_eq!(plan.ce_vram_pages(), 0);
+    assert_eq!(plan.ce_populate_pages(), 0);
 
     // 2. Partial target: 128 already in VRAM, 64 on CPU (CE copied), 32 nowhere (CE zeroed).
     let mut mixed = BlockResidency::empty();
@@ -1725,7 +1728,7 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     assert_eq!(masks.gpu_map_vid.weight(), 224);
     assert_eq!(masks.copy_pages.weight(), 64);
     assert_eq!(masks.zero_pages.weight(), 32);
-    assert_eq!(plan.ce_vram_pages(), 96);
+    assert_eq!(plan.ce_populate_pages(), 96);
 
     // 3. Full block zeroed by CE from nowhere.
     let empty_state = BlockResidency::empty();
@@ -1733,7 +1736,7 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     assert_eq!(plan.outcome(), PlanOutcome::Planned);
     assert_eq!(masks.zero_pages.weight(), PAGES_PER_BLOCK as u32);
     assert_eq!(masks.copy_pages.weight(), 0);
-    assert_eq!(plan.ce_vram_pages(), PAGES_PER_BLOCK as u32);
+    assert_eq!(plan.ce_populate_pages(), PAGES_PER_BLOCK as u32);
 
     // 4. Full block copied by CE from CPU to VRAM.
     let mut cpu_only = BlockResidency::empty();
@@ -1745,7 +1748,7 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     assert_eq!(plan.outcome(), PlanOutcome::Planned);
     assert_eq!(masks.zero_pages.weight(), 0);
     assert_eq!(masks.copy_pages.weight(), PAGES_PER_BLOCK as u32);
-    assert_eq!(plan.ce_vram_pages(), PAGES_PER_BLOCK as u32);
+    assert_eq!(plan.ce_populate_pages(), PAGES_PER_BLOCK as u32);
 
     // 5. Full block split between CPU-resident (copied) and nowhere (zeroed).
     let mut split = BlockResidency::empty();
@@ -1757,10 +1760,10 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     assert_eq!(plan.outcome(), PlanOutcome::Planned);
     assert_eq!(masks.copy_pages.weight(), 200);
     assert_eq!(masks.zero_pages.weight(), 312);
-    assert_eq!(plan.ce_vram_pages(), PAGES_PER_BLOCK as u32);
+    assert_eq!(plan.ce_populate_pages(), PAGES_PER_BLOCK as u32);
 
     // 6. Pool-empty fallback: `masks.zero_pages` is populated for CPU zeroing (no CE populate),
-    //    so `ce_vram_pages()` MUST return 0.
+    //    so `ce_populate_pages()` MUST return 0.
     let pool_empty_ctx = GpuMigrateContext {
         pool_has_chunk: false,
         ..ctx
@@ -1775,10 +1778,10 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     );
     assert_eq!(plan.outcome(), PlanOutcome::PoolEmptySysmemFallback);
     assert_eq!(masks.zero_pages.weight(), PAGES_PER_BLOCK as u32);
-    assert_eq!(plan.ce_vram_pages(), 0);
+    assert_eq!(plan.ce_populate_pages(), 0);
 
     // 7. CPU migration: `masks.copy_pages` (VRAM -> sysmem) and `masks.zero_pages` (CPU zeroing)
-    //    are both populated, but zero CE writes target VRAM -> `ce_vram_pages()` MUST return 0.
+    //    are both populated, without `CePopulateAndWait` -> `ce_populate_pages()` MUST return 0.
     let mut partial_gpu = BlockResidency::empty();
     partial_gpu.vram_chunk = Some(VramChunk::new(0, 3, 0x1040_0000));
     partial_gpu.gpu_resident = PageMask::of_region(BlockRegion::new(0, 128));
@@ -1793,9 +1796,9 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     assert_eq!(plan.outcome(), PlanOutcome::Planned);
     assert_eq!(masks.copy_pages.weight(), 128);
     assert_eq!(masks.zero_pages.weight(), 384);
-    assert_eq!(plan.ce_vram_pages(), 0);
+    assert_eq!(plan.ce_populate_pages(), 0);
 
-    // 8. Eviction to CPU: CE copies VRAM -> sysmem (not into VRAM) -> `ce_vram_pages()` MUST return 0.
+    // 8. Eviction to CPU (released): CE copies VRAM -> sysmem -> `ce_populate_pages()` MUST return 0.
     let evict_ctx = EvictContext {
         uvm_ch_valid: true,
         recycle: false,
@@ -1804,7 +1807,67 @@ fn s5_migration_plan_ce_vram_pages_counts_only_ce_vram_writes() {
     let plan = plan_evict_block_to_cpu(&blk, &live, &partial_gpu, &evict_ctx, &mut masks);
     assert_eq!(plan.outcome(), PlanOutcome::Planned);
     assert_eq!(masks.copy_pages.weight(), 128);
-    assert_eq!(plan.ce_vram_pages(), 0);
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 9. Cross-owner eviction with recycle: emits a full-chunk CE scrub step, which is explicitly
+    //    excluded from `ce_populate_pages()`.
+    let cross_owner_evict_ctx = EvictContext {
+        uvm_ch_valid: true,
+        recycle: true,
+        cross_owner: true,
+    };
+    let plan = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &partial_gpu,
+        &cross_owner_evict_ctx,
+        &mut masks,
+    );
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert!(plan.steps().iter().any(|s| matches!(
+        s,
+        PlanStep::RecycleOrReleaseVramChunk {
+            scrub_full_chunk: true,
+            ..
+        }
+    )));
+    assert_eq!(plan.ce_populate_pages(), 0);
+
+    // 10. Plan reuse via `plan_make_resident_gpu_into`: stale `CePopulateAndWait` slots left past
+    //     `self.len` after a shorter no-op plan must be ignored.
+    let mut reused = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_make_resident_gpu_into(
+        &blk,
+        &live,
+        &live,
+        &empty_state,
+        &ctx,
+        &mut masks,
+        &mut reused,
+    );
+    assert_eq!(reused.outcome(), PlanOutcome::Planned);
+    assert_eq!(reused.ce_populate_pages(), PAGES_PER_BLOCK as u32);
+
+    let mut already_mapped = gpu_only;
+    already_mapped.gpu_mapped_vid = live;
+    assert_eq!(already_mapped.check_invariants(), Ok(()));
+    let noop_ctx = GpuMigrateContext {
+        target_slot: SlotState::Pte2M(0),
+        target_mapped: true,
+        ..ctx
+    };
+    plan_make_resident_gpu_into(
+        &blk,
+        &live,
+        &live,
+        &already_mapped,
+        &noop_ctx,
+        &mut masks,
+        &mut reused,
+    );
+    assert_eq!(reused.outcome(), PlanOutcome::NoOp);
+    assert_eq!(reused.len(), 0);
+    assert_eq!(reused.ce_populate_pages(), 0);
 }
 
 #[test]

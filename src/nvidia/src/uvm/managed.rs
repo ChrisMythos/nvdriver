@@ -2566,25 +2566,25 @@ impl MigrationPlan {
         self.outcome
     }
 
-    /// Number of video-memory pages written by the copy engine in this plan (both CE zeroes and CE
-    /// sysmem-to-VRAM copies from [`PlanStep::CePopulateAndWait`]).
+    /// Number of video-memory pages populated by the copy engine in [`PlanStep::CePopulateAndWait`]
+    /// steps (`zero_count + copy_count`).
     ///
-    /// Returns `0` whenever no VRAM CE populate runs — including already GPU-resident blocks,
-    /// [`PlanOutcome::FallbackSysmem`] pool-empty plans (where `PlanMasks::zero_pages` is zeroed by
-    /// the CPU), CPU migrations, and evictions (where the CE copies out of VRAM into sysmem).
-    pub fn ce_vram_pages(&self) -> u32 {
+    /// Counts only [`PlanStep::CePopulateAndWait`] and explicitly excludes cross-owner eviction
+    /// scrubs ([`PlanStep::RecycleOrReleaseVramChunk`] with `scrub_full_chunk: true`) and
+    /// VRAM-to-sysmem copies ([`PlanStep::CeCopyToCpuAndWait`]). Returns `0` for already
+    /// GPU-resident blocks, [`PlanOutcome::PoolEmptySysmemFallback`] plans (where
+    /// `PlanMasks::zero_pages` is zeroed by the CPU), CPU migrations, evictions, and no-ops.
+    pub fn ce_populate_pages(&self) -> u32 {
         let mut total = 0u32;
-        let mut i = 0usize;
-        while i < self.len as usize {
+        for step in self.steps() {
             if let PlanStep::CePopulateAndWait {
                 zero_count,
                 copy_count,
                 ..
-            } = self.steps[i]
+            } = *step
             {
                 total += u32::from(zero_count) + u32::from(copy_count);
             }
-            i += 1;
         }
         total
     }
