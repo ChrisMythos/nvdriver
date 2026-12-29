@@ -55,9 +55,11 @@ struct nv_rs_kms_device_slot {
 struct nv_rs_modeset_file { int lock; struct nv_rs_kms_device_slot dev; u32 abi; };
 #define nv_rs_modeset_find_device_locked(f, h) ((h) == 1 ? &(f)->dev : NULL)
 #define nv_rs_modeset_has_disp(f, h, disp) ((h) == 1 && (disp) == 1)
+#define nv_rs_nvkms_validate_mode_index(...) 0
 #define nv_rs_nvkms_validate_mode(...) 0
+#define nv_rs_nvkms_edid_sync_limits(buf, len, out) ((void)(buf), (void)(len), memset((out), 0, 16), (u8)0)
 static bool timings_ok = true;
-#define nv_rs_modeset_check_mode_validation(mv, mt) timings_ok
+#define nv_rs_modeset_check_mode_validation(...) timings_ok
 #define nv_rs_connector_signal(ci) ((ci)->type == NV_RS_KMS_CONN_DP ? 3u : 2u)
 static bool rgb8;
 #define ca_use_rgb8(dev, dpy, type) rgb8
@@ -150,7 +152,7 @@ int main(void)
         assert(validate(abi, 4, false, true) == 0 && !links);
         rgb8 = false;
         /* a display that the device does not have */
-        assert(validate(abi, 8, false, true) == -EINVAL && !asked);
+        assert(validate(abi, 8, false, true) == -EPERM && !asked);
         /* timings that are refused anyway */
         timings_ok = false;
         assert(validate(abi, 4, true, true) == 0 && !asked);
@@ -178,10 +180,13 @@ class OutputColorTests(unittest.TestCase):
             "static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(",
             "static bool nv_rs_modeset_output_color_valid(",
             "static long nv_rs_modeset_copy_validate_reply(",
+            "static long nv_rs_modeset_validate_begin(",
+            "static long nv_rs_modeset_validate_finish(",
             "static long nv_rs_modeset_validate_mode(",
         ))
         parts = (MOCK, block(abi, "enum nv_rs_kms_connector_type {"), block(abi, "struct nv_rs_kms_connector_info {"),
                  block(abi, "struct nv_rs_kms_mode_timings {"), block(source, "struct nv_rs_nvkms_mode_timing {"),
+                 block(source, "struct nv_rs_modeset_validate_ctx {"),
                  defines, FIXTURE, functions, CASES)
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"

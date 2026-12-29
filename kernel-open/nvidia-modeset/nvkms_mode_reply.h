@@ -14,10 +14,10 @@
  *    (src/nvidia-modeset/lib/nvkms-format.c)
  *  - nvDpySetValidSyncsEvo / ValidateFrequencyRanges / DpySetValidSyncsHelper
  *    (src/nvidia-modeset/src/nvkms-dpy.c)
- *  - NvTiming_CalculateEDIDLimits / 0xFD range limit + EDID 1.4 255-offsets
- *    (src/common/modeset/timing/nvt_edid.c, edid.h)
- *  - InfoStringPrepUserCommon / LogModeValidationBegin / LogModeValidationEnd
- *    (src/nvidia-modeset/src/nvkms.c, nvkms-modepool.c, nvkms-utils.c)
+ *  - InfoStringPrepUserCommon / LogModeValidationBegin /
+ *    nvEvoLogModeValidationModeTimings / LogModeValidationEnd
+ *    (src/nvidia-modeset/src/nvkms.c, nvkms-modepool.c, nvkms-utils.c,
+ *     nv_mode_timings.h, nv_mode_timings_utils.h)
  */
 #ifndef NV_RS_NVKMS_MODE_REPLY_H
 #define NV_RS_NVKMS_MODE_REPLY_H
@@ -75,7 +75,7 @@
  *  - EVO2 main (nvHwFormatFromKmsFormat90) & Volta C37D (nvHwFormatFromKmsFormatC3):
  *      bits 0..11 + bit 35 (RF16_XF16) = 0x800000fff
  *  - EVO2 overlay (EvoOverlayFormatFromKmsFormat91):
- *      bits 1,2,4,5,6,7,10,11,35 = 0x80000cf6
+ *      bits 1,2,4,5,6,7,10,11,35 = 0x800000cf6
  *  - NVDisplay Turing..Blackwell dGPU (nvHwFormatFromKmsFormatC5 / C6 without
  *    SOC-only 3-plane planar YUV bits 33..34):
  *      bits 0..11 + bits 13..32 + bit 35 = 0x9ffffefff
@@ -87,12 +87,12 @@
 
 #define NVKMS_SURFACE_FORMAT_COUNT  36U
 
-static inline uint32_t nvkms_reply_div_u64(uint64_t n, uint32_t d)
+static inline uint64_t nvkms_reply_div_u64(uint64_t n, uint32_t d)
 {
 #if defined(__KERNEL__)
-	return (uint32_t)div_u64(n, d);
+	return div_u64(n, d);
 #else
-	return (uint32_t)(n / (uint64_t)d);
+	return n / (uint64_t)d;
 #endif
 }
 
@@ -120,9 +120,13 @@ static inline size_t nvkms_reply_scnprintf(char *buf, size_t size, const char *f
 }
 
 /*
- * Stock InfoStringPrepUserCommon (nvkms.c): infoStringSize is at req_len - 16
- * and pInfoString at req_len - 8 in both VALIDATE_MODE_INDEX and VALIDATE_MODE
- * across 580, 615, and 620.
+ * Stock InfoStringPrepUserCommon (nvkms.c:1900-1927): infoStringSize is at
+ * req_len - 16 and pInfoString at req_len - 8 in both VALIDATE_MODE_INDEX and
+ * VALIDATE_MODE across 580, 615, and 620.
+ *
+ * NULL passes pointer-width round-trip (nvkms-ioctl.h:68-71) so calls that
+ * write zero bytes (size 1 on cmd 8, end-of-list on cmd 7) still succeed.
+ * Also guards against u64 pointer wraparound (stock divergence SD-4863).
  */
 static inline int nvkms_parse_info_string_req(const uint8_t *req, uint32_t req_len,
 					      uint32_t *out_size, uint64_t *out_ptr)
@@ -131,7 +135,7 @@ static inline int nvkms_parse_info_string_req(const uint8_t *req, uint32_t req_l
 	uint64_t p_info = 0;
 
 	if (!req || req_len < 16U)
-		return -EINVAL;
+		return -EPERM;
 	memcpy(&info_size, req + req_len - 16U, sizeof(info_size));
 	memcpy(&p_info, req + req_len - 8U, sizeof(p_info));
 	if (info_size == 0U) {
@@ -140,8 +144,9 @@ static inline int nvkms_parse_info_string_req(const uint8_t *req, uint32_t req_l
 		return 0;
 	}
 	if (info_size > NVKMS_MODE_VAL_MAX_INFO_STRING_LEN ||
-	    p_info == 0ULL || p_info > (~(uint64_t)0) - (uint64_t)info_size)
-		return -EINVAL;
+	    p_info != (uint64_t)(uintptr_t)p_info ||
+	    p_info > (~(uint64_t)0) - (uint64_t)info_size)
+		return -EPERM;
 	*out_size = info_size;
 	*out_ptr = p_info;
 	return 0;
@@ -250,128 +255,6 @@ static inline void nvkms_fill_mode_usage(uint8_t dst[NVKMS_MODE_VAL_USAGE_BOUNDS
 	}
 }
 
-/*
- * Extracts EDID HSync (Hz) and VRefresh (1/1000 Hz) limits matching stock
- * NvTiming_CalculateEDIDLimits() (nvt_edid.c): scans base DTD timings (plus
- * optional candidate EDID timing) and then overrides with the first 0xFD
- * Display Range Limits descriptor (including EDID 1.4 255-offset flags).
- */
-static inline bool nvkms_edid_extract_sync_limits(const uint8_t *edid, uint32_t edid_len,
-						  uint32_t fallback_h_hz,
-						  uint32_t fallback_v_mhz,
-						  uint32_t *out_min_h_hz,
-						  uint32_t *out_max_h_hz,
-						  uint32_t *out_min_v_mhz,
-						  uint32_t *out_max_v_mhz)
-{
-	static const uint8_t edid_hdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
-	uint32_t min_h = 0xffffffffU, max_h = 0U;
-	uint32_t min_v = 0xffffffffU, max_v = 0U;
-	uint8_t sum = 0U;
-	uint32_t i;
-
-	*out_min_h_hz = 0U;
-	*out_max_h_hz = 0U;
-	*out_min_v_mhz = 0U;
-	*out_max_v_mhz = 0U;
-
-	if (!edid || edid_len < 128U)
-		return false;
-	if (memcmp(edid, edid_hdr, sizeof(edid_hdr)) != 0 || edid[18] != 1U)
-		return false;
-	for (i = 0U; i < 128U; i++)
-		sum = (uint8_t)(sum + edid[i]);
-	if (sum != 0U)
-		return false;
-
-	if (fallback_h_hz != 0U) {
-		min_h = fallback_h_hz;
-		max_h = fallback_h_hz;
-	}
-	if (fallback_v_mhz != 0U) {
-		min_v = fallback_v_mhz;
-		max_v = fallback_v_mhz;
-	}
-
-	/* Pass 1: base block Detailed Timing Descriptors (offsets 54, 72, 90, 108). */
-	for (i = 0U; i < 4U; i++) {
-		const uint8_t *d = edid + 54U + i * 18U;
-		uint32_t pclk_10khz = (uint32_t)d[0] | ((uint32_t)d[1] << 8);
-		uint32_t hactive, hblank, htotal, vactive, vblank, vtotal;
-		uint32_t pclk_khz, h_hz, v_mhz;
-
-		if (pclk_10khz == 0U)
-			continue;
-		hactive = (uint32_t)d[2] | (((uint32_t)d[4] & 0xf0U) << 4);
-		hblank = (uint32_t)d[3] | (((uint32_t)d[4] & 0x0fU) << 8);
-		vactive = (uint32_t)d[5] | (((uint32_t)d[7] & 0xf0U) << 4);
-		vblank = (uint32_t)d[6] | (((uint32_t)d[7] & 0x0fU) << 8);
-		htotal = hactive + hblank;
-		vtotal = vactive + vblank;
-		if (hactive == 0U || vactive == 0U || htotal == 0U || vtotal == 0U)
-			continue;
-		pclk_khz = pclk_10khz * 10U;
-		h_hz = nvkms_reply_div_u64((uint64_t)pclk_khz * 1000ULL + htotal / 2U, htotal);
-		v_mhz = nvkms_reply_div_u64((uint64_t)pclk_khz * 1000000ULL +
-					    ((uint64_t)htotal * (uint64_t)vtotal) / 2U,
-					    htotal * vtotal);
-		if (h_hz < min_h)
-			min_h = h_hz;
-		if (h_hz > max_h)
-			max_h = h_hz;
-		if (v_mhz < min_v)
-			min_v = v_mhz;
-		if (v_mhz > max_v)
-			max_v = v_mhz;
-	}
-
-	/* Pass 2: first 0xFD Display Range Limits descriptor overrides timing bounds. */
-	for (i = 0U; i < 4U; i++) {
-		const uint8_t *d = edid + 54U + i * 18U;
-		uint32_t drl_min_v, drl_max_v, drl_min_h, drl_max_h;
-
-		if (d[0] != 0U || d[1] != 0U || d[2] != 0U || d[3] != 0xfdU)
-			continue;
-		drl_min_v = d[5];
-		drl_max_v = d[6];
-		drl_min_h = d[7];
-		drl_max_h = d[8];
-		/* Stock nvt_edid.c:720-738,2122 & edid.h:115-119 (EDID 1.4 255-offsets). */
-		if (edid[19] >= 4U && (d[4] & 0xf0U) == 0U) {
-			if ((d[4] & 0x02U) != 0U) {
-				drl_max_v += 255U;
-				if ((d[4] & 0x01U) != 0U)
-					drl_min_v += 255U;
-			}
-			if ((d[4] & 0x08U) != 0U) {
-				drl_max_h += 255U;
-				if ((d[4] & 0x04U) != 0U)
-					drl_min_h += 255U;
-			}
-		}
-		if (drl_max_v != 0U && drl_min_v <= drl_max_v &&
-		    drl_max_h != 0U && drl_min_h <= drl_max_h) {
-			if (drl_min_v != 0U)
-				min_v = drl_min_v * 1000U;
-			max_v = drl_max_v * 1000U;
-			if (drl_min_h != 0U)
-				min_h = drl_min_h * 1000U;
-			max_h = drl_max_h * 1000U;
-		}
-		break;
-	}
-
-	if (min_h <= max_h && max_h != 0U) {
-		*out_min_h_hz = min_h;
-		*out_max_h_hz = max_h;
-	}
-	if (min_v <= max_v && max_v != 0U) {
-		*out_min_v_mhz = min_v;
-		*out_max_v_mhz = max_v;
-	}
-	return true;
-}
-
 /* Stock ValidateFrequencyRanges (nvkms-dpy.c:1017-1037). */
 static inline bool nvkms_freq_ranges_valid(const uint8_t ranges[NVKMS_MODE_VAL_FREQ_RANGES_SIZE])
 {
@@ -391,6 +274,31 @@ static inline bool nvkms_freq_ranges_valid(const uint8_t ranges[NVKMS_MODE_VAL_F
 	return true;
 }
 
+static inline bool nvkms_sync_source_is_client(const uint8_t ranges[NVKMS_MODE_VAL_FREQ_RANGES_SIZE])
+{
+	uint32_t source = 0U;
+
+	memcpy(&source, ranges, sizeof(source));
+	return source == NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID ||
+	       source == NVKMS_SYNC_SOURCE_CLIENT_AFTER_EDID;
+}
+
+/*
+ * Overwrites only source, numRanges=1, and range[0] while preserving trailing
+ * bytes of the 72-byte buffer, matching stock DpySetValidSyncsHelper
+ * (nvkms-dpy.c:1087-1091, 1107-1121).
+ */
+static inline void nvkms_write_first_sync_range(uint8_t ranges[NVKMS_MODE_VAL_FREQ_RANGES_SIZE],
+						uint32_t source, uint32_t low, uint32_t high)
+{
+	uint32_t one = 1U;
+
+	memcpy(ranges + 0U, &source, sizeof(source));
+	memcpy(ranges + 4U, &one, sizeof(one));
+	memcpy(ranges + 8U, &high, sizeof(high)); /* range[0].high */
+	memcpy(ranges + 12U, &low, sizeof(low));  /* range[0].low */
+}
+
 /* Stock DpySetValidSyncsHelper (nvkms-dpy.c:1040-1121). */
 static inline void nvkms_resolve_freq_ranges(uint8_t ranges[NVKMS_MODE_VAL_FREQ_RANGES_SIZE],
 					     bool ignore_edid,
@@ -398,7 +306,6 @@ static inline void nvkms_resolve_freq_ranges(uint8_t ranges[NVKMS_MODE_VAL_FREQ_
 					     bool is_horiz)
 {
 	uint32_t source = 0U;
-	uint32_t one = 1U;
 
 	memcpy(&source, ranges, sizeof(source));
 	if (source == NVKMS_SYNC_SOURCE_CLIENT_BEFORE_EDID ||
@@ -413,104 +320,121 @@ static inline void nvkms_resolve_freq_ranges(uint8_t ranges[NVKMS_MODE_VAL_FREQ_
 		return;
 
 	if (!ignore_edid && edid_min != 0U && edid_max != 0U && edid_min <= edid_max) {
-		uint32_t edid_src = NVKMS_SYNC_SOURCE_EDID;
-
-		memset(ranges, 0, NVKMS_MODE_VAL_FREQ_RANGES_SIZE);
-		memcpy(ranges + 0U, &edid_src, sizeof(edid_src));
-		memcpy(ranges + 4U, &one, sizeof(one));
-		memcpy(ranges + 8U, &edid_max, sizeof(edid_max));  /* range[0].high */
-		memcpy(ranges + 12U, &edid_min, sizeof(edid_min)); /* range[0].low */
+		nvkms_write_first_sync_range(ranges, NVKMS_SYNC_SOURCE_EDID,
+					     edid_min, edid_max);
 		return;
 	}
 
 	if (source == NVKMS_SYNC_SOURCE_CLIENT_AFTER_EDID)
 		return;
 
-	{
-		uint32_t def_src = NVKMS_SYNC_SOURCE_CONSERVATIVE_DEFAULTS;
-		uint32_t low = is_horiz ? 28000U : 43000U;
-		uint32_t high = is_horiz ? 55000U : 72000U;
-
-		memset(ranges, 0, NVKMS_MODE_VAL_FREQ_RANGES_SIZE);
-		memcpy(ranges + 0U, &def_src, sizeof(def_src));
-		memcpy(ranges + 4U, &one, sizeof(one));
-		memcpy(ranges + 8U, &high, sizeof(high)); /* range[0].high */
-		memcpy(ranges + 12U, &low, sizeof(low));  /* range[0].low */
-	}
+	nvkms_write_first_sync_range(ranges, NVKMS_SYNC_SOURCE_CONSERVATIVE_DEFAULTS,
+				     is_horiz ? 28000U : 43000U,
+				     is_horiz ? 55000U : 72000U);
 }
 
 /*
- * Stock nvDpySetValidSyncsEvo (nvkms-dpy.c:1147-1161); populates reply.validSyncs
- * from base-block DTDs and 0xFD without enforcing conservative defaults on
- * client-supplied custom modes (stock divergence SD-4863).
+ * Stock nvDpySetValidSyncsEvo (nvkms-dpy.c:1147-1161); resolves reply.validSyncs
+ * from Rust-extracted EDID limits (edid_limits = [min_h, max_h, min_v, max_v])
+ * before validation so enforcement and reply publication share one resolution.
  */
 static inline void nvkms_fill_valid_syncs(uint8_t dst[NVKMS_MODE_VAL_VALID_SYNCS_SIZE],
 					  const uint8_t req_valid_syncs[NVKMS_MODE_VAL_VALID_SYNCS_SIZE],
-					  const uint8_t *edid, uint32_t edid_len,
-					  uint32_t fallback_h_hz, uint32_t fallback_v_mhz)
+					  const uint32_t edid_limits[4])
 {
-	uint32_t min_h = 0U, max_h = 0U, min_v = 0U, max_v = 0U;
 	bool ignore_edid;
 
 	memcpy(dst, req_valid_syncs, NVKMS_MODE_VAL_VALID_SYNCS_SIZE);
 	ignore_edid = dst[0] != 0U;
-	(void)nvkms_edid_extract_sync_limits(edid, edid_len, fallback_h_hz, fallback_v_mhz,
-					     &min_h, &max_h, &min_v, &max_v);
-	nvkms_resolve_freq_ranges(dst + 4U, ignore_edid, min_h, max_h, true);
-	nvkms_resolve_freq_ranges(dst + 76U, ignore_edid, min_v, max_v, false);
+	nvkms_resolve_freq_ranges(dst + 4U, ignore_edid,
+				  edid_limits ? edid_limits[0] : 0U,
+				  edid_limits ? edid_limits[1] : 0U, true);
+	nvkms_resolve_freq_ranges(dst + 76U, ignore_edid,
+				  edid_limits ? edid_limits[2] : 0U,
+				  edid_limits ? edid_limits[3] : 0U, false);
 }
 
 /*
  * Formats stock LogModeValidationBegin + nvEvoLogModeValidationModeTimings +
- * LogModeValidationEnd (nvkms-modepool.c:901-975) into buf[0..buf_size-1]
- * without IMP/viewport lines (stock divergence SD-4863).
- * Returns bytes written including terminating '\0' (0 when buf_size == 0).
+ * LogModeValidationEnd (nvkms-modepool.c:901-987, nv_mode_timings.h:154,
+ * nv_mode_timings_utils.h:55-56) from the canonical 48-byte NvModeTimings wire
+ * struct into buf[0..buf_size-1], using widened u64 refresh rounding and reduced
+ * rejection summaries without IMP/viewport lines (stock divergence SD-4863).
+ * Returns bytes written including terminating '\0' (0 when buf_size == 0 or
+ * when off == 0 && !write_if_empty).
  */
 static inline uint32_t nvkms_format_mode_info_string(char *buf, uint32_t buf_size,
-						     uint32_t pclk_khz,
-						     uint32_t refresh_mhz,
-						     uint32_t hdisplay,
-						     uint32_t hsync_start,
-						     uint32_t hsync_end,
-						     uint32_t htotal,
-						     uint32_t vdisplay,
-						     uint32_t vsync_start,
-						     uint32_t vsync_end,
-						     uint32_t vtotal,
-						     uint32_t flags,
+						     const uint8_t wire[48],
 						     bool valid,
 						     bool write_if_empty,
 						     const char *reject_reason)
 {
-	uint32_t hz = nvkms_reply_div_u64((uint64_t)refresh_mhz + 500ULL, 1000U);
-	uint32_t pclk_mhz = pclk_khz / 1000U;
-	uint32_t pclk_frac = (pclk_khz % 1000U) / 10U;
+	uint64_t pclk_hz = 0ULL, pclk_khz, pclk_adj, pclk_mhz;
+	uint32_t refresh_mhz = 0U, hz, pclk_frac;
+	uint16_t hv = 0U, hss = 0U, hse = 0U, ht = 0U;
+	uint16_t vv = 0U, vss = 0U, vse = 0U, vt = 0U;
+	bool interlaced, double_scan, hdmi3d;
+	const char *extra = NULL;
 	size_t off = 0U;
 
-	if (!buf || buf_size == 0U)
+	if (!buf || buf_size == 0U || !wire)
 		return 0U;
+	memcpy(&pclk_hz, wire + 0U, sizeof(pclk_hz));
+	memcpy(&refresh_mhz, wire + 8U, sizeof(refresh_mhz));
+	memcpy(&hv, wire + 12U, sizeof(hv));
+	memcpy(&hss, wire + 14U, sizeof(hss));
+	memcpy(&hse, wire + 16U, sizeof(hse));
+	memcpy(&ht, wire + 18U, sizeof(ht));
+	memcpy(&vv, wire + 22U, sizeof(vv));
+	memcpy(&vss, wire + 24U, sizeof(vss));
+	memcpy(&vse, wire + 26U, sizeof(vse));
+	memcpy(&vt, wire + 28U, sizeof(vt));
+	interlaced = wire[34] != 0U;
+	double_scan = wire[35] != 0U;
+	hdmi3d = wire[40] != 0U;
+
+	/* Stock HzToKHz ((hz + 500) / 1000) + NV_VA_DIV_1000_POINT_2 ((khz + 4) / 1000, ((khz + 4) % 1000) / 10). */
+	pclk_khz = (pclk_hz <= (~(uint64_t)0) - 500ULL) ?
+		   nvkms_reply_div_u64(pclk_hz + 500ULL, 1000U) :
+		   nvkms_reply_div_u64(pclk_hz, 1000U);
+	if (hdmi3d)
+		pclk_khz >>= 1;
+	pclk_adj = (pclk_khz <= (~(uint64_t)0) - 4ULL) ? (pclk_khz + 4ULL) : pclk_khz;
+	pclk_mhz = nvkms_reply_div_u64(pclk_adj, 1000U);
+	pclk_frac = (uint32_t)((pclk_adj - pclk_mhz * 1000ULL) / 10ULL);
+	hz = (uint32_t)nvkms_reply_div_u64((uint64_t)refresh_mhz + 500ULL, 1000U);
+
+	if (interlaced && double_scan)
+		extra = "Interlace DoubleScan";
+	else if (interlaced)
+		extra = "Interlace";
+	else if (double_scan)
+		extra = "DoubleScan";
+
 	buf[0] = '\0';
 	off += nvkms_reply_scnprintf(buf + off, buf_size - off,
-				     "%u x %u @ %u Hz\n"
-				     "  Pixel Clock      : %u.%02u MHz\n"
+				     "%u x %u @ %u Hz%s\n"
+				     "  Pixel Clock      : %llu.%02u MHz%s\n"
 				     "  HRes, HSyncStart : %4u, %4u\n"
 				     "  HSyncEnd, HTotal : %4u, %4u\n"
 				     "  VRes, VSyncStart : %4u, %4u\n"
 				     "  VSyncEnd, VTotal : %4u, %4u\n"
 				     "  Sync Polarity    : %s%s%s%s\n",
-				     hdisplay, vdisplay, hz,
-				     pclk_mhz, pclk_frac,
-				     hdisplay, hsync_start,
-				     hsync_end, htotal,
-				     vdisplay, vsync_start,
-				     vsync_end, vtotal,
-				     (flags & 0x01U) ? "+H " : "",
-				     (flags & 0x02U) ? "-H " : "",
-				     (flags & 0x04U) ? "+V " : "",
-				     (flags & 0x08U) ? "-V " : "");
-	if ((flags & 0x10U) != 0U && off < buf_size)
+				     (unsigned int)hv, (unsigned int)vv, hz,
+				     hdmi3d ? " (HDMI 3D)" : "",
+				     (unsigned long long)pclk_mhz, pclk_frac,
+				     hdmi3d ? " (HDMI 3D)" : "",
+				     (unsigned int)hv, (unsigned int)hss,
+				     (unsigned int)hse, (unsigned int)ht,
+				     (unsigned int)vv, (unsigned int)vss,
+				     (unsigned int)vse, (unsigned int)vt,
+				     wire[36] ? "+H " : "",
+				     wire[37] ? "-H " : "",
+				     wire[38] ? "+V " : "",
+				     wire[39] ? "-V " : "");
+	if (extra && off < buf_size)
 		off += nvkms_reply_scnprintf(buf + off, buf_size - off,
-					     "  Extra            : Interlace\n");
+					     "  Extra            : %s\n", extra);
 	if (!valid && off < buf_size)
 		off += nvkms_reply_scnprintf(buf + off, buf_size - off,
 					     "Mode is rejected: %s.\n",
@@ -524,37 +448,25 @@ static inline uint32_t nvkms_format_mode_info_string(char *buf, uint32_t buf_siz
 }
 
 /*
- * Shared reply population for VALIDATE_MODE_INDEX and VALIDATE_MODE:
- * fills validSyncs, modeUsage (only when valid), and optional infoString +
- * infoStringLenWritten at the caller-provided reply offsets.
+ * Populates modeUsage (only when valid) and optional infoString +
+ * infoStringLenWritten after validSyncs has already been resolved into reply.
  */
-static inline void nvkms_fill_validate_reply_common(
-	uint8_t *reply, uint32_t valid_syncs_off, uint32_t info_len_off,
-	uint32_t mode_usage_off, const uint8_t *mv, const uint8_t *edid,
-	uint32_t edid_len, uint32_t core_class, bool valid,
-	uint32_t fb_h_hz, uint32_t fb_v_mhz,
-	uint32_t pclk_khz, uint32_t refresh_mhz,
-	uint32_t hdisplay, uint32_t hsync_start, uint32_t hsync_end, uint32_t htotal,
-	uint32_t vdisplay, uint32_t vsync_start, uint32_t vsync_end, uint32_t vtotal,
-	uint32_t flags, char *info_buf, uint32_t info_size,
+static inline void nvkms_fill_validate_reply_tail(
+	uint8_t *reply, uint32_t info_len_off, uint32_t mode_usage_off,
+	const uint8_t *mv, uint32_t core_class, bool valid,
+	const uint8_t wire_timings[48], char *info_buf, uint32_t info_size,
 	bool write_if_empty, const char *reject_reason, uint32_t *out_info_written)
 {
 	uint32_t written = 0U;
 
-	nvkms_fill_valid_syncs(reply + valid_syncs_off,
-			       mv + NVKMS_MV_VALID_SYNCS_OFF,
-			       edid, edid_len, fb_h_hz, fb_v_mhz);
 	if (valid)
 		nvkms_fill_mode_usage(reply + mode_usage_off,
 				      core_class,
 				      mv + NVKMS_MV_MAX_PIXEL_DEPTH_OFF);
 	if (info_buf && info_size > 0U) {
 		written = nvkms_format_mode_info_string(
-			info_buf, info_size,
-			pclk_khz, refresh_mhz,
-			hdisplay, hsync_start, hsync_end, htotal,
-			vdisplay, vsync_start, vsync_end, vtotal,
-			flags, valid, write_if_empty, reject_reason);
+			info_buf, info_size, wire_timings,
+			valid, write_if_empty, reject_reason);
 		memcpy(reply + info_len_off, &written, sizeof(written));
 	}
 	*out_info_written = written;

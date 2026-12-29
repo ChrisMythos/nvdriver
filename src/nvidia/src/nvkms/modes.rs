@@ -298,14 +298,23 @@ pub fn parse_dtd(
         return None;
     }
     let pclk_10khz = crate::le::idx::u16(dtd, 0) as u32;
-    if pclk_10khz == 0 {
+    if pclk_10khz == 0 || (pclk_10khz == 0x0101 && dtd[2] == 1 && dtd[3] == 1 && dtd[4] == 1) {
         return None;
     }
     let pixel_clock_khz = pclk_10khz * 10;
-    let hactive = (dtd[2] as u32) | (((dtd[4] as u32) & 0xf0) << 4);
+    let raw_hactive = (dtd[2] as u32) | (((dtd[4] as u32) & 0xf0) << 4);
     let hblank = (dtd[3] as u32) | (((dtd[4] as u32) & 0x0f) << 8);
-    let vactive = (dtd[5] as u32) | (((dtd[7] as u32) & 0xf0) << 4);
+    let raw_vactive = (dtd[5] as u32) | (((dtd[7] as u32) & 0xf0) << 4);
     let vblank = (dtd[6] as u32) | (((dtd[7] as u32) & 0x0f) << 8);
+    let hborder = dtd[15] as u32;
+    let vborder = dtd[16] as u32;
+    let hactive = raw_hactive.checked_sub(2 * hborder)?;
+    let vactive = raw_vactive.checked_sub(2 * vborder)?;
+    if hactive == 0 || vactive == 0 {
+        return None;
+    }
+    let htotal = raw_hactive + hblank;
+    let vtotal = raw_vactive + vblank;
     let hsync_off = (dtd[8] as u32) | (((dtd[11] as u32) & 0xc0) << 2);
     let hsync_width = (dtd[9] as u32) | (((dtd[11] as u32) & 0x30) << 4);
     let vsync_off = (((dtd[10] as u32) & 0xf0) >> 4) | (((dtd[11] as u32) & 0x0c) << 2);
@@ -347,18 +356,8 @@ pub fn parse_dtd(
         },
         ..detailed_raster(
             pixel_clock_khz,
-            [
-                hactive,
-                hsync_start,
-                hsync_start + hsync_width,
-                hactive + hblank,
-            ],
-            [
-                vactive,
-                vsync_start,
-                vsync_start + vsync_width,
-                vactive + vblank,
-            ],
+            [hactive, hsync_start, hsync_start + hsync_width, htotal],
+            [vactive, vsync_start, vsync_start + vsync_width, vtotal],
             flags,
         )
     };
@@ -1201,14 +1200,8 @@ pub fn validate_mode_index_from_edid(
             1
         }
     }
-    if !edid_base_block_valid(edid) {
+    let Some(timings) = EdidTimings::from_edid(edid) else {
         return fallback(mode_index, out);
-    }
-    let (blocks, _) = edid.as_chunks::<128>();
-    let ext_blocks = usize::from(edid[126]).min(blocks.len() - 1);
-    let timings = EdidTimings {
-        base: &blocks[0],
-        extensions: &blocks[1..1 + ext_blocks],
     };
     if mode_index >= BASE_MODE_SLOTS && mode_index >= timings.upper_bound() {
         return 1;
@@ -1235,7 +1228,19 @@ struct EdidTimings<'a> {
     extensions: &'a [[u8; 128]],
 }
 
-impl EdidTimings<'_> {
+impl<'a> EdidTimings<'a> {
+    fn from_edid(edid: &'a [u8]) -> Option<Self> {
+        if !edid_base_block_valid(edid) {
+            return None;
+        }
+        let (blocks, _) = edid.as_chunks::<128>();
+        let ext_blocks = usize::from(edid[126]).min(blocks.len() - 1);
+        Some(Self {
+            base: &blocks[0],
+            extensions: &blocks[1..1 + ext_blocks],
+        })
+    }
+
     // E-EDID 1.1 and later can use a base descriptor for six additional
     // standard timings in place of one DTD (tag FAh, E-EDID section 3.10.3).
     fn additional_standard_descriptors(&self) -> impl Iterator<Item = &[u8; 18]> {
@@ -1493,6 +1498,98 @@ impl EdidTimings<'_> {
         }
         false
     }
+}
+
+/// Extracts EDID HSync (Hz) and VRefresh (1/1000 Hz) limits `[min_h, max_h, min_v, max_v]`
+/// matching stock 580.178.04 `NvTiming_CalculateEDIDLimits` (`nvt_edid.c:3005-3077`) and
+/// `parseEdidLongDisplayDescriptor` (`nvt_edid.c:707-740`).
+///
+/// Reuses [`EdidTimings`] so interlaced DTD half-lines, border checks, empty `0x01` skips,
+/// and extension-block timings match `validate_mode_index_from_edid` exactly.
+pub fn extract_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
+    let timings = EdidTimings::from_edid(edid)?;
+    if edid[18] != 1 {
+        return None;
+    }
+    let mut min_h = u32::MAX;
+    let mut max_h = 0u32;
+    let mut min_v = u32::MAX;
+    let mut max_v = 0u32;
+
+    timings.visit(|m| {
+        if m.source == MODE_SOURCE_EDID && m.htotal != 0 && m.pixel_clock_khz != 0 {
+            let h_hz = (((m.pixel_clock_khz as u64) * 1_000 + (m.htotal as u64) / 2)
+                / (m.htotal as u64)) as u32;
+            if h_hz < min_h {
+                min_h = h_hz;
+            }
+            if h_hz > max_h {
+                max_h = h_hz;
+            }
+            if m.refresh_mhz < min_v {
+                min_v = m.refresh_mhz;
+            }
+            if m.refresh_mhz > max_v {
+                max_v = m.refresh_mhz;
+            }
+        }
+        false
+    });
+
+    // First 0xFD Display Range Limits descriptor overrides each nonzero endpoint independently.
+    let mut slot = 0usize;
+    while slot < 4 {
+        let off = 54 + slot * 18;
+        if edid[off] == 0 && edid[off + 1] == 0 && edid[off + 2] == 0 && edid[off + 3] == 0xfd {
+            let flags = edid[off + 4];
+            let mut drl_min_v = edid[off + 5] as u32;
+            let mut drl_max_v = edid[off + 6] as u32;
+            let mut drl_min_h = edid[off + 7] as u32;
+            let mut drl_max_h = edid[off + 8] as u32;
+            // EDID 1.4 255-offsets (nvt_edid.c:720-738): min offset applies only when max is
+            // also offset; upper nibble bits are not a parse rejection condition.
+            if edid[19] >= 4 {
+                if (flags & 0x02) != 0 {
+                    drl_max_v += 255;
+                    if (flags & 0x01) != 0 {
+                        drl_min_v += 255;
+                    }
+                }
+                if (flags & 0x08) != 0 {
+                    drl_max_h += 255;
+                    if (flags & 0x04) != 0 {
+                        drl_min_h += 255;
+                    }
+                }
+            }
+            if drl_min_v != 0 {
+                min_v = drl_min_v * 1_000;
+            }
+            if drl_max_v != 0 {
+                max_v = drl_max_v * 1_000;
+            }
+            if drl_min_h != 0 {
+                min_h = drl_min_h * 1_000;
+            }
+            if drl_max_h != 0 {
+                max_h = drl_max_h * 1_000;
+            }
+            break;
+        }
+        slot += 1;
+    }
+
+    let (out_min_h, out_max_h) = if min_h != u32::MAX && max_h != 0 && min_h <= max_h {
+        (min_h, max_h)
+    } else {
+        (0, 0)
+    };
+    let (out_min_v, out_max_v) = if min_v != u32::MAX && max_v != 0 && min_v <= max_v {
+        (min_v, max_v)
+    } else {
+        (0, 0)
+    };
+    Some([out_min_h, out_max_h, out_min_v, out_max_v])
 }
 
 /// Extracts monitor name string (EDID descriptor tag `0xfc`) into `out_name`.
@@ -3304,5 +3401,121 @@ mod tests {
         assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
         assert_eq!(mode.pixel_clock_khz, 65_000);
         assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+    }
+
+    #[test]
+    fn extract_edid_sync_limits_interlaced_dtd_and_drl_parity() {
+        #[allow(clippy::too_many_arguments)]
+        fn encode_dtd(
+            dst: &mut [u8],
+            pclk_10khz: u16,
+            hactive: u16,
+            hblank: u16,
+            vactive: u16,
+            vblank: u16,
+            hsync_off: u16,
+            hsync_w: u16,
+            vsync_off: u16,
+            vsync_w: u16,
+            flags: u8,
+        ) {
+            dst[0] = (pclk_10khz & 0xff) as u8;
+            dst[1] = (pclk_10khz >> 8) as u8;
+            dst[2] = (hactive & 0xff) as u8;
+            dst[3] = (hblank & 0xff) as u8;
+            dst[4] = (((hactive >> 4) & 0xf0) | ((hblank >> 8) & 0x0f)) as u8;
+            dst[5] = (vactive & 0xff) as u8;
+            dst[6] = (vblank & 0xff) as u8;
+            dst[7] = (((vactive >> 4) & 0xf0) | ((vblank >> 8) & 0x0f)) as u8;
+            dst[8] = (hsync_off & 0xff) as u8;
+            dst[9] = (hsync_w & 0xff) as u8;
+            dst[10] = (((vsync_off & 0x0f) << 4) | (vsync_w & 0x0f)) as u8;
+            dst[11] = ((((hsync_off >> 8) & 0x03) << 6)
+                | (((hsync_w >> 8) & 0x03) << 4)
+                | (((vsync_off >> 4) & 0x03) << 2)
+                | ((vsync_w >> 4) & 0x03)) as u8;
+            dst[17] = flags;
+        }
+
+        // 1. Single interlaced 1920x1080i DTD (74.25 MHz, 2200 x 562 field lines -> 60000 mHz).
+        let mut edid = [0u8; 128];
+        edid[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        edid[18] = 1;
+        edid[19] = 4;
+        encode_dtd(
+            &mut edid[54..72],
+            7425,
+            1920,
+            280,
+            540,
+            22,
+            88,
+            44,
+            2,
+            5,
+            0x9e,
+        );
+        // Empty 0x01 descriptor in slot 1 is skipped (nvt_edid.c:531-533).
+        edid[72..90].fill(1);
+        // Excessive border DTD in slot 2 is rejected (nvt_edid.c:537-545).
+        encode_dtd(
+            &mut edid[90..108],
+            14850,
+            100,
+            100,
+            100,
+            20,
+            10,
+            10,
+            2,
+            2,
+            0x1e,
+        );
+        edid[90 + 15] = 50; // 2 * hborder == raw_hactive -> hvisible == 0
+        update_block_checksum(&mut edid);
+
+        let mut mode = NvkmsModeTiming::default();
+        assert_eq!(validate_mode_index_from_edid(&edid, 0, &mut mode), 0);
+        assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        assert_eq!(mode.refresh_mhz, 60_000);
+        assert_eq!(
+            extract_edid_sync_limits(&edid),
+            Some([33_750, 33_750, 60_000, 60_000])
+        );
+
+        // 2. EDID 1.4 0xFD with upper nibble set (0x1e): stock still applies low 4 bits.
+        edid[72..90].fill(0);
+        edid[72..76].copy_from_slice(&[0, 0, 0, 0xfd]);
+        edid[76] = 0x1e; // V_MAX+255 (bit 1), H_MAX+255 (bit 3), H_MIN+255 (bit 2), upper bit 4 set
+        edid[77] = 48;
+        edid[78] = 100;
+        edid[79] = 152;
+        edid[80] = 152;
+        update_block_checksum(&mut edid);
+        assert_eq!(
+            extract_edid_sync_limits(&edid),
+            Some([407_000, 407_000, 48_000, 355_000])
+        );
+
+        // 3. Min-only offset flags (0x05) without max offset bits are ignored per nvt_edid.c:722-737.
+        edid[76] = 0x05;
+        update_block_checksum(&mut edid);
+        assert_eq!(
+            extract_edid_sync_limits(&edid),
+            Some([152_000, 152_000, 48_000, 100_000])
+        );
+
+        // 4. One-axis 0xFD descriptor (zero H endpoints, valid V endpoints) overrides V independently
+        //    and keeps DTD H limits (nvt_edid.c:3051-3074).
+        edid[76] = 0x00;
+        edid[77] = 50;
+        edid[78] = 120;
+        edid[79] = 0;
+        edid[80] = 0;
+        update_block_checksum(&mut edid);
+        assert_eq!(
+            extract_edid_sync_limits(&edid),
+            Some([33_750, 33_750, 50_000, 120_000])
+        );
     }
 }

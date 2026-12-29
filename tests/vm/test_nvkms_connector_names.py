@@ -46,7 +46,9 @@ static bool retiring;
 static u32 edid_dpy;
 #define kms_get_edid(kms, dpy, ...) (edid_dpy = (dpy), 0)
 #define nv_rs_nvkms_validate_mode_index(...) 0
+#define nv_rs_nvkms_validate_mode(...) 0
 #define nv_rs_nvkms_mode_from_edid(buf,len,...) ((void)(len), -EINVAL)
+#define nv_rs_nvkms_edid_sync_limits(buf,len,out) ((void)(buf), (void)(len), memset((out), 0, 16), (u8)0)
 #define nv_rs_modeset_check_mode_validation(...) false
 #define nv_rs_modeset_output_color_valid(...) true
 #define nv_rs_modeset_encode_nv_mode_timings(...) ((void)0)
@@ -122,7 +124,7 @@ static void check_dpy_lookup(struct nv_rs_modeset_file *file, u32 abi,
 
     p.size = abi != NV_RS_KMS_CLIENT_580 ? 736 : 720;
     edid_dpy = 0;
-    assert(nv_rs_modeset_validate_mode_index(file, &p) == expected);
+    assert(nv_rs_modeset_validate_mode_index(file, &p) == (expected == 0 ? 0 : -EPERM));
     assert(edid_dpy == (expected == 0 ? (dpy & -dpy) : 0));
     /* Only a known display with no more modes returns a successful end. */
     assert(buf[p.size - 512] == (expected == 0));
@@ -205,7 +207,10 @@ class ConnectorNamesTests(unittest.TestCase):
         client_disp = code.index("static u32 nv_rs_kms_client_disp(")
         modes = code.index("struct nv_rs_nvkms_mode_timing {")
         get_dpy = code.index("static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(")
+        val_ctx = code.index("struct nv_rs_modeset_validate_ctx {")
         copy_reply = code.index("static long nv_rs_modeset_copy_validate_reply(")
+        val_begin = code.index("static long nv_rs_modeset_validate_begin(")
+        val_finish = code.index("static long nv_rs_modeset_validate_finish(")
         index_query = code.index("static long nv_rs_modeset_validate_mode_index(")
         parts = [MOCK, abi[start:end], releases, FIXTURE, code[helper:static_query],
                  code[since_615:code.index("\n}", since_615) + 2],
@@ -213,7 +218,10 @@ class ConnectorNamesTests(unittest.TestCase):
                  code[lookup:code.index("\n}", lookup) + 2],
                  code[modes:code.index("\n};", modes) + 3],
                  code[get_dpy:code.index("\n}", get_dpy) + 2],
+                 code[val_ctx:code.index("\n};", val_ctx) + 3],
                  code[copy_reply:code.index("\n}", copy_reply) + 2],
+                 code[val_begin:code.index("\n}", val_begin) + 2],
+                 code[val_finish:code.index("\n}", val_finish) + 2],
                  code[index_query:code.index("\n}", index_query) + 2],
                  code[static_query:code.index("\n}", static_query) + 2],
                  code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]

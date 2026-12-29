@@ -3530,6 +3530,28 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_edid_sync_limits(
+    edid: *const u8,
+    edid_len: u32,
+    out_limits: *mut [u32; 4],
+) -> u8 {
+    if out_limits.is_null() {
+        return 0;
+    }
+    // SAFETY: `out_limits` is non-null and the C caller provides a writable `[u32; 4]`.
+    let out = unsafe { &mut *out_limits };
+    *out = [0, 0, 0, 0];
+    // SAFETY: the C caller passes the EDID buffer and length it read (or null/0 when absent).
+    let slice = unsafe { edid_bytes(edid, edid_len) };
+    if let Some(limits) = nv_rs_core::nvkms::modes::extract_edid_sync_limits(slice) {
+        *out = limits;
+        1
+    } else {
+        0
+    }
+}
+
 /// The backing token of a live owned or acquired surface, or 0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_surface_backing(

@@ -42,8 +42,13 @@ typedef uint64_t u64;
 #define scnprintf nvkms_reply_scnprintf
 
 static int allocated;
+static int alloc_fail_at;
+static int alloc_seq;
 static void *mock_kzalloc(size_t n)
 {
+    alloc_seq++;
+    if (alloc_fail_at > 0 && alloc_seq == alloc_fail_at)
+        return NULL;
     void *p = calloc(1, n ? n : 1);
     assert(p != NULL);
     allocated++;
@@ -61,6 +66,7 @@ static void mock_kfree(void *p)
 #define kfree(p) mock_kfree(p)
 
 static int nv_rs_kms_lock;
+static int *active_file_lock_ptr;
 #define mutex_lock(l) (++*(l))
 #define mutex_unlock(l) (--*(l))
 
@@ -83,17 +89,29 @@ static struct nv_rs_kms_device mock_kms;
 #define kms_close_device(dev) do { assert((dev)->refs > 0); --(dev)->refs; } while (0)
 
 static uintptr_t fail_copy_to_addr;
+static unsigned long fail_copy_to_prefix; /* if > 0, copy prefix bytes before returning residual */
+static unsigned long copy_to_calls;
 static unsigned long mock_copy_from_user(void *dst, const void *src, unsigned long n)
 {
-    assert(mock_kms.refs == 0);
+    assert(mock_kms.refs == 0 && nv_rs_kms_lock == 0 &&
+           (!active_file_lock_ptr || *active_file_lock_ptr == 0));
+    assert(src != NULL);
     memcpy(dst, src, n);
     return 0;
 }
 static unsigned long mock_copy_to_user(void *dst, const void *src, unsigned long n)
 {
-    assert(mock_kms.refs == 0);
-    if (fail_copy_to_addr && (uintptr_t)dst == fail_copy_to_addr)
+    assert(mock_kms.refs == 0 && nv_rs_kms_lock == 0 &&
+           (!active_file_lock_ptr || *active_file_lock_ptr == 0));
+    assert(dst != NULL);
+    copy_to_calls++;
+    if (fail_copy_to_addr && (uintptr_t)dst == fail_copy_to_addr) {
+        if (fail_copy_to_prefix > 0 && fail_copy_to_prefix < n) {
+            memcpy(dst, src, fail_copy_to_prefix);
+            return n - fail_copy_to_prefix;
+        }
         return n;
+    }
     memcpy(dst, src, n);
     return 0;
 }
@@ -127,7 +145,11 @@ static int nv_rs_nvkms_mode_validate(const struct nv_rs_nvkms_mode_timing *mt,
                                      u32 max_w, u32 max_h, u32 max_pclk)
 {
     if (!mt || mt->hdisplay == 0U || mt->vdisplay == 0U ||
-        mt->htotal < mt->hdisplay || mt->vtotal < mt->vdisplay ||
+        mt->hsync_start <= mt->hdisplay || mt->hsync_end <= mt->hsync_start ||
+        mt->htotal <= mt->hsync_end ||
+        mt->vsync_start < mt->vdisplay ||
+        (mt->vsync_start == mt->vdisplay && (mt->flags & 0x10U) == 0U) ||
+        mt->vsync_end <= mt->vsync_start || mt->vtotal <= mt->vsync_end ||
         mt->hdisplay > max_w || mt->vdisplay > max_h ||
         mt->pixel_clock_khz == 0U || mt->pixel_clock_khz > max_pclk)
         return -EINVAL;
@@ -165,16 +187,34 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
     return 0;
 }
 
+/*
+ * Checked host-fixture vectors matching Rust nv_rs_core::nvkms::modes::{parse_dtd,
+ * extract_edid_sync_limits} (tested directly by cargo test nvkms::modes).
+ */
 static struct nv_rs_nvkms_mode_timing mock_modes[2];
 static u32 mock_mode_count;
+static u32 mock_edid_limits[4];
+static u8 mock_edid_limits_valid;
+
 static int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 len, u32 idx,
                                       struct nv_rs_nvkms_mode_timing *out)
 {
     (void)edid; (void)len;
     if (idx >= mock_mode_count)
-        return -ENOENT;
+        return 1;
     *out = mock_modes[idx];
     return 0;
+}
+
+static u8 nv_rs_nvkms_edid_sync_limits(const u8 *edid, u32 len, u32 out_limits[4])
+{
+    (void)edid; (void)len;
+    if (!mock_edid_limits_valid) {
+        memset(out_limits, 0, 16);
+        return 0U;
+    }
+    memcpy(out_limits, mock_edid_limits, 16);
+    return 1U;
 }
 """
 
@@ -187,39 +227,106 @@ static void finalize_edid_checksum(u8 edid[128])
     edid[127] = (u8)(0U - sum);
 }
 
-static void build_rtx4090_edid(u8 edid[128], u8 min_v, u8 max_v, u8 min_h, u8 max_h,
-                               u8 edid_minor, u8 drl_flags, bool with_drl)
+static void encode_dtd(u8 *d, u16 pclk10, u16 hact, u16 hblk, u16 vact, u16 vblk,
+                       u16 hsync_off, u16 hsync_w, u16 vsync_off, u16 vsync_w, u8 flags)
+{
+    d[0] = (u8)(pclk10 & 0xffU);
+    d[1] = (u8)(pclk10 >> 8);
+    d[2] = (u8)(hact & 0xffU);
+    d[3] = (u8)(hblk & 0xffU);
+    d[4] = (u8)(((hact >> 4) & 0xf0U) | ((hblk >> 8) & 0x0fU));
+    d[5] = (u8)(vact & 0xffU);
+    d[6] = (u8)(vblk & 0xffU);
+    d[7] = (u8)(((vact >> 4) & 0xf0U) | ((vblk >> 8) & 0x0fU));
+    d[8] = (u8)(hsync_off & 0xffU);
+    d[9] = (u8)(hsync_w & 0xffU);
+    d[10] = (u8)(((vsync_off & 0x0fU) << 4) | (vsync_w & 0x0fU));
+    d[11] = (u8)((((hsync_off >> 8) & 0x03U) << 6) |
+                 (((hsync_w >> 8) & 0x03U) << 4) |
+                 (((vsync_off >> 4) & 0x03U) << 2) |
+                 ((vsync_w >> 4) & 0x03U));
+    d[17] = flags;
+}
+
+static void set_rtx4090_fixture(bool with_drl)
 {
     static const u8 hdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
-    memset(edid, 0, 128);
-    memcpy(edid, hdr, 8);
-    edid[18] = 1U;
-    edid[19] = edid_minor;
-
-    /* Descriptor 0 @ 54: 3440x1440@100Hz (pclk=543.50 MHz, htotal=3576, vtotal=1520). */
-    u8 *d0 = edid + 54;
-    u16 pclk10 = 54350U;
-    u16 hact = 3440U, hblk = 136U, vact = 1440U, vblk = 80U;
-    d0[0] = (u8)(pclk10 & 0xffU);
-    d0[1] = (u8)(pclk10 >> 8);
-    d0[2] = (u8)(hact & 0xffU);
-    d0[3] = (u8)(hblk & 0xffU);
-    d0[4] = (u8)(((hact >> 4) & 0xf0U) | ((hblk >> 8) & 0x0fU));
-    d0[5] = (u8)(vact & 0xffU);
-    d0[6] = (u8)(vblk & 0xffU);
-    d0[7] = (u8)(((vact >> 4) & 0xf0U) | ((vblk >> 8) & 0x0fU));
-
+    memset(mock_edid, 0, sizeof(mock_edid));
+    memcpy(mock_edid, hdr, 8);
+    mock_edid[18] = 1U;
+    mock_edid[19] = 4U;
+    /* Real DTD for 3440x1440@99.99Hz: pclk=543.50 MHz, H 3440/3488/3520/3576,
+     * V 1440/1443/1453/1520, digital separate +H -V (flags=0x1a). */
+    encode_dtd(mock_edid + 54, 54350U, 3440U, 136U, 1440U, 80U, 48U, 32U, 3U, 10U, 0x1aU);
     if (with_drl) {
-        u8 *d1 = edid + 72;
+        u8 *d1 = mock_edid + 72;
         d1[0] = 0U; d1[1] = 0U; d1[2] = 0U; d1[3] = 0xfdU;
-        d1[4] = drl_flags;
-        d1[5] = min_v;
-        d1[6] = max_v;
-        d1[7] = min_h;
-        d1[8] = max_h;
-        d1[9] = 60U; /* 600 MHz */
+        d1[5] = 48U; d1[6] = 100U; d1[7] = 152U; d1[8] = 152U; d1[9] = 60U;
+        mock_edid_limits[0] = 152000U;
+        mock_edid_limits[1] = 152000U;
+        mock_edid_limits[2] = 48000U;
+        mock_edid_limits[3] = 100000U;
+    } else {
+        /* Single DTD -> single H/V frequency matching Rust modes::parse_dtd (99990 mHz). */
+        mock_edid_limits[0] = 151985U;
+        mock_edid_limits[1] = 151985U;
+        mock_edid_limits[2] = 99990U;
+        mock_edid_limits[3] = 99990U;
     }
-    finalize_edid_checksum(edid);
+    finalize_edid_checksum(mock_edid);
+    mock_edid_len = 128U;
+    mock_edid_limits_valid = 1U;
+
+    mock_mode_count = 1U;
+    memset(mock_modes, 0, sizeof(mock_modes));
+    mock_modes[0].pixel_clock_khz = 543500U;
+    mock_modes[0].hdisplay = 3440U;
+    mock_modes[0].hsync_start = 3488U;
+    mock_modes[0].hsync_end = 3520U;
+    mock_modes[0].htotal = 3576U;
+    mock_modes[0].vdisplay = 1440U;
+    mock_modes[0].vsync_start = 1443U;
+    mock_modes[0].vsync_end = 1453U;
+    mock_modes[0].vtotal = 1520U;
+    mock_modes[0].refresh_mhz = 99990U;
+    mock_modes[0].flags = 0x09U; /* +H -V */
+    mock_modes[0].preferred = 1U;
+    mock_modes[0].source = 1U;
+}
+
+static void set_interlaced_1080i_fixture(void)
+{
+    static const u8 hdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+    memset(mock_edid, 0, sizeof(mock_edid));
+    memcpy(mock_edid, hdr, 8);
+    mock_edid[18] = 1U;
+    mock_edid[19] = 4U;
+    /* 1920x1080i @ 60.000 Hz: pclk=74.25 MHz, 2200 x 562 field lines (vtotal=1125 in Rust,
+     * wire vTotal=1124 after vt &= ~1; stock half-line rate = 60000 mHz). */
+    encode_dtd(mock_edid + 54, 7425U, 1920U, 280U, 540U, 22U, 88U, 44U, 2U, 5U, 0x9eU);
+    finalize_edid_checksum(mock_edid);
+    mock_edid_len = 128U;
+    mock_edid_limits[0] = 33750U;
+    mock_edid_limits[1] = 33750U;
+    mock_edid_limits[2] = 60000U;
+    mock_edid_limits[3] = 60000U;
+    mock_edid_limits_valid = 1U;
+
+    mock_mode_count = 1U;
+    memset(mock_modes, 0, sizeof(mock_modes));
+    mock_modes[0].pixel_clock_khz = 74250U;
+    mock_modes[0].hdisplay = 1920U;
+    mock_modes[0].hsync_start = 2008U;
+    mock_modes[0].hsync_end = 2052U;
+    mock_modes[0].htotal = 2200U;
+    mock_modes[0].vdisplay = 1080U;
+    mock_modes[0].vsync_start = 1084U;
+    mock_modes[0].vsync_end = 1094U;
+    mock_modes[0].vtotal = 1125U;
+    mock_modes[0].refresh_mhz = 60000U;
+    mock_modes[0].flags = 0x15U; /* +H +V Interlace */
+    mock_modes[0].preferred = 1U;
+    mock_modes[0].source = 1U;
 }
 
 static u64 rd64(const u8 *p) { u64 v; memcpy(&v, p, sizeof(v)); return v; }
@@ -250,37 +357,40 @@ static void check_sync_range(const u8 *r, u32 want_src, u32 want_cnt, u32 want_l
     }
 }
 
+static void seed_valid_mode_timings(u8 *dst, u64 pclk_hz, u32 rrx1k,
+                                    u16 hv, u16 hss, u16 hse, u16 ht,
+                                    u16 vv, u16 vss, u16 vse, u16 vt,
+                                    u8 interlaced, u8 double_scan,
+                                    u8 hpos, u8 hneg, u8 vpos, u8 vneg, u8 hdmi3d)
+{
+    const u16 t[] = { hv, hss, hse, ht, 0U, vv, vss, vse, vt };
+    memset(dst, 0, 48);
+    wr64(dst + 0U, pclk_hz);
+    wr32(dst + 8U, rrx1k);
+    memcpy(dst + 12U, t, sizeof(t));
+    dst[34] = interlaced;
+    dst[35] = double_scan;
+    dst[36] = hpos;
+    dst[37] = hneg;
+    dst[38] = vpos;
+    dst[39] = vneg;
+    dst[40] = hdmi3d;
+}
+
 int main(void)
 {
     struct nv_rs_modeset_file file = {
         .dev = { .num_disps = 1, .num_conns = 2, .kms_dev = &mock_kms },
         .abi = NV_RS_KMS_CLIENT_580,
     };
+    active_file_lock_ptr = &file.lock;
     file.dev.conns[1].dpy_id = 4U;
     file.dev.conns[1].type = NV_RS_KMS_CONN_DP;
     file.dev.conns[1].sor_index = 0U;
 
-    /* Candidate mode 0: 3440x1440@99.98Hz (from #1576 RTX 4090 stock capture). */
-    mock_mode_count = 1U;
-    memset(mock_modes, 0, sizeof(mock_modes));
-    mock_modes[0].pixel_clock_khz = 543500U;
-    mock_modes[0].hdisplay = 3440U;
-    mock_modes[0].hsync_start = 3488U;
-    mock_modes[0].hsync_end = 3520U;
-    mock_modes[0].htotal = 3576U;
-    mock_modes[0].vdisplay = 1440U;
-    mock_modes[0].vsync_start = 1443U;
-    mock_modes[0].vsync_end = 1453U;
-    mock_modes[0].vtotal = 1520U;
-    mock_modes[0].refresh_mhz = 99980U;
-    mock_modes[0].flags = 0x09U; /* +H -V */
-    mock_modes[0].preferred = 1U;
-    mock_modes[0].source = 1U; /* NvKmsModeSourceEdid */
-
     /* 1. RTX 4090 (AD102, core class 0xc77d) stock parity across 580/615/620 ABIs. */
     mock_kms.caps.core_channel_class = 0xc77dU;
-    build_rtx4090_edid(mock_edid, 48U, 100U, 152U, 152U, 4U, 0U, true);
-    mock_edid_len = 128U;
+    set_rtx4090_fixture(true);
 
     for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {
         u8 buf[736];
@@ -290,6 +400,7 @@ int main(void)
 
         file.abi = abi;
         memset(buf, 0, sizeof(buf));
+        memset(buf + req_len, 0xa5, 0x200U); /* seed stale reply */
         memset(info_str, 0x5a, sizeof(info_str));
         wr32(buf + 0U, 1U);
         wr32(buf + 4U, 1U);
@@ -311,8 +422,13 @@ int main(void)
         assert(written > 1U && written <= sizeof(info_str));
         assert(info_str[written - 1U] == '\0');
         assert(strlen(info_str) + 1U == written);
-        assert(strstr(info_str, "3440 x 1440 @ 100 Hz") != NULL);
-        assert(strstr(info_str, "543.50 MHz") != NULL);
+        assert(strstr(info_str, "3440 x 1440 @ 100 Hz\n") != NULL);
+        assert(strstr(info_str, "  Pixel Clock      : 543.50 MHz\n") != NULL);
+        assert(strstr(info_str, "  HRes, HSyncStart : 3440, 3488\n") != NULL);
+        assert(strstr(info_str, "  HSyncEnd, HTotal : 3520, 3576\n") != NULL);
+        assert(strstr(info_str, "  VRes, VSyncStart : 1440, 1443\n") != NULL);
+        assert(strstr(info_str, "  VSyncEnd, VTotal : 1453, 1520\n") != NULL);
+        assert(strstr(info_str, "  Sync Polarity    : +H -V \n") != NULL);
         assert(strstr(info_str, "Mode is rejected") == NULL);
 
         /* VALIDATE_MODE with the exact timings returned above. */
@@ -323,6 +439,7 @@ int main(void)
         struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, vm_req + vm_rep };
 
         memset(vbuf, 0, sizeof(vbuf));
+        memset(vbuf + vm_req, 0xa5, vm_rep);
         memset(info_str, 0x5a, sizeof(info_str));
         wr32(vbuf + 0U, 1U);
         wr32(vbuf + 4U, 1U);
@@ -332,7 +449,7 @@ int main(void)
         wr64(vbuf + vm_req - 8U, (u64)(uintptr_t)info_str);
 
         assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-        assert(!allocated && !mock_kms.refs);
+        assert(!allocated && !mock_kms.refs && !file.lock && !nv_rs_kms_lock);
         const u8 *vrep = vbuf + vm_req;
         assert(vrep[0] == 1U);
         check_sync_range(vrep + 4U + 4U, 2U, 1U, 152000U, 152000U);
@@ -342,22 +459,30 @@ int main(void)
         written = rd32(vrep + 152U);
         assert(written > 1U && written <= sizeof(info_str));
         assert(info_str[written - 1U] == '\0');
-        assert(strstr(info_str, "3440 x 1440 @ 100 Hz") != NULL);
+        assert(strstr(info_str, "3440 x 1440 @ 100 Hz\n") != NULL);
     }
 
-    /* 2. Hardware class format masks & maxUsageBoundPixelDepth filtering. */
+    /* 2. Hardware class format masks (0, EVO2 0x987d, C37D, C57D, C77D, CA7D) & depth filter. */
     file.abi = NV_RS_KMS_CLIENT_580;
     {
         u8 buf[720];
         struct nv_rs_kms_ioctl_params p = { (uintptr_t)buf, 720U };
+        const struct { u32 cls; u64 fmts; } nvdisp_cases[] = {
+            { 0x0000U, 0x800000fffULL },
+            { 0xc37dU, 0x800000fffULL },
+            { 0xc57dU, 0x9ffffefffULL },
+            { 0xc77dU, 0x9ffffefffULL },
+            { 0xca7dU, 0x9ffffefffULL },
+        };
 
-        /* Volta C37D: RGB-only mask across all 8 layers, vTaps=1. */
-        mock_kms.caps.core_channel_class = 0xc37dU;
-        memset(buf, 0, sizeof(buf));
-        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
-        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        for (u32 layer = 0U; layer < 8U; layer++)
-            check_usage_layer(buf + 0xd0U + 312U, layer, 1U, 1024U, 1U, 0x800000fffULL);
+        for (u32 k = 0U; k < sizeof(nvdisp_cases) / sizeof(nvdisp_cases[0]); k++) {
+            mock_kms.caps.core_channel_class = nvdisp_cases[k].cls;
+            memset(buf, 0, sizeof(buf));
+            wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
+            assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+            for (u32 layer = 0U; layer < 8U; layer++)
+                check_usage_layer(buf + 0xd0U + 312U, layer, 1U, 1024U, 1U, nvdisp_cases[k].fmts);
+        }
 
         /* EVO2 Pascal 0x987d: layer 0 main, layer 1 overlay, layers 2..7 unusable, vTaps=0. */
         mock_kms.caps.core_channel_class = 0x987dU;
@@ -373,74 +498,142 @@ int main(void)
         mock_kms.caps.core_channel_class = 0xc77dU;
         memset(buf, 0, sizeof(buf));
         wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
-        buf[12U + 168U + 0U] = 32U; /* layer 0: <= 32 bpp (drops 64-bit RGB & 36-bit Y12_N444) */
-        buf[12U + 168U + 1U] = 7U;  /* layer 1: < 8 bpp -> 0 formats -> unusable */
-        buf[12U + 168U + 2U] = 0U;  /* layer 2: 0 = unconstrained */
+        buf[12U + 168U + 0U] = 32U; /* <= 32 bpp */
+        buf[12U + 168U + 1U] = 7U;  /* < 8 bpp -> 0 formats -> unusable */
+        buf[12U + 168U + 2U] = 0U;  /* 0 = unconstrained */
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        /* 0x9ffffefff minus bits 10,11,35 (64 bpp) and 27,28 (36 bpp) = 0x1e7ffe3ff */
         check_usage_layer(buf + 0xd0U + 312U, 0U, 1U, 1024U, 1U, 0x1e7ffe3ffULL);
         check_usage_layer(buf + 0xd0U + 312U, 1U, 0U, 0U, 0U, 0ULL);
         check_usage_layer(buf + 0xd0U + 312U, 2U, 1U, 1024U, 1U, 0x9ffffefffULL);
     }
 
-    /* 3. EDID 1.4 255-offset flags & DTD fallback without 0xFD. */
+    /* 3. Single-DTD fallback without 0xFD & interlaced 1080i parity on BOTH cmd 7 and cmd 8. */
     {
-        u8 buf[720];
+        u8 buf[720], vbuf[640];
+        char info_str[1024];
         struct nv_rs_kms_ioctl_params p = { (uintptr_t)buf, 720U };
+        struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, 640U };
 
-        /* EDID 1.4 with V_MAX+255 (bit 1), H_MAX+255 (bit 3) and H_MIN+255 (bit 2). */
-        build_rtx4090_edid(mock_edid, 48U, 105U, 10U, 50U, 4U, 0x0eU, true);
+        /* Single 3440x1440 DTD -> single-frequency EDID range 151985..151985 Hz, 99990..99990 mHz. */
+        set_rtx4090_fixture(false);
         memset(buf, 0, sizeof(buf));
         wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 265000U, 305000U);
-        check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 48000U, 360000U);
-
-        /* EDID without 0xFD descriptor: falls back to DTD timings. */
-        build_rtx4090_edid(mock_edid, 0U, 0U, 0U, 0U, 4U, 0U, false);
-        memset(buf, 0, sizeof(buf));
-        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
-        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        /* 543500 kHz / 3576 = 151985 Hz; 543500000000 / (3576*1520) = 99990 mHz */
         check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 151985U, 151985U);
-        check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 99980U, 99990U);
+        check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 99990U, 99990U);
+
+        /* Interlaced 1920x1080i @ 60.000 Hz: cmd 7 & cmd 8 agree on 33750 Hz / 60000 mHz,
+         * and cmd 7 logs wire vTotal=1124 (not 1125) and "Extra            : Interlace". */
+        set_interlaced_1080i_fixture();
+        memset(buf, 0, sizeof(buf));
+        memset(info_str, 0x5a, sizeof(info_str));
+        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
+        wr32(buf + 0xd0U - 16U, (u32)sizeof(info_str));
+        wr64(buf + 0xd0U - 8U, (u64)(uintptr_t)info_str);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+        assert(buf[0xd0U + 1U] == 1U);
+        check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 33750U, 33750U);
+        check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 60000U, 60000U);
+        assert(strstr(info_str, "1920 x 1080 @ 60 Hz\n") != NULL);
+        assert(strstr(info_str, "  VSyncEnd, VTotal : 1094, 1124\n") != NULL);
+        assert(strstr(info_str, "  Extra            : Interlace\n") != NULL);
+
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        memcpy(vbuf + 0xc0U, buf + 0xd0U + 8U, 48U);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 1U);
+        check_sync_range(vbuf + 0x120U + 4U + 4U, 2U, 1U, 33750U, 33750U);
+        check_sync_range(vbuf + 0x120U + 4U + 76U, 2U, 1U, 60000U, 60000U);
     }
 
-    /* 4. validSyncs priority order: CLIENT_BEFORE_EDID > EDID > CLIENT_AFTER_EDID > CONSERVATIVE. */
+    /* 4. validSyncs resolution before enforcement (MAJOR 2) & tail preservation (MINOR 5). */
+    set_rtx4090_fixture(true);
     {
-        u8 buf[720];
+        u8 buf[720], vbuf[640];
         struct nv_rs_kms_ioctl_params p = { (uintptr_t)buf, 720U };
-        build_rtx4090_edid(mock_edid, 48U, 100U, 152U, 152U, 4U, 0U, true);
+        struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, 640U };
 
-        /* CLIENT_BEFORE_EDID overrides EDID on HSync; VRefresh still comes from EDID. */
+        /* 4a. Displaced CLIENT_AFTER_EDID (out-of-range 70-80 Hz, 100-120 kHz, 2 ranges with
+         *     sentinel range[1]): EDID wins on BOTH cmd 7 and cmd 8 -> mode VALID, full usage,
+         *     EDID published, and trailing range[1] bytes preserved (MINOR 5). */
         memset(buf, 0, sizeof(buf));
         wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
-        wr32(buf + 12U + 12U + 4U + 0U, 1U);      /* CLIENT_BEFORE_EDID */
-        wr32(buf + 12U + 12U + 4U + 4U, 1U);      /* numRanges = 1 */
-        wr32(buf + 12U + 12U + 4U + 8U, 200000U); /* high */
-        wr32(buf + 12U + 12U + 4U + 12U, 30000U); /* low */
+        /* HSync CLIENT_AFTER_EDID, 2 valid ranges */
+        wr32(buf + 12U + 12U + 4U + 0U, 3U);
+        wr32(buf + 12U + 12U + 4U + 4U, 2U);
+        wr32(buf + 12U + 12U + 4U + 8U, 120000U);
+        wr32(buf + 12U + 12U + 4U + 12U, 100000U);
+        wr32(buf + 12U + 12U + 4U + 16U, 125000U); /* sentinel range[1].high */
+        wr32(buf + 12U + 12U + 4U + 20U, 121000U); /* sentinel range[1].low */
+        /* VRefresh CLIENT_AFTER_EDID, 2 valid ranges */
+        wr32(buf + 12U + 12U + 76U + 0U, 3U);
+        wr32(buf + 12U + 12U + 76U + 4U, 2U);
+        wr32(buf + 12U + 12U + 76U + 8U, 80000U);
+        wr32(buf + 12U + 12U + 76U + 12U, 70000U);
+        wr32(buf + 12U + 12U + 76U + 16U, 85000U); /* sentinel range[1].high */
+        wr32(buf + 12U + 12U + 76U + 20U, 81000U); /* sentinel range[1].low */
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        check_sync_range(buf + 0xd0U + 88U + 4U, 1U, 1U, 30000U, 200000U);
+        assert(buf[0xd0U + 1U] == 1U);
+        check_usage_layer(buf + 0xd0U + 312U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+        check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 152000U, 152000U);
         check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 48000U, 100000U);
+        /* Full 72-byte preservation check on unused tail range[1]. */
+        assert(rd32(buf + 0xd0U + 88U + 4U + 16U) == 125000U);
+        assert(rd32(buf + 0xd0U + 88U + 4U + 20U) == 121000U);
+        assert(rd32(buf + 0xd0U + 88U + 76U + 16U) == 85000U);
+        assert(rd32(buf + 0xd0U + 88U + 76U + 20U) == 81000U);
 
-        /* ignoreEdidSource=1: CLIENT_AFTER_EDID wins on HSync, CONSERVATIVE_DEFAULTS on VRefresh. */
+        /* Repeat same displaced CLIENT_AFTER_EDID on cmd 8 -> VALID. */
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        memcpy(vbuf + 12U, buf + 12U, 176U);
+        memcpy(vbuf + 0xc0U, buf + 0xd0U + 8U, 48U);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 1U);
+        check_usage_layer(vbuf + 0x120U + 160U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+        assert(rd32(vbuf + 0x120U + 4U + 76U + 16U) == 85000U);
+
+        /* 4b. Now set ignoreEdidSource=1 on BOTH cmd 7 and cmd 8 -> CLIENT_AFTER_EDID wins
+         *     and REJECTS the 100 Hz mode (usage zeroed). */
+        buf[12U + 12U + 0U] = 1U;
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+        assert(buf[0xd0U + 1U] == 0U);
+        check_sync_range(buf + 0xd0U + 88U + 4U, 3U, 2U, 100000U, 120000U);
+        check_sync_range(buf + 0xd0U + 88U + 76U, 3U, 2U, 70000U, 80000U);
+        for (u32 j = 0U; j < 192U; j++)
+            assert(buf[0xd0U + 312U + j] == 0U);
+
+        vbuf[12U + 12U + 0U] = 1U;
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 0U);
+        for (u32 j = 0U; j < 192U; j++)
+            assert(vbuf[0x120U + 160U + j] == 0U);
+
+        /* 4c. Invalid CLIENT_BEFORE_EDID (high < low, sentinel range[1]) WITHOUT bypass flags:
+         *     resolver zeroes all 72 bytes and falls back to CONSERVATIVE_DEFAULTS -> mode VALID
+         *     with full usage, and range[1] is zeroed (while NONE with sentinel preserves range[1]). */
         memset(buf, 0, sizeof(buf));
         wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
-        buf[12U + 12U + 0U] = 1U;                 /* ignoreEdidSource = TRUE */
-        wr32(buf + 12U + 12U + 4U + 0U, 3U);      /* CLIENT_AFTER_EDID */
-        wr32(buf + 12U + 12U + 4U + 4U, 1U);
-        wr32(buf + 12U + 12U + 4U + 8U, 180000U);
-        wr32(buf + 12U + 12U + 4U + 12U, 25000U);
-        /* Invalid CLIENT_BEFORE_EDID on VRefresh (high < low) -> cleared -> CONSERVATIVE. */
+        buf[12U + 12U + 0U] = 1U; /* ignoreEdidSource = TRUE */
+        /* HSync: NONE with sentinel range[1] -> CONSERVATIVE_DEFAULTS preserves range[1]. */
+        wr32(buf + 12U + 12U + 4U + 16U, 0x11223344U);
+        wr32(buf + 12U + 12U + 4U + 20U, 0x00112233U);
+        /* VRefresh: invalid CLIENT_BEFORE_EDID (high < low) with sentinel range[1] -> zeroed. */
         wr32(buf + 12U + 12U + 76U + 0U, 1U);
         wr32(buf + 12U + 12U + 76U + 4U, 1U);
-        wr32(buf + 12U + 12U + 76U + 8U, 40000U); /* high < low */
+        wr32(buf + 12U + 12U + 76U + 8U, 40000U);
         wr32(buf + 12U + 12U + 76U + 12U, 60000U);
-        /* Bypass client check so mode still validates to inspect validSyncs output. */
-        wr32(buf + 12U + 8U, (1U << 2) | (1U << 3));
+        wr32(buf + 12U + 12U + 76U + 16U, 0x55667788U);
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        check_sync_range(buf + 0xd0U + 88U + 4U, 3U, 1U, 25000U, 180000U);
+        assert(buf[0xd0U + 1U] == 1U);
+        check_usage_layer(buf + 0xd0U + 312U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
+        check_sync_range(buf + 0xd0U + 88U + 4U, 4U, 1U, 28000U, 55000U);
+        assert(rd32(buf + 0xd0U + 88U + 4U + 16U) == 0x11223344U);
+        assert(rd32(buf + 0xd0U + 88U + 4U + 20U) == 0x00112233U);
         check_sync_range(buf + 0xd0U + 88U + 76U, 4U, 1U, 43000U, 72000U);
+        for (u32 j = 16U; j < 72U; j++)
+            assert(buf[0xd0U + 88U + 76U + j] == 0U);
     }
 
     /* 5. Invalid mode: valid=0, validSyncs populated, modeUsage ALL ZEROS, infoString notes rejection. */
@@ -465,12 +658,14 @@ int main(void)
         assert(strstr(info_str, "Mode is rejected:") != NULL);
     }
 
-    /* 6. End-of-list (modeIndex past end): end=1, valid=0, infoStringLenWritten=0, user buffer untouched. */
+    /* 6. End-of-list & NULL pInfoString no-write cases (MAJOR 1). */
     {
-        u8 buf[720];
+        u8 buf[720], vbuf[640];
         char info_str[64];
         struct nv_rs_kms_ioctl_params p = { (uintptr_t)buf, 720U };
+        struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, 640U };
 
+        /* Cmd 7 end-of-list with writable buffer: buffer untouched, end=1, written=0. */
         memset(buf, 0, sizeof(buf));
         memset(info_str, 0x7c, sizeof(info_str));
         wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
@@ -482,16 +677,33 @@ int main(void)
         assert(rd32(buf + 0xd0U + 308U) == 0U);
         for (u32 j = 0U; j < sizeof(info_str); j++)
             assert(info_str[j] == 0x7c);
+
+        /* Cmd 7 end-of-list with NULL pInfoString & size=64 -> succeeds (no copy due). */
+        wr64(buf + 0xd0U - 8U, 0ULL);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
+        assert(buf[0xd0U + 0U] == 1U && rd32(buf + 0xd0U + 308U) == 0U);
+
+        /* Cmd 8 with size=1 & NULL pInfoString -> succeeds (0 bytes due, nvkms-modepool.c:174). */
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 543500000ULL, 99990U,
+                                3440U, 3488U, 3520U, 3576U,
+                                1440U, 1443U, 1453U, 1520U,
+                                0U, 0U, 1U, 0U, 0U, 1U, 0U);
+        wr32(vbuf + 0x120U - 16U, 1U);
+        wr64(vbuf + 0x120U - 8U, 0ULL);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(vbuf[0x120U] == 1U && rd32(vbuf + 0x120U + 152U) == 0U);
     }
 
-    /* 7. infoString edge cases: size=0 ignores garbage ptr, size>2048 -> -EINVAL,
-     *    size>0 && ptr==0 -> -EINVAL, small size=1/32 truncates safely, copy_to_user fault -> -EFAULT. */
+    /* 7. Prep failures, copy-out partial/full faults, NULL write-due, unknown dpy, OOM (MAJOR 1 & 7). */
     {
-        u8 buf[720];
-        char tiny[32];
+        u8 buf[720], vbuf[640];
+        char tiny[64];
         struct nv_rs_kms_ioctl_params p = { (uintptr_t)buf, 720U };
+        struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, 640U };
 
-        /* size == 0 with non-zero garbage pointer succeeds without writing. */
+        /* size == 0 with garbage pointer succeeds without touching pointer. */
         memset(buf, 0, sizeof(buf));
         wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
         wr32(buf + 0xd0U - 16U, 0U);
@@ -499,22 +711,31 @@ int main(void)
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
         assert(rd32(buf + 0xd0U + 308U) == 0U);
 
-        /* size > 2048 -> -EINVAL, reply bytes untouched. */
+        /* Prep failure: size > 2048 -> -EPERM, stale reply bytes untouched. */
         memset(buf + 0xd0U, 0xa5, 0x200U);
         wr32(buf + 0xd0U - 16U, 2049U);
         wr64(buf + 0xd0U - 8U, (u64)(uintptr_t)tiny);
-        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EINVAL);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
         for (u32 j = 0U; j < 0x200U; j++)
             assert(buf[0xd0U + j] == 0xa5);
 
-        /* size > 0 with NULL pointer -> -EINVAL, reply bytes untouched. */
+        /* Prep failure: u64 pointer wraparound boundary -> -EPERM, stale reply untouched. */
+        wr32(buf + 0xd0U - 16U, 32U);
+        wr64(buf + 0xd0U - 8U, (~(u64)0) - 15ULL);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
+        for (u32 j = 0U; j < 0x200U; j++)
+            assert(buf[0xd0U + j] == 0xa5);
+
+        /* NULL pInfoString when bytes ARE due -> clears infoStringLenWritten=0, STILL writes
+         * main reply over stale 0xa5 bytes, returns -EPERM. */
         wr32(buf + 0xd0U - 16U, 32U);
         wr64(buf + 0xd0U - 8U, 0ULL);
-        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EINVAL);
-        for (u32 j = 0U; j < 0x200U; j++)
-            assert(buf[0xd0U + j] == 0xa5);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
+        assert(buf[0xd0U + 0U] == 0U && buf[0xd0U + 1U] == 1U);
+        assert(rd32(buf + 0xd0U + 308U) == 0U);
+        check_usage_layer(buf + 0xd0U + 312U, 0U, 1U, 1024U, 1U, 0x9ffffefffULL);
 
-        /* Truncation with size=1 and size=32. */
+        /* Truncation with size=1 (cmd 7 writes NUL) and size=32. */
         memset(tiny, 0x5a, sizeof(tiny));
         wr32(buf + 0xd0U - 16U, 1U);
         wr64(buf + 0xd0U - 8U, (u64)(uintptr_t)tiny);
@@ -527,38 +748,120 @@ int main(void)
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
         assert(rd32(buf + 0xd0U + 308U) == 32U && tiny[31] == '\0' && strlen(tiny) == 31U);
 
-        /* copy_to_user fault on pInfoString returns -EFAULT with zero leaks. */
+        /* Partial fault on pInfoString: clears infoStringLenWritten=0, STILL overwrites stale
+         * main reply, returns -EPERM, zero leaks. */
+        memset(buf + 0xd0U, 0xa5, 0x200U);
+        memset(tiny, 0x5a, sizeof(tiny));
         fail_copy_to_addr = (uintptr_t)tiny;
-        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EFAULT);
+        fail_copy_to_prefix = 8U;
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
+        fail_copy_to_addr = 0U;
+        fail_copy_to_prefix = 0U;
+        assert(tiny[0] == '3' && tiny[8] == 0x5a); /* partial write observed */
+        assert(buf[0xd0U + 0U] == 0U && buf[0xd0U + 1U] == 1U);
+        assert(rd32(buf + 0xd0U + 308U) == 0U);
+        assert(!allocated && !mock_kms.refs);
+
+        /* Full fault on main reply copy -> returns -EPERM, zero leaks. */
+        fail_copy_to_addr = (uintptr_t)(buf + 0xd0U);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
         fail_copy_to_addr = 0U;
         assert(!allocated && !mock_kms.refs);
 
-        /* Unknown display ID in VALIDATE_MODE (580 ABI) returns -EINVAL. */
-        u8 vbuf[640];
-        struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, 640U };
+        /* Partial fault on main reply copy -> returns -EPERM, zero leaks. */
+        memset(buf + 0xd0U, 0xa5, 0x200U);
+        fail_copy_to_addr = (uintptr_t)(buf + 0xd0U);
+        fail_copy_to_prefix = 16U;
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
+        fail_copy_to_addr = 0U;
+        fail_copy_to_prefix = 0U;
+        assert(buf[0xd0U + 1U] == 1U && buf[0xd0U + 16U] == 0xa5);
+        assert(!allocated && !mock_kms.refs);
+
+        /* Unknown display ID in cmd 7 & cmd 8 after prep: writes ZEROED reply over stale
+         * 0xa5 bytes and returns -EPERM (nvkms.c:2007-2015,2061-2069,5164-5217). */
+        memset(buf, 0, sizeof(buf));
+        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 8U);
+        memset(buf + 0xd0U, 0xa5, 0x200U);
+        assert(nv_rs_modeset_validate_mode_index(&file, &p) == -EPERM);
+        for (u32 j = 0U; j < 0x200U; j++)
+            assert(buf[0xd0U + j] == 0U);
+        assert(!allocated && !mock_kms.refs);
+
         memset(vbuf, 0, sizeof(vbuf));
         wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 8U);
         memset(vbuf + 0x120U, 0xa5, 0x160U);
-        assert(nv_rs_modeset_validate_mode(&file, &vp) == -EINVAL);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == -EPERM);
         for (u32 j = 0U; j < 0x160U; j++)
-            assert(vbuf[0x120U + j] == 0xa5);
+            assert(vbuf[0x120U + j] == 0U);
         assert(!allocated && !mock_kms.refs);
 
-        /* VALIDATE_MODE with infoStringSize=1 writes 0 bytes (nvkms-modepool.c:174),
-         * and refresh_mhz=0xffffffff does not wrap. */
-        memset(vbuf, 0, sizeof(vbuf));
-        memset(tiny, 0x5a, sizeof(tiny));
-        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
-        wr64(vbuf + 0xc0U + 0U, 543500000ULL);
-        wr32(vbuf + 0xc0U + 8U, 0xffffffffU);
-        {
-            const u16 t[] = {3440U, 3488U, 3520U, 3576U, 0U, 1440U, 1443U, 1453U, 1520U};
-            memcpy(vbuf + 0xc0U + 12U, t, sizeof(t));
+        /* Allocation failures on each kzalloc call in cmd 7 and cmd 8 return -ENOMEM cleanly. */
+        memset(buf, 0, sizeof(buf));
+        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
+        wr32(buf + 0xd0U - 16U, 64U);
+        wr64(buf + 0xd0U - 8U, (u64)(uintptr_t)tiny);
+        for (int fail_idx = 1; fail_idx <= 4; fail_idx++) {
+            alloc_seq = 0;
+            alloc_fail_at = fail_idx;
+            assert(nv_rs_modeset_validate_mode_index(&file, &p) == -ENOMEM);
+            assert(!allocated && !mock_kms.refs && !file.lock && !nv_rs_kms_lock);
         }
-        wr32(vbuf + 0x120U - 16U, 1U);
+        alloc_fail_at = 0;
+
+        memset(vbuf, 0, sizeof(vbuf));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 543500000ULL, 99990U,
+                                3440U, 3488U, 3520U, 3576U,
+                                1440U, 1443U, 1453U, 1520U,
+                                0U, 0U, 1U, 0U, 0U, 1U, 0U);
+        wr32(vbuf + 0x120U - 16U, 64U);
         wr64(vbuf + 0x120U - 8U, (u64)(uintptr_t)tiny);
+        for (int fail_idx = 1; fail_idx <= 4; fail_idx++) {
+            alloc_seq = 0;
+            alloc_fail_at = fail_idx;
+            assert(nv_rs_modeset_validate_mode(&file, &vp) == -ENOMEM);
+            assert(!allocated && !mock_kms.refs && !file.lock && !nv_rs_kms_lock);
+        }
+        alloc_fail_at = 0;
+    }
+
+    /* 8. Stock timing summary rounding, DoubleScan, HDMI 3D, UINT32_MAX refresh, 615 color reject (MINOR 6). */
+    {
+        u8 vbuf[640];
+        char info_str[1024];
+        struct nv_rs_kms_ioctl_params vp = { (uintptr_t)vbuf, 640U };
+
+        /* Non-multiple-of-10 kHz clock 148506000 Hz -> 148.51 MHz, DoubleScan, UINT32_MAX refresh. */
+        memset(vbuf, 0, sizeof(vbuf));
+        memset(info_str, 0x5a, sizeof(info_str));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 148506000ULL, 0xffffffffU,
+                                1920U, 2008U, 2052U, 2200U,
+                                1080U, 1084U, 1089U, 1125U,
+                                0U, 1U, 1U, 0U, 1U, 0U, 0U);
+        wr32(vbuf + 0x120U - 16U, (u32)sizeof(info_str));
+        wr64(vbuf + 0x120U - 8U, (u64)(uintptr_t)info_str);
         assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-        assert(vbuf[0x120U] == 1U && rd32(vbuf + 0x120U + 152U) == 0U && tiny[0] == 0x5a);
+        assert(vbuf[0x120U] == 1U);
+        assert(strstr(info_str, "1920 x 1080 @ 4294967 Hz\n") != NULL);
+        assert(strstr(info_str, "  Pixel Clock      : 148.51 MHz\n") != NULL);
+        assert(strstr(info_str, "  Extra            : DoubleScan\n") != NULL);
+
+        /* Interlace + DoubleScan + HDMI 3D (clock halved to 74.25 MHz (HDMI 3D)). */
+        memset(vbuf, 0, sizeof(vbuf));
+        memset(info_str, 0x5a, sizeof(info_str));
+        wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+        seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 47952U,
+                                1920U, 2008U, 2052U, 2200U,
+                                1080U, 1084U, 1089U, 1125U,
+                                1U, 1U, 1U, 0U, 1U, 0U, 1U);
+        wr32(vbuf + 0x120U - 16U, (u32)sizeof(info_str));
+        wr64(vbuf + 0x120U - 8U, (u64)(uintptr_t)info_str);
+        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+        assert(strstr(info_str, "1920 x 1080 @ 48 Hz (HDMI 3D)\n") != NULL);
+        assert(strstr(info_str, "  Pixel Clock      : 74.25 MHz (HDMI 3D)\n") != NULL);
+        assert(strstr(info_str, "  Extra            : Interlace DoubleScan\n") != NULL);
 
         /* 615 ABI rejected output color: valid=0, modeUsage zeroed, infoString explains rejection. */
         {
@@ -572,12 +875,10 @@ int main(void)
             wr32(vbuf615 + 0U, 1U); wr32(vbuf615 + 4U, 1U); wr32(vbuf615 + 8U, 4U);
             vbuf615[0xbcU + 0U] = 99U; /* triggers mock output_bpc -EINVAL */
             vbuf615[0xbcU + 4U] = 1U;
-            wr64(vbuf615 + 0xd0U + 0U, 543500000ULL);
-            wr32(vbuf615 + 0xd0U + 8U, 99980U);
-            {
-                const u16 t[] = {3440U, 3488U, 3520U, 3576U, 0U, 1440U, 1443U, 1453U, 1520U};
-                memcpy(vbuf615 + 0xd0U + 12U, t, sizeof(t));
-            }
+            seed_valid_mode_timings(vbuf615 + 0xd0U, 543500000ULL, 99990U,
+                                    3440U, 3488U, 3520U, 3576U,
+                                    1440U, 1443U, 1453U, 1520U,
+                                    0U, 0U, 1U, 0U, 0U, 1U, 0U);
             wr32(vbuf615 + 0x130U - 16U, (u32)sizeof(info615));
             wr64(vbuf615 + 0x130U - 8U, (u64)(uintptr_t)info615);
             assert(nv_rs_modeset_validate_mode(&file, &vp615) == 0);
@@ -587,17 +888,9 @@ int main(void)
             assert(strstr(info615, "Requested output color is unsupported") != NULL);
             file.abi = NV_RS_KMS_CLIENT_580;
         }
-
-        /* EDID 1.4 with corrupt upper nibble in d[4] ignores the 255-offsets. */
-        build_rtx4090_edid(mock_edid, 48U, 100U, 152U, 152U, 4U, 0x1eU, true);
-        memset(buf, 0, sizeof(buf));
-        wr32(buf + 0U, 1U); wr32(buf + 4U, 1U); wr32(buf + 8U, 4U);
-        assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
-        check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 152000U, 152000U);
-        check_sync_range(buf + 0xd0U + 88U + 76U, 2U, 1U, 48000U, 100000U);
-        assert(!allocated && !mock_kms.refs);
     }
 
+    assert(!allocated && !mock_kms.refs && !file.lock && !nv_rs_kms_lock);
     return 0;
 }
 """
@@ -617,7 +910,6 @@ class ValidateModeReplyTests(unittest.TestCase):
             if line.startswith(("#define NV_RS_KMS_CLIENT_", "#define NV_RS_KMS_OUTPUT_COLOR_AT"))
         )
         functions = "\n".join(extract_function(source, start) for start in (
-            "static bool nv_rs_kms_client_since_615(",
             "static u32 nv_rs_kms_client_disp(",
             "static int nv_rs_modeset_dpy_index_locked(",
             "static bool nv_rs_frequency_in_ranges(",
@@ -626,6 +918,8 @@ class ValidateModeReplyTests(unittest.TestCase):
             "static struct nv_rs_kms_device *nv_rs_modeset_get_dpy(",
             "static bool nv_rs_modeset_output_color_valid(",
             "static long nv_rs_modeset_copy_validate_reply(",
+            "static long nv_rs_modeset_validate_begin(",
+            "static long nv_rs_modeset_validate_finish(",
             "static long nv_rs_modeset_validate_mode_index(",
             "static long nv_rs_modeset_validate_mode(",
         ))
@@ -635,6 +929,7 @@ class ValidateModeReplyTests(unittest.TestCase):
             block(abi, "struct nv_rs_kms_connector_info {"),
             block(abi, "struct nv_rs_kms_mode_timings {"),
             block(source, "struct nv_rs_nvkms_mode_timing {"),
+            block(source, "struct nv_rs_modeset_validate_ctx {"),
             defines,
             FIXTURE,
             functions,
