@@ -13396,11 +13396,12 @@ fn pump_fast_semsurf_waiters_with_retry(
     can_invoke_direct: bool,
     kick_async: bool,
     os: &mut dyn FastSemSurfMem,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        return (false, false);
+        return (false, false, false);
     }
     let mut fired_any = false;
+    let mut wrote_any = false;
     let mut need_rm_kick = false;
     let mut need_retry = false;
     let mut chain_passes = 0u32;
@@ -13535,6 +13536,7 @@ fn pump_fast_semsurf_waiters_with_retry(
                     Ok(raised) => {
                         if raised {
                             wrote_new = true;
+                            wrote_any = true;
                             if HAS_RM_SEMSURF_OR_MM_WAITERS
                                 .load(core::sync::atomic::Ordering::Acquire)
                             {
@@ -13655,7 +13657,7 @@ fn pump_fast_semsurf_waiters_with_retry(
     if need_rm_kick && kick_async {
         schedule_engine_events_now();
     }
-    (fired_any, need_retry)
+    (fired_any, wrote_any, need_retry)
 }
 
 #[inline]
@@ -14112,20 +14114,29 @@ fn poll_semsurf_waiters_and_queue(
     let mut mm_pending = false;
     let mut fast_retry = false;
     let mut loop_capped = false;
+    let mut scan_filter = gpu_filter;
     for pass in 0..8 {
         fast_retry = false;
-        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
+        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, scan_filter, remaining);
         mm_pending = pend;
+        if mm_sig {
+            // A memory mapper signal wrote to semaphore backing memory, which may be
+            // shared with surfaces on another GPU.
+            scan_filter = None;
+        }
         let mut pass_fired = false;
         if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
-            let (fast_fired, retry) = pump_fast_semsurf_waiters_with_retry(
-                gpu_filter,
+            let (fast_fired, fast_wrote, retry) = pump_fast_semsurf_waiters_with_retry(
+                scan_filter,
                 None,
                 false,
                 false,
                 &mut AllocLockedSemMem,
             );
             fast_retry = retry;
+            if fast_wrote {
+                scan_filter = None;
+            }
             if fast_fired {
                 fired_any = true;
                 pass_fired = true;
@@ -14138,15 +14149,17 @@ fn poll_semsurf_waiters_and_queue(
             }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
             let (n, rm_wrote) = node.classes.poll_semsurf_waiters_with_writes(
-                gpu_filter,
+                scan_filter,
                 &mut crate::rmapi_node::memory_os::KernelOs,
                 &mut batch[..cap],
             );
             if rm_wrote {
-                // A silent value-only RM waiter (notify_handle == 0) wrote to backing
-                // memory without emitting a notification record; force another bounded
-                // outer pass so fast waiters on unmonitored surfaces observe the write.
+                // An RM waiter (including a silent value-only waiter with notify_handle == 0)
+                // wrote to backing memory that may be shared across GPUs; force another
+                // bounded pass and widen the scan (plus threshold rearm and deferred KCB
+                // check) to all GPUs so fast waiters on another GPU observe the write.
                 pass_fired = true;
+                scan_filter = None;
             }
             if n == 0 {
                 break;
@@ -14176,14 +14189,14 @@ fn poll_semsurf_waiters_and_queue(
     if mm_pending {
         mm_pending = rearm_mem_mapper_thresholds(node);
     }
-    fast_retry |= rearm_fast_semsurf_thresholds(gpu_filter, &mut AllocLockedSemMem);
+    fast_retry |= rearm_fast_semsurf_thresholds(scan_filter, &mut AllocLockedSemMem);
     (
         fired_any,
         node.classes.has_semsurf_waiters()
             || fast_retry
             || mm_pending
             || loop_capped
-            || has_any_deferred_kcbs(gpu_filter),
+            || has_any_deferred_kcbs(scan_filter),
     )
 }
 
@@ -21421,7 +21434,9 @@ mod tests {
         fn nv_rs_test_shared_sem_advance_on_cmpxchg(offset: u64, new_val: u64);
     }
 
-    fn install_fast_waiter_slot0(
+    fn install_fast_waiter_in_slot(
+        waiter_slot: usize,
+        surf_slot: u16,
         entry: &FastSemSurf,
         wait_val: u64,
         threshold_pending: bool,
@@ -21431,19 +21446,28 @@ mod tests {
         let _guard = FastSemSurfLockGuard::acquire();
         // SAFETY: protected by `FastSemSurfLockGuard` and `FastSemSurfTestGuard`.
         let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-        waiters[0] = FastSemWaiter::EMPTY;
-        waiters[0].active = true;
-        waiters[0].threshold_pending = threshold_pending;
-        waiters[0].surf_slot = 0;
-        waiters[0].gpu = entry.gpu;
-        waiters[0].client = entry.client;
-        waiters[0].handle = entry.handle;
-        waiters[0].semsurf_id = entry.semsurf_id;
-        waiters[0].index = 0;
-        waiters[0].wait_val = wait_val;
-        waiters[0].callback_fn = callback_fn;
-        waiters[0].order = 1;
+        waiters[waiter_slot] = FastSemWaiter::EMPTY;
+        waiters[waiter_slot].active = true;
+        waiters[waiter_slot].threshold_pending = threshold_pending;
+        waiters[waiter_slot].surf_slot = surf_slot;
+        waiters[waiter_slot].gpu = entry.gpu;
+        waiters[waiter_slot].client = entry.client;
+        waiters[waiter_slot].handle = entry.handle;
+        waiters[waiter_slot].semsurf_id = entry.semsurf_id;
+        waiters[waiter_slot].index = 0;
+        waiters[waiter_slot].wait_val = wait_val;
+        waiters[waiter_slot].callback_fn = callback_fn;
+        waiters[waiter_slot].order = (waiter_slot as u64) + 1;
         FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn install_fast_waiter_slot0(
+        entry: &FastSemSurf,
+        wait_val: u64,
+        threshold_pending: bool,
+        callback_fn: u64,
+    ) {
+        install_fast_waiter_in_slot(0, 0, entry, wait_val, threshold_pending, callback_fn);
     }
 
     #[test]
@@ -22094,8 +22118,17 @@ mod tests {
         // Register fast callback waiter waiting for 10 on slot 0 (value currently 5).
         install_fast_waiter_slot0(&fast_entry, 10, false, cb_fn);
 
+        let cross_gpu = 0x208u32;
+        let cross_entry = FastSemSurf {
+            handle: 0x105,
+            semsurf_id: rec.id + 1,
+            gpu: cross_gpu,
+            ..fast_entry
+        };
+        assert!(publish_fast_semsurf_entry(&cross_entry));
+
         crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
-            ga10x::with_test_control_gpu(rec.gpu, gsp, || {
+            ga10x::with_two_test_control_gpus(rec.gpu, cross_gpu, gsp, || {
                 // Unchanged armed waiter without RM progress -> (false, false), zero callbacks.
                 let mut rem = 8usize;
                 assert_eq!(
@@ -22147,6 +22180,39 @@ mod tests {
                 );
                 ga10x::get(rec.gpu).unwrap().events().dispatch_kernel_cbs();
                 assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 1);
+
+                // Cross-GPU shared backing memory: GPU A's silent RM write (10 -> 20) polled with
+                // `Some(rec.gpu)` must widen the follow-up scan so GPU B's unmonitored fast waiter
+                // (`wait_val = 20`) fires and delivers once while an unrelated armed fast waiter
+                // (`wait_val = 99`) on GPU B remains armed without starting continuous polling.
+                install_fast_waiter_in_slot(0, 1, &cross_entry, 20, false, cb_fn);
+                install_fast_waiter_in_slot(1, 1, &cross_entry, 99, false, cb_fn);
+                let cross_rm_waiter = SemSurfWaiter {
+                    wait_val: 10,
+                    new_val: 20,
+                    ..rm_waiter
+                };
+                assert_eq!(
+                    node.classes.register_semsurf_waiter(&rec, cross_rm_waiter, &mut rm_os),
+                    status::OK
+                );
+                let (fired_cross, more_cross) =
+                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem);
+                assert!(fired_cross);
+                assert!(!more_cross);
+                assert_eq!(backing.rd64(0) as u32, 20);
+                assert!(!node.classes.has_semsurf_waiters());
+                assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+                ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
+
+                // Unchanged armed fast waiter on GPU B does not spin retries or re-fire.
+                assert_eq!(
+                    poll_semsurf_waiters_and_queue(node, &mut engine, Some(rec.gpu), &mut rem),
+                    (false, false)
+                );
+                ga10x::get(cross_gpu).unwrap().events().dispatch_kernel_cbs();
+                assert_eq!(COUNTING_SEMSURF_CB_CALLS.load(Ordering::Acquire), 2);
             })
         });
     }
