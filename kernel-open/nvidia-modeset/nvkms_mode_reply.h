@@ -28,6 +28,7 @@
 #include <linux/math64.h>
 #include <linux/string.h>
 #include <linux/types.h>
+typedef u64 nvkms_reply_u64_t;
 #else
 #include <errno.h>
 #include <stdarg.h>
@@ -36,6 +37,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+typedef uint64_t nvkms_reply_u64_t;
 #endif
 
 #define NVKMS_MODE_VAL_MAX_INFO_STRING_LEN  2048U
@@ -129,7 +131,7 @@ static inline size_t nvkms_reply_scnprintf(char *buf, size_t size, const char *f
  * Also guards against u64 pointer wraparound (stock divergence SD-4863).
  */
 static inline int nvkms_parse_info_string_req(const uint8_t *req, uint32_t req_len,
-					      uint32_t *out_size, uint64_t *out_ptr)
+					      uint32_t *out_size, nvkms_reply_u64_t *out_ptr)
 {
 	uint32_t info_size = 0;
 	uint64_t p_info = 0;
