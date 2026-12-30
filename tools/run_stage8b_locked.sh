@@ -127,7 +127,7 @@ cleanup_nvidia_rs() {
 trap cleanup_nvidia_rs EXIT
 # From this line on kernel_log.py shows whether the kernel log is whole. It comes before the load, because the GPU can be
 # opened before the driver logs its probe. Without it only the unload note counts.
-LOG_MARKER="nvidia_rs: run_stage8b.sh loads for $BDF, pid $$"
+LOG_MARKER="nvidia_rs: run_stage8b.sh loads for $BDF, pid $$ after $DMESG_START_TS"
 put "$LOG_MARKER" /dev/kmsg || true
 if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
     root insmod kernel-open/nvidia_rs_dma_retention.ko
@@ -177,17 +177,17 @@ to_end grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|4143004
 # Require the driver's own message and reject contradictory unload results. GR starts in the first open, so without one
 # there is no such message. That counts only when the log shows it: the marker from before the load is there, then come the
 # probe and the end of the removal, up to which the trace was on. No record is missing in between, and there is no open or
-# bring-up step.
+# bring-up step. kernel_log.py writes "userspace: " before what a program logged: that is only the marker, once.
 if ! to_end awk -v gpu="$BDF" -v marker="$LOG_MARKER" '
     BEGIN { own = "nvidia_rs " gpu ": "; prefix = own "bringup note 4752001a " }
     { sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "") }
     index($0, prefix) == 1 { seen = 1; if ($0 != prefix "00000000") failed = 1 }
     index($0, own "bringup note ") == 1 || $0 == "nvidia_rs: open-trace: glue-enter" { opened = 1 }
-    $0 == marker { whole = 1 }
+    $0 == "userspace: " marker { whole = 1; markers++ }
     $0 == "kernel log records are missing here" { whole = 0; probed = 0 }
     whole && $0 == own "Rust PCI/DMA preparation complete; runtime engines armed for first open" { probed = 1 }
     probed && $0 == "nvidia_rs: open-trace: remove-exit" { removed = 1 }
-    END { exit !(seen && !failed || removed && !opened) }' "$DMESG_OUT"; then
+    END { exit !(seen && !failed || removed && !opened && markers == 1) }' "$DMESG_OUT"; then
     echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) of $BDF NOT observed, nor that nothing opened it!"
     echo "Leaving $BDF unbound. Do NOT open /dev/nvidia* on this GPU until root-caused."
     exit 2

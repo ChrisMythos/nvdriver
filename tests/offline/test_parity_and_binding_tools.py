@@ -827,23 +827,34 @@ class GpuBindingTests(unittest.TestCase):
 
 @contextlib.contextmanager
 def kmsg(log: str):
-    """/dev/kmsg with the lines of `log`, which are as dmesg prints them, or LOST, SKIPPED or BROKEN."""
+    """/dev/kmsg with the lines of `log`, which are as kernel_log.py prints them, or LOST, SKIPPED or FAILED, or records
+    of BROKEN."""
     records = []
-    for sequence, line in enumerate(log.splitlines(), 100):
+    for sequence, line in enumerate(filter(None, log.splitlines()), 100):
         if time_and_text := re.fullmatch(r"\[ *(\d+)\.(\d+)\] (.*)", line):
             seconds, fraction, text = time_and_text.groups()
-            records.append(f"6,{sequence},{seconds}{fraction:0<6},-,caller=T1;{text}\n SUBSYSTEM=x\n".encode())
+            program = text.startswith(kernel_log.USERSPACE)
+            records.append(f"{14 if program else 6},{sequence},{seconds}{fraction:0<6},-,caller=T1;"
+                           f"{text.removeprefix(kernel_log.USERSPACE)}\n SUBSYSTEM=x\n DEVICE=y\n".encode())
+        elif line in ("LOST", "FAILED"):
+            records.append(BrokenPipeError() if line == "LOST" else OSError(errno.EIO, "x"))
         elif line != "SKIPPED":
-            records.append(BrokenPipeError() if line == "LOST" else b"6,?;x\n")
-    with mock.patch.object(kernel_log.os, "read", side_effect=[*records, BlockingIOError()]):
+            records.append((line % sequence).replace("|", "\n").encode())
+    with (mock.patch.object(kernel_log.os, "read", side_effect=[*records, BlockingIOError()]),
+          mock.patch.object(kernel_log.os, "open", return_value=0)):
         yield
+
+
+# Each has one defect: no sequence, no time, no flags, no text, no end, a line that is no key=value.
+BROKEN = ("6,x%d,20300000,-;x|", "6,%d,,-;x|", "6,%d,20300000,;x|", "6,%d,20300000,-|", "6,%d,20300000,-;x", "6,%d,20300000,-;x|y|")
 
 
 class KernelLogTests(unittest.TestCase):
     def test_the_log_is_printed_like_dmesg_and_says_where_records_are_missing(self) -> None:
         first, second = "[    1.000005] a;b", "[12345.500000] nvidia_rs: c"
         for log, want in (((first, second), [first, second]), ((), []), (("SKIPPED", first), [first]),
-                          *(((first, lost, second), [first, kernel_log.MISSING, second]) for lost in ("LOST", "SKIPPED", "BROKEN")),
+                          *(((first, lost, second), [first, kernel_log.MISSING, second]) for lost in ("LOST", "SKIPPED", *BROKEN)),
+                          (("[    2.000000] userspace: nvidia_rs: c", first), ["[    2.000000] userspace: nvidia_rs: c", first]),
                           ((first, "LOST"), [first, kernel_log.MISSING])):
             with self.subTest(log=log), kmsg("\n".join(log)):
                 self.assertEqual(list(kernel_log.lines(0)), want)
@@ -869,7 +880,7 @@ class RunStage8bTests(unittest.TestCase):
                    driver="nvidia") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log. There
         "LOST" stands for a record that the reader is told was overwritten, "SKIPPED" for one that only its number shows,
-        and "BROKEN" for one that is not as documented.
+        "FAILED" for a read that fails and "MARKER" for the marker of the script once more.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
         module gets a retained PCI claim ("before" the run or at the "unbind"). `dirty`: "mark" of an earlier run, or
@@ -929,7 +940,7 @@ class RunStage8bTests(unittest.TestCase):
             # The real kernel_log.py, on that log.
             (root / "kernel_log.py").write_text(
                 f"import sys\nsys.path.insert(0, {str(ROOT / 'tests/offline')!r})\nimport test_parity_and_binding_tools as tests\n"
-                f"with tests.kmsg(open({str(root / 'log')!r}).read()):\n    print(*tests.kernel_log.lines(0), sep='\\n')\n")
+                f"with tests.kmsg(open({str(root / 'log')!r}).read()):\n    tests.kernel_log.main()\n")
             group = f"group() {{ kill -s \"$1\" -- -$(cat '{root}/pid'); }}"
             sudo = f"""#!/bin/bash
 for fd in /proc/$$/fd/*; do  # like sudo it closes descriptors
@@ -966,9 +977,9 @@ case "$1 $name" in
     esac
     [ "$3" != '{refused}' ] || exit 1 ;;
 "tee bind") mkdir '{gpu}' ;;
-"tee kmsg") printf '[   20.0] %s\\n' "$(cat)" >> '{root}/log' ;;
+"tee kmsg") printf '[   20.0] userspace: %s\\n' "$(cat)" | tee '{root}/marker' >> '{root}/log' ;;
 "tee unbind") {at_unbind or ':'}
-    rmdir '{gpu}'; [ '{claim}' != unbind ] || echo 2 > '{helper}/refcnt'; printf '%s\\n' "$NEW_LINES" >> '{root}/log' ;;
+    rmdir '{gpu}'; [ '{claim}' != unbind ] || echo 2 > '{helper}/refcnt'; printf '%s\\n' "$NEW_LINES" | sed -e '/^MARKER$/{{r {root}/marker' -e 'd}}' >> '{root}/log' ;;
 "rmmod nvidia_rs") rmdir '{module}' '{helper}/holders/nvidia_rs'; echo $(($(cat '{helper}/refcnt') - 1)) > '{helper}/refcnt' ;;
 "rmmod nvidia_rs_dma_retention") [ "$(cat '{helper}/refcnt')" = 0 ] || exit 1; rm -r '{helper}' ;;
 esac
@@ -1149,7 +1160,7 @@ esac
                 self.assertEqual(self.run_script(self.NOTE, **options)[0].returncode, 0)  # the note needs no marker
         # The reader falls behind after it had the probe, so what it did not see may be an open.
         other = "[   20.3] usb 1-2: new device"
-        for lost in ("LOST", "SKIPPED", "BROKEN"):
+        for lost in ("LOST", "SKIPPED"):
             for lines, allowed in (((self.PROBED, lost, self.REMOVED), False), ((self.PROBED, lost, other, self.REMOVED), False),
                                    ((lost, self.PROBED, self.REMOVED), False), ((self.PROBED, self.REMOVED, lost, other), True),
                                    ((self.PROBED, lost, self.NOTE, self.REMOVED), True)):
@@ -1157,6 +1168,13 @@ esac
                     proc, calls = self.run_script("\n".join(lines))
                     self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (0 if allowed else 2, allowed, not allowed),
                                      proc.stdout + proc.stderr)
+        for broken in BROKEN:
+            with self.subTest(broken=broken):
+                proc, calls = self.run_script(f"{self.PROBED}\n{broken}\n{self.REMOVED}")
+                self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (2, False, True), proc.stdout + proc.stderr)
+        # A read that fails ends the run, whatever was read before.
+        proc, calls = self.run_script(f"{self.PROBED}\n{self.REMOVED}\n{self.NOTE}\nFAILED")
+        self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (1, False, True), proc.stdout + proc.stderr)
         proc, _ = self.run_script("\n".join((other, self.PROBED, other, self.REMOVED, other)))
         self.assertEqual((proc.returncode, self.mark), (0, False), proc.stdout + proc.stderr)
         # The marker is there before anything is loaded.
@@ -1167,6 +1185,23 @@ esac
         for source, text in (("pci_driver.c", self.PROBED.split(": ", 1)[1]), ("pci_driver.c", 'nv_rs_open_trace("remove-exit")'),
                              ("gpu_owner.c", 'nv_rs_open_trace("glue-enter")'), ("gpu_owner.c", '"nvidia_rs: open-trace: %s')):
             self.assertIn(text, (kernel / source).read_text())
+
+    def test_what_a_program_wrote_to_the_kernel_log_confirms_nothing(self) -> None:
+        def program(lines):
+            return re.sub(r"(?m)^(\[ *[\d.]+\] )", r"\1userspace: ", lines)
+
+        failed = self.NOTE.replace("00000000", "00000065")
+        for lines, allowed in (((program(self.NOTE),), False), ((self.PROBED, "LOST", program(self.NOTE), self.REMOVED), False),
+                               ((program(self.PROBED), self.REMOVED), False), ((self.PROBED, program(self.REMOVED)), False),
+                               ((self.PROBED, program(self.REMOVED), "LOST", self.REMOVED), False),
+                               # The marker again, after a gap or not: nobody can say which one is from before the load.
+                               (("LOST", "MARKER", self.PROBED, self.REMOVED), False), (("MARKER", self.PROBED, self.REMOVED), False),
+                               ((self.PROBED, self.REMOVED, "MARKER"), False), (("MARKER", self.NOTE), True),
+                               ((program(failed), self.NOTE), True), ((program(self.NOTE), failed), False)):
+            with self.subTest(lines=lines):
+                proc, calls = self.run_script("\n".join(lines))
+                self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (0 if allowed else 2, allowed, not allowed),
+                                 proc.stdout + proc.stderr)
 
     def test_signal_does_not_replace_a_missing_confirmation(self) -> None:
         for lines, options in ((self.NOTE, {"at_probe": "group TERM", "probe_fails": True}), ("", {"at_filter": "group TERM"}),
