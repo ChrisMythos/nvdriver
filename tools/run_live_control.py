@@ -52,22 +52,40 @@ def main():
     report = {
         'scope': 'Live isolated control tests with empty pci_target. No GPU binding or DMA activation.',
         'module_sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
-        'helper_sha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
+        'helper_file_sha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
         'helper_already_loaded': dma_retention.loaded(SYS),
         'pci_before': before,
     }
-    try:
-        for ko, *params in ([] if report['helper_already_loaded'] else [(helper,)]) + [(module, 'pci_target=')]:
+
+    def insmod(ko):
+        r = subprocess.run(
+            ['insmod', str(ko), *(['pci_target='] if ko == module else [])],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        runs.append({'command': 'insmod', 'module': ko.stem, 'exit_code': r.returncode, 'stderr': r.stderr})
+        r.check_returncode()
+
+    def rmmod(name):
+        nonlocal failure
+        try:
             r = subprocess.run(
-                ['insmod', str(ko), *params],
+                ['rmmod', name],
                 check=False,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
-            runs.append({'command': 'insmod', 'module': ko.stem, 'exit_code': r.returncode, 'stderr': r.stderr})
-            r.check_returncode()
-            loaded.append(ko.stem)
+            runs.append({'command': 'rmmod', 'module': name, 'exit_code': r.returncode, 'stderr': r.stderr})
+        except (OSError, subprocess.TimeoutExpired) as e:
+            runs.append({'command': 'rmmod', 'module': name, 'exit_code': -1, 'stderr': str(e)})
+            failure = f'{failure}; rmmod failed: {e}' if failure else f'rmmod failed: {e}'
+        return runs[-1]['exit_code'] == 0
+
+    try:
+        dma_retention.load(module, insmod, loaded, SYS)
         pci_target = (module_sys / 'parameters/pci_target').read_text(encoding='utf-8').strip()
         report['pci_target'] = pci_target
         if pci_target != '':
@@ -132,21 +150,7 @@ def main():
             except OSError as e:
                 cleanup_failure = f'could not remove staged {CONTROL_NODE}: {e}'
                 failure = f'{failure}; {cleanup_failure}' if failure else cleanup_failure
-        for name in reversed(loaded):
-            try:
-                r = subprocess.run(
-                    ['rmmod', name],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                runs.append({'command': 'rmmod', 'module': name, 'exit_code': r.returncode, 'stderr': r.stderr})
-            except (OSError, subprocess.TimeoutExpired) as e:
-                runs.append({'command': 'rmmod', 'module': name, 'exit_code': -1, 'stderr': str(e)})
-                failure = f'{failure}; rmmod failed: {e}' if failure else f'rmmod failed: {e}'
-            if runs[-1]['exit_code'] != 0:
-                break  # the helper is still in use by nvidia_rs
+        dma_retention.unload(loaded, rmmod)
         report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
         report['passed'] = (
             failure is None

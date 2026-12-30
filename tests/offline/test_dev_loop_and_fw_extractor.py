@@ -214,16 +214,20 @@ class TestDevLoopScripts(unittest.TestCase):
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
-                        selected_bound=False, late_gpu=None, helper="loaded"):
+                        selected_bound=False, late_gpu=None, helper="loaded",
+                        helper_srcversion="HELPER", old_helper=None):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
 
-        helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it refuses to unload), "absent" (not
-        loaded, as in a fresh load) or "missing" (not built)."""
+        helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
+        gets one when the core goes), "stuck" (rmmod fails without a claim), "absent" (not loaded, as in a fresh load)
+        or "missing" (not built). helper_srcversion is what the kernel says about the loaded one, HELPER for the one
+        in the build tree and None for a kernel that says nothing. old_helper is an installed copy."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
-            (tools / "check_module_pair.py").symlink_to(REPO / "tools/check_module_pair.py")
+            for tool in ("check_module_pair.py", "dma_retention.py"):
+                (tools / tool).symlink_to(REPO / "tools" / tool)
             bin_dir = root / "bin"
             bin_dir.mkdir()
             (root / "dev").mkdir()
@@ -298,16 +302,25 @@ class TestDevLoopScripts(unittest.TestCase):
             if "nvidia_rs" in vm:
                 core_body += f"vermagic={vm['nvidia_rs']}\n"
             (root / "driver.ko").write_bytes(build_minimal_ko(note=core_body))
-            helper_body = "payload=helper-new\n"
+            helper_body = "payload=helper-new\nsrcversion=HELPER\n"
             if helper_vm := vm.get("nvidia_rs_dma_retention", vm.get("nvidia_rs")):
                 helper_body += f"vermagic={helper_vm}\n"
             if helper != "missing":
                 (root / "nvidia_rs_dma_retention.ko").write_bytes(build_minimal_ko(note=helper_body))
-            if helper == "pinned" or helper == "loaded" and not fresh:
-                (root / "sys/module/nvidia_rs_dma_retention").mkdir(parents=True)
+            if helper in ("pinned", "late", "stuck") or helper == "loaded" and not fresh:
+                helper_sys = root / "sys/module/nvidia_rs_dma_retention"
+                (helper_sys / "holders").mkdir(parents=True)
+                if not fresh:
+                    (helper_sys / "holders/nvidia_rs").touch()
+                (helper_sys / "refcnt").write_text(f"{int(not fresh) + int(helper == 'pinned')}\n")
+                if helper_srcversion:
+                    (helper_sys / "srcversion").write_text(helper_srcversion + "\n")
             if elf_modules:
                 for rel_name, blob in elf_modules.items():
                     (root / rel_name).write_bytes(blob)
+            if old_helper:
+                (root / "dkms").mkdir()
+                (root / "dkms/nvidia_rs_dma_retention.ko").write_bytes(old_helper)
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
                 'if [ "$1" = pre ]; then\n'
@@ -352,8 +365,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
-                '[ "$2" != nvidia_rs_dma_retention ] || [ "$TEST_HELPER" != pinned ] || exit 1\n'
+                'h="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
+                'if [ "$2" = nvidia_rs_dma_retention ]; then\n'
+                '  [ "$(cat "$h/refcnt")" = 0 ] && [ "$TEST_HELPER" != stuck ] || exit 1\n'
+                'fi\n'
                 'rm -r "$TEST_ROOT/sys/module/$2"\n'
+                'if [ "$2" = nvidia_rs ] && [ -d "$h" ]; then\n'
+                '  rm "$h/holders/nvidia_rs"; [ "$TEST_HELPER" = late ] || echo $(($(cat "$h/refcnt") - 1)) > "$h/refcnt"\n'
+                'fi\n'
                 'if [ -n "$TEST_MUTATE_ON_RMMOD" ] && [ "$2" = "$TEST_MUTATE_ON_RMMOD" ]; then\n'
                 '  for mf in "$TEST_ROOT/driver.ko" "$TEST_ROOT/nvidia_rs_dma_retention.ko" "$TEST_ROOT/nvidia_rs_modeset.ko" '
                 '"$TEST_ROOT/nvidia_rs_drm.ko" "$TEST_ROOT/uvm_bridge/nvidia_rs_uvm_bridge.ko" '
@@ -380,6 +399,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  nvidia_rs) [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS" ;;\n'
                 'esac\n'
                 'mkdir -p "$TEST_ROOT/sys/module/$mod"\n'
+                'if [ "$mod" = nvidia_rs_dma_retention ]; then\n'
+                '  mkdir "$TEST_ROOT/sys/module/$mod/holders"; echo 0 > "$TEST_ROOT/sys/module/$mod/refcnt"\n'
+                'fi\n'
                 'if [ "$mod" = nvidia_rs ]; then\n'
                 '  printf "live\\n" > "$TEST_ROOT/sys/module/nvidia_rs/initstate"\n'
                 '  touch "$TEST_ROOT/inserted"\n'
@@ -511,12 +533,15 @@ class TestDevLoopScripts(unittest.TestCase):
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
 
+    def core_insmod_args(self, proc):
+        """The arguments of the insmod of the core; the helper module goes in before it."""
+        return next(line.split() for line in proc.stdout.splitlines() if line.startswith("insmod ") and "/driver.ko " in line)
+
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         proc, calls = self.exercise_reload()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("start nvidia-persistenced", calls)
-        insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod ") and "/driver.ko " in line)
-        self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+        self.assertEqual([arg for arg in self.core_insmod_args(proc) if arg.startswith("uvm_sysfs_compat=")],
                          ["uvm_sysfs_compat=0"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("health:post", calls)
@@ -545,32 +570,72 @@ class TestDevLoopScripts(unittest.TestCase):
                 ("absent", False, ["nvidia_rs"], new),
                 ("absent", True, [], new),
                 # It holds a retained PCI claim: the new core takes over the loaded one.
-                ("pinned", False, ["nvidia_rs", "nvidia_rs_dma_retention"], new[1:]),
-                ("pinned", True, ["nvidia_rs_dma_retention"], new[1:])):
+                ("pinned", False, ["nvidia_rs"], new[1:]),
+                ("late", False, ["nvidia_rs"], new[1:]),
+                ("pinned", True, [], new[1:])):
             with self.subTest(helper=helper, fresh=fresh):
                 proc, calls = self.exercise_reload(helper=helper, fresh=fresh)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 sudo = [line.split() for line in proc.stderr.splitlines() if line.startswith(("sudo:rmmod", "sudo:insmod"))]
                 self.assertEqual([Path(c[1]).name for c in sudo], rmmod + insmod)
-                self.assertEqual("keeping the loaded nvidia_rs_dma_retention" in proc.stderr, helper == "pinned")
+                self.assertEqual("keeping the loaded nvidia_rs_dma_retention" in proc.stderr, helper in ("pinned", "late"))
                 self.assertIn("health:post", calls)
+
+    @staticmethod
+    def helper_ko(crc, srcversion="HELPER"):
+        return build_minimal_ko(exports=("nvdriver_pci_drain_dma",), crcs={"nvdriver_pci_drain_dma": crc},
+                                note=f"srcversion={srcversion}\n")
 
     def test_dev_reload_refuses_a_missing_or_unfitting_helper_before_teardown(self):
         core = build_minimal_ko(undef=("nvdriver_pci_drain_dma",), versions={"nvdriver_pci_drain_dma": 0x11})
-        fits = build_minimal_ko(exports=("nvdriver_pci_drain_dma",), crcs={"nvdriver_pci_drain_dma": 0x11})
-        other = build_minimal_ko(exports=("nvdriver_pci_drain_dma",), crcs={"nvdriver_pci_drain_dma": 0x22})
-        proc, _ = self.exercise_reload(elf_modules={"driver.ko": core, "nvidia_rs_dma_retention.ko": fits})
+        fitting = {"driver.ko": core, "nvidia_rs_dma_retention.ko": self.helper_ko(0x11)}
+        rebuilt = {"elf_modules": fitting, "helper_srcversion": "OLD"}
+        no_match = "no module file matches the loaded nvidia_rs_dma_retention"
+        for helper in ("loaded", "pinned"):
+            with self.subTest(fits="staged and loaded", helper=helper):
+                proc, _ = self.exercise_reload(helper=helper, elf_modules=fitting)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc, _ = self.exercise_reload(helper="pinned", old_helper=self.helper_ko(0x11, "OLD"), **rebuilt)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for options, status, said in (
                 ({"helper": "missing"}, 2, "missing ./nvidia_rs_dma_retention.ko"),
                 ({"elf_modules": {"driver.ko": core}}, 1, "nvdriver_pci_drain_dma: imported, but not exported"),
-                ({"elf_modules": {"driver.ko": core, "nvidia_rs_dma_retention.ko": other}}, 1, "imported with CRC")):
-            with self.subTest(said=said):
+                ({"elf_modules": {**fitting, "nvidia_rs_dma_retention.ko": self.helper_ko(0x22)}}, 1, "imported with CRC"),
+                # The staged pair fits, the loaded helper does not. Not pinned yet, the unbind can still pin it.
+                ({"helper": "pinned", "old_helper": self.helper_ko(0x22, "OLD"), **rebuilt}, 1, "imported with CRC"),
+                ({"helper": "loaded", "old_helper": self.helper_ko(0x22, "OLD"), **rebuilt}, 1, "imported with CRC"),
+                ({"helper": "pinned", "fresh": True, "old_helper": self.helper_ko(0x22, "OLD"), **rebuilt}, 1, "imported with CRC"),
+                # Nothing shows which one it is.
+                ({"helper": "pinned", **rebuilt}, 1, no_match), ({"helper": "loaded", **rebuilt}, 1, no_match),
+                ({"helper": "pinned", "helper_srcversion": None}, 1, no_match)):
+            with self.subTest(said=said, **{k: v for k, v in options.items() if k in ("helper", "fresh")}):
                 proc, calls = self.exercise_reload(persisted=True, **options)
                 self.assertEqual(proc.returncode, status, proc.stderr)
                 self.assertIn(said, proc.stdout + proc.stderr)
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_dev_reload_stops_when_the_helper_cannot_be_replaced_or_trusted(self):
+        for options, status, last in (
+                # A kernel that does not name the loaded helper: fine while no claim is held.
+                ({"helper": "loaded", "helper_srcversion": None}, 0, "sudo:insmod driver.ko"),
+                ({"helper": "late", "helper_srcversion": None}, 1, "sudo:rmmod nvidia_rs"),
+                # rmmod fails, but not because of a claim.
+                ({"helper": "stuck"}, 1, "sudo:rmmod nvidia_rs_dma_retention")):
+            with self.subTest(options=options):
+                proc, _ = self.exercise_reload(**options)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                sudo = [line.split() for line in proc.stderr.splitlines() if line.startswith(("sudo:rmmod", "sudo:insmod"))]
+                self.assertEqual(f"{sudo[-1][0]} {Path(sudo[-1][1]).name}", last)
+
+    def test_failed_core_load_takes_only_the_new_helper_out_again(self):
+        for helper, fresh, unloads in (("absent", True, 1), ("loaded", False, 2), ("pinned", True, 0)):
+            with self.subTest(helper=helper, fresh=fresh):
+                proc, _ = self.exercise_reload(helper=helper, fresh=fresh, insmod_status=1)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                sudo = [line for line in proc.stderr.splitlines() if line.startswith(("sudo:rmmod", "sudo:insmod"))]
+                self.assertEqual(sudo.count("sudo:rmmod nvidia_rs_dma_retention"), unloads)
+                self.assertEqual(sudo[-1] == "sudo:rmmod nvidia_rs_dma_retention", helper != "pinned")
 
     def test_dev_reload_finds_bridges_in_flat_install_directory(self):
         # install.sh copies the bridges next to the core, not into per-bridge subdirectories.
@@ -1037,8 +1102,7 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(live=live, extra=extra):
                 proc, _ = self.exercise_reload(live_uvm=live, extra_args=extra)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod ") and "/driver.ko " in line)
-                self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                self.assertEqual([arg for arg in self.core_insmod_args(proc) if arg.startswith("uvm_sysfs_compat=")],
                                  expected)
 
     def test_persistence_must_be_stoppable_before_teardown(self):

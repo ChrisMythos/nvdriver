@@ -201,7 +201,7 @@ def teardown_nvidia_rs(
 ) -> list[str]:
     """Attempt every nvidia_rs teardown step and return any failure descriptions.
 
-    `modules` are the modules this run may unload, users first."""
+    `modules` are the modules this run loaded, in that order."""
     errors: list[str] = []
 
     def _run_step(label: str, cmd: str) -> bool:
@@ -222,13 +222,22 @@ def teardown_nvidia_rs(
     override_path = f"/sys/bus/pci/devices/{bdf}/driver_override"
     if path_exists(override_path):
         _run_step(f"clearing {override_path}", f"echo '' | sudo tee {override_path} >/dev/null")
-    for module in modules:
+
+    def _rmmod(module: str) -> bool:
         if not path_exists(f"/sys/module/{module}"):
-            continue
+            return True
         if not _run_step(f"rmmod {module}", f"sudo rmmod {module}"):
-            break  # what it uses cannot be unloaded either
+            return False
         if path_exists(f"/sys/module/{module}"):
             errors.append(f"rmmod {module} left /sys/module/{module} loaded")
+            return False
+        return True
+
+    if dma_retention.unload(modules, _rmmod):  # else the error is noted already
+        if path_exists("/sys/module/nvidia_rs"):
+            errors.append("nvidia_rs is loaded, but not known to be from this run")
+        elif dma_retention.holds_claim():
+            errors.append(f"{dma_retention.NAME} holds a retained PCI claim")
     return errors
 
 
@@ -301,11 +310,14 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
         print(f"ABORT: {rust_bdf} had an unclean GR unload in this boot ({already_dirty[0]}); reboot before rebinding stock nvidia!")
         return 2
     for ko in (MODULE, HELPER):
-        if not ko.exists():
+        if not ko.is_file():
             print(f"ABORT: {ko} is missing, build it first!")
             return 1
     if Path("/sys/module/nvidia_rs").exists():
         print("ABORT: nvidia_rs is already loaded, or something is still unloading it!")
+        return 1
+    if dma_retention.holds_claim():
+        print(f"ABORT: {dma_retention.NAME} holds a PCI claim retained by an earlier run; reboot first!")
         return 1
 
     # 1. Run on stock NVIDIA driver
@@ -342,17 +354,15 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
         raise
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
-    # Known before insmod, because that can load the module and still fail or be interrupted. The teardown
-    # must not remove a module that was there before.
-    load_helper = not dma_retention.loaded()
-    ours = [] if Path("/sys/module/nvidia_rs").exists() else ["nvidia_rs", *([dma_retention.NAME] if load_helper else [])]
+    # Only what an insmod of this run put in: the teardown must not remove a module that somebody else loaded.
+    ours: list[str] = []
     rust_proc = None
     rust_ms = 0.0
     cleanup_errors: list[str] = []
     try:
-        if load_helper:
-            sh_to_end(f"sudo insmod {HELPER}")
-        sh_to_end(f"sudo insmod {MODULE} pci_target={rust_bdf} runtime_engines=1")
+        with no_interrupt():  # Ctrl-C waits until `ours` says what is loaded
+            dma_retention.load(MODULE, lambda ko: sh_to_end(
+                f"sudo insmod {ko}" + (f" pci_target={rust_bdf} runtime_engines=1" if ko == MODULE else "")), ours)
         if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
             sh_to_end(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
             sh_to_end(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")

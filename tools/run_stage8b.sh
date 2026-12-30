@@ -33,6 +33,12 @@ for ko in kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko; do
     [ -f "$ko" ] || { echo "ABORT: $ko is missing, build it first"; exit 1; }
 done
 
+# Exits 0 while the helper module holds no retained PCI claim.
+helper_free() {
+    python3 tools/dma_retention.py /sys/module/nvidia_rs_dma_retention
+}
+helper_free || { echo "ABORT: a claim of an earlier run is retained; reboot first"; exit 1; }
+
 echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 
@@ -65,13 +71,12 @@ teardown_nvidia_rs() {
             rc=1
         fi
     fi
-    # The helper refuses to go while it holds a retained PCI claim: that is no clean teardown.
     if [ "$HELPER_DONE" -eq 1 ] && [ ! -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_dma_retention ]; then
         if ! sudo rmmod nvidia_rs_dma_retention; then
             rc=1
         fi
     fi
-    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ]; then
+    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ] || ! helper_free; then
         rc=1
     fi
     return "$rc"

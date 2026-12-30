@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -227,11 +228,12 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
     def test_run_live_control_loads_the_helper_first_and_leaves_one_that_was_there(self):
         runner = _load("run_live_control", "tools/run_live_control.py")
         core, helper = "nvidia_rs", "nvidia_rs_dma_retention"
-        for there, refused, want in (
+        for there, refused, want in (  # nothing else fails here, so only a refusal can fail the run
                 (False, "", ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper]),
                 (True, "", ["insmod " + core, "rmmod " + core]),
                 (False, "insmod " + helper, ["insmod " + helper]),
                 (False, "insmod " + core, ["insmod " + helper, "insmod " + core, "rmmod " + helper]),
+                (False, "rmmod " + core, ["insmod " + helper, "insmod " + core, "rmmod " + core]),
                 (False, "rmmod " + helper, ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper])):
             with self.subTest(there=there, refused=refused), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -240,28 +242,47 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     (root / "kernel-open" / f"{ko}.ko").write_bytes(ko.encode())
                 (root / "target").mkdir()
                 (root / "target/compat32-rust-driver").touch()
-                (root / "sys/module").mkdir(parents=True)
+                sysfs, node = root / "sys", root / "nvidia-rsctl"
+                node.touch()
+                (sysfs / "class/misc/nvidia-rsctl").mkdir(parents=True)
+                (sysfs / "class/misc/nvidia-rsctl/dev").write_text("10:42\n")
+                (sysfs / "module").mkdir()
                 if there:
-                    (root / "sys/module" / helper).mkdir()
+                    (sysfs / "module" / helper).mkdir()
                 calls = []
 
-                def fake_run(cmd, *, _calls=calls, _refused=refused, **_kwargs):
+                def fake_run(cmd, *, _calls=calls, _refused=refused, _sysfs=sysfs, **_kwargs):
+                    if cmd[0] not in ("insmod", "rmmod"):
+                        return subprocess.CompletedProcess(cmd, 0, "{}", "")  # a probe that passes
                     _calls.append(f"{cmd[0]} {Path(cmd[1]).stem}")
-                    return subprocess.CompletedProcess(cmd, int(_calls[-1] == _refused), "", "")
+                    if _calls[-1] == _refused:
+                        return subprocess.CompletedProcess(cmd, 1, "", "refused")
+                    params = _sysfs / "module" / Path(cmd[1]).stem / "parameters"
+                    if cmd[0] == "insmod":
+                        params.mkdir(parents=True)
+                        (params / "pci_target").write_text("\n")
+                    else:
+                        shutil.rmtree(params.parent)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
 
                 with (
                     mock.patch.object(runner, "R", root),
-                    mock.patch.object(runner, "SYS", root / "sys"),
+                    mock.patch.object(runner, "SYS", sysfs),
+                    mock.patch.object(runner, "CONTROL_NODE", node),
+                    mock.patch.object(runner.Path, "lstat", return_value=mock.Mock(
+                        st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))),
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
                     redirect_stdout(io.StringIO()) as output,
                 ):
-                    self.assertEqual(runner.main(), 1)  # the fixture has no module parameters to read
-                self.assertEqual(calls, want)
+                    status = runner.main()
                 report = json.loads(output.getvalue())
+                self.assertEqual((status, report["passed"]), (int(bool(refused)), not refused), report)
+                self.assertEqual(calls, want)
                 self.assertEqual(report["helper_already_loaded"], there)
-                self.assertEqual([r["exit_code"] for r in report["runs"]], [int(c == refused) for c in want])
+                self.assertEqual([r["exit_code"] for r in report["runs"] if r["command"] in ("insmod", "rmmod")],
+                                 [int(c == refused) for c in want])
 
     def test_run_live_control_refuses_a_missing_module_before_loading_any(self):
         runner = _load("run_live_control", "tools/run_live_control.py")

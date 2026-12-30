@@ -21,7 +21,10 @@
 # Staged ELF modules (section table and symbol table) are validated with readelf before
 # teardown, and their ABI via tools/check_module_pair.py (requires python3).
 # nvidia_rs.ko imports from nvidia_rs_dma_retention.ko, which has to lie next to it. That helper is replaced
-# too, unless it holds a retained PCI claim: then it refuses to unload and the new core uses the loaded one.
+# too, unless it holds a retained PCI claim: then it stays and the new core uses the loaded one. So the new core
+# is checked against both before teardown, and a loaded helper whose file is gone makes the script refuse.
+# A kernel without CONFIG_MODULE_SRCVERSION_ALL does not say which helper is loaded: the script then only goes on
+# while no claim is held, and stops after the unload if the teardown left one.
 # flock is required: without it two concurrent reloads could not be serialized.
 set -u
 cd "$(dirname "$0")/.." || exit 2
@@ -462,6 +465,27 @@ for b in $BRIDGES; do
 done
 verify_staged_set
 
+# Exits 0 while the loaded helper holds no retained PCI claim.
+helper_free() {
+    python3 -I tools/dma_retention.py /sys/module/nvidia_rs_dma_retention
+}
+
+helper_srcversion() {
+    cat /sys/module/nvidia_rs_dma_retention/srcversion 2>/dev/null
+}
+
+HELPER_OLD_SNAP=
+if [ -e /sys/module/nvidia_rs_dma_retention ] && { [ -e /sys/module/nvidia_rs ] || ! helper_free; }; then
+    # It has to stay if it holds a claim, and the unbind below can leave one.
+    HELPER_OLD_SNAP=$(snapshot_loaded_ko nvidia_rs_dma_retention "$HELPER_KO" "$STAGE_DIR/old")
+    if [ -n "$HELPER_OLD_SNAP" ]; then
+        check_staged_pair "$KO_SNAP" "$HELPER_OLD_SNAP"
+    elif [ -n "$(helper_srcversion)" ] || ! helper_free; then
+        echo "refusing: no module file matches the loaded nvidia_rs_dma_retention, so nothing shows that the new core fits it; unload both modules by hand first" >&2
+        exit 1
+    fi
+fi
+
 holders() {
     for p in /proc/[0-9]*; do
         if sudo ls -l "$p/fd" 2>/dev/null | grep -Eq 'nvidia-rs|/dev/nvidia(ctl|[0-9]|-uvm|-modeset)'; then
@@ -668,16 +692,28 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
-if [ -e /sys/module/nvidia_rs_dma_retention ]; then
-    rmmod_rc=0
-    rmmod_wait nvidia_rs_dma_retention || rmmod_rc=$?
-    [ "$rmmod_rc" -ne 124 ] || exit 1
-    [ "$rmmod_rc" -eq 0 ] || echo "keeping the loaded nvidia_rs_dma_retention (it can hold a retained PCI claim)" >&2
-fi
-if [ ! -e /sys/module/nvidia_rs_dma_retention ]; then
+HELPER_INSERTED=0
+if [ -e /sys/module/nvidia_rs_dma_retention ] && ! helper_free; then
+    if [ -z "$HELPER_OLD_SNAP" ] || [ "$(helper_srcversion)" != "$(modinfo -F srcversion "$HELPER_OLD_SNAP" 2>/dev/null)" ]; then
+        echo "not loading the new core: nvidia_rs_dma_retention has to stay and is not known to fit it" >&2
+        exit 1
+    fi
+    echo "keeping the loaded nvidia_rs_dma_retention" >&2
+else
+    if [ -e /sys/module/nvidia_rs_dma_retention ]; then
+        rmmod_wait nvidia_rs_dma_retention || exit 1
+    fi
     sudo insmod "$HELPER_SNAP" || { echo "insmod $HELPER_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    HELPER_INSERTED=1
 fi
-sudo insmod "$KO_SNAP" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo insmod "$KO_SNAP" "$@" || {
+    echo "insmod failed"
+    sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+    if [ "$HELPER_INSERTED" -eq 1 ] && [ ! -e /sys/module/nvidia_rs ]; then
+        rmmod_wait nvidia_rs_dma_retention || echo "nvidia_rs_dma_retention stays loaded" >&2
+    fi
+    exit 1
+}
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 RESTORE_PERSIST_ON_EXIT=1
