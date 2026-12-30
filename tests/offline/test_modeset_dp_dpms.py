@@ -2008,6 +2008,8 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static void kms_hotplug_irq_trampoline("),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             "static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid, u32 len);",
+            "static inline u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *dev, u32 dpy_id, u32 req_len) { (void)dev; (void)dpy_id; (void)req_len; return 0U; }",
+            "static inline void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid_buf, u32 edid_len, u32 req_len, u32 gen) { (void)dev; (void)dpy_id; (void)edid_buf; (void)edid_len; (void)req_len; (void)gen; }",
             extract_function(source, "static int kms_fetch_edid_rm_locked("),
             extract_function(source, "static int kms_get_edid("),
             extract_function(source, "static bool kms_wait_core_idle_gsp("),
@@ -2113,8 +2115,8 @@ class ModesetDpDpmsTests(unittest.TestCase):
             MODESET_SOURCE.read_text(), "static int kms_hw_commit_head("
         )
         self.assertEqual(commit_fn.count("hs->hw_10bpc = is_10bpc;"), 1)
-        # Disable path + all three rollback paths must clear hs->hw_10bpc.
-        self.assertEqual(commit_fn.count("hs->hw_10bpc = false;"), 4)
+        # Disable path + both rollback paths (stale DSC teardown, unified link/pushbuf failure) must clear hs->hw_10bpc.
+        self.assertEqual(commit_fn.count("hs->hw_10bpc = false;"), 3)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,7 @@
 
 #include "nv_rs_kms_abi.h"
 #include "dp_sink_caps.h"
+#include "hdmi_sink_caps.h"
 #include "nv_rs_trace_emit.h"
 
 /* A display path that fails says why, named by the failing function. */
@@ -701,6 +702,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_CORE_SET_NOTIFIER_CONTROL 0x020CU
 #define NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE (1U << 12)
 #define NVDISP_NOTIFIER_SLOTS    (NVDISP_NOTIFIER_SIZE / 16U)
+/* Ring room of kms_core_update_sync(): nine methods on C9+, seven before. */
+#define KMS_CORE_SYNC_BYTES      72U
 /* Blackwell C9+ Core channel notifier surface address: the same surface the C3..C7 classes take as
  * a ctxdma handle is a 64-bit address split over two methods
  * (EvoSetCoreNotifierSurfaceAddressAndControlC9), the split CoreEncoder::set_notifier() in
@@ -1046,15 +1049,20 @@ struct nv_rs_kms_device {
 	u32 dp_dpy_mask;                 /* DP/eDP displayIds from the last connector probe */
 	u32 edp_dpy_mask;                /* eDP displayIds from the last connector probe */
 	u32 dp_link_down_mask;           /* DP/eDP displayIds powered down by DPMS (nv_rs_dp_sink_lock) */
+	u32 hdmi_dpy_mask;               /* HDMI displayIds from the last connector probe */
+	u32 hdmi_pending_disable_mask;   /* HDMI displayIds with unconfirmed rollback SET_HDMI_ENABLE(0) */
 	bool connector_probe_ok;
 	bool dp_manual_enabled;
 	bool dp_uhbr_capable;
 	/* Per-display sink caps. Refreshed on probe and hotplug; atomic_check
 	 * and link training read this and do not issue AUX. */
 	struct nv_rs_kms_dp_sink dp_sink[32];
+	struct nv_rs_kms_hdmi_sink hdmi_sink[32];
 	/* Observation generation from the connection sample. A later sample
-	 * bumps this under conn_probe_lock; a store with an older gen is dropped. */
+	 * bumps this under conn_probe_lock; a store with an older gen is dropped.
+	 * hdmi_sink_gen records the generation stored into hdmi_sink[idx]. */
 	u32 dp_sink_gen[32];
+	u32 hdmi_sink_gen[32];
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -1340,7 +1348,7 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev);
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev);
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
+static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns);
 static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit);
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 				   struct nv_rs_kms_head_state *hs,
@@ -1902,6 +1910,23 @@ static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
 
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					   bool connected, u32 gen);
+static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					   bool connected, u32 gen);
+static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+					  u32 req_len);
+static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+				      const u8 *edid_buf, u32 edid_len, u32 req_len,
+				      u32 gen);
+static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
+			       struct nv_rs_kms_hdmi_sink *out);
+static bool kms_hdmi_sink_load_current(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       struct nv_rs_kms_hdmi_sink *out, u32 *out_gen);
+static bool kms_hdmi_obs_gen_matches(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 expected_gen);
+static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       const struct nv_rs_kms_hdmi_sink *sink);
+static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *dev,
+					   u32 skip_dpy_mask);
 static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit);
 static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id);
 static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev);
@@ -1910,7 +1935,7 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 {
 	struct nv_rs_kms_device *dev = container_of(work, struct nv_rs_kms_device, hotplug_work);
 	u32 dpy_mask = (u32)atomic_xchg(&dev->hotplug_dpy_mask, 0);
-	u32 dp_mask, bit;
+	u32 dp_mask, hdmi_mask, bit;
 
 	pr_info("nvidia_rs_modeset: hotplug/IRQ_HPD gpu=%u dpy_mask=0x%x boot_ns=%llu\n",
 		dev->gpu_id, dpy_mask,
@@ -1921,6 +1946,7 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 	if (dev->h_client && dev->rm_disp_ready && dpy_mask != 0U) {
 		mutex_lock(&dev->conn_probe_lock);
 		dp_mask = dev->dp_dpy_mask;
+		hdmi_mask = dev->hdmi_dpy_mask;
 		mutex_unlock(&dev->conn_probe_lock);
 		for (bit = 0; bit < 32U; bit++) {
 			u32 id = 1U << bit;
@@ -1928,7 +1954,12 @@ static void kms_hotplug_work_fn(struct work_struct *work)
 
 			if ((dpy_mask & id) == 0U)
 				continue;
-			if (dp_mask != 0U && (dp_mask & id) == 0U)
+			if (hdmi_mask != 0U && (hdmi_mask & id) != 0U) {
+				gen = kms_dp_sink_begin_obs(dev, id);
+				kms_hdmi_refresh_sink_caps_gsp(dev, id, true, gen);
+				continue;
+			}
+			if ((dp_mask != 0U || hdmi_mask != 0U) && (dp_mask & id) == 0U)
 				continue;
 			gen = kms_dp_sink_begin_obs(dev, id);
 			kms_dp_refresh_sink_caps_gsp(dev, id, true, gen);
@@ -2275,6 +2306,15 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* GetSurfaceAddress and EvoSetCoreNotifierSurfaceAddressAndControlC9 (620.85.02 nvkms-evo4.c): the core notifier's
+ * address on C9+. 0 turns it off. */
+static void kms_push_notifier_addr_c9(struct nv_rs_kms_device *dev, u64 addr)
+{
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_ADDR_HI, (u32)(addr >> 32));
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
+			addr ? ((u32)addr & ~0xfU) | NVDISP_C9_ADDR_APERTURE_SYSMEM_COH | NVDISP_C9_ADDR_VALID : 0U);
+}
+
 /* A connector ID and a serializer index are independent of the head.
  * Only adopt an unambiguous external DP owner; never detach a guessed SOR. */
 static bool ca_dp_route_matches(u32 ctrl, u32 head)
@@ -2575,13 +2615,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				/* Program the core window bounds the engine needs before
 				 * any window channel runs (nouveau corec57d_init()).
 				 * The batch is one notifier packet plus three packets per
-				 * window for all eight windows: 25 * 8 = 200 bytes.
-				 * C9+ splits the notifier address over two methods instead
-				 * of one ctxdma packet; the 200-byte reservation covers the
-				 * extra word. */
+				 * window for all eight windows, 25 * 8 bytes, and one
+				 * packet more on C9+, where the notifier address takes two. */
 				if (dev->notify_ready && dev->disp_bar0 &&
 				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
-							&dev->core_put, 200U)) {
+							&dev->core_put, 208U)) {
 					u32 b;
 					bool notifier_ok = true;
 
@@ -2602,16 +2640,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 							notifier_ok = false;
 						}
 					} else {
-						u64 addr = dev->notify_pb.dma_addr;
-
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
-								(u32)(addr >> 32));
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
-								((u32)addr & ~0xfU) |
-								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
-								NVDISP_C9_ADDR_VALID);
+						kms_push_notifier_addr_c9(dev, dev->notify_pb.dma_addr);
 					}
 					if (notifier_ok) {
 						for (b = 0; b < 8U; b++) {
@@ -4208,7 +4237,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				kms_audio_disable_head(dev, &dev->heads[i], false);
 				if (kms_head_needs_quiesce(&dev->heads[i])) {
 					need_quiesce = true;
-					if (kms_hw_detach_head_core(dev, (u32)i) == 0) {
+					if (kms_hw_detach_head_core(dev, (u32)i, false) == 0) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
 					} else if (dev->heads[i].hw_dsc_enabled &&
@@ -4303,6 +4332,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					pending_mask &= ~dpy_bit;
 				}
 			}
+			(void)kms_hdmi_drain_pending_disable(dev, 0U);
 			{
 				u32 root_st = 0xffffU;
 				u32 tries = 0;
@@ -4573,7 +4603,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	u32 connected_mask = 0;
 	u32 count = 0;
 	u32 head_mask;
-	u32 bit, dp_mask = 0, edp_mask = 0;
+	u32 bit, dp_mask = 0, edp_mask = 0, hdmi_mask = 0;
 	u32 sink_obs_gen[32];
 	bool probe_ok = false;
 
@@ -4738,6 +4768,8 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			dp_mask |= dpy_id;
 			if (c->type == NV_RS_KMS_CONN_EDP)
 				edp_mask |= dpy_id;
+		} else if (c->type == NV_RS_KMS_CONN_HDMI) {
+			hdmi_mask |= dpy_id;
 		}
 		count++;
 	}
@@ -4747,6 +4779,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		dev->has_physical_connectors = (count > 0);
 		WRITE_ONCE(dev->dp_dpy_mask, dp_mask);
 		WRITE_ONCE(dev->edp_dpy_mask, edp_mask);
+		dev->hdmi_dpy_mask = hdmi_mask;
 		dev->connector_probe_ok = true;
 		mutex_unlock(&dev->conn_probe_lock);
 	}
@@ -4792,6 +4825,16 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 							     sink_obs_gen[bit]);
 		}
 	}
+	if (probe_ok && dev->rm_disp_ready && hdmi_mask != 0U) {
+		for (bit = 0; bit < 32U; bit++) {
+			u32 id = 1U << bit;
+
+			if (hdmi_mask & id)
+				kms_hdmi_refresh_sink_caps_gsp(dev, id,
+							       (connected_mask & id) != 0U,
+							       sink_obs_gen[bit]);
+		}
+	}
 
 	/* Headless/VM virtual display fallback when no physical display connectors exist. */
 	if (count == 0) {
@@ -4827,18 +4870,22 @@ static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id
  * kms_dp_fetch_edid_war_locked, and kms_dp_edid_identity_matches_locked). When
  * hdr16_out is NULL, records Stock's EDID disableDpcdPowerOff WAR and 8-byte sink
  * identity on dev->dp_sink; when hdr16_out is non-NULL, copies the first 16 bytes
- * to hdr16_out without mutating dev->dp_sink directly. */
+ * to hdr16_out without mutating dev->dp_sink directly. When note_hdmi is true,
+ * also refreshes HDMI Forum SCDS sink caps under the same dp_aux_lock window. */
 static int kms_fetch_edid_rm_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u8 *buf, u32 buf_len, u32 min_len,
-				    u32 *out_len, u8 *hdr16_out)
+				    u32 *out_len, u8 *hdr16_out, bool note_hdmi)
 {
 	struct nv0073_specific_get_edid_v2_params *edid;
+	u32 hdmi_gen = 0U;
 	u32 st;
 	int rc = -ENODATA;
 
 	edid = kzalloc(sizeof(*edid), GFP_KERNEL);
 	if (!edid)
 		return -ENOMEM;
+	if (note_hdmi)
+		hdmi_gen = kms_hdmi_begin_edid_obs_locked(dev, dpy_id, buf_len);
 	edid->display_id = dpy_id;
 	edid->buffer_size = min_t(u32, buf_len, NV_RS_KMS_EDID_MAX_BYTES);
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
@@ -4847,6 +4894,10 @@ static int kms_fetch_edid_rm_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (st == 0U && edid->buffer_size >= min_len &&
 	    edid->buffer_size <= buf_len &&
 	    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES) {
+		if (hdmi_gen != 0U)
+			kms_hdmi_note_edid_locked(dev, dpy_id, edid->edid_buffer,
+						  edid->buffer_size, buf_len,
+						  hdmi_gen);
 		if (hdr16_out) {
 			if (edid->buffer_size >= 16U)
 				memcpy(hdr16_out, edid->edid_buffer, 16U);
@@ -4859,6 +4910,8 @@ static int kms_fetch_edid_rm_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (out_len)
 			*out_len = edid->buffer_size;
 		rc = 0;
+	} else if (hdmi_gen != 0U) {
+		kms_hdmi_note_edid_locked(dev, dpy_id, NULL, 0U, buf_len, hdmi_gen);
 	}
 	kfree(edid);
 	return rc;
@@ -4875,7 +4928,8 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
 		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-		rc = kms_fetch_edid_rm_locked(dev, dpy_id, buf, buf_len, 128U, out_len, NULL);
+		rc = kms_fetch_edid_rm_locked(dev, dpy_id, buf, buf_len, 128U,
+					      out_len, NULL, true);
 		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 		return rc;
 	}
@@ -6103,24 +6157,237 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 	return fallback;
 }
 
+/* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_SINK_CAPS (0x00730293, 12 bytes, REA
+ * _nv003229kms / _nv025547rm) so GSP-RM configures SCDC/scrambling (>340 MHz) and
+ * FRL limits from the sink's HF-VSDB/HF-SCDB before HDMI modeset. */
+static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       const struct nv_rs_kms_hdmi_sink *sink)
+{
+	u8 params[12];
+	u32 caps, st;
+	bool gpu_frl;
+
+	if (!dev || !dev->caps.is_gsp_rm || !dev->h_client ||
+	    !is_power_of_2(dpy_id))
+		return true;
+	gpu_frl = (dev->caps.core_channel_class >= 0xc67dU);
+	caps = kms_pack_hdmi_sink_caps(sink, gpu_frl);
+	memset(params, 0, sizeof(params));
+	/* +0x00 u32 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u32 caps */
+	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
+	memcpy(params + 8, &caps, sizeof(caps));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS,
+			    params, sizeof(params));
+	if (st != 0U) {
+		kms_fail(st, "HDMI sink caps (0x%x) for display 0x%x: RM status 0x%x",
+			 caps, dpy_id, st);
+		return false;
+	}
+	return true;
+}
+
+/* Validates the current (non-pending) HDMI sink snapshot against `tmds_hz` and
+ * publishes SET_HDMI_SINK_CAPS to GSP-RM while holding `kms_dp_aux_mutex`.
+ * Returns 0 on success, -EBUSY when a newer hotplug/connector observation is
+ * pending or arrives during publication, -EINVAL when sink caps disallow
+ * `tmds_hz`, and -EIO when RM refuses SET_HDMI_SINK_CAPS for a mode requiring
+ * >340 MHz scrambling or FRL. */
+static int kms_hdmi_validate_and_publish_locked(struct nv_rs_kms_device *dev,
+						u32 dpy_id, u64 tmds_hz,
+						u32 *out_gen)
+{
+	struct nv_rs_kms_hdmi_sink hdmi_sink;
+	u32 obs_gen = 0U;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if (!kms_hdmi_sink_load_current(dev, dpy_id, &hdmi_sink, &obs_gen)) {
+		kms_fail(0, "HDMI display 0x%x: sink observation pending, retry commit",
+			 dpy_id);
+		return -EBUSY;
+	}
+	if (tmds_hz != 0ULL &&
+	    !kms_hdmi_mode_allowed(&hdmi_sink, dev->caps.core_channel_class,
+				   tmds_hz)) {
+		kms_fail(0, "HDMI display 0x%x rejected: sink caps disallow tmds %llu Hz (scdc=%u max_tmds=%u MHz frl=%u)",
+			 dpy_id, (unsigned long long)tmds_hz,
+			 hdmi_sink.scdc_present ? 1U : 0U,
+			 hdmi_sink.max_tmds_mhz,
+			 hdmi_sink.max_frl_rate);
+		return -EINVAL;
+	}
+	if (hdmi_sink.probed) {
+		bool caps_ok = kms_set_hdmi_sink_caps_gsp(dev, dpy_id, &hdmi_sink);
+
+		/* Only modes > 340 MHz depend on RM accepting SCDC/scrambling/FRL caps;
+		 * standard HDMI 1.4 modes (<= 340 MHz) log the refusal and continue. */
+		if (!caps_ok && (tmds_hz == 0ULL || tmds_hz > KMS_HDMI_14_MAX_TMDS_HZ))
+			return -EIO;
+	}
+	if (!kms_hdmi_obs_gen_matches(dev, dpy_id, obs_gen)) {
+		kms_fail(0, "HDMI display 0x%x: sink observation changed during caps publish, retry commit",
+			 dpy_id);
+		return -EBUSY;
+	}
+	if (out_gen)
+		*out_gen = obs_gen;
+	return 0;
+}
+
+/* Pre-commit HDMI sink-caps gate run before head quiesce or audio teardown so
+ * a pending hotplug observation (-EBUSY), downgraded sink (-EINVAL), or RM
+ * refusal of required >340 MHz caps (-EIO) never mutes active outgoing audio. */
+static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				 u64 tmds_hz)
+{
+	int rc;
+
+	if (!dev || !dev->caps.is_gsp_rm || !dev->h_client ||
+	    !is_power_of_2(dpy_id))
+		return 0;
+	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	rc = kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz, NULL);
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+	return rc;
+}
+
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE (0x00730273, 12 bytes, REA
- * nvDpyUpdateHdmiPreModesetEvo) before Core modeset kickoff on HDMI connectors. */
-static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool enable)
+ * nvDpyUpdateHdmiPreModesetEvo). Returns 0 on success, -EINVAL on invalid
+ * arguments, or -EIO on RM refusal. */
+static int kms_set_hdmi_enable_rm(struct nv_rs_kms_device *dev, u32 dpy_id,
+				  bool enable)
 {
 	u8 params[12];
 	u32 st;
 
-	if (!dev || !dev->h_client || dpy_id == 0)
-		return;
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return -EINVAL;
 	memset(params, 0, sizeof(params));
 	/* +0x00 u8 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u8 enable */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	params[8] = enable ? 1U : 0U;
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
-	if (st != 0U)
+			    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE,
+			    params, sizeof(params));
+	if (st != 0U) {
 		kms_fail(st, "HDMI %s of display 0x%x: RM status 0x%x",
 			 enable ? "enable" : "disable", dpy_id, st);
+		return -EIO;
+	}
+	return 0;
+}
+
+static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+}
+
+static void kms_hdmi_rollback_disable_locked(struct nv_rs_kms_device *dev,
+					     u32 dpy_id, const char *reason,
+					     int rc)
+{
+	if (kms_set_hdmi_enable_rm(dev, dpy_id, false) != 0) {
+		dev->hdmi_pending_disable_mask |= dpy_id;
+		kms_fail(0, "HDMI display 0x%x: rollback disable failed (%s, rc=%d)",
+			 dpy_id, reason, rc);
+	} else {
+		dev->hdmi_pending_disable_mask &= ~dpy_id;
+	}
+}
+
+/* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE (0x00730273, 12 bytes, REA
+ * nvDpyUpdateHdmiPreModesetEvo) before Core modeset kickoff on HDMI connectors.
+ * On GSP-RM with a single displayId bit, acquires the per-display AUX mutex
+ * across snapshot/generation check, revalidation against `tmds_hz`,
+ * SET_HDMI_SINK_CAPS publication, SET_HDMI_ENABLE, and a post-enable
+ * observation-generation recheck. When `out_aux_held != NULL` and this call
+ * returns 0, keeps the AUX mutex held (`*out_aux_held = true`) so the caller
+ * can hold it through FRL training and the Core modeset kickoff before
+ * releasing it with `kms_hdmi_unlock_aux()`. Returns 0 on success, -EBUSY when
+ * a newer sink observation is pending or arrives during enable (rolling back
+ * SET_HDMI_ENABLE(0) and recording `hdmi_pending_disable_mask` if the rollback
+ * itself fails), -EINVAL when sink caps disallow `tmds_hz`, or -EIO on RM
+ * refusal. */
+static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+			       bool enable, u64 tmds_hz, bool *out_aux_held)
+{
+	int rc;
+
+	if (out_aux_held)
+		*out_aux_held = false;
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return -EINVAL;
+
+	if (enable && dev->caps.is_gsp_rm && is_power_of_2(dpy_id)) {
+		u32 obs_gen = 0U;
+
+		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+		rc = kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz,
+							  &obs_gen);
+		if (rc != 0) {
+			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+			return rc;
+		}
+		rc = kms_set_hdmi_enable_rm(dev, dpy_id, true);
+		if (rc != 0) {
+			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+			return rc;
+		}
+		if (!kms_hdmi_obs_gen_matches(dev, dpy_id, obs_gen)) {
+			kms_fail(0, "HDMI enable for display 0x%x aborted: sink observation changed during enable",
+				 dpy_id);
+			kms_hdmi_rollback_disable_locked(dev, dpy_id,
+							 "observation changed",
+							 -EBUSY);
+			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+			return -EBUSY;
+		}
+		dev->hdmi_pending_disable_mask &= ~dpy_id;
+		if (out_aux_held)
+			*out_aux_held = true;
+		else
+			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+		return 0;
+	}
+
+	if (!enable && dev->caps.is_gsp_rm && is_power_of_2(dpy_id)) {
+		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+		rc = kms_set_hdmi_enable_rm(dev, dpy_id, false);
+		if (rc == 0)
+			dev->hdmi_pending_disable_mask &= ~dpy_id;
+		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+		return rc;
+	}
+
+	rc = kms_set_hdmi_enable_rm(dev, dpy_id, enable);
+	if (rc == 0)
+		dev->hdmi_pending_disable_mask &= ~dpy_id;
+	return rc;
+}
+
+/* Retries any unconfirmed rollback SET_HDMI_ENABLE(0) recorded in
+ * `dev->hdmi_pending_disable_mask` (excluding `skip_dpy_mask`). Caller holds
+ * `dev->commit_lock` (or runs during final device teardown). */
+static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *dev,
+					   u32 skip_dpy_mask)
+{
+	u32 pending;
+	bool all_ok = true;
+	u32 bit;
+
+	if (!dev || !dev->h_client)
+		return true;
+	pending = dev->hdmi_pending_disable_mask & ~skip_dpy_mask;
+	for (bit = 0; bit < 32U && pending != 0U; bit++) {
+		u32 dpy = 1U << bit;
+
+		if (!(pending & dpy))
+			continue;
+		pending &= ~dpy;
+		if (kms_enable_hdmi_gsp(dev, dpy, false, 0ULL, NULL) != 0)
+			all_ok = false;
+	}
+	return all_ok;
 }
 
 /* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
@@ -6583,16 +6850,9 @@ static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u64
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
-	/* Effective 24bpp-equivalent pixel clock (`pclk * bpc / 8`) vs 4-lane FRL usable rate:
-	 * 4L@6G (~21.3G) ~880M, 4L@8G (~28.4G) ~1180M, 4L@10G (~35.5G) ~1480M, 4L@12G (~42.6G). */
-	if (eff_pclk_hz > 1480000000ULL)
-		frl_rate = 6U; /* 4 lanes @ 12 Gbps (48G) */
-	else if (eff_pclk_hz > 1180000000ULL)
-		frl_rate = 5U; /* 4 lanes @ 10 Gbps (40G) */
-	else if (eff_pclk_hz > 880000000ULL)
-		frl_rate = 4U; /* 4 lanes @ 8 Gbps (32G) */
-	else
-		frl_rate = 3U; /* 4 lanes @ 6 Gbps (24G) */
+	frl_rate = kms_hdmi_frl_required_rate(eff_pclk_hz);
+	if (frl_rate == 0U)
+		return false;
 	memset(params, 0, sizeof(params));
 	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 0x08, &frl_rate, sizeof(frl_rate));
@@ -6959,6 +7219,165 @@ static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
 		kms_dp_sink_make_fake(out);
 }
 
+static bool kms_hdmi_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
+				const struct nv_rs_kms_hdmi_sink *slot, u32 gen)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+
+	if (!dev || !slot || idx < 0 || gen == 0U)
+		return false;
+	mutex_lock(&dev->conn_probe_lock);
+	if (dev->dp_sink_gen[idx] != gen) {
+		mutex_unlock(&dev->conn_probe_lock);
+		return false;
+	}
+	mutex_lock(&nv_rs_dp_sink_lock);
+	dev->hdmi_sink[idx] = *slot;
+	dev->hdmi_sink_gen[idx] = gen;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	mutex_unlock(&dev->conn_probe_lock);
+	return true;
+}
+
+static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
+			       struct nv_rs_kms_hdmi_sink *out)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	if (!dev || idx < 0)
+		return;
+	mutex_lock(&nv_rs_dp_sink_lock);
+	*out = dev->hdmi_sink[idx];
+	mutex_unlock(&nv_rs_dp_sink_lock);
+}
+
+static bool kms_hdmi_sink_load_current(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       struct nv_rs_kms_hdmi_sink *out, u32 *out_gen)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	u32 cur_gen, stored_gen;
+
+	if (out)
+		memset(out, 0, sizeof(*out));
+	if (out_gen)
+		*out_gen = 0U;
+	if (!dev || !out || idx < 0)
+		return false;
+	mutex_lock(&dev->conn_probe_lock);
+	cur_gen = dev->dp_sink_gen[idx];
+	mutex_lock(&nv_rs_dp_sink_lock);
+	*out = dev->hdmi_sink[idx];
+	stored_gen = dev->hdmi_sink_gen[idx];
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	mutex_unlock(&dev->conn_probe_lock);
+	if (cur_gen != 0U && stored_gen != cur_gen)
+		return false;
+	if (out_gen)
+		*out_gen = cur_gen;
+	return true;
+}
+
+static bool kms_hdmi_obs_gen_matches(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 expected_gen)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	bool match;
+
+	if (!dev || idx < 0)
+		return false;
+	mutex_lock(&dev->conn_probe_lock);
+	match = (dev->dp_sink_gen[idx] == expected_gen);
+	mutex_unlock(&dev->conn_probe_lock);
+	return match;
+}
+
+static void kms_hdmi_refresh_sink_caps_locked(struct nv_rs_kms_device *dev,
+					      u32 dpy_id, bool connected,
+					      u32 gen)
+{
+	struct nv_rs_kms_hdmi_sink slot;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	memset(&slot, 0, sizeof(slot));
+	slot.probed = true;
+
+	if (connected && dev->rm_disp_ready && dev->h_client != 0U) {
+		struct nv0073_specific_get_edid_v2_params *edid;
+		u32 st;
+
+		edid = kzalloc(sizeof(*edid), GFP_KERNEL);
+		if (edid) {
+			edid->display_id = dpy_id;
+			edid->buffer_size = NV_RS_KMS_EDID_MAX_BYTES;
+			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+					    NV0073_CMD_SPECIFIC_GET_EDID_V2,
+					    edid, sizeof(*edid));
+			if (st == 0U && edid->buffer_size >= 128U &&
+			    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES)
+				kms_parse_hdmi_sink_caps_from_edid(edid->edid_buffer,
+								   edid->buffer_size,
+								   &slot);
+			kfree(edid);
+		}
+	}
+	if (kms_hdmi_sink_store(dev, dpy_id, &slot, gen))
+		(void)kms_set_hdmi_sink_caps_gsp(dev, dpy_id, &slot);
+}
+
+static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					   bool connected, u32 gen)
+{
+	if (!dev || !dev->caps.is_gsp_rm || !is_power_of_2(dpy_id))
+		return;
+	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	kms_hdmi_refresh_sink_caps_locked(dev, dpy_id, connected, gen);
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+}
+
+static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+					  u32 req_len)
+{
+	u32 gen = 0U;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	/* Short-buffer EDID requests may truncate CTA extension blocks; leave
+	 * dp_sink_gen untouched so they never invalidate a pending full refresh. */
+	if (!dev || !dev->caps.is_gsp_rm || !is_power_of_2(dpy_id) ||
+	    req_len < NV_RS_KMS_EDID_MAX_BYTES)
+		return 0U;
+	mutex_lock(&dev->conn_probe_lock);
+	if ((dev->hdmi_dpy_mask & dpy_id) != 0U)
+		gen = kms_dp_sink_bump_obs_locked(dev, __ffs(dpy_id));
+	mutex_unlock(&dev->conn_probe_lock);
+	return gen;
+}
+
+static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+				      const u8 *edid_buf, u32 edid_len, u32 req_len,
+				      u32 gen)
+{
+	struct nv_rs_kms_hdmi_sink slot;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if (!dev || !dev->caps.is_gsp_rm || !is_power_of_2(dpy_id) || gen == 0U)
+		return;
+	/* Do not overwrite full cached caps when a caller requested only a truncated slice
+	 * smaller than both NV_RS_KMS_EDID_MAX_BYTES and the EDID's declared block count. */
+	if (edid_buf && edid_len >= 128U &&
+	    req_len < NV_RS_KMS_EDID_MAX_BYTES &&
+	    req_len < (1U + (u32)edid_buf[0x7e]) * 128U)
+		return;
+	memset(&slot, 0, sizeof(slot));
+	slot.probed = true;
+	if (edid_buf && edid_len >= 128U)
+		kms_parse_hdmi_sink_caps_from_edid(edid_buf, edid_len, &slot);
+	if (kms_hdmi_sink_store(dev, dpy_id, &slot, gen))
+		(void)kms_set_hdmi_sink_caps_gsp(dev, dpy_id, &slot);
+}
+
 static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id,
 					const u8 *edid, u32 len)
 {
@@ -7247,7 +7666,7 @@ static bool kms_dp_fetch_edid_war_locked(struct nv_rs_kms_device *dev, u32 dpy_i
 	if (!dev->rm_disp_ready || !dev->has_physical_connectors)
 		return false;
 	if (kms_fetch_edid_rm_locked(dev, dpy_id, NULL, NV_RS_KMS_EDID_MAX_BYTES,
-				     12U, NULL, NULL) != 0)
+				     12U, NULL, NULL, false) != 0)
 		return false;
 	kms_dp_sink_load(dev, dpy_id, &sink);
 	return sink.edid_war_valid && sink.bypass_dpcd_off != 0U;
@@ -8704,8 +9123,10 @@ static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits until the update has latched, as stock's heads-off update does (nvEvoUpdateAndKickOff with
  * sync, 620.85.02 nvkms-evo.c), so scanout is confirmed quiesced before the caller touches DP sink DSC / GPU FEC link
- * controls or frees the display channels. -EBUSY may be tried again at once; -ETIMEDOUT has already waited 3 s. */
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
+ * controls or frees the display channels. -EBUSY may be tried again at once; -ETIMEDOUT has already waited 3 s.
+ * `audio_returns`: the mode set that follows turns this head's audio on again, so the sound device stays present
+ * (NV_ELD_PRE_MODESET in stock's nvHdmiDpEnableDisableAudio). */
+static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns)
 {
 	u32 hbase, win = head;
 	void __iomem *core_ctrl;
@@ -8726,10 +9147,10 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	if (!firmware_head)
 		kms_hw_detach_window(dev, head);
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U + 56U))
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U + KMS_CORE_SYNC_BYTES))
 		return -EBUSY;
 	/* Tear down head audio only after confirming Core ring space for detach. */
-	kms_audio_disable_head(dev, hs, false);
+	kms_audio_disable_head(dev, hs, audio_returns);
 	/* Detach the SOR as well: nouveau does it in
 	 * nv50_sor_atomic_disable() -> nv_encoder->update(..., NULL, ...)
 	 * -> SOR_SET_CONTROL = 0.  Leaving the SOR enabled keeps the output
@@ -8760,16 +9181,9 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
 	ca_independent_core_update(dev, head);
 	/* An empty push buffer only means that the engine took the methods. With the head still on, GSP-RM stalls when it
-	 * frees the window channel. No notifier: C9+ (the method differs), or a session without one.
+	 * frees the window channel. hw_channels_ready means that there is a notifier.
 	 * stock divergence SD-57: a lost notification is an error here; stock logs it and goes on. */
-	if (dev->notify_ready && !nvdisp_core_is_c9_plus(dev))
-		return kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U)) ? 0 : -ETIMEDOUT;
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_UPDATE, 0U);
-	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-	/* Ensure the window detach + Core UPDATE completes before disable/teardown
-	 * so DRM/DP never tear down scanout or link state while active. */
-	return nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ? 0 : -EBUSY;
+	return kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U)) ? 0 : -ETIMEDOUT;
 }
 
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
@@ -8823,11 +9237,16 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 	}
 }
 
-/* Quiesces any active compressed scanout or unconfirmed prior detach on `head`
- * (or another head still referencing `new_dpy_id`) before SOR/DP link controls
+static bool kms_audio_returns(const struct nv_rs_kms_head_state *hs, u32 dpy_id, bool eligible)
+{
+	return eligible && (hs->hw_audio_active ? hs->hw_audio_dpy_id : hs->hw_audio_cleanup_dpy_id) == dpy_id;
+}
+
+/* Turns off `head` and any other head still referencing `new_dpy_id`, if it is on or its
+ * prior detach is unconfirmed, before SOR/DP link controls
  * or sink DSC/FEC state are mutated. Returns 0 once safe to proceed. */
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
-					   u32 head, u32 new_dpy_id)
+					   u32 head, u32 new_dpy_id, bool audio_returns)
 {
 	u32 h;
 
@@ -8836,8 +9255,11 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 		if (h != head && oh->hw_dpy_id != new_dpy_id)
 			continue;
-		if (kms_head_needs_quiesce(oh)) {
-			int rc = kms_hw_detach_head_core(dev, h);
+		/* GSP-RM refuses to train the link of a head that is on (0xffff). Stock turns a DisplayPort head off in an
+		 * update of its own first (IsProposedModeSetStateOneApiHeadIncompatible, 620.85.02 nvkms-modeset.c).
+		 * stock divergence SD-2334: here this goes for every output. */
+		if (oh->hw_active || kms_head_needs_quiesce(oh)) {
+			int rc = kms_hw_detach_head_core(dev, h, kms_audio_returns(oh, new_dpy_id, audio_returns));
 
 			if (rc) {
 				oh->hw_detach_pending = true;
@@ -9055,7 +9477,7 @@ static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev,
 	if (!prev->edid_id_valid || !dev->rm_disp_ready || !dev->has_physical_connectors)
 		return true;
 	if (kms_fetch_edid_rm_locked(dev, dpy_id, NULL, NV_RS_KMS_EDID_MAX_BYTES,
-				     sizeof(hdr), NULL, hdr) != 0)
+				     sizeof(hdr), NULL, hdr, false) != 0)
 		return true;
 	kms_dp_sink_apply_edid(slot, hdr, sizeof(hdr));
 	return slot->edid_id_valid &&
@@ -9312,11 +9734,28 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev->rm_disp_ready || dev->h_client == 0U ||
 	    !dev->has_physical_connectors || dpy_id == 0U)
 		return 0;
+	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
+	if (connector_type == NV_RS_KMS_CONN_HDMI) {
+		struct nv_rs_kms_hdmi_sink hdmi_sink;
+
+		kms_hdmi_sink_load(dev, dpy_id, &hdmi_sink);
+		if (!kms_hdmi_mode_allowed(&hdmi_sink, dev->caps.core_channel_class,
+					   tmds_hz)) {
+			if (!is_10bpc)
+				kms_fail(0, "dpy 0x%x: HDMI sink rejects %ux%u tmds %llu Hz (scdc=%u max_tmds=%u MHz frl=%u)",
+					 dpy_id, mode->hdisplay, mode->vdisplay,
+					 (unsigned long long)tmds_hz,
+					 hdmi_sink.scdc_present ? 1U : 0U,
+					 hdmi_sink.max_tmds_mhz,
+					 hdmi_sink.max_frl_rate);
+			return -EINVAL;
+		}
+		return 0;
+	}
 	if (connector_type != NV_RS_KMS_CONN_DP &&
 	    connector_type != NV_RS_KMS_CONN_EDP)
 		return 0;
 
-	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
 		return 0;
@@ -9596,7 +10035,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
 	u32 crop_xy = 0U, crop_wh = 0U;
-	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
+	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, audio_returns;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -9618,17 +10057,22 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		bool prev_dsc = hs->hw_dsc_enabled;
 
 		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U &&
-		    hs->hw_pending_cleanup_dpy_mask != 0U) {
-			/* Failed first enable never started active scanout: retry pending audio
-			 * and DSC cleanup directly without detaching Core. */
+		    (hs->hw_pending_cleanup_dpy_mask != 0U ||
+		     dev->hdmi_pending_disable_mask != 0U)) {
+			/* Failed first enable never started active scanout: retry pending audio,
+			 * DSC, and HDMI rollback cleanup directly without detaching Core. */
+			bool dp_ok, hdmi_ok;
+
 			kms_audio_disable_head(dev, hs, false);
-			if (!kms_dp_drain_head_pending_mask(dev, hs, 0U))
+			dp_ok = kms_dp_drain_head_pending_mask(dev, hs, 0U);
+			hdmi_ok = kms_hdmi_drain_pending_disable(dev, 0U);
+			if (!dp_ok || !hdmi_ok)
 				return -EBUSY;
 			return 0;
 		}
 
 		if (!hs->hw_disable_cleanup_pending) {
-			int rc = kms_hw_detach_head_core(dev, head);
+			int rc = kms_hw_detach_head_core(dev, head, false);
 
 			if (rc) {
 				/* Detach is unconfirmed; force quiesce + full Core modeset if
@@ -9678,7 +10122,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = 0;
 		hs->hw_10bpc = false;
 		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
-		return kms_dp_drain_head_pending_mask(dev, hs, prev_dpy) ? 0 : -EBUSY;
+		{
+			bool dp_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
+			bool hdmi_ok = kms_hdmi_drain_pending_disable(dev, 0U);
+
+			return (dp_ok && hdmi_ok) ? 0 : -EBUSY;
+		}
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
@@ -9765,7 +10214,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 fallback_sor = (commit->sor_index < max_sors) ? commit->sor_index : (head % max_sors);
 		u32 sor;
 		u32 sor_proto;
-		bool link_ok = true;
+		int link_rc = 0;
+		bool hdmi_aux_held = false;
+		bool hdmi_enabled_by_commit = false;
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc),
@@ -9793,6 +10244,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
+			int pre_rc = kms_hdmi_precheck_gsp(dev, commit->dpy_id, tmds_hz);
+
+			if (pre_rc != 0)
+				return pre_rc;
+		}
 		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
 		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
 		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
@@ -9822,29 +10279,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (secondary_tile < 0)
 				return secondary_tile;
 		}
-		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id);
+		audio_returns = commit->audio_eld_len > 0U &&
+				(commit->connector_type == NV_RS_KMS_CONN_HDMI ||
+				 commit->connector_type == NV_RS_KMS_CONN_DP);
+		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id, audio_returns);
 		if (quiesce_rc)
 			return quiesce_rc;
-		/* GET catching PUT only confirms consumption of the boot detach. */
+		/* Only on CA7D. The detach has waited for its notifier; the pause stays until that has run on such a core. */
 		if (adopted)
 			msleep(40);
 		/* A detach may have turned the window off already. */
 		win_off = win_off && !hs->hw_win_off;
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
-		/* Tear down prior audio only after mode validation, Core quiesce, and
-		 * Core ring space checks succeed so a rejected/busy modeset never mutes
-		 * currently running audio. */
-		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U) {
-			u32 cur_dpy = hs->hw_audio_active ?
-				      hs->hw_audio_dpy_id :
-				      hs->hw_audio_cleanup_dpy_id;
-			bool will_reenable = cur_dpy == commit->dpy_id &&
-					     commit->audio_eld_len > 0U &&
-					     (commit->connector_type == NV_RS_KMS_CONN_HDMI ||
-					      commit->connector_type == NV_RS_KMS_CONN_DP);
-			kms_audio_disable_head(dev, hs, will_reenable);
-		}
+		/* The quiesce above stopped the audio of a running head. This retries what a failed RM control left, and
+		 * sends the PRE_MODESET ELD once more when the audio returns: its cleanup bit stays set until then. */
+		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U)
+			kms_audio_disable_head(dev, hs, kms_audio_returns(hs, commit->dpy_id, audio_returns));
 		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
 		if (commit->dpy_id != 0U)
 			kms_dp_clear_disconnected(dev, commit->dpy_id);
@@ -9864,40 +10315,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_disable_cleanup_pending = false;
 		}
 		(void)kms_dp_drain_head_pending_mask(dev, hs, commit->dpy_id);
+		(void)kms_hdmi_drain_pending_disable(dev, commit->dpy_id);
 		sor = kms_assign_sor_gsp(dev, commit->dpy_id, fallback_sor);
 		if (sor >= max_sors)
 			sor = fallback_sor;
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
 						      commit->connector_type, tmds_hz);
-		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
-			kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
-			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
-			    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
-				link_ok = false;
-		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
-			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
-			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
-			/* A passive dual-mode adapter carries TMDS over the physical DP port. */
-			link_ok = kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
-							sor_proto, m, pclk_hz, is_10bpc,
-							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
-		}
-		if (!link_ok) {
-			if (adopted)
-				ca_restore_boot(dev, head, &boot);
-			/* Any prior active/pending-detach compressed head was already quiesced
-			 * above; tear down any remaining pending sink/FEC cleanup for this display,
-			 * and keep its bit armed in hw_pending_cleanup_dpy_mask if rollback fails
-			 * without clobbering any other display still queued on this head. */
-			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-			hs->hw_active = false;
-			hs->hw_dsc_enabled = false;
-			hs->hw_10bpc = false;
-			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			return -EIO;
-		}
-		if (!hs->pending_dsc_plan.dsc_enabled &&
-		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
+		/* Tear down any stale DP DSC state on commit->dpy_id before the HDMI
+		 * branch acquires the per-display AUX mutex through Core kickoff. */
+		if (!(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
 				kms_dp_update_head_cleanup(hs, commit->dpy_id, 0U);
@@ -9909,14 +10335,57 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		}
-		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-						   hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
+			link_rc = kms_enable_hdmi_gsp(dev, commit->dpy_id, true, tmds_hz,
+						      &hdmi_aux_held);
+			if (link_rc == 0) {
+				hdmi_enabled_by_commit = true;
+				if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
+				    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
+					link_rc = -EIO;
+			}
+		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
+			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
+			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
+			/* A passive dual-mode adapter carries TMDS over the physical DP port. */
+			if (!kms_train_dp_link_gsp(dev, commit->dpy_id, sor, head,
+						   sor_proto, m, pclk_hz, is_10bpc,
+						   hs->hw_dsc_enabled, &hs->pending_dsc_plan))
+				link_rc = -EIO;
+		}
+		if (link_rc == 0 && !adopted &&
+		    !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
+					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U))
+			link_rc = -EBUSY;
+		if (link_rc != 0) {
+			if (hdmi_enabled_by_commit) {
+				if (hdmi_aux_held) {
+					kms_hdmi_rollback_disable_locked(dev, commit->dpy_id,
+									 "commit rollback",
+									 link_rc);
+				} else if (kms_enable_hdmi_gsp(dev, commit->dpy_id, false, 0ULL,
+							       NULL) != 0) {
+					dev->hdmi_pending_disable_mask |= commit->dpy_id;
+					kms_fail(0, "HDMI display 0x%x: rollback disable failed (rc=%d)",
+						 commit->dpy_id, link_rc);
+				}
+			}
+			if (hdmi_aux_held) {
+				kms_hdmi_unlock_aux(dev, commit->dpy_id);
+				hdmi_aux_held = false;
+			}
+			if (adopted)
+				ca_restore_boot(dev, head, &boot);
+			/* Any prior active/pending-detach compressed head was already quiesced
+			 * above; tear down any remaining pending sink/FEC cleanup for this display,
+			 * and keep its bit armed in hw_pending_cleanup_dpy_mask if rollback fails
+			 * without clobbering any other display still queued on this head. */
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
 			hs->hw_10bpc = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			return -EBUSY;
+			return link_rc;
 		}
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
@@ -10028,6 +10497,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		if (hdmi_aux_held) {
+			kms_hdmi_unlock_aux(dev, commit->dpy_id);
+			hdmi_aux_held = false;
+		}
 
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
@@ -10232,7 +10705,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 {
 	struct nv_rs_kms_head_state *hs;
 	void __iomem *wait_win_ctrl = NULL;
-	u32 wait_win_put = 0;
+	u32 wait_win_put = 0, i;
 	bool win_off;
 	int ret;
 
@@ -10248,6 +10721,11 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
 	win_off = hs->hw_win_off;
+	/* A detach keeps the sound device for the audio that this mode set turns on again. It has failed, so remove it. */
+	for (i = 0; ret < 0 && commit->enable && i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (!dev->heads[i].hw_audio_active && dev->heads[i].hw_audio_cleanup_mask != 0U)
+			kms_audio_disable_head(dev, &dev->heads[i], false);
+	}
 	if (ret == 0) {
 		mutex_lock(&nv_rs_kms_lock);
 		hs->active = commit->enable;
@@ -10347,25 +10825,30 @@ static bool kms_crc_notifier_done(u32 w)
 	return w & 1U;
 }
 
-/* Stock EvoUpdateAndKickOffWithNotifier(sync) on C3..C7 (nvEvoSetNotifierC3,
+/* Stock EvoUpdateAndKickOffWithNotifier(sync) (nvEvoSetNotifierC3,
  * nvEvoWaitForCompNotifierC3): mark the core notifier NOT_BEGUN, point SET_CONTEXT_DMA_NOTIFIER at
- * it with SET_NOTIFIER_CONTROL NOTIFY_ENABLE for this one update, kick off, wait for STATUS
+ * it (C9+: its address, which includes the slot) with SET_NOTIFIER_CONTROL NOTIFY_ENABLE for this one update, kick off, wait for STATUS
  * FINISHED, then put handle 0 back (HW bug 1945716). The push buffer draining only means the
  * engine took the methods; FINISHED means the update latched. As stock UpdateCoreC3, the update
  * writes both interlock words: the channel keeps them, and a window left interlocked by an earlier
- * update would hold this one back. Caller holds commit_lock and has made 56 bytes of ring room. */
+ * update would hold this one back. Caller holds commit_lock and has made KMS_CORE_SYNC_BYTES of ring room. */
 static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit)
 {
+	bool c9 = nvdisp_core_is_c9_plus(dev);
 	u32 slot = dev->notify_slot;
 	volatile u32 *notifier = (volatile u32 *)dev->notify_pb.cpu_va + slot * 4U;
 	bool finished;
 
 	WRITE_ONCE(notifier[0], 0U);
 	wmb();
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-			NV_KMS_H_SYNC_PB_CTX);
+	/* stock divergence SD-57: without stock's interrupt (MODE_WRITE_AWAKEN), as the wait below polls */
+	if (c9)
+		kms_push_notifier_addr_c9(dev, dev->notify_pb.dma_addr + slot * 16U);
+	else
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+				NV_KMS_H_SYNC_PB_CTX);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL,
-			NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE | (slot << 4));
+			NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE | (c9 ? 0U : slot << 4));
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_INTERLOCK_FLAGS, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_WINDOW_INTERLOCK_FLAGS, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0x1U);
@@ -10374,7 +10857,10 @@ static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long lim
 	/* This update may still finish later and must not pass for the next one (stock always uses slot 0). */
 	if (!finished)
 		dev->notify_slot = (slot + 1U) % NVDISP_NOTIFIER_SLOTS;
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER, 0U);
+	if (c9)
+		kms_push_notifier_addr_c9(dev, 0U);
+	else
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL, 0U);
 	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
 	return finished;
