@@ -2,12 +2,15 @@
 """Release one NVIDIA GPU from the original driver and restore it afterwards.
 
   status                 record every NVIDIA display function and its driver
+  health                 change nothing and open no GPU, but fail when AGENTS.md forbids GPU work now
   check <bdf>            change nothing, but refuse a GPU that `nvidia` does not have or could not get back
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
   restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
   restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
   cycle <bdf>            release then restore, as a recovery rehearsal
 
+`health` fails after a kernel oops in this boot, while an NVIDIA kernel task is blocked, and when either cannot be told.
+`check`, `release`, `restore` and `cycle` refuse for the same reasons.
 `release` refuses a GPU that has compute processes or allocated memory, or whose
 /dev/nvidia<minor> a process holds open (a monitor, nvidia-persistenced), and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
@@ -48,6 +51,11 @@ OLD_MARK_DIR = Path(__file__).resolve().parents[1] / "target/stage8b"
 # The lock of dev_reload.sh, one for the whole host, because nvidia_rs loads only once.
 HOST_LOCK = Path("/run/nv-rs-dev-reload.lock")
 LOCK_WAIT = 600  # seconds
+TAINTED = Path("/proc/sys/kernel/tainted")
+TAINT_DIE_BIT = 1 << 7  # the kernel has oopsed in this boot
+# What `timeout -k` returns when the time was over: 137 when it had to send SIGKILL. No GPU goes back to nvidia after that.
+# run_stage8b_locked.sh has the same two numbers.
+TIMED_OUT = (124, 137)
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -120,13 +128,23 @@ def refuse_override(bdf, fits=("nvidia",)):
         raise SystemExit(f"the driver_override of {bdf} is {wanted!r}, which is not from this run; it stays as it is")
 
 
-def refuse_rival(bdf, driver):
-    """For the restore after a teardown, whose run left the GPU without a driver and marked, and unloaded nvidia_rs."""
+def set_mark(bdf, token):
+    """Mark the GPU as dirty, or fail when it is marked already. `token` tells this run from every other one."""
+    with dirty_sentinel(bdf).open("x") as mark:
+        mark.write(f"{token}\n")
+
+
+def refuse_rival(bdf, driver, token):
+    """For the restore after a teardown, whose run left the GPU without a driver and marked it with `token`, and unloaded
+    nvidia_rs. The mark of any other run stays: nobody knows whether that one ended with a clean teardown."""
     if REPLACEMENT.exists() or driver is not None:
         raise SystemExit(f"nvidia_rs was loaded or {bdf} was bound again after the teardown (now: {driver}); "
                          "nothing was changed")
     if not dirty_sentinel(bdf).exists():
         raise SystemExit(f"{dirty_sentinel(bdf)} is missing, so this is not the end of a run; nothing was changed")
+    if dirty_sentinel(bdf).read_text() != f"{token}\n":
+        raise SystemExit(f"{dirty_sentinel(bdf)} is not the mark of this run; nothing was changed. "
+                         "Reboot before rebinding stock nvidia")
     refuse_override(bdf)
 
 
@@ -197,10 +215,9 @@ def stops_like_ctrl_c():
 
 
 def blocked_nvidia_task():
-    result = subprocess.run(["ps", "-eo", "stat,comm"], check=False, capture_output=True, text=True, timeout=15)
-    if result.returncode != 0:
-        detail = result.stderr.strip() or f"exit status {result.returncode}"
-        raise SystemExit(f"failed to inspect process list via ps ({detail}); refusing to touch /dev/nvidia*")
+    result = subprocess.run(["ps", "-eLo", "stat,comm"], check=False, capture_output=True, text=True, timeout=15)
+    if result.returncode != 0 or not result.stdout.strip():
+        raise OSError(f"ps lists no tasks: {result.stderr.strip() or f'exit status {result.returncode}'}")
     for line in result.stdout.splitlines():
         parts = line.split(None, 1)
         if len(parts) == 2 and parts[0].startswith("D") and ("nv_open_q" in parts[1] or "nvidia" in parts[1]):
@@ -208,10 +225,22 @@ def blocked_nvidia_task():
     return None
 
 
-def check_no_d_state():
-    task = blocked_nvidia_task()
-    if task:
-        raise SystemExit(f"D-state NVIDIA kernel task detected ({task}); refusing to touch /dev/nvidia*")
+def unhealthy():
+    """Why nothing may touch a GPU or the original driver now (AGENTS.md, machine safety rules), or None. A check that
+    fails counts as a reason."""
+    try:
+        tainted = int(TAINTED.read_text())
+        if tainted & TAINT_DIE_BIT:
+            return f"the kernel has oopsed in this boot (tainted={tainted})"
+        task = blocked_nvidia_task()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return f"cannot tell whether the kernel is healthy ({error})"
+    return f"D-state NVIDIA kernel task detected ({task})" if task else None
+
+
+def refuse_unhealthy():
+    if problem := unhealthy():
+        raise SystemExit(f"{problem}; refusing to touch /dev/nvidia*. Stop all GPU work")
 
 
 def smi(*query):
@@ -302,7 +331,7 @@ def with_stock(bdf, absent=None):
 
 
 def release(bdf, report):
-    check_no_d_state()
+    refuse_unhealthy()
     before = with_stock(bdf)
     refuse_replacement()
     row = smi_row(bdf)
@@ -331,7 +360,7 @@ def restore_group(bdfs, report):
     """Restore several GPUs that share nvidia_rs: unbind all of them, unload once, rebind each.
 
     Refuses, before touching anything, when a GPU outside the list still uses nvidia_rs."""
-    check_no_d_state()
+    refuse_unhealthy()
     before = functions()
     for bdf in bdfs:
         if before.get(bdf, "missing") not in (None, "nvidia", "nvidia_rs"):
@@ -372,12 +401,13 @@ def restore_group(bdfs, report):
         raise SystemExit("; ".join(failures))
 
 
-def restore(bdf, report, after_teardown=False):
+def restore(bdf, report, after_teardown=None):
     """`after_teardown`: for a run that took nvidia_rs off this GPU and unloaded it, under the lock and with its mark still
-    set. A driver or an nvidia_rs that is there now belongs to somebody else. So the bind is the only write, and the mark
-    stays when it is refused. The mark says that the teardown is not confirmed, not that the GPU has no driver: it is
-    gone before the bind and does not come back when the bind fails, so that a restore by hand can try again."""
-    check_no_d_state()
+    set. It is the token which that run wrote into the mark. A driver or an nvidia_rs that is there now belongs to somebody
+    else. So the bind is the only write, and the mark stays when it is refused. The mark says that the teardown is not
+    confirmed, not that the GPU has no driver: it is gone before the bind and does not come back when the bind fails, so
+    that a restore by hand can try again."""
+    refuse_unhealthy()
     # Shared with the report, so every failure below keeps the steps done so far.
     steps = report["restore_steps"] = []
     before = functions()
@@ -387,7 +417,7 @@ def restore(bdf, report, after_teardown=False):
     if current not in (None, "nvidia", "nvidia_rs"):
         raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
     if after_teardown:
-        refuse_rival(bdf, current)
+        refuse_rival(bdf, current, after_teardown)
     peers = []
     if REPLACEMENT.exists() and not after_teardown:
         # Inspect the driver's own bindings, including functions outside the
@@ -423,12 +453,12 @@ def restore(bdf, report, after_teardown=False):
         raise SystemExit(f"{bdf} is no longer available for restore: {current_bindings.get(bdf)}")
     override = DEVICES / bdf / "driver_override"
     if after_teardown:
-        refuse_rival(bdf, current_bindings[bdf])  # somebody can have been faster since the first look
+        refuse_rival(bdf, current_bindings[bdf], after_teardown)  # somebody can have been faster since the first look
     elif override.exists() and override.read_text().strip() not in ("", "(null)"):
         write(override, "\n")
         steps.append("cleared driver_override")
     if current_bindings[bdf] is None:
-        refuse_dirty(bdf, after_teardown)
+        refuse_dirty(bdf, bool(after_teardown))
         refuse_claim(bool(peers))  # the last look before the bind
         if after_teardown:
             dirty_sentinel(bdf).unlink()
@@ -450,22 +480,30 @@ def restore(bdf, report, after_teardown=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("action", choices=("status", "check", "release", "restore", "cycle"))
+    parser.add_argument("action", choices=("status", "health", "check", "release", "restore", "cycle"))
     parser.add_argument("bdf", nargs="*",
                         help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
     parser.add_argument("--lock-held", action="store_true",
                         help="only for the tools that hold the lock of this host already")
-    parser.add_argument("--after-teardown", action="store_true",
+    parser.add_argument("--after-teardown", metavar="TOKEN",
                         help="only for the tools that loaded nvidia_rs: restore one GPU after a clean teardown, take the "
-                             "dirty mark of that run away, and refuse when nvidia_rs is loaded again")
+                             "dirty mark of that run away, and refuse when nvidia_rs is loaded again or the mark does "
+                             "not have the TOKEN of that run")
     arguments = parser.parse_args(argv)
+    if arguments.after_teardown == "":
+        parser.error("--after-teardown needs the token of the run")
     if arguments.after_teardown and (arguments.action != "restore" or len(arguments.bdf) != 1 or not arguments.lock_held):
         parser.error("--after-teardown is for restore of one GPU with --lock-held")
     report = {"action": arguments.action, "kernel": os.uname().release,
               "replacement_loaded_before": REPLACEMENT.exists()}
     if arguments.action == "status":
         report["bindings"] = functions()
+    elif arguments.action == "health":
+        report["error"] = unhealthy()
+        report["passed"] = report["error"] is None
+        if not report["passed"]:
+            print(report["error"], file=sys.stderr)
     else:
         if os.geteuid() != 0:
             raise SystemExit("run with sudo")
@@ -485,11 +523,12 @@ def main(argv=None):
             if not arguments.lock_held:
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action != "release" else ():
-                refuse_dirty(name, arguments.after_teardown)
+                refuse_dirty(name, bool(arguments.after_teardown))
             if arguments.action in ("check", "cycle"):  # before the release: the GPU could not go back
                 refuse_replacement()
                 refuse_claim()
             if arguments.action == "check":
+                refuse_unhealthy()
                 with_stock(bdf, absent="missing")
                 refuse_override(bdf)  # cycle clears it
             if arguments.action in ("release", "cycle"):

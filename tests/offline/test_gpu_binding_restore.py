@@ -35,14 +35,15 @@ class RestoreTargetTests(unittest.TestCase):
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
                     rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=0, taken_by=None,
-                    in_rmmod=None, helper=None, core_arrives=False, override=None, stock_arrives=False):
+                    in_rmmod=None, helper=None, core_arrives=False, override=None, stock_arrives=False, mark="", unhealthy=None):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
         bdfs: the GPUs named on the command line (default: only the target).
         fail: (driver, "bind" or "unbind", GPU) writes that raise OSError.
         rmmod_timeout: rmmod does not return in time and the module stays loaded.
-        dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked.
+        dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked, `mark` what is in that file.
+        unhealthy: why nothing may touch a GPU now.
         lock_busy: seconds until another tool gives the lock of the host back. self.waited are the seconds that
         main() slept, self.lock_free tells if the lock is free afterwards, self.stderr is what main() said there.
         taken_by: the driver that the other tool binds to the target before it gives the lock back.
@@ -62,7 +63,7 @@ class RestoreTargetTests(unittest.TestCase):
             for path in (devices, stock, replacement):
                 path.mkdir(parents=True)
             if dirty:
-                (root / f"nv-rs-dirty-{dirty}").touch()
+                (root / f"nv-rs-dirty-{dirty}").write_text(mark)
             if module_loaded:
                 module.mkdir(parents=True)
             retention = root / "module" / dma_retention.NAME
@@ -174,7 +175,7 @@ class RestoreTargetTests(unittest.TestCase):
                                       time=SimpleNamespace(sleep=sleep, monotonic=lambda: self.waited)),
                   mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
                   mock.patch.object(Path, "read_text", read),
-                  mock.patch.object(gpu_binding, "blocked_nvidia_task", return_value=None),
+                  mock.patch.object(gpu_binding, "unhealthy", return_value=unhealthy),
                   mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}) as smi_row,
                   mock.patch.object(gpu_binding, "functions", look),
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
@@ -432,14 +433,57 @@ class RestoreTargetTests(unittest.TestCase):
                 if state != "free":
                     self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
 
-    after_teardown = ("--lock-held", "--after-teardown")
+    after_teardown = ("--lock-held", "--after-teardown", "this-run")
+
+    def test_only_the_mark_of_the_same_run_is_taken_away(self):
+        for mark in ("", "\n", "this-run", "this-run\n\n", " this-run\n", "this-ru\n", "this-run2\n", "other-run\n", "other-run\nthis-run\n"):
+            with self.subTest(mark=mark):
+                code, report, unloads, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target, mark=mark,
+                                                                options=self.after_teardown)
+                self.assertEqual((code, unloads, binds, self.writes, self.marked), (1, 0, 0, 0, True))
+                self.assertIn("is not the mark of this run", report["error"])
+        # Another run marks the GPU between the first look and the bind.
+        read, looks = gpu_binding.refuse_rival, []
+
+        def refuse_rival(bdf, *arguments):
+            looks.append(bdf)
+            if len(looks) == 2:
+                gpu_binding.dirty_sentinel(bdf).write_text("other-run\n")
+            read(bdf, *arguments)
+
+        with mock.patch.object(gpu_binding, "refuse_rival", refuse_rival):
+            code, report, _, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target, mark="this-run\n",
+                                                      options=self.after_teardown)
+        self.assertEqual((code, binds, self.writes, self.marked, len(looks)), (1, 0, 0, True, 2))
+
+    def test_mark_is_set_once_and_has_the_token(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "RUN_DIR", Path(td)):
+            gpu_binding.set_mark(self.target, "this-run")
+            self.assertEqual(gpu_binding.dirty_sentinel(self.target).read_text(), "this-run\n")
+            with self.assertRaises(FileExistsError):
+                gpu_binding.set_mark(self.target, "other-run")
+            self.assertEqual(gpu_binding.dirty_sentinel(self.target).read_text(), "this-run\n")
+
+    def test_unhealthy_host_stops_everything_that_touches_a_gpu(self):
+        for action, driver, options in (("check", "nvidia", ()), ("release", "nvidia", ()), ("cycle", "nvidia", ()),
+                                        ("restore", "nvidia_rs", ()), ("restore", None, self.after_teardown)):
+            with self.subTest(action=action, options=options):
+                dirty = self.target if options else None
+                code, report, unloads, binds = self.run_restore(
+                    driver, None, module_loaded=driver == "nvidia_rs", action=action, options=options, dirty=dirty,
+                    mark="this-run\n", unhealthy="the kernel has oopsed")
+                self.assertEqual((code, unloads, binds, self.writes, self.smi, self.marked), (1, 0, 0, 0, 0, bool(dirty)))
+                self.assertIn("the kernel has oopsed; refusing to touch", report["error"])
+        both = [self.target, self.peer]
+        code, _, unloads, _ = self.run_restore("nvidia_rs", "nvidia_rs", bdfs=both, unhealthy="the kernel has oopsed")
+        self.assertEqual((code, unloads, self.writes), (1, 0, 0))
 
     def test_failed_bind_after_a_teardown_can_be_tried_again_by_hand(self):
         # The teardown was clean, so the mark is gone before the bind and stays away. A refusal before that keeps it.
         for refused in (False, True):
             with self.subTest(refused=refused):
                 code, report, unloads, binds = self.run_restore(
-                    None, None, module_loaded=False, dirty=self.target, helper=int(refused),
+                    None, None, module_loaded=False, dirty=self.target, mark="this-run\n", helper=int(refused),
                     fail={("nvidia", "bind", self.target)}, options=self.after_teardown)
                 self.assertEqual((code, unloads, binds, self.writes), (1, 0, int(not refused), int(not refused)))
                 self.assertIn("is retained" if refused else "No such device", report["error"])
@@ -460,7 +504,7 @@ class RestoreTargetTests(unittest.TestCase):
     def test_restore_after_a_teardown_takes_the_mark_and_nothing_of_somebody_else(self):
         options = self.after_teardown
         for override in (None, "(null)", "nvidia"):  # the last one lets nvidia bind
-            code, report, unloads, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target,
+            code, report, unloads, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target, mark="this-run\n",
                                                             override=override, options=options)
             self.assertEqual((code, unloads, binds, self.writes, self.marked, self.override), (0, 0, 1, 1, False, override),
                              report["error"])
@@ -481,14 +525,15 @@ class RestoreTargetTests(unittest.TestCase):
                 with self.subTest(driver=driver, kwargs=kwargs, override=override):
                     if override is None and "driver_override" in said:
                         continue
-                    settings = {"peer_driver": None, "dirty": self.target, **kwargs, "override": override}
+                    settings = {"peer_driver": None, "dirty": self.target, "mark": "this-run\n", **kwargs, "override": override}
                     code, report, unloads, binds = self.run_restore(driver, options=options, **settings)
                     self.assertEqual((code, unloads, binds, self.unbinds, self.writes, self.smi), (1, 0, 0, 0, 0, 0))
                     self.assertEqual((self.marked, self.override), (bool(settings["dirty"]), override))
                     if override != "nvidia_rs":
                         self.assertIn(said, report["error"])
                     self.assertEqual(report["bindings_final"][self.target], "nvidia" if "stock_arrives" in kwargs else driver)
-        for argv in (["restore", self.target, "--after-teardown"], ["cycle", self.target, *options],
+        for argv in (["restore", self.target, "--after-teardown", "this-run"], ["restore", self.target, "--lock-held", "--after-teardown"],
+                     ["restore", self.target, "--lock-held", "--after-teardown", ""], ["cycle", self.target, *options],
                      ["restore", self.target, self.peer, *options]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
                 gpu_binding.main(argv)
@@ -590,7 +635,7 @@ class ReleaseOpenFileTests(unittest.TestCase):
                 (proc / "200/fd").write_text("not a directory")
             before, report = {self.target: "nvidia", self.peer: "nvidia"}, {}
             with (mock.patch.object(gpu_binding, "REPLACEMENT", root / "no-module"),
-                  mock.patch.object(gpu_binding, "check_no_d_state"),
+                  mock.patch.object(gpu_binding, "refuse_unhealthy"),
                   mock.patch.object(gpu_binding, "functions",
                                     side_effect=[before, {**before, self.target: None}]),
                   mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),

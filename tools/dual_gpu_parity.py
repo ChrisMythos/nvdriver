@@ -10,10 +10,11 @@ These two addresses are the defaults for a pair of V100. --stock-bdf and --rust-
 --gpu selects the model (see PROFILES). A pair of Tesla P100 needs all three and --no-rebind.
 
 Enforces all AGENTS.md safety rules:
-  - Health check (tainted + NO_D_STATE) before starting
+  - Health check before starting and at the end (no kernel oops in this boot, no blocked NVIDIA task)
   - Only the --rust-bdf GPU is ever unbound/bound to nvidia_rs
   - Fail-closed clean-unload gate (a V100 requires 4752001a 00000000 before rebinding stock nvidia,
     a P100 is never rebound: nvidia_rs logs no such confirmation for it)
+  - A suite that timed out on nvidia_rs ends the run: the GPU stays marked and does not go back to stock nvidia
   - Optional --no-rebind mode keeps that GPU dedicated to nvidia_rs across iterations
     so stock nvidia.ko never re-opens it (avoiding nv_open_q rebind crashes)
 """
@@ -26,17 +27,18 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
     from . import dma_retention
-    from .gpu_binding import (HOST_LOCK, blocked_nvidia_task, dirty_marks, dirty_sentinel,
-                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from .gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TAINTED, TIMED_OUT, dirty_marks, dirty_sentinel,
+                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, unhealthy)
 else:
     import dma_retention
-    from gpu_binding import (HOST_LOCK, blocked_nvidia_task, dirty_marks, dirty_sentinel,
-                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TAINTED, TIMED_OUT, dirty_marks, dirty_sentinel,
+                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, unhealthy)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -120,13 +122,13 @@ def sh_to_end(cmd: str, check: bool = True, note_after: float = 60) -> subproces
 
 
 def check_health() -> tuple[int, bool]:
-    taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
-    return taint, blocked_nvidia_task() is None
+    if problem := unhealthy():
+        print(f"UNHEALTHY: {problem}. Stop all GPU work")
+    return int(TAINTED.read_text()), problem is None
 
 
 CUDA_UUID_RE = re.compile(r"[0-9a-f]{32}")
 DMESG_TS_RE = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]")
-TAINT_DIE_BIT = 1 << 7
 
 
 def last_dmesg_timestamp(dmesg_text: str) -> float:
@@ -311,7 +313,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
 
     taint_before, healthy = check_health()
     if not healthy:
-        print("ABORT: D-state nvidia/nv_open_q task detected!")
+        print("ABORT: this host is not healthy!")
         return 1
     already_dirty = dirty_marks(rust_bdf)
     if already_dirty and not args.no_rebind:
@@ -353,14 +355,16 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     dmesg_ts = last_dmesg_timestamp(sh("sudo dmesg").stdout)
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
+    token = uuid.uuid4()  # the restore refuses the mark of any other run
+    take_mark_away = f"sudo sh -c 'grep -qxF {token} \"$0\" && rm \"$0\"' {sentinel}"
     try:
         if sentinel not in already_dirty:
-            sh_to_end(f"sudo touch {sentinel}")
+            sh_to_end(f"sudo sh -c 'set -C; echo {token} > \"$0\"' {sentinel}")  # fails when the file exists
         if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
             sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf} --lock-held")
     except BaseException:
         if not already_dirty:  # nvidia_rs was not loaded
-            sh_to_end(f"sudo rm -f {sentinel}", check=False)
+            sh_to_end(take_mark_away, check=False)
         raise
     strace_out = OUT_DIR / "dual-gpu-parity.strace"
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
@@ -401,21 +405,26 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     dmesg_out.write_text(dmesg_text)
 
     clean_unload = unload_confirmed(dmesg_text, rust_bdf, profile.unload_note) if profile.unload_note else None
-    if args.no_rebind and clean_unload and cleanup_ok and not already_dirty:  # else the restore takes the mark away
-        sh_to_end(f"sudo rm {sentinel}")
+    # A command that timed out is a stop signal (AGENTS.md), whatever the driver logged.
+    timed_out = rust_proc.returncode in TIMED_OUT
+    # Without --no-rebind the restore takes the mark away.
+    if args.no_rebind and clean_unload and cleanup_ok and not timed_out and not already_dirty:
+        sh_to_end(take_mark_away)
     post_base_out = "skipped (--no-rebind)"
     if args.no_rebind:
         if not clean_unload:
             print(f"NOTE: clean GR unload marker not seen (marked {sentinel}); keeping {rust_bdf} unbound from stock nvidia.")
     else:
-        if not clean_unload or not cleanup_ok:
+        if not clean_unload or not cleanup_ok or timed_out:
             if not clean_unload:
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: clean GR unload ({profile.unload_note}) NOT observed!")
             if not cleanup_ok:
                 print("UNSAFE TO REBIND STOCK NVIDIA: teardown failed!")
+            if timed_out:
+                print(f"UNSAFE TO REBIND STOCK NVIDIA: the suite timed out on nvidia_rs (rc={rust_proc.returncode}). Stop all GPU work!")
             print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held --after-teardown")
+        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held --after-teardown {token}")
         post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {cubin} {rust_bdf} 317866785").stdout.strip()
     taint_after, healthy_after = check_health()
     no_new_oops = not has_new_oops_taint(taint_before, taint_after)

@@ -4,10 +4,10 @@
 This is replacement-driver hardware execution. It releases the GPU from the
 original driver, loads nvidia_rs for that one function with the read-only
 register inventory enabled, opens its device node once, unloads the module and
-rebinds the GPU to the original driver. The restore step always runs, with three
-exceptions. If nvidia_rs could not be taken off the GPU and unloaded, or a PCI claim
-is retained, the GPU may still do DMA for it: the original driver does not get it back
-in this boot. If the release was refused before it changed anything, the GPU stays
+rebinds the GPU to the original driver. The restore step always runs, with four
+exceptions. If a command timed out after the release, the GPU stays without the
+original driver in this boot. The same holds if nvidia_rs could not be taken off the
+GPU and unloaded, or a PCI claim is retained: the GPU may still do DMA for it. If the release was refused before it changed anything, the GPU stays
 as it was, with its driver_override. If the release failed without a readable
 report, nobody knows whether it changed anything: the tool then leaves the GPU
 alone and says how to restore it by hand.
@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 
 import arch_gate
 import dma_retention
@@ -148,7 +149,7 @@ def run(*command, json_report=False, timeout=300):
 
 def binding(action):
     return run(sys.executable, str(BINDING), action, bdf, "--lock-held",
-               *(["--after-teardown"] if action == "restore" else []), json_report=True, timeout=900)
+               *(["--after-teardown", token] if action == "restore" else []), json_report=True, timeout=900)
 
 
 def driver():
@@ -230,7 +231,7 @@ gpu_binding.refuse_dirty(bdf)
 gpu_binding.refuse_replacement()
 gpu_binding.refuse_claim()
 gpu_binding.refuse_override(bdf, fits=())  # insmod alone has to bind nvidia_rs, so "nvidia" is in the way as well
-mark = gpu_binding.dirty_sentinel(bdf)
+mark, token = gpu_binding.dirty_sentinel(bdf), str(uuid.uuid4())
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.
 FIRMWARE = ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw"
@@ -255,8 +256,9 @@ except OSError as error:
 failure = None
 loaded = []
 released = None  # not known yet
+timed_out = False
 # The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
-mark.touch(exist_ok=False)
+gpu_binding.set_mark(bdf, token)
 try:
     step = binding("release")
     report["steps"].append(step)
@@ -320,11 +322,14 @@ try:
         raise RuntimeError(f"unexpected first open result {report['first_open']}")
 except Exception as error:  # the restore below must still run
     failure = str(error)
+    timed_out = isinstance(error, subprocess.TimeoutExpired)
 finally:
     unresolved = None
     if released:
         with gpu_binding.no_interrupt():
             unresolved = teardown(loaded)
+            if unresolved is None and timed_out:  # a stop signal (AGENTS.md)
+                unresolved = "a command timed out"
             if unresolved is None:
                 try:
                     step = binding("restore")

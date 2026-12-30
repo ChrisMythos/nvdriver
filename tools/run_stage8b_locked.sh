@@ -31,14 +31,6 @@ mkdir -p "$OUT_DIR"
 DMESG_OUT="$OUT_DIR/stage8b-${TAG}.dmesg"
 STRACE_OUT="$OUT_DIR/stage8b-${TAG}.strace"
 
-echo "=== HEALTH CHECK ==="
-TAINT_BEFORE=$(cat /proc/sys/kernel/tainted)
-echo "tainted=$TAINT_BEFORE"
-if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
-    echo "ABORT: D-state nvidia/nv_open_q task detected; refusing to touch GPUs."
-    exit 1
-fi
-echo "NO_D_STATE"
 # nvidia_rs.ko imports from the helper module, and insmod by path resolves no dependencies.
 for ko in kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko; do
     [ -f "$ko" ] || { echo "ABORT: $ko is missing, build it first"; exit 1; }
@@ -48,8 +40,12 @@ done
 helper_free() {
     helper=$(python3 tools/dma_retention.py /sys/module/nvidia_rs_dma_retention) && [ "$helper" = free ]
 }
-# An unclean unload or a retained PCI claim of an earlier run would keep the GPU from going back to stock nvidia.
+echo "=== HEALTH CHECK ==="
+echo "tainted=$(cat /proc/sys/kernel/tainted)"
+# Refuses after a kernel oops, with a blocked NVIDIA task and when it cannot tell. An unclean unload or a retained PCI claim
+# of an earlier run would keep the GPU from going back to stock nvidia.
 root python3 tools/gpu_binding.py check "$BDF" --lock-held >/dev/null
+echo "HEALTHY"
 
 echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
@@ -64,16 +60,18 @@ esac
 # The GPU counts as dirty from here until a clean unload, so that a run which breaks off leaves the mark.
 # This is dirty_sentinel() of gpu_binding.py, whose restore refuses the GPU while the file exists. A reboot clears it.
 MARK="/run/nv-rs-dirty-$BDF"
-# Refuses an nvidia_rs that somebody else loaded meanwhile, and takes the mark away right before the bind.
+TOKEN=$(cat /proc/sys/kernel/random/uuid)  # in the mark, so that nobody takes the mark of another run for that of this one
+# Refuses an nvidia_rs that somebody else loaded meanwhile and a mark without this token, and takes the mark away right
+# before the bind.
 give_back() {
-    root python3 tools/gpu_binding.py restore "$BDF" --lock-held --after-teardown >/dev/null
+    root python3 tools/gpu_binding.py restore "$BDF" --lock-held --after-teardown "$TOKEN" >/dev/null
 }
 # From here on Ctrl-C and the like wait until the GPU is back with stock nvidia or the run has failed.
 STOP=
 trap 'STOP=130' INT
 trap 'STOP=143' TERM
 trap 'STOP=129' HUP
-root sh -c 'set -C; : > "$1"' sh "$MARK"  # fails when the file exists, so the mark is from this run
+root sh -c 'set -C; printf "%s\n" "$2" > "$1"' sh "$MARK" "$TOKEN"  # fails when the file exists, so the mark is from this run
 root python3 tools/gpu_binding.py release "$BDF" --lock-held >/dev/null || { root rm "$MARK"; exit 1; }
 if [ -n "$STOP" ]; then
     give_back
@@ -165,6 +163,16 @@ log_of_this_run() {
 }
 to_end log_of_this_run
 
+# A command that timed out is a stop signal (AGENTS.md), whatever the driver logged: no stock nvidia and no baseline after
+# it. The teardown above was still right, because the workload was over and nvidia_rs could go on with DMA. These are
+# TIMED_OUT of gpu_binding.py: 137 is "timeout -k" that had to kill.
+case "$HELLO_RC" in
+    124 | 137)
+        echo "STOPPED: the workload timed out (HELLO_RC=$HELLO_RC). Leaving $BDF unbound, see $DMESG_OUT."
+        echo "$MARK keeps gpu_binding.py from giving $BDF back to stock nvidia before a reboot. Stop all GPU work."
+        exit 2 ;;
+esac
+
 echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 to_end grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
@@ -190,11 +198,10 @@ fi
 echo "=== REBIND STOCK NVIDIA & POST-RUN BASELINE ==="
 give_back
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
-TAINT_AFTER=$(cat /proc/sys/kernel/tainted)
-echo "tainted=$TAINT_AFTER"
-if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
-    echo "WARNING: D-state nvidia/nv_open_q task detected after restore!"
+echo "tainted=$(cat /proc/sys/kernel/tainted)"
+if ! root python3 tools/gpu_binding.py health >/dev/null; then
+    echo "WARNING: this host is not healthy after the restore. Stop all GPU work."
     exit 3
 fi
-echo "NO_D_STATE"
+echo "HEALTHY"
 exit "${STOP:-$HELLO_RC}"
