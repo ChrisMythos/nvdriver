@@ -1743,6 +1743,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (cap > 8) { memcpy(out, "VIRTUAL", 8); return 7; }
         return 0;
     }
+    /* Host-fixture exception (AGENTS.md §4): this harness compiles the driver and mock as separate
+     * translation units so it needs an external linker symbol and NULL-guards out, unlike the inline
+     * VM macro in tests/vm/_nvkms_test_stubs.py. */
     u8 nv_rs_nvkms_edid_sync_limits(const u8 *e, u32 l, u32 out[4]) {
         (void)e; (void)l;
         if (out) memset(out, 0, 4u * sizeof(u32));
