@@ -169,7 +169,7 @@ class RestoreTargetTests(unittest.TestCase):
                     code = gpu_binding.main([action, *bdfs, *options])
                 finally:
                     self.lock_free, self.stderr = lock_is_free(), err.getvalue()
-            self.writes = write.call_count
+            self.writes, self.marked = write.call_count, (root / f"nv-rs-dirty-{self.target}").exists()
             binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
             return code, json.loads(out.getvalue()), rmmod.call_count, binds
 
@@ -415,14 +415,41 @@ class RestoreTargetTests(unittest.TestCase):
                 if state != "free":
                     self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
 
+    def test_restore_after_a_teardown_takes_the_mark_and_nothing_of_somebody_else(self):
+        options = ["--lock-held", "--after-teardown"]
+        code, report, unloads, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target, options=options)
+        self.assertEqual((code, unloads, binds, self.marked), (0, 0, 1, False), report["error"])
+        for driver, kwargs, said in (
+                # Another tool loaded nvidia_rs right after the teardown, for this GPU or another one.
+                ("nvidia_rs", {}, "after the teardown (now: nvidia_rs)"), (None, {}, "after the teardown (now: None)"),
+                (None, {"peer_driver": "nvidia_rs"}, "after the teardown"), ("vfio-pci", {"module_loaded": False}, "is held by"),
+                (None, {"module_loaded": False, "helper": 1}, "is retained"),
+                (None, {"module_loaded": False, "helper": 0, "core_arrives": True}, "is unknown")):
+            with self.subTest(driver=driver, kwargs=kwargs):
+                code, report, unloads, binds = self.run_restore(driver, kwargs.pop("peer_driver", None), dirty=self.target,
+                                                                options=options, **kwargs)
+                self.assertEqual((code, unloads, binds, self.unbinds, self.writes, self.marked), (1, 0, 0, 0, 0, True))
+                self.assertIn(said, report["error"])
+                self.assertEqual(report["bindings_final"][self.target], driver)
+        # Without its mark this is not the end of such a run.
+        code, _, unloads, binds = self.run_restore(None, None, module_loaded=False, options=options)
+        self.assertEqual((code, unloads, binds), (1, 0, 0))
+        for argv in (["restore", self.target, "--after-teardown"], ["cycle", self.target, *options],
+                     ["restore", self.target, self.peer, *options]):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                gpu_binding.main(argv)
+            self.assertEqual(stop.exception.code, 2)
+
     def test_cycle_and_check_refuse_a_claim_before_the_release(self):
         for action in ("cycle", "check"):
-            for helper, loaded, state in ((1, False, "retained"), ("?", False, "unknown"), (2, True, "retained")):
+            for helper, loaded, said in ((1, False, "the state of nvidia_rs_dma_retention is retained"),
+                                         ("?", False, "the state of nvidia_rs_dma_retention is unknown"),
+                                         (1, True, "nvidia_rs is already loaded"), (2, True, "nvidia_rs is already loaded")):
                 with self.subTest(action=action, helper=helper):
                     code, report, unloads, binds = self.run_restore("nvidia", None, module_loaded=loaded, helper=helper,
                                                                     action=action)
                     self.assertEqual((code, unloads, binds, self.unbinds, self.writes), (1, 0, 0, 0, 0))
-                    self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
+                    self.assertIn(said, report["error"])
                     self.assertNotIn("released", report)
                     self.assertEqual(report["bindings_final"][self.target], "nvidia")
         # check also knows the marks, and changes nothing when all is well.

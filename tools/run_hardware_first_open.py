@@ -147,7 +147,8 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    return run(sys.executable, str(BINDING), action, bdf, "--lock-held", json_report=True, timeout=900)
+    return run(sys.executable, str(BINDING), action, bdf, "--lock-held",
+               *(["--after-teardown"] if action == "restore" else []), json_report=True, timeout=900)
 
 
 def driver():
@@ -167,7 +168,7 @@ def kernel_log():
 
 
 def teardown(owned):
-    """Take nvidia_rs off the GPU, unload the modules in `owned` and take the dirty mark off again.
+    """Take nvidia_rs off the GPU and unload the modules in `owned`.
 
     An nvidia_rs that this run did not load belongs to somebody else: then nothing is changed.
     Returns why the original driver must not get the GPU back, or None when nothing speaks against it."""
@@ -191,7 +192,6 @@ def teardown(owned):
         helper = dma_retention.state()
         if helper != "free":
             return f"the state of {dma_retention.NAME} is {helper}"
-        mark.unlink()
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"the teardown broke off ({error})"
     return None
@@ -225,6 +225,7 @@ report["module_parameters"] = extra
 # Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
 gpu_binding.lock_host()
 gpu_binding.refuse_dirty(bdf)
+gpu_binding.refuse_replacement()
 gpu_binding.refuse_claim()
 mark = gpu_binding.dirty_sentinel(bdf)
 # The firmware container is data copied from the user's own driver. Install it
@@ -251,7 +252,7 @@ except OSError as error:
 failure = None
 loaded = []
 released = None  # not known yet
-# The GPU counts as dirty from here until a clean teardown, so that a run which is killed leaves the mark.
+# The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
 mark.touch(exist_ok=False)
 try:
     step = binding("release")
@@ -321,6 +322,14 @@ finally:
     if released:
         with gpu_binding.no_interrupt():
             unresolved = teardown(loaded)
+            if unresolved is None:
+                try:
+                    step = binding("restore")
+                except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
+                    step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
+                report["steps"].append(step)
+                if step["exit_code"] != 0 and failure is None:
+                    failure = "restore failed"
     else:
         mark.unlink(missing_ok=True)  # nvidia_rs was not loaded
     if unresolved:
@@ -328,14 +337,6 @@ finally:
                    f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
         failure = f"{failure}; {message}" if failure else message
-    elif released:
-        try:
-            step = binding("restore")
-        except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
-            step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
-        report["steps"].append(step)
-        if step["exit_code"] != 0 and failure is None:
-            failure = "restore failed"
     elif released is None:
         # The release was killed, crashed or timed out. A restore clears a driver_override, also
         # on a GPU that was never released, so that is left to the operator.

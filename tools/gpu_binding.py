@@ -2,7 +2,7 @@
 """Release one NVIDIA GPU from the original driver and restore it afterwards.
 
   status                 record every NVIDIA display function and its driver
-  check <bdf>            change nothing, but refuse like cycle when the GPU could not go back to `nvidia`
+  check <bdf>            change nothing, but refuse when the GPU could not be released or not go back to `nvidia`
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
   restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
   restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
@@ -91,8 +91,9 @@ def dirty_marks(bdf):
     return marks
 
 
-def refuse_dirty(bdf):
-    if marks := dirty_marks(bdf):
+def refuse_dirty(bdf, own_mark=False):
+    """`own_mark`: the mark in /run is that of the run which gives the GPU back now, so only an older one counts."""
+    if marks := [mark for mark in dirty_marks(bdf) if not own_mark or mark != dirty_sentinel(bdf)]:
         raise SystemExit(f"{bdf} had an unclean GR unload in this boot ({marks[0]}); "
                          "reboot before rebinding stock nvidia")
 
@@ -105,6 +106,11 @@ def refuse_claim(nvidia_rs_stays=False):
     if helper != "free":
         raise SystemExit(f"the state of {dma_retention.NAME} is {helper}, so a GPU may still do DMA for nvidia_rs; "
                          "reboot before rebinding stock nvidia")
+
+
+def refuse_replacement():
+    if REPLACEMENT.exists():
+        raise SystemExit("nvidia_rs is already loaded; restore first")
 
 
 def lock_host(restore=()):
@@ -256,8 +262,7 @@ def release(bdf, report):
     before = functions()
     if before.get(bdf) != "nvidia":
         raise SystemExit(f"{bdf} is bound to {before.get(bdf)}, not the original driver")
-    if REPLACEMENT.exists():
-        raise SystemExit("nvidia_rs is already loaded; restore first")
+    refuse_replacement()
     row = smi_row(bdf)
     if row is None:
         raise SystemExit(f"nvidia-smi does not list {bdf}")
@@ -325,7 +330,9 @@ def restore_group(bdfs, report):
         raise SystemExit("; ".join(failures))
 
 
-def restore(bdf, report):
+def restore(bdf, report, after_teardown=False):
+    """`after_teardown`: for a run that took nvidia_rs off this GPU and unloaded it, under the lock and with its mark still
+    set. An nvidia_rs that is there now belongs to somebody else, so nothing is unbound or unloaded."""
     check_no_d_state()
     # Shared with the report, so every failure below keeps the steps done so far.
     steps = report["restore_steps"] = []
@@ -335,8 +342,11 @@ def restore(bdf, report):
     current = before[bdf]
     if current not in (None, "nvidia", "nvidia_rs"):
         raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
+    if after_teardown and (REPLACEMENT.exists() or current is not None):
+        raise SystemExit(f"nvidia_rs was loaded or {bdf} was bound again after the teardown (now: {current}); "
+                         "nothing was changed")
     peers = []
-    if REPLACEMENT.exists():
+    if REPLACEMENT.exists() and not after_teardown:
         # Inspect the driver's own bindings, including functions outside the
         # display-class inventory, before any module-wide removal.
         try:
@@ -373,8 +383,10 @@ def restore(bdf, report):
         write(override, "\n")
         steps.append("cleared driver_override")
     if current_bindings[bdf] is None:
-        refuse_dirty(bdf)
+        refuse_dirty(bdf, after_teardown)
         refuse_claim(bool(peers))  # the last look before the bind
+        if after_teardown:
+            dirty_sentinel(bdf).unlink()
         write(ORIGINAL / "bind", bdf)
         steps.append("bound to nvidia")
     row = None
@@ -399,7 +411,12 @@ def main(argv=None):
     parser.add_argument("--report")
     parser.add_argument("--lock-held", action="store_true",
                         help="only for the tools that hold the lock of this host already")
+    parser.add_argument("--after-teardown", action="store_true",
+                        help="only for the tools that loaded nvidia_rs: restore one GPU after a clean teardown, take the "
+                             "dirty mark of that run away, and refuse when nvidia_rs is loaded again")
     arguments = parser.parse_args(argv)
+    if arguments.after_teardown and (arguments.action != "restore" or len(arguments.bdf) != 1 or not arguments.lock_held):
+        parser.error("--after-teardown is for restore of one GPU with --lock-held")
     report = {"action": arguments.action, "kernel": os.uname().release,
               "replacement_loaded_before": REPLACEMENT.exists()}
     if arguments.action == "status":
@@ -423,15 +440,16 @@ def main(argv=None):
             if not arguments.lock_held:
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action != "release" else ():
-                refuse_dirty(name)
-            if arguments.action in ("check", "cycle"):
-                refuse_claim(REPLACEMENT.exists())  # before the release: the GPU could not go back
+                refuse_dirty(name, arguments.after_teardown)
+            if arguments.action in ("check", "cycle"):  # before the release: the GPU could not go back
+                refuse_replacement()
+                refuse_claim()
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)
             if len(arguments.bdf) > 1:
                 restore_group(arguments.bdf, report)
             elif arguments.action in ("restore", "cycle"):
-                restore(bdf, report)
+                restore(bdf, report, arguments.after_teardown)
         except (SystemExit, OSError, subprocess.TimeoutExpired) as error:
             failure = str(error) or type(error).__name__
             print(failure, file=sys.stderr)  # run_stage8b.sh does not show the report

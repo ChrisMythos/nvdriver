@@ -84,6 +84,11 @@ def host_lock() -> subprocess.Popen:
     return holder
 
 
+def has_lock(holder: subprocess.Popen) -> bool:
+    """Wait for the answer of host_lock()."""
+    return holder.stdout.readline() == "locked\n"
+
+
 def pci_device_id(bdf: str) -> str | None:
     try:
         return Path(f"/sys/bus/pci/devices/{bdf}/device").read_text().strip()
@@ -285,7 +290,7 @@ def main() -> int:
         if signal.getsignal(stop) == signal.SIG_DFL:
             signal.signal(stop, signal.default_int_handler)
     with host_lock() as lock:
-        if lock.stdout.readline() != "locked\n":
+        if not has_lock(lock):
             print(LOCK_BUSY)
             return 1
         return run_parity(args, profile, stock_bdf, rust_bdf)
@@ -397,7 +402,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     dmesg_out.write_text(dmesg_text)
 
     clean_unload = unload_confirmed(dmesg_text, rust_bdf, profile.unload_note) if profile.unload_note else None
-    if clean_unload and cleanup_ok and not already_dirty:
+    if args.no_rebind and clean_unload and cleanup_ok and not already_dirty:  # else the restore takes the mark away
         sh_to_end(f"sudo rm {sentinel}")
     post_base_out = "skipped (--no-rebind)"
     if args.no_rebind:
@@ -411,7 +416,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
                 print("UNSAFE TO REBIND STOCK NVIDIA: teardown failed!")
             print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held")
+        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held --after-teardown")
         post_base_out = sh(f"timeout 20 {ROOT}/target/hardware-hello/native-hello {cubin} {rust_bdf} 317866785").stdout.strip()
     taint_after, healthy_after = check_health()
     no_new_oops = not has_new_oops_taint(taint_before, taint_after)

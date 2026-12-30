@@ -116,8 +116,8 @@ class FirstOpenVerdict(unittest.TestCase):
                     state['claim'] = state['claim'] or claim == 'unbind'
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
-                self.assertEqual(command[4:], ['--lock-held'])
-                self.assertEqual((self.locked, bool(self.marks)), (True, command[2] == 'release'))
+                self.assertEqual(command[4:], ['--lock-held', *(['--after-teardown'] if command[2] == 'restore' else [])])
+                self.assertEqual((self.locked, self.marks), (True, {mark}))
                 self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
                 rc = int(bool(restore_error) and command[2] == 'restore')
                 output = '{}'
@@ -129,6 +129,8 @@ class FirstOpenVerdict(unittest.TestCase):
                     rc, output = 1, failed_release
                 elif rc == 0:
                     state['driver'] = None if command[2] == 'release' else 'nvidia'
+                    if command[2] == 'restore':
+                        self.marks.clear()
             else:
                 raise AssertionError(f'unexpected command: {command}')
             return subprocess.CompletedProcess(command, rc, output, '')
@@ -162,7 +164,7 @@ class FirstOpenVerdict(unittest.TestCase):
                 runpy.run_path(str(SCRIPT), run_name='__main__')
         self.steps = ['unbind' if call[0] == 'sh' else f'{call[0]} {Path(call[1]).stem}'
                       for call in state['calls'] if call[0] in ('insmod', 'rmmod', 'sh')]
-        self.restored = [str(ROOT / 'tools/gpu_binding.py'), 'restore', '0000:ee:00.0', '--lock-held'] in [call[1:] for call in state['calls']]
+        self.restored = [str(ROOT / 'tools/gpu_binding.py'), 'restore', '0000:ee:00.0', '--lock-held', '--after-teardown'] in [call[1:] for call in state['calls']]
         self.assertLessEqual(self.marks, {mark})
         self.modules, self.driver = state['modules'], state['driver']
         if claim == 'before' or dirty or ends is not SystemExit:
@@ -177,7 +179,7 @@ class FirstOpenVerdict(unittest.TestCase):
             self.assertEqual(self.steps, [*(f'insmod {name}' for name in (*helpers, core)), 'unbind',
                                           *(f'rmmod {name}' for name in (core, *helpers))])
             self.assertTrue(self.restored)
-            self.assertFalse(self.marks)
+            self.assertEqual(bool(self.marks), bool(restore_error))
         self.assertEqual(result.exception.code, 0 if state['report']['passed'] else 1)
         return state['report']
 
@@ -252,12 +254,12 @@ class FirstOpenVerdict(unittest.TestCase):
         self.assertFalse(self.restored)
         self.assert_restore_by_hand_is_refused()
 
-    def test_ctrl_c_in_the_teardown_waits_until_it_is_over(self):
+    def test_ctrl_c_in_the_teardown_waits_until_the_gpu_is_back(self):
         before = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, before)
         self.exercise(runtime=True, at_unbind=lambda: signal.raise_signal(signal.SIGINT), ends=KeyboardInterrupt)
         self.assertEqual((self.steps[-3:], self.modules), (['unbind', 'rmmod nvidia_rs', 'rmmod nvidia_rs_dma_retention'], []))
-        self.assertFalse(self.marks)
+        self.assertEqual((self.restored, self.driver, self.marks), (True, 'nvidia', set()))
 
     def test_a_missing_helper_file_stops_before_anything_changes(self):
         for missing in ('nvidia_rs.ko', 'nvidia_rs_dma_retention.ko'):
