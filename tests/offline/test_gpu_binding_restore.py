@@ -519,6 +519,14 @@ class RestoreTargetTests(unittest.TestCase):
                 gpu_binding.take_mark(self.target, TOKEN)
             self.assertTrue(path.exists())
 
+    def test_mark_that_cannot_be_looked_at_does_not_count_as_absent(self):
+        with tempfile.TemporaryDirectory() as td:
+            present, below_file, absent = Path(td, "file"), Path(td, "file/below"), Path(td, "gone")
+            present.touch()
+            self.assertEqual([gpu_binding.lexists(path) for path in (present, below_file, absent)], [True, False, False])
+        with mock.patch.object(gpu_binding.os, "lstat", side_effect=OSError(5, "Input/output error")), self.assertRaises(OSError):
+            gpu_binding.dirty_marks(self.target)
+
     def test_mark_and_unmark_by_command(self):
         mark = ("--lock-held", "--token", TOKEN)
         for action, dirty, text, status, left in (("mark", None, "", 0, OWN_MARK.encode()), ("mark", self.target, "x", 1, b"x"),

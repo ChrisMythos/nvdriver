@@ -95,6 +95,15 @@ def normalize_bdf(text):
     return f"{dom:04x}:{m.group(2).lower()}:{m.group(3).lower()}.{m.group(4)}"
 
 
+def lexists(path):
+    """os.path.lexists(), which calls a path absent whatever goes wrong. Here an error is an error."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def dirty_sentinel(bdf):
     return RUN_DIR / f"nv-rs-dirty-{bdf}"
 
@@ -102,7 +111,7 @@ def dirty_sentinel(bdf):
 def dirty_marks(bdf):
     """The files which say that a run in this boot left the GPU dirty."""
     sentinel = dirty_sentinel(bdf)
-    marks = [sentinel] if os.path.lexists(sentinel) else []  # whatever it is
+    marks = [sentinel] if lexists(sentinel) else []  # whatever it is
     old = OLD_MARK_DIR / f"{'b3' if bdf == '0000:b3:00.0' else bdf}_dirty_boot_id"
     if old.exists() and old.read_text().strip() == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
         marks.append(old)
