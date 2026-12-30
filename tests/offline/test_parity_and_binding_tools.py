@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import inspect
 import io
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -21,11 +23,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import stop_signals
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import dual_gpu_parity  # noqa: E402
 import gpu_binding  # noqa: E402
+import kernel_log  # noqa: E402
 
 
 class DualGpuParityTests(unittest.TestCase):
@@ -470,9 +475,9 @@ class DualGpuParityTests(unittest.TestCase):
 
     def start_tool(self, code: str, *args: str, **kwargs) -> subprocess.Popen:
         """Run code with dual_gpu_parity in a session of its own, so that a signal to it does not reach this test."""
-        code = ("import signal, sys\nfrom pathlib import Path\nimport dual_gpu_parity\n"
-                "signal.signal(signal.SIGINT, signal.default_int_handler)\n" + code)
-        return subprocess.Popen([sys.executable, "-c", code, *args], cwd=ROOT / "tools", start_new_session=True, **kwargs)
+        code = "import signal, sys\nfrom pathlib import Path\nimport dual_gpu_parity\n" + code
+        return subprocess.Popen([sys.executable, "-c", code, *args], cwd=ROOT / "tools", start_new_session=True,
+                                preexec_fn=stop_signals.by_default, **kwargs)
 
     def wait_for(self, path: Path, tool: subprocess.Popen) -> None:
         while not path.exists():
@@ -820,6 +825,33 @@ class GpuBindingTests(unittest.TestCase):
         self.assertEqual(row_na["memory_used_raw"], "[N/A]")
 
 
+@contextlib.contextmanager
+def kmsg(log: str):
+    """/dev/kmsg with the lines of `log`, which are as dmesg prints them, or LOST, SKIPPED or BROKEN."""
+    records = []
+    for sequence, line in enumerate(log.splitlines(), 100):
+        if time_and_text := re.fullmatch(r"\[ *(\d+)\.(\d+)\] (.*)", line):
+            seconds, fraction, text = time_and_text.groups()
+            records.append(f"6,{sequence},{seconds}{fraction:0<6},-,caller=T1;{text}\n SUBSYSTEM=x\n".encode())
+        elif line != "SKIPPED":
+            records.append(BrokenPipeError() if line == "LOST" else b"6,?;x\n")
+    with mock.patch.object(kernel_log.os, "read", side_effect=[*records, BlockingIOError()]):
+        yield
+
+
+class KernelLogTests(unittest.TestCase):
+    def test_the_log_is_printed_like_dmesg_and_says_where_records_are_missing(self) -> None:
+        first, second = "[    1.000005] a;b", "[12345.500000] nvidia_rs: c"
+        for log, want in (((first, second), [first, second]), ((), []), (("SKIPPED", first), [first]),
+                          *(((first, lost, second), [first, kernel_log.MISSING, second]) for lost in ("LOST", "SKIPPED", "BROKEN")),
+                          ((first, "LOST"), [first, kernel_log.MISSING])):
+            with self.subTest(log=log), kmsg("\n".join(log)):
+                self.assertEqual(list(kernel_log.lines(0)), want)
+        for read, error in (({"side_effect": OSError(errno.EIO, "x")}, OSError), ({"return_value": b""}, EOFError)):
+            with mock.patch.object(kernel_log.os, "read", **read), self.assertRaises(error):
+                list(kernel_log.lines(0))
+
+
 class RunStage8bTests(unittest.TestCase):
     BDF = "0000:b3:00.0"
     NOTE = f"[   20.5] nvidia_rs {BDF}: bringup note 4752001a 00000000"
@@ -835,7 +867,9 @@ class RunStage8bTests(unittest.TestCase):
                    dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_load="", at_restore="",
                    at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False, override="",
                    driver="nvidia") -> tuple[subprocess.CompletedProcess, list[str]]:
-        """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log.
+        """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log. There
+        "LOST" stands for a record that the reader is told was overwritten, "SKIPPED" for one that only its number shows,
+        and "BROKEN" for one that is not as documented.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
         module gets a retained PCI claim ("before" the run or at the "unbind"). `dirty`: "mark" of an earlier run, or
@@ -892,6 +926,10 @@ class RunStage8bTests(unittest.TestCase):
                 f"import os, sys\nfrom pathlib import Path\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport gpu_binding\n"
                 + "".join(f"gpu_binding.{name} = Path({str(path)!r})\n" for name, path in paths.items())
                 + "os.geteuid = lambda: 0\nraise SystemExit(gpu_binding.main(sys.argv[1:]))\n")
+            # The real kernel_log.py, on that log.
+            (root / "kernel_log.py").write_text(
+                f"import sys\nsys.path.insert(0, {str(ROOT / 'tests/offline')!r})\nimport test_parity_and_binding_tools as tests\n"
+                f"with tests.kmsg(open({str(root / 'log')!r}).read()):\n    print(*tests.kernel_log.lines(0), sep='\\n')\n")
             group = f"group() {{ kill -s \"$1\" -- -$(cat '{root}/pid'); }}"
             sudo = f"""#!/bin/bash
 for fd in /proc/$$/fd/*; do  # like sudo it closes descriptors
@@ -911,6 +949,7 @@ name=${{2##*/}}
 }}
 case "$1 $name" in
 "dmesg ") cat '{root}/log' ;;
+"python3 kernel_log.py") exec python3 '{root}/kernel_log.py' ;;
 "insmod nvidia_rs_dma_retention.ko") mkdir -p '{helper}/holders'; echo 0 > '{helper}/refcnt' ;;
 "insmod nvidia_rs.ko")
     {at_load or ':'}
@@ -956,7 +995,7 @@ esac
                 if lock_busy:
                     fcntl.flock(other, fcntl.LOCK_EX)
                 proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True, check=False, timeout=60,
-                                      start_new_session=True)
+                                      start_new_session=True, preexec_fn=stop_signals.by_default)
             # However the run ended, its lock is free again when its last command is over.
             self.assertEqual(subprocess.run(["flock", "-w", "5", str(root / "lock"), "true"], check=False).returncode, 0)
             self.mark, self.second = mark.exists(), (root / "second").read_text() if (root / "second").exists() else None
@@ -1108,6 +1147,18 @@ esac
                 proc, calls = self.run_script(clean, **options)
                 self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (2, False, True), proc.stdout + proc.stderr)
                 self.assertEqual(self.run_script(self.NOTE, **options)[0].returncode, 0)  # the note needs no marker
+        # The reader falls behind after it had the probe, so what it did not see may be an open.
+        other = "[   20.3] usb 1-2: new device"
+        for lost in ("LOST", "SKIPPED", "BROKEN"):
+            for lines, allowed in (((self.PROBED, lost, self.REMOVED), False), ((self.PROBED, lost, other, self.REMOVED), False),
+                                   ((lost, self.PROBED, self.REMOVED), False), ((self.PROBED, self.REMOVED, lost, other), True),
+                                   ((self.PROBED, lost, self.NOTE, self.REMOVED), True)):
+                with self.subTest(lines=lines):
+                    proc, calls = self.run_script("\n".join(lines))
+                    self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (0 if allowed else 2, allowed, not allowed),
+                                     proc.stdout + proc.stderr)
+        proc, _ = self.run_script("\n".join((other, self.PROBED, other, self.REMOVED, other)))
+        self.assertEqual((proc.returncode, self.mark), (0, False), proc.stdout + proc.stderr)
         # The marker is there before anything is loaded.
         tee = next(i for i, call in enumerate(calls) if call == "tee /dev/kmsg")
         self.assertLess(tee, next(i for i, call in enumerate(calls) if call.startswith("insmod")))
@@ -1177,7 +1228,7 @@ esac
         proc, _ = self.run_script(f"[   10.5] {note}\n[  100.25] {note}")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("[   10.5]", proc.stdout)
-        self.assertIn(f"[  100.25] {note}", proc.stdout)
+        self.assertIn(f"[  100.250000] {note}", proc.stdout)
 
 
 if __name__ == "__main__":
