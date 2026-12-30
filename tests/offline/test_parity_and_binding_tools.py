@@ -411,7 +411,7 @@ class DualGpuParityTests(unittest.TestCase):
             with self.subTest(modules=modules):
                 errors = dual_gpu_parity.teardown_nvidia_rs(
                     "0000:b3:00.0", list(modules), False, run_cmd=lambda cmd, **_k: self.fail(cmd),
-                    path_exists=lambda p: p.startswith("/sys/bus/pci/drivers/nvidia_rs/"), helper_state=lambda: self.fail("nothing to ask"))
+                    path_exists=lambda p: p.startswith("/sys/bus/pci/drivers/nvidia_rs/"), helper_problem=lambda: self.fail("nothing to ask"))
                 self.assertEqual(errors, ["nvidia_rs is loaded, but not known to be from this run; nothing was changed"])
 
     def test_refused_driver_override_is_not_cleared(self) -> None:
@@ -443,8 +443,8 @@ class DualGpuParityTests(unittest.TestCase):
         self.assertEqual((status, commands), (1, []))
         self.assertIn("the state of nvidia_rs_dma_retention is retained", output)
         for state in ("retained", "unknown"):
-            errors = dual_gpu_parity.teardown_nvidia_rs("0000:b3:00.0", [], False, path_exists=lambda _p: False,
-                                                        helper_state=lambda _s=state: _s)
+            with mock.patch.object(dual_gpu_parity.dma_retention, "state", return_value=state):
+                errors = dual_gpu_parity.teardown_nvidia_rs("0000:b3:00.0", [], False, path_exists=lambda _p: False)
             self.assertEqual(errors, [f"the state of nvidia_rs_dma_retention is {state}"])
 
     def test_foreign_driver_override_stops_a_run_that_gives_the_gpu_back(self) -> None:
@@ -486,9 +486,8 @@ class DualGpuParityTests(unittest.TestCase):
         for stop in gpu_binding.STOP_SIGNALS:
             with self.subTest(stop=stop.name), tempfile.TemporaryDirectory(prefix="with space ") as td:
                 started, done = Path(td, "started"), Path(td, "done")
-                tool = self.start_tool("for stop in dual_gpu_parity.STOP_SIGNALS:\n"
-                                       "    signal.signal(stop, signal.default_int_handler)\n"
-                                       "try:\n    dual_gpu_parity.sh_to_end(sys.argv[1])\n"
+                tool = self.start_tool("try:\n    with dual_gpu_parity.stops_like_ctrl_c():\n"
+                                       "        dual_gpu_parity.sh_to_end(sys.argv[1])\n"
                                        "except KeyboardInterrupt:\n    raise SystemExit(10 if Path(sys.argv[2]).exists() else 11)\n",
                                        self.STUCK + shlex.join([str(started), str(done)]), str(done))
                 self.wait_for(started, tool)
@@ -512,9 +511,11 @@ class DualGpuParityTests(unittest.TestCase):
     def test_sigterm_and_hangup_end_a_run_like_ctrl_c(self) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
-        self.run_pair([], self.V100_NOTE)
-        self.assertIs(signal.getsignal(signal.SIGTERM), signal.default_int_handler)
-        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        seen = []
+        self.run_pair([], self.V100_NOTE, fail=("sudo touch", lambda: seen.extend(
+            signal.getsignal(stop) for stop in (signal.SIGTERM, signal.SIGHUP))))
+        self.assertEqual(seen, [signal.default_int_handler, signal.SIG_IGN])
+        self.assertEqual([signal.getsignal(stop) for stop in (signal.SIGTERM, signal.SIGHUP)], [signal.SIG_DFL, signal.SIG_IGN])
 
     def test_mark_is_where_every_checkout_sees_it(self) -> None:
         self.assertEqual(dual_gpu_parity.dirty_sentinel("0000:b3:00.0"), Path("/run") / self.MARK)
@@ -743,7 +744,7 @@ class DualGpuParityTests(unittest.TestCase):
             override_set=True,
             run_cmd=fake_run,
             path_exists=lambda _p: True,
-            helper_state=lambda: self.fail("nvidia_rs stays, so there is nothing to ask"),
+            helper_problem=lambda: self.fail("nvidia_rs stays, so there is nothing to ask"),
         )
         self.assertEqual(len(calls), 3)
         self.assertTrue(any("unbind" in e for e in errors))
@@ -764,7 +765,7 @@ class DualGpuParityTests(unittest.TestCase):
             override_set=True,
             run_cmd=fake_run,
             path_exists=lambda _p: True,
-            helper_state=lambda: self.fail("nvidia_rs stays, so there is nothing to ask"),
+            helper_problem=lambda: self.fail("nvidia_rs stays, so there is nothing to ask"),
         )
         self.assertEqual(len(calls), 3)  # nvidia_rs stays, so its helper is still in use
         self.assertTrue(any("TimeoutExpired" in e for e in errors))
@@ -782,7 +783,7 @@ class DualGpuParityTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, int(module == _refused), "", "")
 
                 errors = dual_gpu_parity.teardown_nvidia_rs(
-                    "0000:b3:00.0", list(loaded), False, run_cmd=fake_run, helper_state=lambda: "free",
+                    "0000:b3:00.0", list(loaded), False, run_cmd=fake_run, helper_problem=lambda: None,
                     path_exists=lambda p, _loaded=loaded: Path(p).name in _loaded and p.startswith("/sys/module/"))
                 # A core that stays still uses the helper.
                 self.assertEqual(calls, ["nvidia_rs"] if refused == "nvidia_rs" else ["nvidia_rs", "nvidia_rs_dma_retention"])

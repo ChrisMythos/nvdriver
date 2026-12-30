@@ -189,9 +189,8 @@ def teardown(owned):
                 return "the unbind from nvidia_rs failed"
         if not dma_retention.unload(owned, rmmod):
             return f"rmmod {owned[-1]} failed"
-        helper = dma_retention.state()
-        if helper != "free":
-            return f"the state of {dma_retention.NAME} is {helper}"
+        if problem := dma_retention.problem():
+            return problem
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"the teardown broke off ({error})"
     return None

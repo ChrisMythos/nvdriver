@@ -45,6 +45,12 @@ def state(module: Path = SYSFS / "module" / NAME, users: Iterable[str] = ()) -> 
     return "retained" if references > len(holders) else "free"
 
 
+def problem(module: Path = SYSFS / "module" / NAME, users: Iterable[str] = ()) -> str | None:
+    """What speaks against giving a GPU to another driver, or None when state() is "free"."""
+    found = state(module, users)
+    return None if found == "free" else f"the state of {NAME} is {found}"
+
+
 def load(core: Path, insmod, owned: list[str], sysfs: Path = SYSFS) -> None:
     """Load the helper, unless it is there, and then `core`.
 

@@ -32,12 +32,12 @@ from typing import NamedTuple
 
 if __package__:
     from . import dma_retention
-    from .gpu_binding import (HOST_LOCK, STOP_SIGNALS, blocked_nvidia_task, dirty_marks, dirty_sentinel,
-                              no_interrupt, normalize_bdf, refuse_override)
+    from .gpu_binding import (HOST_LOCK, blocked_nvidia_task, dirty_marks, dirty_sentinel,
+                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 else:
     import dma_retention
-    from gpu_binding import (HOST_LOCK, STOP_SIGNALS, blocked_nvidia_task, dirty_marks, dirty_sentinel,
-                             no_interrupt, normalize_bdf, refuse_override)
+    from gpu_binding import (HOST_LOCK, blocked_nvidia_task, dirty_marks, dirty_sentinel,
+                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -208,7 +208,7 @@ def teardown_nvidia_rs(
     override_set: bool,
     run_cmd=sh_to_end,
     path_exists=lambda p: Path(p).exists(),
-    helper_state=lambda: dma_retention.state(),
+    helper_problem=lambda: dma_retention.problem(),
 ) -> list[str]:
     """Attempt every nvidia_rs teardown step and return any failure descriptions.
 
@@ -248,8 +248,8 @@ def teardown_nvidia_rs(
             return False
         return True
 
-    if dma_retention.unload(modules, _rmmod) and (helper := helper_state()) != "free":  # a refusal is noted already
-        errors.append(f"the state of {dma_retention.NAME} is {helper}")
+    if dma_retention.unload(modules, _rmmod) and (problem := helper_problem()):  # a refusal is noted already
+        errors.append(problem)
     return errors
 
 
@@ -285,11 +285,7 @@ def main() -> int:
         if stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
-    for stop in STOP_SIGNALS:
-        # SIGTERM and a closed terminal end the run like Ctrl-C does, with the teardown. nohup stays in force.
-        if signal.getsignal(stop) == signal.SIG_DFL:
-            signal.signal(stop, signal.default_int_handler)
-    with host_lock() as lock:
+    with stops_like_ctrl_c(), host_lock() as lock:
         if not has_lock(lock):
             print(LOCK_BUSY)
             return 1
@@ -327,8 +323,8 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     if Path("/sys/module/nvidia_rs").exists():
         print("ABORT: nvidia_rs is already loaded, or something is still unloading it!")
         return 1
-    if (helper := dma_retention.state()) != "free":
-        print(f"ABORT: the state of {dma_retention.NAME} is {helper}: an earlier run may have left a retained PCI claim; reboot first!")
+    if problem := dma_retention.problem():
+        print(f"ABORT: {problem}: an earlier run may have left a retained PCI claim; reboot first!")
         return 1
     if not args.no_rebind:
         refuse_override(rust_bdf)  # the restore would, after the release

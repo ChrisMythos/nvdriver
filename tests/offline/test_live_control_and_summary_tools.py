@@ -33,6 +33,60 @@ def _load(name: str, rel: str):
     return mod
 
 
+def drive_live_control(root, event):
+    """run_live_control.py with modules that exist only in `root`, for a process of its own. `event`: a signal that the
+    process gets while the helper goes in, or "str" for a probe whose error is interrupted while it becomes text."""
+    root = Path(root)
+    runner = _load("run_live_control", "tools/run_live_control.py")
+    node, sysfs = root / "nvidia-rsctl", root / "sys"
+    for path in ("kernel-open/nvidia_rs.ko", "kernel-open/nvidia_rs_dma_retention.ko", "target/compat32-rust-driver",
+                 "sys/class/misc/nvidia-rsctl/dev", "sys/module/x"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).touch()
+    (sysfs / "class/misc/nvidia-rsctl/dev").write_text("10:42\n")
+
+    class Interrupted(Exception):
+        def __str__(self):
+            raise KeyboardInterrupt
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[0] not in ("insmod", "rmmod"):
+            if event == "str":
+                raise Interrupted
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        name = Path(cmd[1]).stem
+        with (root / "calls").open("a") as calls:
+            calls.write(f"{cmd[0]} {name}\n")
+        params = sysfs / "module" / name / "parameters"
+        if cmd[0] == "insmod":
+            params.mkdir(parents=True)
+            (params / "pci_target").write_text("\n")
+            if name == "nvidia_rs_dma_retention" and event != "str":
+                os.kill(os.getpid(), getattr(signal, event))
+        else:
+            shutil.rmtree(params.parent)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def node_stat(path):
+        info = os.lstat(path)
+        return mock.Mock(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))
+
+    with (mock.patch.multiple(runner, R=root, SYS=sysfs, CONTROL_NODE=node, bindings=dict),
+          mock.patch.object(runner.gpu_binding, "HOST_LOCK", root / "lock"),
+          mock.patch.object(runner.os, "geteuid", return_value=0), mock.patch.object(runner.subprocess, "run", fake_run),
+          mock.patch.object(runner.Path, "lstat", node_stat),
+          mock.patch.object(runner.os, "mknod", lambda path, *_: path.touch())):
+        try:
+            status = runner.main()
+        except KeyboardInterrupt:
+            status = 130
+    with open(root / "lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if [signal.getsignal(stop) for stop in (signal.SIGTERM, signal.SIGHUP)].count(signal.default_int_handler):
+        status = 99
+    raise SystemExit(status)
+
+
 class LiveControlAndSummaryToolsTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -320,6 +374,23 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 self.assertEqual(report["helper_file_sha256"], hashlib.sha256(helper.encode()).hexdigest())
                 self.assertEqual([r["exit_code"] for r in report["runs"] if r["command"] in ("insmod", "rmmod")],
                                  [int(c == refused) for c in want])
+
+    def test_run_live_control_cleans_up_whatever_ends_it(self):
+        helper = "nvidia_rs_dma_retention"
+        for event, prefix, status, error in (("SIGTERM", "", 1, "KeyboardInterrupt"), ("SIGHUP", "", 1, "KeyboardInterrupt"),
+                                             ("SIGHUP", "trap '' HUP; ", 0, None), ("str", "", 130, "the run broke off")):
+            with self.subTest(event=event, prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                code = ("import sys; sys.path.insert(0, sys.argv[1]); import test_live_control_and_summary_tools as t; "
+                        "t.drive_live_control(*sys.argv[2:])")
+                proc = subprocess.run(["sh", "-c", prefix + 'exec "$@"', "sh", sys.executable, "-c", code,
+                                       str(Path(__file__).parent), tmp, event],
+                                      capture_output=True, text=True, check=False, timeout=60)
+                self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+                report = json.loads(proc.stdout)
+                self.assertEqual((report["passed"], report["error"]), (error is None, error))
+                self.assertEqual((Path(tmp) / "calls").read_text().splitlines(),
+                                 [f"insmod {helper}", "insmod nvidia_rs", "rmmod nvidia_rs", f"rmmod {helper}"])
+                self.assertFalse((Path(tmp) / "nvidia-rsctl").exists())
 
     def test_run_live_control_refuses_a_claim_before_loading_any(self):
         runner = _load("run_live_control", "tools/run_live_control.py")

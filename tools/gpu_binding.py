@@ -102,10 +102,8 @@ def refuse_claim(nvidia_rs_stays=False):
     """Refuse unless it is certain that nvidia_rs_dma_retention holds no PCI claim. It does not say for which GPU.
 
     `nvidia_rs_stays`: nvidia_rs is loaded for other GPUs, so it may use that module. Any other user is a refusal."""
-    helper = dma_retention.state(REPLACEMENT.with_name(dma_retention.NAME), (REPLACEMENT.name,) if nvidia_rs_stays else ())
-    if helper != "free":
-        raise SystemExit(f"the state of {dma_retention.NAME} is {helper}, so a GPU may still do DMA for nvidia_rs; "
-                         "reboot before rebinding stock nvidia")
+    if problem := dma_retention.problem(REPLACEMENT.with_name(dma_retention.NAME), (REPLACEMENT.name,) if nvidia_rs_stays else ()):
+        raise SystemExit(f"{problem}, so a GPU may still do DMA for nvidia_rs; reboot before rebinding stock nvidia")
 
 
 def refuse_replacement():
@@ -178,6 +176,19 @@ def no_interrupt():
         yield
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, before)  # One that waited arrives here.
+
+
+@contextlib.contextmanager
+def stops_like_ctrl_c():
+    """SIGTERM and a closed terminal end the block like Ctrl-C does, with its cleanup. nohup stays in force."""
+    changed = [stop for stop in STOP_SIGNALS if signal.getsignal(stop) == signal.SIG_DFL]
+    for stop in changed:
+        signal.signal(stop, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        for stop in changed:
+            signal.signal(stop, signal.SIG_DFL)
 
 
 def blocked_nvidia_task():
@@ -276,11 +287,12 @@ def write(path, text):
         handle.write(text)
 
 
-def with_stock(bdf):
-    """The bindings, or a refusal when the GPU is not there or not with the original driver."""
+def with_stock(bdf, absent=None):
+    """The bindings, or a refusal when the GPU is not with the original driver. `absent` is how a GPU that is not there
+    is named."""
     before = functions()
     if before.get(bdf) != "nvidia":
-        raise SystemExit(f"{bdf} is bound to {before.get(bdf, 'missing')}, not the original driver")
+        raise SystemExit(f"{bdf} is bound to {before.get(bdf, absent)}, not the original driver")
     return before
 
 
@@ -473,7 +485,7 @@ def main(argv=None):
                 refuse_replacement()
                 refuse_claim()
             if arguments.action == "check":
-                with_stock(bdf)
+                with_stock(bdf, absent="missing")
                 refuse_override(bdf)  # cycle clears it
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)

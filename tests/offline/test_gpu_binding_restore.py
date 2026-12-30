@@ -515,6 +515,10 @@ class RestoreTargetTests(unittest.TestCase):
                 code, report, _, _ = self.run_restore(driver, None, module_loaded=False, action="check")
                 self.assertEqual((code, self.writes, self.smi), (1, 0, 0))
                 self.assertIn(f"is bound to {name}, not the original driver", report["error"])
+        for action in ("release", "cycle"):
+            code, report, _, _ = self.run_restore("missing", None, module_loaded=False, action=action)
+            self.assertEqual((code, self.writes, self.smi), (1, 0, 0))
+            self.assertIn("is bound to None, not the original driver", report["error"])
         # check also knows the marks, and changes nothing when all is well.
         for dirty, helper, status in ((self.target, None, 1), (self.peer, 0, 0), (None, None, 0)):
             with self.subTest(dirty=dirty, helper=helper):

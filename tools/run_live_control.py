@@ -36,7 +36,8 @@ def main():
     # No other tool loads nvidia_rs or gives a GPU back to its driver meanwhile.
     lock = gpu_binding.lock_host()
     try:
-        return run()
+        with gpu_binding.stops_like_ctrl_c():
+            return run()
     finally:
         os.close(lock)
 
@@ -51,8 +52,8 @@ def run():
     if module_sys.exists():
         raise SystemExit('Refusing to replace an already loaded module')
     helper_sys = SYS / 'module' / dma_retention.NAME
-    if (state := dma_retention.state(helper_sys)) != 'free':
-        raise SystemExit(f'The state of {dma_retention.NAME} is {state}: it may hold a retained PCI claim; reboot first')
+    if problem := dma_retention.problem(helper_sys):
+        raise SystemExit(f'{problem}: it may hold a retained PCI claim; reboot first')
     compat_bin = R / 'target/compat32-rust-driver'
     if not compat_bin.is_file():
         raise SystemExit(f'Missing compat32 test binary: {compat_bin}')
@@ -61,7 +62,7 @@ def run():
     runs = []
     loaded = []
     staging = None
-    failure = None
+    failure = 'the run broke off'  # until it is over, or the reason is known
     report = {
         'scope': 'Live isolated control tests with empty pci_target. No GPU binding or DMA activation.',
         'module_sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
@@ -152,33 +153,35 @@ def run():
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 out_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
             r.check_returncode()
+        failure = None
     except BaseException as e:
         failure = str(e) or type(e).__name__
-    # Ctrl-C waits until everything is cleaned up and reported.
-    with gpu_binding.no_interrupt():
-        if staging is not None:
-            try:
+    finally:
+        # Ctrl-C waits until everything is cleaned up and reported.
+        with gpu_binding.no_interrupt():
+            if staging is not None:
                 try:
-                    if report.get('staged_node') and os.path.samestat(private.lstat(), CONTROL_NODE.lstat()):
-                        CONTROL_NODE.unlink()
-                except FileNotFoundError:
-                    pass
-                finally:
-                    staging.cleanup()
-            except OSError as e:
-                fail(f'could not remove staged {CONTROL_NODE}: {e}')
-        dma_retention.unload(loaded, rmmod)
-        # Also for a helper that was there before, which is not in `loaded`.
-        if (state := dma_retention.state(helper_sys)) != 'free':
-            fail(f'the state of {dma_retention.NAME} is {state} after the run')
-        report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
-        report['passed'] = (
-            failure is None
-            and all(r['exit_code'] == 0 for r in runs)
-            and report['module_unloaded']
-            and report['pci_before'] == report['pci_after']
-        )
-        print(json.dumps(report, indent=2))
+                    try:
+                        if report.get('staged_node') and os.path.samestat(private.lstat(), CONTROL_NODE.lstat()):
+                            CONTROL_NODE.unlink()
+                    except FileNotFoundError:
+                        pass
+                    finally:
+                        staging.cleanup()
+                except OSError as e:
+                    fail(f'could not remove staged {CONTROL_NODE}: {e}')
+            dma_retention.unload(loaded, rmmod)
+            # Also for a helper that was there before, which is not in `loaded`.
+            if problem := dma_retention.problem(helper_sys):
+                fail(f'{problem} after the run')
+            report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
+            report['passed'] = (
+                failure is None
+                and all(r['exit_code'] == 0 for r in runs)
+                and report['module_unloaded']
+                and report['pci_before'] == report['pci_after']
+            )
+            print(json.dumps(report, indent=2))
     return 0 if report['passed'] else 1
 
 
