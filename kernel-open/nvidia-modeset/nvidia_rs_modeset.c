@@ -360,7 +360,8 @@ struct nv_rs_nvkms_mode_timing {
 	u32 refresh_mhz;
 	u8  preferred;
 	u8  source;
-	u8  pad[2];
+	u8  cta_vic;
+	u8  pad;
 };
 
 /* Matches Rust #[repr(C)] nv_rs_core::nvkms::state::NvkmsAttrValidValues. */
@@ -14295,11 +14296,14 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
  * src/common/unix/common/inc/nv_mode_timings.h). _nv000614kms clears 48
  * bytes and stores sizeMM.w and sizeMM.h at 0x1e and 0x20, respectively. */
 static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
-						 const struct nv_rs_nvkms_mode_timing *mt)
+						 const struct nv_rs_nvkms_mode_timing *mt,
+						 u32 abi)
 {
-	/* R580 stores pclk in 10 kHz units after computing refresh from
-	 * the 1 kHz clock (DisplayID Type VII). */
-	u64 pclk_hz = (u64)((mt->pixel_clock_khz + 5u) / 10u) * 10000ULL;
+	/* R580 _nv000614kms and R615 use the rounded 10 kHz clock. R620
+	 * NVT_TIMINGtoNvModeTimings uses kHz but still tests VGA in 10 kHz. */
+	u32 pclk_10khz = (mt->pixel_clock_khz + 5u) / 10u;
+	u64 pclk_hz = abi == NV_RS_KMS_CLIENT_620 ? (u64)mt->pixel_clock_khz * 1000ULL :
+						    (u64)pclk_10khz * 10000ULL;
 	u32 refresh_mhz = mt->refresh_mhz;
 	u16 hv = (u16)mt->hdisplay;
 	u16 hss = (u16)mt->hsync_start;
@@ -14316,7 +14320,7 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	if (interlaced)
 		vt &= ~1u;
 	/* IsEdid640x480_60_NVT_TIMING restores the precise VGA clock. */
-	if (pclk_hz == 25180000ULL && (mt->flags & 0x1fu) == 0x0au &&
+	if (pclk_10khz == 2518u && (mt->flags & 0x1fu) == 0x0au &&
 	    hv == 640 && hss == 656 && hse == 752 && ht == 800 &&
 	    vv == 480 && vss == 490 && vse == 492 && vt == 525 &&
 	    (refresh_mhz == 60000u || refresh_mhz == 59940u)) {
@@ -14596,7 +14600,7 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 
 		if (nv_rs_modeset_validate_alloc_info(&ctx))
 			return -ENOMEM;
-		nv_rs_modeset_encode_nv_mode_timings(wire_timings, &mt);
+		nv_rs_modeset_encode_nv_mode_timings(wire_timings, &mt, abi);
 		memcpy(&wire_pclk_hz, wire_timings + 0u, sizeof(wire_pclk_hz));
 		memcpy(&wire_refresh_mhz, wire_timings + 8u, sizeof(wire_refresh_mhz));
 		nvkms_fill_valid_syncs(ctx.reply + NVKMS_VAL_IDX_REP_VALID_SYNCS,
@@ -14610,15 +14614,20 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 		ctx.reply[0] = 0u; /* end = FALSE */
 		ctx.reply[1] = valid ? 1u : 0u;
 		ctx.reply[236] = mt.preferred ? 1u : 0u;
+		/* 580 _nv003280kms copies the CTA description even on failed
+		 * validation. _nv003297kms leaves the VGA VIC without a CEA format. */
+		if (mt.cta_vic > 1u)
+			scnprintf((char *)(ctx.reply + 237u), 64,
+				  "CTA-861G:#%3u:%5ux%4ux%3u.%03uHz/%c",
+				  mt.cta_vic, mt.hdisplay, mt.vdisplay,
+				  mt.refresh_mhz / 1000u, mt.refresh_mhz % 1000u,
+				  (mt.flags & 0x10u) ? 'I' : 'P');
 		memcpy(ctx.reply + 304u, &source, sizeof(source));
-		if (valid) {
-			memcpy(ctx.reply + 8u, wire_timings, sizeof(wire_timings));
-			scnprintf((char *)(ctx.reply + 8u + 48u), 32, "%ux%u",
-				  mt.hdisplay, mt.vdisplay);
-			scnprintf((char *)(ctx.reply + 237u), 64, "%ux%u@%u.%03uHz",
-				  mt.hdisplay, mt.vdisplay,
-				  wire_refresh_mhz / 1000u, wire_refresh_mhz % 1000u);
-		}
+		/* 580 _nv003280kms and 620 nvValidateModeIndex return the selected
+		 * timing and name even when validation fails. */
+		memcpy(ctx.reply + 8u, wire_timings, sizeof(wire_timings));
+		scnprintf((char *)(ctx.reply + 8u + 48u), 32, "%ux%u",
+			  mt.hdisplay, mt.vdisplay);
 		nvkms_fill_validate_reply_tail(
 			ctx.reply, NVKMS_VAL_IDX_REP_INFO_LEN, NVKMS_VAL_IDX_REP_MODE_USAGE,
 			ctx.req_buf + 12u, ctx.core_class, valid, wire_timings,
