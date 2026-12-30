@@ -523,9 +523,34 @@ class RestoreTargetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             present, below_file, absent = Path(td, "file"), Path(td, "file/below"), Path(td, "gone")
             present.touch()
-            self.assertEqual([gpu_binding.lexists(path) for path in (present, below_file, absent)], [True, False, False])
+            self.assertEqual([gpu_binding.lexists(path) for path in (present, absent)], [True, False])
+            with self.assertRaises(NotADirectoryError):
+                gpu_binding.lexists(below_file)
         with mock.patch.object(gpu_binding.os, "lstat", side_effect=OSError(5, "Input/output error")), self.assertRaises(OSError):
             gpu_binding.dirty_marks(self.target)
+
+    def test_old_mark_that_cannot_be_read_stops_everything(self):
+        name, real = f"{self.target}_dirty_boot_id", Path.read_text
+        for error, code in ((PermissionError(13, "Permission denied"), 1), (OSError(5, "Input/output error"), 1),
+                            (NotADirectoryError(20, "Not a directory"), 1), (FileNotFoundError(2, "gone"), 0), ("older-boot\n", 0)):
+            def read(path, *args, error=error, **kwargs):
+                if path.name != name:
+                    return real(path, *args, **kwargs)
+                if isinstance(error, OSError):
+                    raise error
+                return error
+
+            for action, driver, options, dirty in (("restore", None, (), None), ("restore", None, self.after_teardown, self.target),
+                                                   ("check", "nvidia", (), None), ("cycle", "nvidia", (), None)):
+                if action == "cycle" and not code:
+                    continue  # that needs nvidia-smi and the open files
+                with self.subTest(error=error, action=action, options=options), mock.patch.object(Path, "read_text", read):
+                    got, report, _, binds = self.run_restore(driver, None, module_loaded=False, action=action, options=options,
+                                                             dirty=dirty, mark=OWN_MARK)
+                    self.assertEqual((got, binds), (code, int(action == "restore" and not code)), report["error"])
+                    if code:
+                        self.assertEqual((self.writes, self.smi, bool(self.marked)), (0, 0, bool(dirty)))
+                        self.assertIn(error.strerror, report["error"])
 
     def test_mark_and_unmark_by_command(self):
         mark = ("--lock-held", "--token", TOKEN)

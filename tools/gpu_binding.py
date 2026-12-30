@@ -99,7 +99,7 @@ def lexists(path):
     """os.path.lexists(), which calls a path absent whatever goes wrong. Here an error is an error."""
     try:
         os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return False
     return True
 
@@ -113,7 +113,11 @@ def dirty_marks(bdf):
     sentinel = dirty_sentinel(bdf)
     marks = [sentinel] if lexists(sentinel) else []  # whatever it is
     old = OLD_MARK_DIR / f"{'b3' if bdf == '0000:b3:00.0' else bdf}_dirty_boot_id"
-    if old.exists() and old.read_text().strip() == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
+    try:
+        boot = old.read_text().strip()
+    except FileNotFoundError:  # any other error is one here too
+        return marks
+    if boot == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
         marks.append(old)
     return marks
 

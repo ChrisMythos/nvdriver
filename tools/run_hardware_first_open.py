@@ -8,12 +8,13 @@ original driver. The restore step always runs, with these exceptions. If a step 
 out after the release, or the first open itself did or gave no answer, the GPU stays
 without the original driver in this boot. The same holds if nvidia_rs could not be
 taken off the GPU and unloaded, or a PCI claim is retained: the GPU may still do DMA
-for it. It also holds if the host is not healthy at any look after the release, and
-then nothing is torn down either. If the release was refused before it changed
-anything, or failed with the GPU still on the original driver, the GPU stays as it
-was, with its driver_override. If the release failed without a readable report, nobody
-knows whether it changed anything: the tool then leaves the GPU alone and says how to
-restore it by hand.
+for it. It also holds if the host is not healthy at a look between the release and the
+teardown, and then nothing is torn down either. The restore itself can fail too: the
+tool then says which driver the GPU has and whether its dirty mark is still there. If
+the release was refused before it changed anything, or failed with the GPU still on
+the original driver, the GPU stays as it was, with its driver_override. If the release
+failed without a readable report, nobody knows whether it changed anything: the tool
+then leaves the GPU alone and says how to restore it by hand.
 
 Settings made on that GPU with nvidia-smi under the original driver (persistence
 mode, compute mode, application clocks, power limit) are neither saved nor put back.
@@ -200,7 +201,7 @@ def driver():
     """The driver of the GPU, None, or "unknown" with the error."""
     try:
         return Path(os.readlink(device / "driver")).name
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return None
     except OSError as error:
         return f"unknown ({error})"
@@ -259,8 +260,9 @@ def teardown(owned):
 def unhealthy(when):
     """Look at the health, and never touch the GPU again when it is bad once (AGENTS.md). Returns the first reason or None."""
     global hands_off
-    if hands_off is None and (problem := gpu_binding.kernel_health()[1]):
-        hands_off = f"{problem} {when}"
+    with gpu_binding.no_interrupt():  # else a stop signal can come between the bad look and hands_off
+        if hands_off is None and (problem := gpu_binding.kernel_health()[1]):
+            hands_off = f"{problem} {when}"
     return hands_off
 
 
