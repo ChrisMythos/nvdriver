@@ -1075,7 +1075,7 @@ esac
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(calls, [self.CHECK, "workload", self.LAST])
         for options in ({"at_baseline": 'echo AGAIN >> "${mark%/run/*}/log"'},
-                        *({"at_last": f"printf '{said}'; exit 0"} for said in ("", "\\n", "garbage\\n", "-1\\n", "7\\n8\\n", " 7\\n"))):
+                        *({"at_last": f"printf -- '{said}'; exit 0"} for said in ("", "\\n", "garbage\\n", "-1\\n", "7\\n8\\n", " 7\\n"))):
             with self.subTest(options=options):
                 proc, calls = self.run_script(self.NOTE, **options)
                 self.assertEqual((proc.returncode, self.mark), (1, False), proc.stdout + proc.stderr)
