@@ -113,12 +113,13 @@ def refuse_replacement():
         raise SystemExit("nvidia_rs is already loaded; restore first")
 
 
-def refuse_override(bdf):
-    """For a tool that gives a GPU back by itself: a driver_override that it did not set would keep `nvidia` away."""
+def refuse_override(bdf, fits=("nvidia",)):
+    """For a tool that gives a GPU back by itself, before the release and before the bind: a driver_override that it did
+    not set keeps every driver away but the one it names. The kernel compares the whole text, also spaces."""
     override = DEVICES / bdf / "driver_override"
-    wanted = override.read_text().strip() if override.exists() else ""
-    if wanted not in ("", "(null)", "nvidia"):
-        raise SystemExit(f"the driver_override of {bdf} is {wanted}, which is not from this run; it stays as it is")
+    wanted = override.read_text().removesuffix("\n") if override.exists() else ""
+    if wanted not in ("", "(null)", *fits):
+        raise SystemExit(f"the driver_override of {bdf} is {wanted!r}, which is not from this run; it stays as it is")
 
 
 def refuse_rival(bdf, driver):
@@ -465,6 +466,8 @@ def main(argv=None):
             if arguments.action in ("check", "cycle"):  # before the release: the GPU could not go back
                 refuse_replacement()
                 refuse_claim()
+            if arguments.action == "check":  # cycle clears it
+                refuse_override(bdf)
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)
             if len(arguments.bdf) > 1:

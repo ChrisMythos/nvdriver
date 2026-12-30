@@ -183,14 +183,16 @@ class DualGpuParityTests(unittest.TestCase):
 
     def run_pair(self, argv, unload_lines="", device_ids=None, marks=(), bound=(), fail=None, host_lock=None,
                  teardown_errors=(), old_marks=None, loaded=None, missing=None, helper_there=False, claim=False, real_teardown=False,
-                 rival_bound=False):
+                 rival_bound=False, override=None):
         """Run main() with every command recorded. Returns exit status, commands, files written and output.
 
         `marks` are the files in /run before the run, `old_marks` those in the checkout with their text. `bound`
         are the GPUs with a driver, `loaded` is (part of) the command with which nvidia_rs appears, "" for before
         the run, `missing` is a module file that was not built, `helper_there` that the helper module was loaded
         before or, as a function of the commands so far, whether it is now, `claim` that it holds a retained PCI
-        claim, `rival_bound` that nvidia_rs has the GPU although the insmod of this run failed. `real_teardown` keeps teardown_nvidia_rs() and only records its commands. `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
+        claim, `rival_bound` that nvidia_rs has the GPU although the insmod of this run failed, `override` the
+        driver_override of every GPU before the run. `real_teardown` keeps teardown_nvidia_rs() and only records its
+        commands. `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
         main() is returned as the status. Nothing here reads the PCI devices or /run of the host. `self.to_end` gets
         the commands that are waited for without a timeout, a teardown shows if Ctrl-C can reach it."""
         stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
@@ -247,11 +249,15 @@ class DualGpuParityTests(unittest.TestCase):
                 if path.parent.name not in device_ids:
                     raise FileNotFoundError(path)
                 return device_ids[path.parent.name] + "\n"
+            if override is not None and path.name == "driver_override":
+                return override + "\n"
             refuse_host(path)
             return real_read(path, *args, **kwargs)
 
         def fake_exists(path, *args, **kwargs):
             if path.is_relative_to("/sys/bus/pci/devices"):
+                if path.name == "driver_override":
+                    return override is not None
                 return path.name == "driver" and path.parent.name in bound
             if path.is_relative_to("/sys/bus/pci/drivers/nvidia_rs"):
                 return rival_bound and any("insmod" in cmd and "nvidia_rs.ko" in cmd for cmd in commands)
@@ -440,6 +446,18 @@ class DualGpuParityTests(unittest.TestCase):
             errors = dual_gpu_parity.teardown_nvidia_rs("0000:b3:00.0", [], False, path_exists=lambda _p: False,
                                                         helper_state=lambda _s=state: _s)
             self.assertEqual(errors, [f"the state of nvidia_rs_dma_retention is {state}"])
+
+    def test_foreign_driver_override_stops_a_run_that_gives_the_gpu_back(self) -> None:
+        for argv, override, refused in (([], "vfio-pci", True), ([], "nvidia ", True), ([], "nvidia", False),
+                                        (["--no-rebind"], "vfio-pci", False)):
+            with self.subTest(argv=argv, override=override):
+                status, commands, files, _ = self.run_pair(argv, self.V100_NOTE, override=override)
+                if refused:
+                    self.assertIn(f"the driver_override of 0000:b3:00.0 is '{override}'", status)
+                    self.assertEqual(commands, [])
+                    self.assertNotIn(self.MARK, files)
+                else:
+                    self.assertEqual(status, 0)
 
     def test_module_file_missing_or_loaded_stops_before_any_command(self) -> None:
         for options, said in (({"missing": dual_gpu_parity.MODULE}, "nvidia_rs.ko is missing"),
@@ -811,7 +829,7 @@ class RunStage8bTests(unittest.TestCase):
 
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
                    dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_restore="",
-                   at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False) -> tuple[subprocess.CompletedProcess, list[str]]:
+                   at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False, override="") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
@@ -822,6 +840,7 @@ class RunStage8bTests(unittest.TestCase):
         `group SIGNAL` to signal the whole process group of the run, like a terminal does. `at_probe` is when the teardown
         asks dma_retention.py, `at_filter` and `at_verdict` when awk reads the kernel log after it. In `sudo` there is also
         `look` for whether the lock is "busy" or "free" (self.lock). `probe_fails`: dma_retention.py says "free" and fails.
+        `override`: the GPU is with nvidia and has this driver_override, afterwards in self.override.
         self.mark tells whether the GPU is marked after, and then self.restore what the real gpu_binding.py restore said
         when somebody ran it by hand, and self.writes what that wrote."""
         with tempfile.TemporaryDirectory() as td:
@@ -834,6 +853,10 @@ class RunStage8bTests(unittest.TestCase):
                 path.mkdir(parents=True)
             (device / "vendor").write_text("0x10de\n")
             (device / "class").write_text("0x030200\n")
+            if override:
+                (drivers / "nvidia").mkdir()
+                (device / "driver").symlink_to(drivers / "nvidia")
+                (device / "driver_override").write_text(override + "\n")
             for ko in {self.CORE, self.HELPER} - {missing}:
                 (root / "kernel-open" / f"{ko}.ko").touch()
             if helper_there:
@@ -931,6 +954,7 @@ esac
             self.assertEqual(subprocess.run(["flock", "-w", "5", str(root / "lock"), "true"], check=False).returncode, 0)
             self.mark, self.second = mark.exists(), (root / "second").read_text() if (root / "second").exists() else None
             self.lock = (root / "looked").read_text().strip() if (root / "looked").exists() else None
+            self.override = (device / "driver_override").read_text().removesuffix("\n") if override else ""
             calls = (root / "calls").read_text().splitlines()
             if self.mark:
                 # Not even a restore that is broken may run a command of the host.
@@ -990,11 +1014,12 @@ esac
         for options, calls_want in (
                 ({"missing": self.HELPER}, []), ({"missing": self.CORE}, []),
                 ({"claim": "before", "helper_there": True}, [self.CHECK]), ({"rival": "before"}, [self.CHECK]),
+                ({"override": "vfio-pci"}, [self.CHECK]), ({"override": "nvidia "}, [self.CHECK]),
                 ({"dirty": "mark"}, [self.CHECK]), ({"dirty": boot}, [self.CHECK]), ({"lock_busy": True}, [])):
             with self.subTest(options=options):
                 proc, calls = self.run_script(self.NOTE, **options)
                 self.assertEqual((proc.returncode, calls), (1, calls_want), proc.stdout + proc.stderr)
-                self.assertEqual(self.mark, options.get("dirty") == "mark")
+                self.assertEqual((self.mark, self.override), (options.get("dirty") == "mark", options.get("override", "")))
         self.assertIn("another tool that loads nvidia_rs", proc.stderr)
         self.assertEqual(self.run_script(self.NOTE, dirty="older-boot\n")[0].returncode, 0)
 

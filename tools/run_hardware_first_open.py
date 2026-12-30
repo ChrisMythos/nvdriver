@@ -227,7 +227,7 @@ gpu_binding.lock_host()
 gpu_binding.refuse_dirty(bdf)
 gpu_binding.refuse_replacement()
 gpu_binding.refuse_claim()
-gpu_binding.refuse_override(bdf)  # it would keep nvidia_rs away, and the GPU could not go back
+gpu_binding.refuse_override(bdf, fits=())  # insmod alone has to bind nvidia_rs, so "nvidia" is in the way as well
 mark = gpu_binding.dirty_sentinel(bdf)
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.

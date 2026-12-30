@@ -185,7 +185,7 @@ class RestoreTargetTests(unittest.TestCase):
                     code = gpu_binding.main([action, *bdfs, *options])
                 finally:
                     self.lock_free, self.stderr = lock_is_free(), err.getvalue()
-            self.smi, self.override = smi_row.call_count, override_file.read_text().strip() if override is not None else None
+            self.smi, self.override = smi_row.call_count, override_file.read_text().removesuffix("\n") if override is not None else None
             self.writes, self.marked = write.call_count, (root / f"nv-rs-dirty-{self.target}").exists()
             binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
             return code, json.loads(out.getvalue()), rmmod.call_count, binds
@@ -470,7 +470,10 @@ class RestoreTargetTests(unittest.TestCase):
                 (None, {"peer_driver": "nvidia_rs"}, "after the teardown"), ("vfio-pci", {"module_loaded": False}, "is held by"),
                 ("nvidia", {"module_loaded": False}, "after the teardown (now: nvidia)"),
                 (None, {"module_loaded": False, "stock_arrives": True}, "after the teardown (now: nvidia)"),
-                (None, {"module_loaded": False, "override": "vfio-pci"}, "driver_override of 0000:01:00.0 is vfio-pci"),
+                (None, {"module_loaded": False, "override": "vfio-pci"}, "driver_override of 0000:01:00.0 is 'vfio-pci'"),
+                # The kernel keeps spaces and compares them.
+                (None, {"module_loaded": False, "override": " "}, "driver_override of 0000:01:00.0 is ' '"),
+                (None, {"module_loaded": False, "override": "nvidia "}, "driver_override of 0000:01:00.0 is 'nvidia '"),
                 (None, {"module_loaded": False, "dirty": None}, "is missing, so this is not the end of a run"),
                 (None, {"module_loaded": False, "helper": 1}, "is retained"),
                 (None, {"module_loaded": False, "helper": 0, "core_arrives": True}, "is unknown")):
@@ -503,6 +506,10 @@ class RestoreTargetTests(unittest.TestCase):
                     self.assertIn(said, report["error"])
                     self.assertNotIn("released", report)
                     self.assertEqual(report["bindings_final"][self.target], "nvidia")
+        for override, status in (("vfio-pci", 1), ("nvidia ", 1), (" ", 1), ("nvidia", 0), ("(null)", 0), ("", 0)):
+            with self.subTest(override=override):
+                code, report, _, _ = self.run_restore("nvidia", None, module_loaded=False, override=override, action="check")
+                self.assertEqual((code, self.writes, self.override), (status, 0, override), report["error"])
         # check also knows the marks, and changes nothing when all is well.
         for dirty, helper, status in ((self.target, None, 1), (self.peer, 0, 0), (None, None, 0)):
             with self.subTest(dirty=dirty, helper=helper):

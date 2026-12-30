@@ -170,7 +170,7 @@ class FirstOpenVerdict(unittest.TestCase):
         self.restored = [str(ROOT / 'tools/gpu_binding.py'), 'restore', '0000:ee:00.0', '--lock-held', '--after-teardown'] in [call[1:] for call in state['calls']]
         self.assertLessEqual(self.marks, {mark})
         self.modules, self.driver = state['modules'], state['driver']
-        if claim == 'before' or rival == 'before' or dirty or override == 'vfio-pci' or ends is not SystemExit:
+        if claim == 'before' or rival == 'before' or dirty or override != '(null)' or ends is not SystemExit:
             self.assertIsNone(state['report'])
             return result.exception
         self.assertIsNotNone(state['report'])
@@ -242,7 +242,8 @@ class FirstOpenVerdict(unittest.TestCase):
         reboot = 'reboot before rebinding stock nvidia'
         for options, said in (({'helper_there': True, 'claim': 'before'}, reboot), ({'dirty': True}, reboot),
                               ({'rival': 'before'}, 'nvidia_rs is already loaded'),
-                              ({'override': 'vfio-pci'}, 'the driver_override of 0000:ee:00.0 is vfio-pci')):
+                              *(({'override': name}, f"the driver_override of 0000:ee:00.0 is '{name}'")
+                                for name in ('vfio-pci', 'nvidia', ' '))):
             with self.subTest(options=options):
                 ended = self.exercise(runtime=True, **options)
                 self.assertIn(said, ended.code)

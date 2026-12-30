@@ -33,11 +33,11 @@ from typing import NamedTuple
 if __package__:
     from . import dma_retention
     from .gpu_binding import (HOST_LOCK, STOP_SIGNALS, blocked_nvidia_task, dirty_marks, dirty_sentinel,
-                              no_interrupt, normalize_bdf)
+                              no_interrupt, normalize_bdf, refuse_override)
 else:
     import dma_retention
     from gpu_binding import (HOST_LOCK, STOP_SIGNALS, blocked_nvidia_task, dirty_marks, dirty_sentinel,
-                             no_interrupt, normalize_bdf)
+                             no_interrupt, normalize_bdf, refuse_override)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -330,6 +330,8 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     if (helper := dma_retention.state()) != "free":
         print(f"ABORT: the state of {dma_retention.NAME} is {helper}: an earlier run may have left a retained PCI claim; reboot first!")
         return 1
+    if not args.no_rebind:
+        refuse_override(rust_bdf)  # the restore would, after the release
 
     # 1. Run on stock NVIDIA driver
     print(f"=== Running parity suite on STOCK nvidia ({stock_bdf}) ===")
