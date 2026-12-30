@@ -12219,6 +12219,33 @@ static long nv_rs_modeset_release_surface(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* QUERY_DISP and both QUERY_CONNECTOR commands have a fixed-size request followed by a reply.
+ * Stock 620 takes the first disp of the device and looks up connectors on that device, ignoring
+ * the dispHandle word still present at +4. Translate only our copy, as for the dpy queries. */
+static bool nv_rs_modeset_discovery_request(const struct nv_rs_modeset_file *f,
+					    const struct nv_rs_kms_ioctl_params *p,
+					    u32 *req, size_t req_size, size_t reply_size)
+{
+	if (!p->address || p->size != req_size + reply_size ||
+	    copy_from_user(req, (const void __user *)(uintptr_t)p->address, req_size))
+		return false;
+	req[1] = nv_rs_kms_client_disp(f, req[1]);
+	return true;
+}
+
+/* [D] nvKmsIoctl (580.178.04 .text+0x51f7 and 620.85.02 +0x88673) copies the zeroed reply
+ * even after a failed lookup. Size and copy-in failures skip that step. nvkms_ioctl_common
+ * maps FALSE to -EPERM in both cases. */
+static long nv_rs_modeset_discovery_reply(const struct nv_rs_kms_ioctl_params *p,
+					  const u8 *reply, size_t size, bool found)
+{
+	u8 __user *dst = (u8 __user *)(uintptr_t)p->address + (p->size - size);
+
+	if (copy_to_user(dst, reply, size))
+		return -EPERM;
+	return found ? 0 : -EPERM;
+}
+
 static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 				     const struct nv_rs_kms_ioctl_params *p)
 {
@@ -12229,23 +12256,22 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	u32 num_conns = 0;
 	u32 num_disps = 0;
 	bool exists = false;
-	u8 reply[164];
+	u8 reply[164] = { 0 };
 	u32 valid_dpys = 0;
 	u32 boot_dpys = 0;
 	u32 i;
 	int rc;
 
-	if (!p->address || p->size != 172u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
+	if (!nv_rs_modeset_discovery_request(f, p, req, sizeof(req), sizeof(reply)))
+		return -EPERM;
 
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, req[0]);
 	if (dev) {
-		exists = true;
 		num_disps = dev->num_disps;
 		kms_dev = kms_dev_get(dev->kms_dev);
+		/* Removal can refuse the reference before it revokes the file slot. */
+		exists = kms_dev != NULL;
 	}
 	mutex_unlock(&f->lock);
 
@@ -12254,7 +12280,7 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	if (rc) {
 		if (kms_dev)
 			kms_close_device(kms_dev);
-		return rc;
+		goto out;
 	}
 
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
@@ -12294,7 +12320,6 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 		}
 	}
 
-	memset(reply, 0, sizeof(reply));
 	if (num_conns > 16u)
 		num_conns = 16u;
 	for (i = 0; i < num_conns; i++) {
@@ -12313,9 +12338,8 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	memcpy(reply + 0x10u, &num_conns, 4);
 	strscpy((char *)(reply + 0x54u), "NVIDIA Clean-Room KMS", 80);
 
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 8u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+out:
+	return nv_rs_modeset_discovery_reply(p, reply, sizeof(reply), !rc);
 }
 
 static long nv_rs_modeset_query_framelock(const struct nv_rs_kms_ioctl_params *p)
@@ -13872,6 +13896,17 @@ static u32 nv_rs_connector_signal(const struct nv_rs_kms_connector_info *ci)
 	}
 }
 
+/* Display and connector handles are one-based indices in the inventory protected by f->lock. */
+static struct nv_rs_kms_device_slot *
+nv_rs_modeset_discovery_connector_locked(struct nv_rs_modeset_file *f, const u32 req[3])
+{
+	struct nv_rs_kms_device_slot *dev = nv_rs_modeset_find_device_locked(f, req[0]);
+
+	if (!dev || !req[1] || req[1] > dev->num_disps || !req[2] || req[2] > dev->num_conns)
+		return NULL;
+	return dev;
+}
+
 static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file *f,
 						      const struct nv_rs_kms_ioctl_params *p)
 {
@@ -13879,24 +13914,21 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_connector_info ci;
 	bool found = false;
-	u8 reply[32];
+	u8 reply[32] = { 0 };
 	struct nv_rs_connector_class cls;
 	u32 type_index = 0, legacy_index = 0, signal;
 	int rc;
 
-	if (!p->address || p->size != 44u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
+	if (!nv_rs_modeset_discovery_request(f, p, req, sizeof(req), sizeof(reply)))
+		return -EPERM;
 	rc = nv_rs_nvkms_validate_query_connector_static_data(p->address, p->size,
 							      req[0], req[1], req[2]);
 	if (rc)
-		return rc;
+		goto out;
 
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
-	if (dev && req[1] >= 1u && req[1] <= dev->num_disps &&
-	    req[2] >= 1u && req[2] <= dev->num_conns) {
+	dev = nv_rs_modeset_discovery_connector_locked(f, req);
+	if (dev) {
 		ci = dev->conns[req[2] - 1u];
 		type_index = nv_rs_connector_index(dev, req[2] - 1u, false);
 		legacy_index = nv_rs_connector_index(dev, req[2] - 1u, true);
@@ -13908,7 +13940,7 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	}
 	mutex_unlock(&f->lock);
 	if (!found)
-		return -EINVAL;
+		goto out;
 
 	cls = nv_rs_connector_class(ci.type);
 	signal = nv_rs_connector_signal(&ci);
@@ -13917,7 +13949,6 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	 * dpyId(+0), isDP(+4), isLvds(+5), locationOnChip(+6), legacyTypeIndex(+8),
 	 * type(+12), typeIndex(+16), signalFormat(+20), physicalIndex(+24),
 	 * physicalLocation(+28). Internal eDP is DP (isDP=1, isLvds=0). */
-	memset(reply, 0, sizeof(reply));
 	memcpy(reply + 0u, &ci.dpy_id, 4);
 	/* QueryConnectorStaticData (nvkms.c): isDP when the connector uses the DP library, which
 	 * stock binds only to a display ID whose OR protocol is DP; isLvds and locationOnChip
@@ -13932,42 +13963,31 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	memcpy(reply + 20u, &signal, 4);            /* signalFormat */
 	memcpy(reply + 24u, &ci.physical_index, 4); /* physicalIndex */
 	memcpy(reply + 28u, &ci.physical_location, 4); /* physicalLocation */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+out:
+	return nv_rs_modeset_discovery_reply(p, reply, sizeof(reply), found);
 }
 
 static long nv_rs_modeset_query_connector_dynamic_data(struct nv_rs_modeset_file *f,
 						       const struct nv_rs_kms_ioctl_params *p)
 {
 	u32 req[3] = { 0, 0, 0 };
-	struct nv_rs_kms_device_slot *dev;
 	bool found = false;
-	u8 reply[8];
+	u8 reply[8] = { 0 };
 	int rc;
 
-	if (!p->address || p->size != 20u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
+	if (!nv_rs_modeset_discovery_request(f, p, req, sizeof(req), sizeof(reply)))
+		return -EPERM;
 	rc = nv_rs_nvkms_validate_query_connector_dynamic_data(p->address, p->size,
 							       req[0], req[1], req[2]);
 	if (rc)
-		return rc;
+		goto out;
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
-	if (dev && req[1] >= 1u && req[1] <= dev->num_disps &&
-	    req[2] >= 1u && req[2] <= dev->num_conns)
-		found = true;
+	found = nv_rs_modeset_discovery_connector_locked(f, req) != NULL;
 	mutex_unlock(&f->lock);
-	if (!found)
-		return -EINVAL;
 
-	memset(reply, 0, sizeof(reply));
-	reply[0] = 1u; /* detectComplete = TRUE */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+	reply[0] = found; /* detectComplete */
+out:
+	return nv_rs_modeset_discovery_reply(p, reply, sizeof(reply), found);
 }
 
 /* nvGetDpyEvoFromDispEvo takes the first entry that intersects the

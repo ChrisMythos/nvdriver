@@ -8,9 +8,11 @@ import unittest
 if __package__:
     from ._nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
     from .cc_helper import cc_cmd, run_probe
+    from .test_nvkms_boot_displays import discovery_helpers
 else:
     from _nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
     from cc_helper import cc_cmd, run_probe
+    from test_nvkms_boot_displays import discovery_helpers
 
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 MOCK = r'''
@@ -37,7 +39,9 @@ static int kms_refs;
 #define mutex_lock(l) ((void)0)
 #define mutex_unlock(l) ((void)0)
 #define nv_rs_nvkms_validate_query_dpy_dynamic_data(...) 0
-#define nv_rs_nvkms_validate_query_connector_static_data(...) 0
+#define nv_rs_nvkms_validate_query_connector_static_data(addr, size, dev, disp, conn) \
+    ((dev) && (disp) && (conn) ? 0 : -EINVAL)
+#define nv_rs_nvkms_validate_query_connector_dynamic_data nv_rs_nvkms_validate_query_connector_static_data
 #define kvzalloc(n,g) calloc(1,n)
 #define kzalloc kvzalloc
 #define kfree free
@@ -86,6 +90,33 @@ CASES = r'''
 struct reply_layout { u32 size, edid_size, edid_valid, edid_native_did, edid_buffer; };
 static const struct reply_layout layout_580 = {0x8910, 0xce, 0xd0, 0, 0xd1};
 static const struct reply_layout layout_615 = {0x8918, 0xd6, 0xd8, 0xd9, 0xda};
+
+static void check_connector_lookup(struct nv_rs_modeset_file *file, u32 device, u32 disp, u32 connector, int expected) {
+    const u32 handles[] = {device, disp, connector};
+    u32 buf[12];
+    struct nv_rs_kms_ioctl_params p = {(uintptr_t)buf, 0};
+    for (int dynamic = 0; dynamic <= 1; dynamic++) {
+        __typeof__(&nv_rs_modeset_query_connector_static_data) query =
+            dynamic ? nv_rs_modeset_query_connector_dynamic_data : nv_rs_modeset_query_connector_static_data;
+        p.size = dynamic ? 20 : 44;
+        memset(buf, 0xa5, sizeof(buf));
+        memcpy(buf, handles, sizeof(handles));
+        assert(query(file, &p) == expected);
+        assert(memcmp(buf, handles, sizeof(handles)) == 0 && buf[p.size / 4] == 0xa5a5a5a5);
+        if (!expected) {
+            assert(buf[3] == (dynamic ? 1u : file->dev.conns[connector - 1].dpy_id));
+        } else {
+            for (u32 j = 3; j < p.size / 4; j++) assert(buf[j] == 0);
+        }
+        /* Wrong sizes fail before nvKmsIoctl has a reply to copy. */
+        u32 saved[12];
+        memset(buf + 3, 0xa5, sizeof(buf) - sizeof(handles));
+        memcpy(saved, buf, sizeof(buf));
+        p.size--;
+        assert(query(file, &p) == -EPERM);
+        assert(memcmp(buf, saved, sizeof(buf)) == 0);
+    }
+}
 
 static void check_reply_layout(struct nv_rs_modeset_file *file, u32 abi) {
     const struct reply_layout *l = abi != NV_RS_KMS_CLIENT_580 ? &layout_615 : &layout_580;
@@ -185,11 +216,21 @@ int main(void) {
     }
     for (u32 abi = NV_RS_KMS_CLIENT_580; abi <= NV_RS_KMS_CLIENT_620; abi++) {
         const int without_disp = abi == NV_RS_KMS_CLIENT_620 ? 0 : -EINVAL;
-        const int bad_disp_val = abi == NV_RS_KMS_CLIENT_620 ? 0 : -EPERM;
+        const int without_disp_eperm = abi == NV_RS_KMS_CLIENT_620 ? 0 : -EPERM;
+        file.abi = abi;
+        check_connector_lookup(&file, 1, 1, 8, 0);
+        check_connector_lookup(&file, 1, 0, 2, without_disp_eperm);
+        check_connector_lookup(&file, 1, U32_MAX, 8, without_disp_eperm);
+        check_connector_lookup(&file, 1, 1, 0, -EPERM);
+        check_connector_lookup(&file, 1, 1, 9, -EPERM);
+        check_connector_lookup(&file, 2, 1, 1, -EPERM);
+        file.dev.num_disps = 0;
+        check_connector_lookup(&file, 1, 1, 1, -EPERM);
+        file.dev.num_disps = 1;
         check_reply_layout(&file, abi);
         check_dpy_lookup(&file, abi, 1, 1, 128, 0, 0);
         check_dpy_lookup(&file, abi, 1, 0, 128, without_disp, without_disp);
-        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, without_disp, bad_disp_val);
+        check_dpy_lookup(&file, abi, 1, U32_MAX, 1, without_disp, without_disp_eperm);
         check_dpy_lookup(&file, abi, 1, 1, 256, -EINVAL, -EPERM);
         /* nvGetDpyEvoFromDispEvo selects the first matching display. */
         check_dpy_lookup(&file, abi, 1, 1, 3, 0, 0);
@@ -211,6 +252,7 @@ class ConnectorNamesTests(unittest.TestCase):
         code = (ROOT / "nvidia_rs_modeset.c").read_text()
         static_query = code.index("static long nv_rs_modeset_query_connector_static_data(")
         helper = code.find("struct nv_rs_connector_class {")
+        dynamic_connector = code.index("static long nv_rs_modeset_query_connector_dynamic_data(")
         dynamic_query = code.index("static long nv_rs_modeset_query_dpy_dynamic_data(")
         lookup = code.index("static int nv_rs_modeset_dpy_index_locked(")
         releases = "\n".join(line for line in code.splitlines() if line.startswith("#define NV_RS_KMS_CLIENT_"))
@@ -227,6 +269,8 @@ class ConnectorNamesTests(unittest.TestCase):
         parts = [MOCK, abi[start:end], releases, FIXTURE, code[helper:static_query],
                  code[since_615:code.index("\n}", since_615) + 2],
                  code[client_disp:code.index("\n}", client_disp) + 2],
+                 discovery_helpers(code),
+                 code[dynamic_connector:code.index("\n}", dynamic_connector) + 2],
                  code[lookup:code.index("\n}", lookup) + 2],
                  code[modes:code.index("\n};", modes) + 3],
                  code[get_dpy:code.index("\n}", get_dpy) + 2],
