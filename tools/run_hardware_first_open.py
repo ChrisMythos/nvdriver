@@ -94,7 +94,6 @@ arguments = parser.parse_args()
 TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"}
 PROBE_TIMEOUT = 30
 OPEN_TIMEOUT = 60  # seconds for the first open, which brings the GPU up, and its close
-KILL_TIMEOUT = 10
 MAX_ERRNO = 4095  # of Linux, include/linux/err.h
 # Prints 0 or the errno.
 OPEN_ONCE = """import os, sys
@@ -149,31 +148,25 @@ device = Path("/sys/bus/pci/devices") / bdf
 node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
-def communicate(command, timeout, **options):
-    """subprocess.run() that returns or raises in a limited time: SIGKILL does not end a call that the kernel works on, and
-    then the process is still there, as `stuck`. Call it with the stop signals blocked, so that they do not reach the child.
-
-    The child inherits the lock of the host: it outlives this tool as long as the child works on the GPU."""
+def bounded(command, timeout, **options):
+    """gpu_binding.run_bounded(), and a timeout is a reason to stop. Call it with the stop signals blocked, so that they do
+    not reach the child."""
     global stopped, stuck
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=False, **options)
     try:
-        output, errors = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        stopped, stuck = "a step timed out", process  # here, because a Ctrl-C that waited can replace this exception
-        process.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.communicate(timeout=KILL_TIMEOUT)
+        return gpu_binding.run_bounded(command, timeout, **options)
+    except subprocess.TimeoutExpired as error:
+        stopped, stuck = "a step timed out", error.process  # here, because a Ctrl-C that waited can replace this exception
         raise
-    return process.returncode, output, errors
 
 
 def run(*command, json_report=False, timeout=300):
-    status, output, errors = communicate(command, timeout, stderr=subprocess.PIPE, text=True)
-    step = {"command": list(command), "exit_code": status, "stdout": output[-4000:], "stderr": errors[-4000:]}
+    result = bounded(command, timeout, stderr=subprocess.PIPE, text=True)
+    step = {"command": list(command), "exit_code": result.returncode,
+            "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
     if json_report:
         try:
             # All of it: the tail of a long report is not JSON any more.
-            step["report"] = json.loads(output)
+            step["report"] = json.loads(result.stdout)
             del step["stdout"]
         except ValueError:
             pass
@@ -192,7 +185,8 @@ def open_once():
     global stopped
     with gpu_binding.no_interrupt():  # else Ctrl-C starts the teardown while the open goes on
         stopped = "it is not known how the first open ended"
-        status, output, _ = communicate([sys.executable, "-c", OPEN_ONCE, str(node)], OPEN_TIMEOUT)
+        result = bounded([sys.executable, "-c", OPEN_ONCE, str(node)], OPEN_TIMEOUT)
+        status, output = result.returncode, result.stdout
         if status != 0 or not re.fullmatch(rb"(0|[1-9][0-9]*)\n", output) or int(output) > MAX_ERRNO:
             raise RuntimeError(f"the first open ended with status {status} and said {output!r}")
         stopped = "a step timed out" if int(output) == errno.ETIMEDOUT else None

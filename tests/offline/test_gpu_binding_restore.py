@@ -474,6 +474,25 @@ class RestoreTargetTests(unittest.TestCase):
                                                           mark=OWN_MARK, options=self.after_teardown)
                 self.assertEqual((code, binds, self.writes, self.marked), (1, 0, 0, f"{OTHER}\n".encode()))
 
+    def test_command_ends_in_a_limited_time(self):
+        done = gpu_binding.run_bounded(["sh", "-c", "echo out; echo err >&2; exit 3"], timeout=60, stderr=subprocess.PIPE, text=True)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (3, "out\n", "err\n"))
+        with self.assertRaises(subprocess.TimeoutExpired) as stopped:
+            gpu_binding.run_bounded(["sleep", "60"], timeout=0.1)
+        self.assertEqual(stopped.exception.process.poll(), -signal.SIGKILL)
+        for error in (subprocess.TimeoutExpired(["x"], 30), KeyboardInterrupt()):  # and SIGKILL does not end it
+            waits = [error, subprocess.TimeoutExpired(["x"], 10)]
+            with (self.subTest(error=error), mock.patch.object(gpu_binding.subprocess, "Popen") as start,
+                  self.assertRaises(type(error)) as stopped):
+                start.return_value.communicate.side_effect = waits
+                gpu_binding.run_bounded(["x"], timeout=30)
+            self.assertIs(stopped.exception, error)
+            self.assertIs(error.process, start.return_value)
+            self.assertIs(start.call_args.kwargs["close_fds"], False)  # it keeps the lock
+            start.return_value.kill.assert_called_once_with()
+            self.assertEqual([call.kwargs["timeout"] for call in start.return_value.communicate.call_args_list], [30, 10])
+            start.return_value.wait.assert_not_called()
+
     def test_mark_is_set_once_and_only_its_run_takes_it_away(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "RUN_DIR", Path(td)):
             path = gpu_binding.dirty_sentinel(self.target)
@@ -600,6 +619,20 @@ class RestoreTargetTests(unittest.TestCase):
                 self.assertEqual((code, binds, self.smi), (1, 0, 0), report["error"])
                 self.assertIn(said, report["error"])
                 self.assertEqual(bool(self.marked), bool(options) or "unclean" in said)
+
+    def test_host_that_gets_unhealthy_after_an_unbind_gets_no_further_teardown(self):
+        both = [self.target, self.peer]
+        for bdfs, bad, unbinds in (([self.target], 1, 1), (both, 1, 1), (both, 3, 2)):
+            with self.subTest(bdfs=bdfs, bad=bad):
+                code, report, unloads, binds = self.run_restore(
+                    "nvidia_rs", "nvidia_rs" if bdfs == both else None, bdfs=bdfs, unhealthy=[None] * bad + ["the kernel has oopsed", None])
+                self.assertEqual((code, self.unbinds, unloads, binds, self.smi), (1, unbinds, 0, 0, 0))
+                self.assertIn("the kernel has oopsed", report["error"])
+                # What was done so far stays in the report.
+                if bdfs == both:
+                    self.assertEqual(report["group_unbound"], [self.target])
+                last = report if bdfs != both else report.get("restored_each", {}).get(self.peer, {})
+                self.assertEqual(last.get("restore_steps"), ["unbound from nvidia_rs"] if bad == 3 or bdfs != both else None)
 
     def test_group_restore_ends_after_a_stop_condition(self):
         both, late = [self.target, self.peer], subprocess.TimeoutExpired(["nvidia-smi"], 120)

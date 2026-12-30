@@ -61,6 +61,7 @@ TAINT_DIE_BIT = 1 << 7  # the kernel has oopsed in this boot
 TIMED_OUT = (124, 137)
 # The same as exceptions. TimeoutError is an OSError with ETIMEDOUT.
 TIMEOUTS = (subprocess.TimeoutExpired, TimeoutError)
+KILL_TIMEOUT = 10  # seconds that a process gets to end after SIGKILL
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -263,6 +264,23 @@ def stops_like_ctrl_c():
             signal.signal(stop, signal.SIG_DFL)
 
 
+def run_bounded(command, timeout, **options):
+    """subprocess.run() with the output captured, that returns or raises in a limited time.
+
+    SIGKILL does not end a call that the kernel works on. So the process can still be there after an exception, which has
+    it as `process`. It inherits the lock of the host and outlives the tool as long as it works on the GPU or a module."""
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=False, **options)
+    try:
+        output, errors = process.communicate(timeout=timeout)
+    except BaseException as error:
+        error.process = process
+        process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=KILL_TIMEOUT)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, output, errors)
+
+
 def blocked_nvidia_task():
     result = subprocess.run(["ps", "-eLo", "stat=,comm="], check=False, capture_output=True, text=True, timeout=15)
     tasks = result.stdout.splitlines()
@@ -445,6 +463,7 @@ def restore_group(bdfs, report):
             except OSError as error:
                 raise SystemExit(f"could not unbind {name} from nvidia_rs: {error}") from error
             report["group_unbound"].append(name)
+            refuse_unhealthy()
         bdfs = bound[-1:] + [name for name in bdfs if name not in bound[-1:]]
     report["restored_each"] = {}
     failures, stop = [], False
@@ -507,6 +526,7 @@ def restore(bdf, report, after_teardown=None):
                 except OSError as error:
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")
+                refuse_unhealthy()
             with no_interrupt():  # Else rmmod could go on after this process and its lock.
                 result = subprocess.run(["rmmod", "nvidia_rs"], check=False, capture_output=True, text=True, timeout=120,
                                         close_fds=False)

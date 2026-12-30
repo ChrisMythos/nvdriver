@@ -52,11 +52,10 @@ def drive_live_control(root, event):
         def __str__(self):
             raise KeyboardInterrupt
 
-    real_run, (when, _, name_of_signal) = subprocess.run, event.rpartition(" ")
+    real_run, (when, _, name_of_signal) = runner.gpu_binding.run_bounded, event.rpartition(" ")
 
     def fake_run(cmd, **kwargs):
-        inherited = real_run(["sh", "-c", "ls -l /proc/$$/fd"], capture_output=True, text=True, check=True,
-                             close_fds=kwargs.get("close_fds", True)).stdout
+        inherited = real_run(["sh", "-c", "ls -l /proc/$$/fd"], timeout=60, text=True).stdout
         if f"{root / 'lock'}\n" not in inherited:
             raise AssertionError(f"{cmd[0]} does not hold the lock")
         if cmd[0] not in ("insmod", "rmmod"):
@@ -90,7 +89,7 @@ def drive_live_control(root, event):
 
     with (mock.patch.multiple(runner, R=root, SYS=sysfs, CONTROL_NODE=node, bindings=bindings),
           mock.patch.object(runner.gpu_binding, "HOST_LOCK", root / "lock"),
-          mock.patch.object(runner.os, "geteuid", return_value=0), mock.patch.object(runner.subprocess, "run", fake_run),
+          mock.patch.object(runner.os, "geteuid", return_value=0), mock.patch.object(runner.gpu_binding, "run_bounded", fake_run),
           mock.patch.object(runner.Path, "lstat", node_stat),
           mock.patch.object(runner.os, "mknod", lambda path, *_: path.touch())):
         try:
@@ -298,7 +297,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     mock.patch.object(runner, "R", fake_root),
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
-                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(runner.gpu_binding, "run_bounded", side_effect=fake_run),
                     mock.patch.object(runner, "SYS", fake_root / "sys"),
                     mock.patch.object(runner, "CONTROL_NODE", fake_root / "target/compat32-rust-driver"),
                     mock.patch.object(runner.Path, "read_text",
@@ -317,6 +316,60 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 self.assertEqual(report["runs"][-1]["exit_code"], -1)
                 # nvidia_rs still uses the helper, so nothing tries to unload that.
                 self.assertEqual([r["module"] for r in report["runs"] if r["command"] == "rmmod"], ["nvidia_rs"])
+
+    def test_run_live_control_unloads_nothing_under_a_command_that_hangs(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        core, helper = "nvidia_rs", "nvidia_rs_dma_retention"
+        # Ctrl-C works, also when the tests run with it ignored, as from nohup.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        loads, probes = ["insmod " + helper, "insmod " + core], ["probe"] * 4
+        for hangs, over, want in ((loads[0], False, loads[:1]), (loads[1], False, loads), ("probe", False, [*loads, "probe"]),
+                                  (loads[1], "Ctrl-C", loads),  # it waits for the command and then replaces the timeout
+                                  ("rmmod " + core, False, [*loads, *probes, "rmmod " + core]),
+                                  # SIGKILL ended it, or it ends until the cleanup: that goes on.
+                                  (loads[1], True, [*loads, "rmmod " + helper]),
+                                  ("probe", True, [*loads, "probe", "rmmod " + core, "rmmod " + helper])):
+            with self.subTest(hangs=hangs, over=over), tempfile.TemporaryDirectory() as tmp:
+                root, calls = Path(tmp), []
+                (root / "kernel-open").mkdir()
+                for ko in (core, helper):
+                    (root / "kernel-open" / f"{ko}.ko").touch()
+                (root / "target").mkdir()
+                (root / "target/compat32-rust-driver").touch()
+                sysfs, node = root / "sys", root / "nvidia-rsctl"
+                node.touch()
+                (sysfs / "class/misc/nvidia-rsctl").mkdir(parents=True)
+                (sysfs / "class/misc/nvidia-rsctl/dev").write_text("10:42\n")
+
+                def fake_run(cmd, timeout, *, _calls=calls, _hangs=hangs, _over=over, _sysfs=sysfs, **_kwargs):
+                    step = f"{cmd[0]} {Path(cmd[1]).stem}" if cmd[0] in ("insmod", "rmmod") else "probe"
+                    _calls.append(step)
+                    if step == _hangs:
+                        error = subprocess.TimeoutExpired(cmd, timeout)
+                        error.process = mock.Mock(pid=4343, args=cmd, poll=lambda: -9 if _over is True else None)
+                        if _over == "Ctrl-C":
+                            signal.raise_signal(signal.SIGINT)
+                        raise error
+                    if cmd[0] == "insmod":
+                        (_sysfs / "module" / Path(cmd[1]).stem / "parameters").mkdir(parents=True)
+                        (_sysfs / "module" / Path(cmd[1]).stem / "parameters/pci_target").write_text("\n")
+                    elif cmd[0] == "rmmod":
+                        shutil.rmtree(_sysfs / "module" / cmd[1])
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+                with (mock.patch.multiple(runner, R=root, SYS=sysfs, CONTROL_NODE=node, bindings=lambda: {}),
+                      mock.patch.object(runner.Path, "lstat", return_value=mock.Mock(
+                          st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))),
+                      mock.patch.object(runner.os, "geteuid", return_value=0),
+                      mock.patch.object(runner.gpu_binding, "run_bounded", side_effect=fake_run),
+                      redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(runner.main(), 1)
+                report = json.loads(output.getvalue())
+                self.assertEqual(calls, want)
+                self.assertFalse(report["passed"])
+                self.assertIn("KeyboardInterrupt" if over == "Ctrl-C" else "timed out after 30 seconds", report["error"])
+                self.assertEqual("process 4343" in report["error"] and "still there after SIGKILL" in report["error"],
+                                 over is not True)
 
     def test_run_live_control_loads_the_helper_first_and_leaves_one_that_was_there(self):
         runner = _load("run_live_control", "tools/run_live_control.py")
@@ -377,7 +430,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                         st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))),
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
-                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(runner.gpu_binding, "run_bounded", side_effect=fake_run),
                     redirect_stdout(io.StringIO()) as output,
                 ):
                     status = runner.main()
@@ -426,7 +479,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 (root / "sys/module/nvidia_rs_dma_retention/refcnt").write_text(f"{count}\n")
                 with (mock.patch.object(runner, "R", root), mock.patch.object(runner, "SYS", root / "sys"),
                       mock.patch.object(runner.os, "geteuid", return_value=0),
-                      mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("nothing may run")),
+                      mock.patch.object(runner.gpu_binding, "run_bounded", side_effect=AssertionError("nothing may run")),
                       self.assertRaisesRegex(SystemExit, f"nvidia_rs_dma_retention is {state}")):
                     runner.main()
 
@@ -437,7 +490,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             (root / "kernel-open").mkdir()
             (root / "kernel-open/nvidia_rs.ko").touch()
             with (mock.patch.object(runner, "R", root), mock.patch.object(runner.os, "geteuid", return_value=0),
-                  mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("nothing may run")),
+                  mock.patch.object(runner.gpu_binding, "run_bounded", side_effect=AssertionError("nothing may run")),
                   self.assertRaisesRegex(SystemExit, "nvidia_rs_dma_retention.ko")):
                 runner.main()
 
@@ -488,7 +541,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     mock.patch.object(runner, "CONTROL_NODE", node),
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
-                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(runner.gpu_binding, "run_bounded", side_effect=fake_run),
                     mock.patch.object(runner.Path, "lstat", autospec=True, side_effect=node_stat),
                     mock.patch.object(runner.os, "mknod", side_effect=lambda path, *_: path.touch()) as mknod,
                     redirect_stdout(io.StringIO()) as output,

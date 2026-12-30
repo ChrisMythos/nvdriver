@@ -32,7 +32,7 @@ def bindings():
 
 def execute(command, **options):
     # The command inherits the lock of main(): when this process is killed, the command keeps it until it is over.
-    return subprocess.run(command, check=False, capture_output=True, text=True, timeout=30, close_fds=False, **options)
+    return gpu_binding.run_bounded(command, timeout=30, stderr=subprocess.PIPE, text=True, **options)
 
 
 def main():
@@ -67,6 +67,7 @@ def run():
     runs = []
     loaded = []
     staging = None
+    stuck = None  # the process of a command that broke off: SIGKILL may not have ended it
     failure = 'the run broke off'  # until it is over, or the reason is known
     report = {
         'scope': 'Live isolated control tests with empty pci_target. No GPU binding or DMA activation.',
@@ -80,6 +81,12 @@ def run():
         nonlocal failure
         failure = f'{failure}; {reason}' if failure else reason
 
+    def look_at_process(error):
+        nonlocal stuck
+        while error is not None:
+            stuck = getattr(error, 'process', stuck)
+            error = error.__context__  # a Ctrl-C can replace the exception that has the process
+
     def insmod(ko):
         r = execute(['insmod', str(ko), *(['pci_target='] if ko == module else [])])
         runs.append({'command': 'insmod', 'module': ko.stem, 'exit_code': r.returncode, 'stderr': r.stderr})
@@ -90,6 +97,7 @@ def run():
             r = execute(['rmmod', name])
             runs.append({'command': 'rmmod', 'module': name, 'exit_code': r.returncode, 'stderr': r.stderr})
         except (OSError, subprocess.TimeoutExpired) as e:
+            look_at_process(e)
             runs.append({'command': 'rmmod', 'module': name, 'exit_code': -1, 'stderr': str(e)})
             fail(f'rmmod failed: {e}')
         return runs[-1]['exit_code'] == 0
@@ -141,6 +149,7 @@ def run():
             r.check_returncode()
         failure = None
     except BaseException as e:
+        look_at_process(e)
         failure = str(e) or type(e).__name__
     finally:
         # Ctrl-C waits until everything is cleaned up and reported.
@@ -157,7 +166,11 @@ def run():
                 except OSError as e:
                     fail(f'could not remove staged {CONTROL_NODE}: {e}')
             # The unload order is the shared one in dma_retention.unload(). This tool keeps its own runs list and report.
-            dma_retention.unload(loaded, rmmod)
+            # Nothing is unloaded under a command that still works in the kernel.
+            if stuck is None or stuck.poll() is not None:
+                dma_retention.unload(loaded, rmmod)
+            if stuck is not None and stuck.poll() is None:
+                fail(f'process {stuck.pid} ({stuck.args[0]}) is still there after SIGKILL')
             # Also for a helper that was there before, which is not in `loaded`.
             if problem := dma_retention.problem(helper_sys):
                 fail(f'{problem} after the run')
