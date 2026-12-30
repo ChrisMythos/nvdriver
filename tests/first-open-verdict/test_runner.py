@@ -28,7 +28,8 @@ class FirstOpenVerdict(unittest.TestCase):
                  stock_driver=True, python_executable=None, log='nvidia_rs 0000:ee:00.0: inventory 000a00 140000a1\n',
                  failed_release=None, helper_there=False, refused=None, claim=None,
                  missing=None, dirty=False, override='(null)', rival=False, at_unbind=None, ends=SystemExit, times_out=None, no_node=False, open_hangs=None,
-                 foreign_mark=False, unbind_failed=False, health=((0, None),), answer=None, stop=None, link_error=None, mark_error=None):
+                 foreign_mark=False, unbind_failed=False, health=((0, None),), answer=None, stop=None, link_error=None, mark_error=None,
+                 step_stuck=False):
         # `refused` is an insmod or rmmod of a module that fails, or the unbind, `times_out` one that is ended after its time. `claim` says since when the helper
         # module holds a retained PCI claim: 'before' the run or from the 'unbind' on. `rival`: another tool loads
         # nvidia_rs 'before' the run, or for this GPU first, 'late' so that only the driver of the GPU shows it, or
@@ -42,6 +43,7 @@ class FirstOpenVerdict(unittest.TestCase):
         # instead of its own. `stop`: the step in which a signal arrives, or 'open', or 'health 1' for the first look
         # at the health and so on, and that signal.
         # `link_error`, `mark_error`: what a look at the driver of the GPU raises, and a look at the mark after the restore.
+        # `step_stuck`: SIGKILL does not end a step that timed out.
         # `unbind_failed`: the release that failed after its first write left the GPU with the original driver.
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
@@ -189,16 +191,39 @@ class FirstOpenVerdict(unittest.TestCase):
             if open_errno is not None:
                 raise OSError(open_errno, 'fixture error')
             return 12345
-        class Opener:
-            pid, returncode, killed = 4242, None, False
+        class Child:
+            """A step: its result is that of run()."""
+            pid, returncode, killed = 4343, None, False
+
+            def __init__(child, command, **kwargs):
+                self.assertIs(kwargs['close_fds'], False)  # it has the lock as long as it lives
+                self.assertGreaterEqual(signal.pthread_sigmask(signal.SIG_BLOCK, ()), set(gpu_binding.STOP_SIGNALS))
+                child.command = command
+
+            def communicate(child, timeout):
+                if not child.killed:
+                    result = run(child.command, timeout=timeout)
+                    child.returncode = result.returncode
+                    return result.stdout, result.stderr
+                self.assertLessEqual(timeout, 60)
+                if step_stuck:
+                    raise subprocess.TimeoutExpired(child.command, timeout)
+                child.returncode = -9
+                return '', ''
+
+            def kill(child):
+                child.killed = True
+
+            def poll(child):
+                return child.returncode
+        class Opener(Child):
+            pid = 4242
 
             def __init__(opener, command, **kwargs):
+                super().__init__(command, **kwargs)
                 self.assertEqual((command[:2], command[3:]), ([expected_python, '-c'], [str(node)]))
                 trace.append('open')
                 self.assertFalse(kwargs.get('text'))
-                self.assertIs(kwargs['close_fds'], False)  # it has the lock as long as it lives
-                self.assertGreaterEqual(signal.pthread_sigmask(signal.SIG_BLOCK, ()), set(gpu_binding.STOP_SIGNALS))
-                opener.command = command
 
             def communicate(opener, timeout):
                 trace.append('communicate')
@@ -215,12 +240,6 @@ class FirstOpenVerdict(unittest.TestCase):
                     with patch('sys.argv', ['-c', *opener.command[3:]]), contextlib.redirect_stdout(output):
                         exec(opener.command[2], {})
                 return output.getvalue().encode(), None
-
-            def kill(opener):
-                opener.killed = True
-
-            def poll(opener):
-                return opener.returncode
         def lexists(path):
             if mark_error and any(call[2:3] == ['restore'] for call in state['calls']):
                 raise mark_error
@@ -239,7 +258,7 @@ class FirstOpenVerdict(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for target, replacement in (
                 ('sys.argv', argv), ('sys.executable', expected_python), ('os.geteuid', lambda: 0), ('subprocess.run', run),
-                ('subprocess.Popen', Opener), ('time.sleep', lambda seconds: None), ('gpu_binding.lexists', lexists),
+                ('subprocess.Popen', lambda command, **kwargs: (Opener if command[1] == '-c' and command[0] != 'sh' else Child)(command, **kwargs)), ('time.sleep', lambda seconds: None), ('gpu_binding.lexists', lexists),
                 ('os.open', open_device), ('os.close', lambda fd: self.assertEqual(fd, 12345)),
                 ('pathlib.Path.read_text', read_text), ('pathlib.Path.read_bytes', read_bytes),
                 ('pathlib.Path.write_text', write_text), ('pathlib.Path.write_bytes', lambda *a: self.fail('unexpected write')),
@@ -313,6 +332,22 @@ class FirstOpenVerdict(unittest.TestCase):
                 self.assertEqual((self.restored, self.driver), (False, None))
                 self.assert_restore_by_hand_is_refused()
 
+    def test_nothing_is_torn_down_while_a_step_that_timed_out_is_still_there(self):
+        load_helper, load_core = 'insmod nvidia_rs_dma_retention', 'insmod nvidia_rs'
+        for times_out, steps, ours in ((load_helper, [load_helper], 'nothing'),
+                                       (load_core, [load_helper, load_core], 'nvidia_rs_dma_retention')):
+            with self.subTest(times_out=times_out):
+                self.exercise(runtime=True, times_out=times_out, step_stuck=True)
+                self.assertEqual((self.steps, self.restored), (steps, False))
+                self.assertIn('NOT RESTORED: process 4343 of a step that timed out is still there, so nothing was torn down '
+                              f'(loaded by this run: {ours})', self.stderr)
+                self.assert_restore_by_hand_is_refused()
+        # In the teardown and the restore the run ends as well, with its report.
+        report = self.exercise(runtime=True, times_out='rmmod nvidia_rs', step_stuck=True)
+        self.assertIn('NOT RESTORED: the teardown broke off', report['error'])
+        self.exercise(runtime=True, restore_error=subprocess.TimeoutExpired(['gpu_binding.py', 'restore'], 900), step_stuck=True)
+        self.assertIn('RESTORE FAILED: ', self.stderr)
+
     def test_a_first_open_that_timed_out_keeps_the_gpu_from_the_original_driver(self):
         torn_down = ['insmod nvidia_rs_dma_retention', 'insmod nvidia_rs', 'unbind', 'rmmod nvidia_rs', 'rmmod nvidia_rs_dma_retention']
         for options, said, steps in (({'open_errno': errno.ETIMEDOUT}, 'ETIMEDOUT', torn_down),
@@ -324,7 +359,7 @@ class FirstOpenVerdict(unittest.TestCase):
                                                      (0, b'99999\n'), (0, b'4096\n'), (0, b'01\n'), (0, b'00\n'), (0, b'0\r\n'), (0, b'0\r'),
                                                      (0, b'-5\n'), (0, b' 5\n'), (0, '\u0665\n'.encode()))),
                                      # Nothing may take the GPU away under an open that goes on.
-                                     ({'open_hangs': 'stuck'}, 'process 4242 is still in the first open', torn_down[:2])):
+                                     ({'open_hangs': 'stuck'}, 'process 4242 of a step that timed out is still there, so nothing was torn down', torn_down[:2])):
             for runtime in (True, False):
                 with self.subTest(options=options, runtime=runtime):
                     report = self.exercise(runtime=runtime, **options)
@@ -418,7 +453,7 @@ class FirstOpenVerdict(unittest.TestCase):
         self.usual_stops()
         for stop in gpu_binding.STOP_SIGNALS:
             for options, last, said in (({'open_hangs': 'killable'}, 'rmmod nvidia_rs_dma_retention', 'a step timed out'),
-                                        ({'open_hangs': 'stuck'}, 'insmod nvidia_rs', 'process 4242 is still in the first open'),
+                                        ({'open_hangs': 'stuck'}, 'insmod nvidia_rs', 'process 4242 of a step that timed out is still there'),
                                         ({'answer': (-9, b'')}, 'rmmod nvidia_rs_dma_retention', 'it is not known how')):
                 with self.subTest(stop=stop.name, options=options):
                     self.exercise(runtime=True, stop=('open', stop), ends=KeyboardInterrupt, **options)
@@ -437,10 +472,12 @@ class FirstOpenVerdict(unittest.TestCase):
     def test_a_release_that_timed_out_keeps_the_mark_and_recommends_no_restore(self):
         self.usual_stops()
         timeout = subprocess.TimeoutExpired(['gpu_binding.py', 'release'], 900)
-        for unbind_failed, stop in itertools.product((True, False), (None, *gpu_binding.STOP_SIGNALS)):
-            with self.subTest(unbind_failed=unbind_failed, stop=stop):
-                self.exercise(runtime=True, failed_release=timeout, unbind_failed=unbind_failed,
-                              **({'stop': ('release', stop), 'ends': KeyboardInterrupt} if stop else {}))
+        for unbind_failed, step_stuck, stop in itertools.product((True, False), (True, False), (None, *gpu_binding.STOP_SIGNALS)):
+            with self.subTest(unbind_failed=unbind_failed, step_stuck=step_stuck, stop=stop):
+                ended = self.exercise(runtime=True, failed_release=timeout, unbind_failed=unbind_failed, step_stuck=step_stuck,
+                                      **({'stop': ('release', stop), 'ends': KeyboardInterrupt} if stop else {}))
+                if not stop:
+                    self.assertIn('timed out after 900 seconds', ended['error'])  # not after the wait for the killed process
                 self.assertEqual((self.steps, self.restored, self.trace), ([], False, []))
                 self.assertIn('NOT RESTORED: a step timed out, and it is not known whether the release changed anything. '
                               f"0000:ee:00.0 is bound to {'nvidia' if unbind_failed else None} now. Do not bind it", self.stderr)

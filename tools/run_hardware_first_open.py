@@ -149,20 +149,31 @@ device = Path("/sys/bus/pci/devices") / bdf
 node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
-def run(*command, json_report=False, timeout=300):
-    # The child inherits the lock of the host: it outlives this tool as long as the child works on the GPU.
-    global stopped
+def communicate(command, timeout, **options):
+    """subprocess.run() that returns or raises in a limited time: SIGKILL does not end a call that the kernel works on, and
+    then the process is still there, as `stuck`. Call it with the stop signals blocked, so that they do not reach the child.
+
+    The child inherits the lock of the host: it outlives this tool as long as the child works on the GPU."""
+    global stopped, stuck
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=False, **options)
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout, close_fds=False)
+        output, errors = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        stopped = "a step timed out"  # here, because a Ctrl-C that waited can replace this exception
+        stopped, stuck = "a step timed out", process  # here, because a Ctrl-C that waited can replace this exception
+        process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=KILL_TIMEOUT)
         raise
-    step = {"command": list(command), "exit_code": result.returncode,
-            "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
+    return process.returncode, output, errors
+
+
+def run(*command, json_report=False, timeout=300):
+    status, output, errors = communicate(command, timeout, stderr=subprocess.PIPE, text=True)
+    step = {"command": list(command), "exit_code": status, "stdout": output[-4000:], "stderr": errors[-4000:]}
     if json_report:
         try:
             # All of it: the tail of a long report is not JSON any more.
-            step["report"] = json.loads(result.stdout)
+            step["report"] = json.loads(output)
             del step["stdout"]
         except ValueError:
             pass
@@ -177,22 +188,13 @@ def binding(action):
 def open_once():
     """Open and close the device node in a process of its own, for at most OPEN_TIMEOUT. Returns 0 or the errno.
 
-    Only an answer of that process that is not ETIMEDOUT leaves `stopped` alone. That process is `opener`. After a timeout it can still be there: SIGKILL does not end a call that the kernel works on.
-    It has the lock of the host as long as it lives."""
-    global opener, stopped
+    Only an answer of that process that is not ETIMEDOUT leaves `stopped` alone."""
+    global stopped
     with gpu_binding.no_interrupt():  # else Ctrl-C starts the teardown while the open goes on
         stopped = "it is not known how the first open ended"
-        opener = subprocess.Popen([sys.executable, "-c", OPEN_ONCE, str(node)], stdout=subprocess.PIPE, close_fds=False)
-        try:
-            output, _ = opener.communicate(timeout=OPEN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            stopped = "a step timed out"
-            opener.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                opener.communicate(timeout=KILL_TIMEOUT)
-            raise
-        if opener.returncode != 0 or not re.fullmatch(rb"(0|[1-9][0-9]*)\n", output) or int(output) > MAX_ERRNO:
-            raise RuntimeError(f"the first open ended with status {opener.returncode} and said {output!r}")
+        status, output, _ = communicate([sys.executable, "-c", OPEN_ONCE, str(node)], OPEN_TIMEOUT)
+        if status != 0 or not re.fullmatch(rb"(0|[1-9][0-9]*)\n", output) or int(output) > MAX_ERRNO:
+            raise RuntimeError(f"the first open ended with status {status} and said {output!r}")
         stopped = "a step timed out" if int(output) == errno.ETIMEDOUT else None
         return int(output)
 
@@ -284,8 +286,9 @@ def clean_up():
         if problem := unhealthy("before the teardown"):
             unresolved = (f"{f'{stopped}; ' if stopped else ''}{problem}, so nothing was torn down "
                           f"(loaded by this run: {', '.join(loaded) or 'nothing'})")
-        elif opener is not None and opener.poll() is None:  # no teardown while it uses the GPU
-            unresolved = f"process {opener.pid} is still in the first open, so nvidia_rs stays loaded"
+        elif stuck is not None and stuck.poll() is None:  # no teardown while it uses the GPU or a module
+            unresolved = (f"process {stuck.pid} of a step that timed out is still there, so nothing was torn down "
+                          f"(loaded by this run: {', '.join(loaded) or 'nothing'})")
         else:
             unresolved = teardown(loaded) or stopped
         if unresolved is None:
@@ -372,7 +375,7 @@ loaded = []
 released = None  # not known yet
 stopped = None  # why the original driver must not get the GPU back even after a clean teardown (stop signals of AGENTS.md)
 hands_off = None  # why nothing may touch the GPU any more, not even a teardown
-opener = None
+stuck = None  # the process of the step that timed out
 stops = contextlib.ExitStack()
 # The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
 gpu_binding.set_mark(bdf, token)
