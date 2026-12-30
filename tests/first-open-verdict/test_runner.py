@@ -20,7 +20,8 @@ import gpu_binding
 class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
                  stock_driver=True, python_executable=None, log='nvidia_rs 0000:ee:00.0: inventory 000a00 140000a1\n',
-                 failed_release=None):
+                 failed_release=None, helper_there=False, refused=None):
+        # `refused` is an insmod or rmmod of a module that fails.
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         state = {'loaded': False, 'logs': 0, 'calls': [], 'report': None}
@@ -42,7 +43,7 @@ class FirstOpenVerdict(unittest.TestCase):
                 return f'{bringup}\n'
             raise AssertionError(f'unexpected read: {path}')
         def read_bytes(path):
-            self.assertEqual(path, ROOT / 'kernel-open/nvidia_rs.ko')
+            self.assertIn(path, (ROOT / 'kernel-open/nvidia_rs.ko', ROOT / 'kernel-open/nvidia_rs_dma_retention.ko'))
             return b'fixture module'
         def write_text(path, text, *args, **kwargs):
             if path == Path('/dev/kmsg'):
@@ -66,10 +67,11 @@ class FirstOpenVerdict(unittest.TestCase):
                         output += log
                 elif state['logs'] > 1 and inventory:
                     output = log
-            elif command[0] == 'insmod':
-                state['loaded'] = True
-            elif command == ['rmmod', 'nvidia_rs']:
-                state['loaded'] = False
+            elif command[0] in ('insmod', 'rmmod'):
+                name = Path(command[1]).stem
+                rc = int(f'{command[0]} {name}' == refused)
+                if name == 'nvidia_rs' and rc == 0:
+                    state['loaded'] = command[0] == 'insmod'
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
                 self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
@@ -100,7 +102,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 ('os.open', open_device), ('os.close', lambda fd: self.assertEqual(fd, 12345)),
                 ('pathlib.Path.read_text', read_text), ('pathlib.Path.read_bytes', read_bytes),
                 ('pathlib.Path.write_text', write_text), ('pathlib.Path.write_bytes', lambda *a: self.fail('unexpected write')),
-                ('pathlib.Path.exists', lambda path: path in (node, link)), ('pathlib.Path.resolve', fake_resolve),
+                ('pathlib.Path.exists', lambda path: path in (node, link) or
+                 helper_there and path == Path('/sys/module/nvidia_rs_dma_retention')), ('pathlib.Path.resolve', fake_resolve),
             ):
                 stack.enter_context(patch(target, replacement))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -109,7 +112,16 @@ class FirstOpenVerdict(unittest.TestCase):
                 runpy.run_path(str(SCRIPT), run_name='__main__')
         self.assertIsNotNone(state['report'])
         if failed_release is None:
-            self.assertIn(['rmmod', 'nvidia_rs'], state['calls'])
+            helper = [] if helper_there else ['nvidia_rs_dma_retention']
+            loads = [f'insmod {name}' for name in (*helper, 'nvidia_rs')]
+            unloads = [f'rmmod {name}' for name in ('nvidia_rs', *helper)]
+            if refused in loads:  # what was loaded before it goes again
+                loads = loads[:loads.index(refused) + 1]
+                unloads = unloads[len(unloads) - len(loads) + 1:]
+            elif refused:
+                unloads = unloads[:unloads.index(refused) + 1]
+            self.assertEqual([f'{call[0]} {Path(call[1]).stem}' for call in state['calls'] if call[0] in ('insmod', 'rmmod')],
+                             loads + unloads)
             self.assertEqual(state['calls'][-2][2], 'restore')
         else:
             self.assertFalse({'insmod', 'rmmod'} & {call[0] for call in state['calls']})
@@ -118,6 +130,20 @@ class FirstOpenVerdict(unittest.TestCase):
 
     def test_runtime_success_is_not_a_failure(self):
         self.assertTrue(self.exercise(runtime=True)['passed'])
+
+    def test_a_helper_module_that_was_there_stays(self):
+        report = self.exercise(runtime=True, helper_there=True)
+        self.assertTrue(report['passed'])
+        self.assertTrue(report['helper_already_loaded'])
+
+    def test_a_refused_load_or_unload_fails_the_run_and_still_restores(self):
+        for refused in ('insmod nvidia_rs_dma_retention', 'insmod nvidia_rs',
+                        'rmmod nvidia_rs', 'rmmod nvidia_rs_dma_retention'):
+            with self.subTest(refused=refused):
+                report = self.exercise(runtime=True, refused=refused)
+                self.assertFalse(report['passed'])
+                action, name = refused.split()
+                self.assertIn(f'{action} {name}', report['error'])
 
     def test_clean_testbench_without_the_stock_driver_still_runs(self):
         # The gate must report what is missing, not abort on import because

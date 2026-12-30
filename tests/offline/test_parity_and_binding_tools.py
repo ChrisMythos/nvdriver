@@ -138,7 +138,7 @@ class DualGpuParityTests(unittest.TestCase):
         stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
         rust = {**stock, "uuid": "b" * 32}
         stdout = iter([
-            json.dumps(stock), "[   1.0] nvidia_rs: previous run", "", "", "", json.dumps(rust),
+            json.dumps(stock), "[   1.0] nvidia_rs: previous run", "", "", "", "", json.dumps(rust),
             "[   2.0] nvidia_rs: 0000:b3:00.0 4752001a 00000000", "",
         ])
         with tempfile.TemporaryDirectory() as td:
@@ -150,7 +150,7 @@ class DualGpuParityTests(unittest.TestCase):
             def fake_exists(path):
                 if path == Path(f"/sys/bus/pci/devices/{dual_gpu_parity.RUST_BDF}/driver"):
                     return True
-                return path in (suite, dual_gpu_parity.MODULE)
+                return path in (suite, dual_gpu_parity.MODULE, dual_gpu_parity.HELPER)
 
             def fake_run(cmd, **_kwargs):
                 return subprocess.CompletedProcess(cmd, 0, next(stdout), "")
@@ -178,12 +178,13 @@ class DualGpuParityTests(unittest.TestCase):
         return subprocess.Popen(["sh", "-c", "echo locked; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def run_pair(self, argv, unload_lines="", device_ids=None, marks=(), bound=(), fail=None, host_lock=None,
-                 teardown_errors=(), old_marks=None, loaded=None, module_file=True):
+                 teardown_errors=(), old_marks=None, loaded=None, missing=None, helper_there=False):
         """Run main() with every command recorded. Returns exit status, commands, files written and output.
 
         `marks` are the files in /run before the run, `old_marks` those in the checkout with their text. `bound`
         are the GPUs with a driver, `loaded` is (part of) the command with which nvidia_rs appears, "" for before
-        the run, `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
+        the run, `missing` is a module file that was not built, `helper_there` that the helper module was loaded
+        before, `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
         main() is returned as the status. Nothing here reads the PCI devices or /run of the host. `self.to_end` gets
         the commands that are waited for without a timeout, a teardown shows if Ctrl-C can reach it."""
         stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
@@ -217,9 +218,9 @@ class DualGpuParityTests(unittest.TestCase):
             self.to_end.append(cmd)
             return fake_run(cmd)
 
-        def fake_teardown(bdf, module_is_ours):
+        def fake_teardown(bdf, modules):
             blocked = signal.pthread_sigmask(signal.SIG_BLOCK, ()) >= set(gpu_binding.STOP_SIGNALS)
-            commands.append(f"teardown {bdf}" + ("" if module_is_ours else ", module stays")
+            commands.append(f"teardown {bdf} {' '.join(modules)}".rstrip()
                             + ("" if blocked else ", can be interrupted"))
             return list(teardown_errors)
 
@@ -237,8 +238,10 @@ class DualGpuParityTests(unittest.TestCase):
                 return path.name == "driver" and path.parent.name in bound
             if path == Path("/sys/module/nvidia_rs"):
                 return loaded is not None and (not loaded or any(loaded in cmd for cmd in commands))
-            if path == dual_gpu_parity.MODULE:
-                return module_file
+            if path == Path("/sys/module/nvidia_rs_dma_retention"):
+                return helper_there
+            if path in (dual_gpu_parity.MODULE, dual_gpu_parity.HELPER):
+                return path != missing
             return real_exists(path, *args, **kwargs)
 
         with tempfile.TemporaryDirectory(prefix="with space ") as td:
@@ -276,6 +279,7 @@ class DualGpuParityTests(unittest.TestCase):
         return status, commands, files, output.getvalue()
 
     MARK = "nv-rs-dirty-0000:b3:00.0"
+    TEARDOWN = "teardown 0000:b3:00.0 nvidia_rs nvidia_rs_dma_retention"
     V100_NOTE = "[   2.0] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
     P100_PAIR = ["--gpu", "p100", "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:42:00.0"]
     P100_IDS = {"0000:41:00.0": "0x15f8", "0000:42:00.0": "0x15f8"}
@@ -288,12 +292,13 @@ class DualGpuParityTests(unittest.TestCase):
             f"timeout 45 SUITE {cubin} 0000:1a:00.0",
             "sudo dmesg",
             "sudo touch /run/nv-rs-dirty-0000:b3:00.0",
+            "sudo insmod ROOT/kernel-open/nvidia_rs_dma_retention.ko",
             "sudo insmod ROOT/kernel-open/nvidia_rs.ko pci_target=0000:b3:00.0 runtime_engines=1",
             "echo nvidia_rs | sudo tee /sys/bus/pci/devices/0000:b3:00.0/driver_override >/dev/null",
             "echo 0000:b3:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null",
             "sudo timeout -k 5 45 python3 ROOT/tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 "
             f"--bdf 0=0000:b3:00.0 --strace-out OUT/dual-gpu-parity.strace -- SUITE {cubin} 0000:b3:00.0",
-            "teardown 0000:b3:00.0",
+            self.TEARDOWN,
             "sudo dmesg",
             "sudo rm /run/nv-rs-dirty-0000:b3:00.0",
             "sudo python3 ROOT/tools/gpu_binding.py restore 0000:b3:00.0 --lock-held",
@@ -343,17 +348,22 @@ class DualGpuParityTests(unittest.TestCase):
             # Somebody else can load it after the first look, while this run takes the GPU from its driver.
             # The mark stays also when nothing is loaded (None) and the log, without a new line, does not name the GPU:
             # that does not show that no probe ran.
-            for loaded, teardown in ((None, "teardown 0000:b3:00.0"), ("insmod", "teardown 0000:b3:00.0"),
-                                     ("release", "teardown 0000:b3:00.0, module stays")):
-                with self.subTest(exc=type(exc).__name__, loaded=loaded):
-                    status, commands, files, _ = self.run_pair([], "[   1.0] nvidia_rs: previous run", fail=("insmod", exc),
-                                                               loaded=loaded, bound=("0000:b3:00.0",))
+            for loaded, failing, helper_there, teardown in (
+                    (None, "nvidia_rs.ko", False, self.TEARDOWN), ("nvidia_rs.ko", "nvidia_rs.ko", False, self.TEARDOWN),
+                    (None, "nvidia_rs_dma_retention.ko", False, self.TEARDOWN),
+                    (None, "nvidia_rs.ko", True, "teardown 0000:b3:00.0 nvidia_rs"),
+                    ("release", "nvidia_rs.ko", True, "teardown 0000:b3:00.0")):
+                with self.subTest(exc=type(exc).__name__, loaded=loaded, failing=failing, helper_there=helper_there):
+                    status, commands, files, _ = self.run_pair([], "[   1.0] nvidia_rs: previous run", fail=(failing, exc),
+                                                               loaded=loaded, helper_there=helper_there, bound=("0000:b3:00.0",))
                     self.assertIs(status, exc)
                     self.assertEqual(commands[-1], teardown)
                     self.assertIn(self.MARK, files)
 
     def test_module_file_missing_or_loaded_stops_before_any_command(self) -> None:
-        for options, said in (({"module_file": False}, "nvidia_rs.ko is missing"), ({"loaded": ""}, "already loaded")):
+        for options, said in (({"missing": dual_gpu_parity.MODULE}, "nvidia_rs.ko is missing"),
+                              ({"missing": dual_gpu_parity.HELPER}, "nvidia_rs_dma_retention.ko is missing"),
+                              ({"loaded": ""}, "already loaded")):
             with self.subTest(said=said):
                 status, commands, files, output = self.run_pair([], self.V100_NOTE, bound=("0000:b3:00.0",), **options)
                 self.assertEqual((status, commands, files), (1, [], {}))
@@ -433,7 +443,7 @@ class DualGpuParityTests(unittest.TestCase):
                 # Teardown reports no error, and the first run may even have logged a clean unload.
                 status, commands, files, _ = self.run_pair([], self.V100_NOTE, fail=fail)
                 self.assertIs(status, fail[1])
-                self.assertIn("teardown 0000:b3:00.0", commands)
+                self.assertIn(self.TEARDOWN, commands)
                 self.assertFalse([c for c in commands if "restore" in c])
                 self.assertIn(self.MARK, files)
                 self.assertEqual(self.run_pair([], self.V100_NOTE, marks=files)[:2], (2, []))
@@ -441,7 +451,7 @@ class DualGpuParityTests(unittest.TestCase):
         for step in ("rmapi_namespace_launcher", "insmod"):
             status, commands, files, _ = self.run_pair([], self.V100_NOTE, fail=(step, KeyboardInterrupt()))
             self.assertIsInstance(status, KeyboardInterrupt)
-            self.assertEqual(commands[-1], "teardown 0000:b3:00.0")
+            self.assertEqual(commands[-1], self.TEARDOWN)
             self.assertIn(self.MARK, files)
 
     def test_failure_before_insmod_leaves_no_new_mark(self) -> None:
@@ -560,7 +570,7 @@ class DualGpuParityTests(unittest.TestCase):
         self.assertIn("SUITE ROOT/target/hardware-hello/native_hello.sm60.cubin 0000:41:00.0", text)
         self.assertIn("SUITE ROOT/target/hardware-hello/native_hello.sm60.cubin 0000:42:00.0", text)
         self.assertIn("pci_target=0000:42:00.0 ", text)
-        self.assertIn("teardown 0000:42:00.0", commands)
+        self.assertIn("teardown 0000:42:00.0 nvidia_rs nvidia_rs_dma_retention", commands)
         for other in ("0000:1a:00.0", "0000:b3:00.0", "sm70", "restore"):
             self.assertNotIn(other, text)
         self.assertNotIn("tracked.json", files)
@@ -630,7 +640,7 @@ class DualGpuParityTests(unittest.TestCase):
 
         errors = dual_gpu_parity.teardown_nvidia_rs(
             "0000:b3:00.0",
-            insmod_done=True,
+            modules=["nvidia_rs", "nvidia_rs_dma_retention"],
             run_cmd=fake_run,
             path_exists=lambda _p: True,
         )
@@ -649,12 +659,31 @@ class DualGpuParityTests(unittest.TestCase):
 
         errors = dual_gpu_parity.teardown_nvidia_rs(
             "0000:b3:00.0",
-            insmod_done=True,
+            modules=["nvidia_rs", "nvidia_rs_dma_retention"],
             run_cmd=fake_run,
             path_exists=lambda _p: True,
         )
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertTrue(any("TimeoutExpired" in e for e in errors))
+
+    def test_teardown_nvidia_rs_unloads_the_helper_last_and_reports_a_refusal(self) -> None:
+        for refused in ("", "nvidia_rs", "nvidia_rs_dma_retention"):
+            with self.subTest(refused=refused):
+                loaded, calls = ["nvidia_rs", "nvidia_rs_dma_retention"], []
+
+                def fake_run(cmd: str, check: bool = True, *, _loaded=loaded, _calls=calls, _refused=refused):
+                    module = cmd.removeprefix("sudo rmmod ")
+                    _calls.append(module)
+                    if module != _refused:
+                        _loaded.remove(module)
+                    return subprocess.CompletedProcess(cmd, int(module == _refused), "", "")
+
+                errors = dual_gpu_parity.teardown_nvidia_rs(
+                    "0000:b3:00.0", list(loaded), run_cmd=fake_run,
+                    path_exists=lambda p, _loaded=loaded: Path(p).name in _loaded and p.startswith("/sys/module/"))
+                # A core that stays still uses the helper.
+                self.assertEqual(calls, ["nvidia_rs"] if refused == "nvidia_rs" else ["nvidia_rs", "nvidia_rs_dma_retention"])
+                self.assertEqual(errors, [f"rmmod {refused} failed (rc=1)"] if refused else [])
 
 
 class GpuBindingTests(unittest.TestCase):
@@ -688,13 +717,21 @@ class GpuBindingTests(unittest.TestCase):
 
 
 class RunStage8bTests(unittest.TestCase):
-    def run_script(self, unload_lines: str, *, bad_start=False) -> tuple[subprocess.CompletedProcess, list[str]]:
-        """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log."""
+    def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="",
+                   ) -> tuple[subprocess.CompletedProcess, list[str]]:
+        """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log.
+
+        `refused` is an insmod or rmmod that fails, `missing` a module that was not built."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             gpu, module = root / "sys/bus/pci/drivers/nvidia_rs/0000:b3:00.0", root / "sys/module/nvidia_rs"
-            for path in (root / "bin", gpu.parent, module.parent, root / "proc/sys/kernel"):
+            for path in (root / "bin", gpu.parent, module.parent, root / "proc/sys/kernel", root / "kernel-open"):
                 path.mkdir(parents=True)
+            for ko in {"nvidia_rs", "nvidia_rs_dma_retention"} - {missing}:
+                (root / "kernel-open" / f"{ko}.ko").touch()
+            if helper_there:
+                (module.parent / "nvidia_rs_dma_retention").mkdir()
+            (root / "calls").touch()
             (root / "proc/sys/kernel/tainted").write_text("0\n")
             (root / "log").write_text("[   10.5] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000\n")  # an older run
             if bad_start:
@@ -702,12 +739,14 @@ class RunStage8bTests(unittest.TestCase):
                     log.write("no timestamp\n")
             sudo = f"""#!/bin/sh
 echo "$*" >> '{root}/calls'
+name=${{2##*/}}
+[ "$1 ${{name%.ko}}" != '{refused}' ] || exit 1
 case "$1 ${{2##*/}}" in
 "dmesg ") cat '{root}/log' ;;
-"insmod nvidia_rs.ko") mkdir '{module}' ;;
+"insmod "*) mkdir '{module.parent}'/"${{name%.ko}}" ;;
 "tee bind") mkdir '{gpu}' ;;
 "tee unbind") rmdir '{gpu}'; printf '%s\\n' "$NEW_LINES" >> '{root}/log' ;;
-"rmmod nvidia_rs") rmdir '{module}' ;;
+"rmmod "*) rmdir '{module.parent}'/"$2" ;;
 esac
 """
             for name, text in (("sudo", sudo), ("ps", "#!/bin/sh\n"), ("timeout", "#!/bin/sh\n")):
@@ -724,6 +763,27 @@ esac
         proc, calls = self.run_script("", bad_start=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(calls, ["dmesg"])
+
+    def test_helper_module_goes_in_first_and_out_last(self) -> None:
+        note = "[   20.5] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
+        core, helper = "nvidia_rs", "nvidia_rs_dma_retention"
+        loads, unloads = [f"insmod {helper}", f"insmod {core}"], [f"rmmod {core}", f"rmmod {helper}"]
+        for options, want, status in (
+                ({}, loads + unloads, 0),
+                ({"helper_there": True}, [loads[1], unloads[0]], 0),
+                ({"refused": loads[0]}, loads[:1], 1),
+                ({"refused": loads[1]}, [*loads, unloads[1]], 1),
+                # A helper that stays holds a retained claim. The script and its exit trap both try, and no GPU goes back.
+                ({"refused": unloads[1]}, [*loads, *unloads, unloads[1]], 2),
+                ({"missing": helper}, [], 1), ({"missing": core}, [], 1)):
+            with self.subTest(options=options):
+                proc, calls = self.run_script(note, **options)
+                self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
+                modules = [c.split() for c in calls if c.startswith(("insmod", "rmmod"))]
+                self.assertEqual([f"{c[0]} {Path(c[1]).stem}" for c in modules], want)
+                self.assertEqual("python3 tools/gpu_binding.py restore 0000:b3:00.0" in calls, status == 0)
+                if "missing" in options:
+                    self.assertEqual(calls, [])
 
     def test_only_the_unload_note_of_its_own_gpu_allows_the_restore(self) -> None:
         note = "[   20.5] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"

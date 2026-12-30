@@ -19,7 +19,9 @@
 # does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
 # health check; no reload retry is needed.
 # Staged ELF modules (section table and symbol table) are validated with readelf before
-# teardown; multi-module reloads also verify ABI via tools/check_module_pair.py (requires python3).
+# teardown, and their ABI via tools/check_module_pair.py (requires python3).
+# nvidia_rs.ko imports from nvidia_rs_dma_retention.ko, which has to lie next to it. That helper is replaced
+# too, unless it holds a retained PCI claim: then it refuses to unload and the new core uses the loaded one.
 # flock is required: without it two concurrent reloads could not be serialized.
 set -u
 cd "$(dirname "$0")/.." || exit 2
@@ -35,12 +37,15 @@ KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
 KO_DIR=$(dirname "$KO")
+HELPER_KO="$KO_DIR/nvidia_rs_dma_retention.ko"
 MODESET_KO="$KO_DIR/nvidia_rs_modeset.ko"
 DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
-[ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+for f in "$KO" "$HELPER_KO"; do
+    [ -f "$f" ] || { echo "missing $f (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+done
 
 # Serialize concurrent reloads so two runs cannot race teardown, rollback, or module loads.
 # Keep the lock file mode 0600 (root-owned under /run) so unrelated local users cannot open
@@ -242,7 +247,8 @@ check_staged_pair() {
 
 verify_staged_set() {
     verify_staged_pair_unchanged "$KO" "$KO_SNAP"
-    set -- "$KO_SNAP"
+    verify_staged_pair_unchanged "$HELPER_KO" "$HELPER_SNAP"
+    set -- "$KO_SNAP" "$HELPER_SNAP"
     if [ "$RELOAD_MODESET" -ne 0 ]; then
         verify_staged_pair_unchanged "$MODESET_KO" "$MODESET_SNAP"
         set -- "$@" "$MODESET_SNAP"
@@ -279,7 +285,6 @@ verify_staged_set() {
             exit 1
         fi
     done
-    [ "$#" -gt 1 ] || return 0
     core_vm=$(modinfo -F vermagic "$KO_SNAP" 2>/dev/null) || core_vm=
     for snap in "$@"; do
         [ "$snap" != "$KO_SNAP" ] || continue
@@ -299,6 +304,7 @@ verify_staged_set() {
         echo "refusing: missing tools/check_module_pair.py to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
         exit 1
     }
+    check_staged_pair "$KO_SNAP" "$HELPER_SNAP"
     if [ "$RELOAD_MODESET" -ne 0 ]; then
         check_staged_pair "$MODESET_SNAP" "$KO_SNAP"
     fi
@@ -429,6 +435,8 @@ mkdir -p "$STAGE_DIR/new" "$STAGE_DIR/old" || {
 }
 KO_SNAP="$STAGE_DIR/new/$(basename "$KO")"
 stage_new_ko "$KO" "$KO_SNAP"
+HELPER_SNAP="$STAGE_DIR/new/nvidia_rs_dma_retention.ko"
+stage_new_ko "$HELPER_KO" "$HELPER_SNAP"
 MODESET_SNAP=
 DRM_SNAP=
 DRM_OLD_SNAP=
@@ -660,6 +668,15 @@ if [ -e /sys/module/nvidia_rs ]; then
     fi
 fi
 
+if [ -e /sys/module/nvidia_rs_dma_retention ]; then
+    rmmod_rc=0
+    rmmod_wait nvidia_rs_dma_retention || rmmod_rc=$?
+    [ "$rmmod_rc" -ne 124 ] || exit 1
+    [ "$rmmod_rc" -eq 0 ] || echo "keeping the loaded nvidia_rs_dma_retention (it can hold a retained PCI claim)" >&2
+fi
+if [ ! -e /sys/module/nvidia_rs_dma_retention ]; then
+    sudo insmod "$HELPER_SNAP" || { echo "insmod $HELPER_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+fi
 sudo insmod "$KO_SNAP" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.

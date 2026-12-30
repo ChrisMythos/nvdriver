@@ -28,6 +28,10 @@ if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
     exit 1
 fi
 echo "NO_D_STATE"
+# nvidia_rs.ko imports from the helper module, and insmod by path resolves no dependencies.
+for ko in kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko; do
+    [ -f "$ko" ] || { echo "ABORT: $ko is missing, build it first"; exit 1; }
+done
 
 echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
@@ -43,6 +47,7 @@ DMESG_START_TS=$(printf '%s\n' "$log" | awk 'END {
 unset log
 sudo python3 tools/gpu_binding.py release "$BDF" >/dev/null
 INSMOD_DONE=0
+HELPER_DONE=0
 teardown_nvidia_rs() {
     rc=0
     if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
@@ -60,6 +65,12 @@ teardown_nvidia_rs() {
             rc=1
         fi
     fi
+    # The helper refuses to go while it holds a retained PCI claim: that is no clean teardown.
+    if [ "$HELPER_DONE" -eq 1 ] && [ ! -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_dma_retention ]; then
+        if ! sudo rmmod nvidia_rs_dma_retention; then
+            rc=1
+        fi
+    fi
     if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ]; then
         rc=1
     fi
@@ -69,6 +80,10 @@ cleanup_nvidia_rs() {
     teardown_nvidia_rs || true
 }
 trap cleanup_nvidia_rs EXIT
+if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
+    sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+    HELPER_DONE=1
+fi
 sudo insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
 INSMOD_DONE=1
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then

@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,7 +24,8 @@ def _load(name: str, rel: str):
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load module spec for {rel}")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    with mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):  # as when the tool runs as a script
+        spec.loader.exec_module(mod)
     return mod
 
 
@@ -185,7 +187,8 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             with self.subTest(exc=type(rmmod_exc).__name__), tempfile.TemporaryDirectory() as tmp:
                 fake_root = Path(tmp)
                 (fake_root / "kernel-open").mkdir()
-                (fake_root / "kernel-open" / "nvidia_rs.ko").write_bytes(b"fake-ko")
+                for ko in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko"):
+                    (fake_root / "kernel-open" / ko).write_bytes(b"fake-ko")
                 (fake_root / "target").mkdir()
                 (fake_root / "target" / "compat32-rust-driver").write_bytes(b"fake-bin")
 
@@ -218,6 +221,58 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 self.assertIn("rmmod failed", report["error"])
                 self.assertEqual(report["runs"][-1]["command"], "rmmod")
                 self.assertEqual(report["runs"][-1]["exit_code"], -1)
+                # nvidia_rs still uses the helper, so nothing tries to unload that.
+                self.assertEqual([r["module"] for r in report["runs"] if r["command"] == "rmmod"], ["nvidia_rs"])
+
+    def test_run_live_control_loads_the_helper_first_and_leaves_one_that_was_there(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        core, helper = "nvidia_rs", "nvidia_rs_dma_retention"
+        for there, refused, want in (
+                (False, "", ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper]),
+                (True, "", ["insmod " + core, "rmmod " + core]),
+                (False, "insmod " + helper, ["insmod " + helper]),
+                (False, "insmod " + core, ["insmod " + helper, "insmod " + core, "rmmod " + helper]),
+                (False, "rmmod " + helper, ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper])):
+            with self.subTest(there=there, refused=refused), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "kernel-open").mkdir()
+                for ko in (core, helper):
+                    (root / "kernel-open" / f"{ko}.ko").write_bytes(ko.encode())
+                (root / "target").mkdir()
+                (root / "target/compat32-rust-driver").touch()
+                (root / "sys/module").mkdir(parents=True)
+                if there:
+                    (root / "sys/module" / helper).mkdir()
+                calls = []
+
+                def fake_run(cmd, *, _calls=calls, _refused=refused, **_kwargs):
+                    _calls.append(f"{cmd[0]} {Path(cmd[1]).stem}")
+                    return subprocess.CompletedProcess(cmd, int(_calls[-1] == _refused), "", "")
+
+                with (
+                    mock.patch.object(runner, "R", root),
+                    mock.patch.object(runner, "SYS", root / "sys"),
+                    mock.patch.object(runner.os, "geteuid", return_value=0),
+                    mock.patch.object(runner, "bindings", return_value={}),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(runner.main(), 1)  # the fixture has no module parameters to read
+                self.assertEqual(calls, want)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["helper_already_loaded"], there)
+                self.assertEqual([r["exit_code"] for r in report["runs"]], [int(c == refused) for c in want])
+
+    def test_run_live_control_refuses_a_missing_module_before_loading_any(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "kernel-open").mkdir()
+            (root / "kernel-open/nvidia_rs.ko").touch()
+            with (mock.patch.object(runner, "R", root), mock.patch.object(runner.os, "geteuid", return_value=0),
+                  mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("nothing may run")),
+                  self.assertRaisesRegex(SystemExit, "nvidia_rs_dma_retention.ko")):
+                runner.main()
 
     def test_run_live_control_cleans_up_only_its_temporary_node(self):
         runner = _load("run_live_control", "tools/run_live_control.py")
@@ -234,7 +289,8 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 dev.write_text("10:42\n")
                 params = sysfs / "module/nvidia_rs/parameters"
                 (root / "kernel-open").mkdir()
-                (root / "kernel-open/nvidia_rs.ko").write_bytes(b"fake-ko")
+                for ko in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko"):
+                    (root / "kernel-open" / ko).write_bytes(b"fake-ko")
                 (root / "target").mkdir()
                 (root / "target/compat32-rust-driver").touch()
 
@@ -243,8 +299,9 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                         self.assertEqual(_node.exists(), _existing or _case == "replaced")
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[0] == "insmod":
-                        _params.mkdir(parents=True)
-                        (_params / "pci_target").write_text("\n")
+                        if Path(cmd[1]).name == "nvidia_rs.ko":
+                            _params.mkdir(parents=True)
+                            (_params / "pci_target").write_text("\n")
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     self.assertNotEqual(_case, "wrong")
                     self.assertTrue(_node.exists())
@@ -275,7 +332,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 if case == "wrong":
                     self.assertIn("does not match", report["error"])
                 else:
-                    self.assertEqual(report["runs"][1]["stderr"], "probe failed")
+                    self.assertEqual(report["runs"][2]["stderr"], "probe failed")
                 self.assertEqual(report["runs"][-1]["command"], "rmmod")
                 self.assertEqual(node.exists(), existing or case == "replaced")
                 if case == "replaced":

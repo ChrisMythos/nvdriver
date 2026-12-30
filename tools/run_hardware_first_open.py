@@ -27,9 +27,11 @@ import sys
 import time
 
 import arch_gate
+import dma_retention
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "kernel-open/nvidia_rs.ko"
+HELPER = dma_retention.beside(MODULE)
 BINDING = ROOT / "tools/gpu_binding.py"
 
 
@@ -180,6 +182,8 @@ report = {
     "scope": "First open of nvidia_rs on one physical GPU with the read-only inventory and "
              "the selected direct bring-up level. No CUDA work runs.",
     "module_sha256": hashlib.sha256(MODULE.read_bytes()).hexdigest(),
+    "helper_sha256": hashlib.sha256(HELPER.read_bytes()).hexdigest(),
+    "helper_already_loaded": dma_retention.loaded(),
     "original_version": proc_text("/proc/driver/nvidia/version"),
     "steps": [], "passed": False,
 }
@@ -206,7 +210,7 @@ except OSError as error:
     log_before = len(kernel_log()[2])
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
-loaded = False
+loaded = []
 released = None  # not known yet
 try:
     step = binding("release")
@@ -220,15 +224,17 @@ try:
         released = "released" in step["report"]
         raise RuntimeError("release failed" if released else
                            f"release refused, nothing was changed: {step['report'].get('error')}")
-    step = run("insmod", str(MODULE), f"pci_target={bdf}", "hardware_inventory=1",
-               f"bringup={arguments.bringup}",
-               *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
-               *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
-               *[f"{key}={value}" for key, value in extra.items()])
-    report["steps"].append(step)
-    if step["exit_code"] != 0:
-        raise RuntimeError("insmod failed")
-    loaded = True
+    parameters = [f"pci_target={bdf}", "hardware_inventory=1",
+                  f"bringup={arguments.bringup}",
+                  *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
+                  *(["bringup_bar1=1"] if arguments.bringup_bar1 else []),
+                  *[f"{key}={value}" for key, value in extra.items()]]
+    for ko, module_parameters in ([] if report["helper_already_loaded"] else [(HELPER, [])]) + [(MODULE, parameters)]:
+        step = run("insmod", str(ko), *module_parameters)
+        report["steps"].append(step)
+        if step["exit_code"] != 0:
+            raise RuntimeError(f"insmod {ko.name} failed")
+        loaded.append(ko.stem)
     report["driver_after_load"] = driver()
     if report["driver_after_load"] != "nvidia_rs":
         raise RuntimeError(f"GPU is bound to {report['driver_after_load']}")
@@ -267,8 +273,12 @@ try:
 except Exception as error:  # the restore below must still run
     failure = str(error)
 finally:
-    if loaded:
-        report["steps"].append(run("rmmod", "nvidia_rs"))
+    for name in reversed(loaded):
+        step = run("rmmod", name)
+        report["steps"].append(step)
+        if step["exit_code"] != 0:
+            failure = f"{failure}; rmmod {name} failed" if failure else f"rmmod {name} failed"
+            break  # the helper is still in use by nvidia_rs
     if released:
         try:
             step = binding("restore")

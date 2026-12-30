@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Load only the isolated empty-target control module and record actual exits."""
+"""Load only the isolated empty-target control module (and its helper module) and record actual exits."""
 from pathlib import Path
 import stat
 import subprocess, json, hashlib, os, sys
 import tempfile
+
+import dma_retention
 
 R = Path(__file__).resolve().parent.parent
 SYS = Path('/sys')
@@ -32,8 +34,10 @@ def main():
         raise SystemExit('Run with sudo; test node is root-only')
     module = R / 'kernel-open/nvidia_rs.ko'
     module_sys = SYS / 'module/nvidia_rs'
-    if not module.is_file():
-        raise SystemExit(f'Missing built kernel module: {module}')
+    helper = dma_retention.beside(module)
+    for ko in (module, helper):
+        if not ko.is_file():
+            raise SystemExit(f'Missing built kernel module: {ko}')
     if module_sys.exists():
         raise SystemExit('Refusing to replace an already loaded module')
     compat_bin = R / 'target/compat32-rust-driver'
@@ -42,25 +46,28 @@ def main():
 
     before = bindings()
     runs = []
-    loaded = False
+    loaded = []
     staging = None
     failure = None
     report = {
         'scope': 'Live isolated control tests with empty pci_target. No GPU binding or DMA activation.',
         'module_sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
+        'helper_sha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
+        'helper_already_loaded': dma_retention.loaded(SYS),
         'pci_before': before,
     }
     try:
-        r = subprocess.run(
-            ['insmod', str(module), 'pci_target='],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        runs.append({'command': 'insmod', 'exit_code': r.returncode, 'stderr': r.stderr})
-        r.check_returncode()
-        loaded = True
+        for ko, *params in ([] if report['helper_already_loaded'] else [(helper,)]) + [(module, 'pci_target=')]:
+            r = subprocess.run(
+                ['insmod', str(ko), *params],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            runs.append({'command': 'insmod', 'module': ko.stem, 'exit_code': r.returncode, 'stderr': r.stderr})
+            r.check_returncode()
+            loaded.append(ko.stem)
         pci_target = (module_sys / 'parameters/pci_target').read_text(encoding='utf-8').strip()
         report['pci_target'] = pci_target
         if pci_target != '':
@@ -125,19 +132,21 @@ def main():
             except OSError as e:
                 cleanup_failure = f'could not remove staged {CONTROL_NODE}: {e}'
                 failure = f'{failure}; {cleanup_failure}' if failure else cleanup_failure
-        if loaded:
+        for name in reversed(loaded):
             try:
                 r = subprocess.run(
-                    ['rmmod', 'nvidia_rs'],
+                    ['rmmod', name],
                     check=False,
                     capture_output=True,
                     text=True,
                     timeout=30,
                 )
-                runs.append({'command': 'rmmod', 'exit_code': r.returncode, 'stderr': r.stderr})
+                runs.append({'command': 'rmmod', 'module': name, 'exit_code': r.returncode, 'stderr': r.stderr})
             except (OSError, subprocess.TimeoutExpired) as e:
-                runs.append({'command': 'rmmod', 'exit_code': -1, 'stderr': str(e)})
+                runs.append({'command': 'rmmod', 'module': name, 'exit_code': -1, 'stderr': str(e)})
                 failure = f'{failure}; rmmod failed: {e}' if failure else f'rmmod failed: {e}'
+            if runs[-1]['exit_code'] != 0:
+                break  # the helper is still in use by nvidia_rs
         report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
         report['passed'] = (
             failure is None
