@@ -1641,7 +1641,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int nv_rs_nvkms_validate_alloc_device(u64 a, u32 s, u32 r, u32 m) { (void)a; (void)s; (void)r; (void)m; return M.force_validate_rc; }
     int nv_rs_nvkms_validate_event_interest(u64 a, u32 s, u32 m) { (void)a; (void)s; (void)m; return M.force_validate_rc; }
-    int nv_rs_nvkms_validate_alloc_swap_group(u64 a, u32 s, const u32 *hm) { (void)a; (void)s; (void)hm; return M.force_validate_rc; }
+    int nv_rs_nvkms_validate_alloc_swap_group(u64 a, u32 s, bool since_615, const u32 *hm) {
+        return M.force_validate_rc;
+    }
     int nv_rs_nvkms_validate_free_device(u64 a, u32 s, u32 d) { (void)a; (void)s; (void)d; return M.force_validate_rc; }
     int nv_rs_nvkms_validate_query_disp(u64 a, u32 s, u8 e, u32 dh, u32 n) { (void)a; (void)s; (void)e; (void)dh; (void)n; return M.force_validate_rc; }
     int nv_rs_nvkms_validate_query_framelock(u64 a, u32 s, u32 f, u32 n) { (void)a; (void)s; (void)f; (void)n; return M.force_validate_rc; }
@@ -1691,10 +1693,16 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_nvkms_validate_set_lut(u64 a, u32 s, u32 d, u32 dp, u32 h) { (void)a; (void)s; (void)d; (void)dp; (void)h; return 0; }
     int nv_rs_nvkms_validate_check_lut_notifier(u64 a, u32 s, u32 d, u32 dp, u32 h) { (void)a; (void)s; (void)d; (void)dp; (void)h; return 0; }
     int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 s, u32 d) { (void)a; (void)s; (void)d; return 0; }
-    int nv_rs_nvkms_validate_declare_dynamic_dpy_interest(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
-    int nv_rs_nvkms_validate_grant_permissions(u64 a, u32 s, u32 d, s32 fd, u32 pt) { (void)a; (void)s; (void)d; (void)fd; (void)pt; return 0; }
-    int nv_rs_nvkms_validate_acquire_permissions(u64 a, u32 s, u32 d, s32 fd) { (void)a; (void)s; (void)d; (void)fd; return 0; }
-    int nv_rs_nvkms_validate_revoke_permissions(u64 a, u32 s, u32 d, u32 pt) { (void)a; (void)s; (void)d; (void)pt; return 0; }
+    int nv_rs_nvkms_validate_declare_dynamic_dpy_interest(u64 a, u32 s) { return 0; }
+    int nv_rs_nvkms_validate_grant_permissions(u64 a, u32 s, bool since_615, u32 d, s32 fd, u32 pt) {
+        return 0;
+    }
+    int nv_rs_nvkms_validate_acquire_permissions(u64 a, u32 s, bool since_615, u32 d, s32 fd) {
+        return 0;
+    }
+    int nv_rs_nvkms_validate_revoke_permissions(u64 a, u32 s, bool since_615, u32 d, u32 pt) {
+        return 0;
+    }
     int nv_rs_nvkms_validate_query_dpy_crc32(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
     int nv_rs_nvkms_validate_join_swap_group(u64 a, u32 s, u32 d, u32 sg) { (void)a; (void)s; (void)d; (void)sg; return 0; }
     int nv_rs_nvkms_validate_leave_swap_group(u64 a, u32 s, u32 d, u32 sg) { (void)a; (void)s; (void)d; (void)sg; return 0; }
@@ -1704,12 +1712,20 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_nvkms_validate_notify_vblank(u64 a, u32 s, u32 d, u32 dp, u32 h) { (void)a; (void)s; (void)d; (void)dp; (void)h; return 0; }
     int nv_rs_nvkms_validate_query_connector_static_data(u64 a, u32 s, u32 d, u32 dp, u32 c) { (void)a; (void)s; (void)d; (void)dp; (void)c; return 0; }
     int nv_rs_nvkms_validate_query_connector_dynamic_data(u64 a, u32 s, u32 d, u32 dp, u32 c) { (void)a; (void)s; (void)d; (void)dp; (void)c; return 0; }
-    int nv_rs_nvkms_validate_query_dpy_static_data(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
+    int nv_rs_nvkms_validate_query_dpy_static_data(u64 a, u32 s, bool since_615, u32 d, u32 dp, u32 id) {
+        return 0;
+    }
     int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 a, u32 s, bool b, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)b; (void)d; (void)dp; (void)id; return 0; }
     int nv_rs_nvkms_validate_mode_index(u64 a, u32 s, bool b, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)b; (void)d; (void)dp; (void)id; return 0; }
-    int nv_rs_nvkms_validate_mode(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
-    int nv_rs_nvkms_validate_set_mode(u64 a, u32 s, u32 d, u32 m) { (void)a; (void)s; (void)d; (void)m; return 0; }
-    int nv_rs_nvkms_validate_flip(u64 a, u32 s, u32 d, u32 dp) { (void)a; (void)s; (void)d; (void)dp; return 0; }
+    int nv_rs_nvkms_validate_mode(u64 a, u32 s, u32 abi, u32 d, u32 dp, u32 id) {
+        return 0;
+    }
+    int nv_rs_nvkms_validate_set_mode(u64 a, u32 s, u32 abi, u32 d, u32 m) {
+        return 0;
+    }
+    int nv_rs_nvkms_validate_flip(u64 a, u32 s, u32 abi, u32 d, u64 p_flip_head, u32 num_flip_heads) {
+        return 0;
+    }
     int nv_rs_nvkms_validate_set_dpy_attribute(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
     int nv_rs_nvkms_validate_get_dpy_attribute(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
     int nv_rs_nvkms_validate_get_dpy_attribute_valid_values(u64 a, u32 s, u32 d, u32 dp, u32 id) { (void)a; (void)s; (void)d; (void)dp; (void)id; return 0; }
@@ -1754,7 +1770,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u8 nv_rs_nvkms_surface_exists(u64 f, u32 d, u32 s) { (void)f; (void)d; (void)s; return 0; }
     u64 nv_rs_nvkms_surface_backing(u64 f, u32 d, u32 s) { (void)f; (void)d; (void)s; return 0; }
     int nv_rs_nvkms_validate_flip_580(u64 a, u32 s, u32 d, u64 pf, u32 n) { (void)a; (void)s; (void)d; (void)pf; (void)n; return 0; }
-    int nv_rs_nvkms_event_interest_ok(u64 a, u32 s, u32 m) { (void)a; (void)s; (void)m; return 0; }
+    int nv_rs_nvkms_event_interest_ok(u64 a, u32 s, bool since_615, u32 m) {
+        return 0;
+    }
     int nv_rs_nvkms_perm_grant(u64 of, u32 od, u32 rm, u64 gf, u32 pt, const u8 *pl, u8 sub) {
         (void)of; (void)od; (void)rm; (void)gf; (void)pt; (void)pl; (void)sub;
         M.perm_grant_calls++;
@@ -1957,15 +1975,15 @@ TEST_HARNESS_C = textwrap.dedent(
         int fired;
     };
     static int on_bar1_revoke(struct nv_rs_kms_bar1_revoker *rev,
-                              unsigned long deadline, bool can_sleep) {
+                              unsigned long deadline, bool permanent) {
         struct test_bar1_revoker *tr = container_of(rev, struct test_bar1_revoker, base);
         (void)deadline;
-        (void)can_sleep;
+        assert(permanent);
         tr->fired++;
         return 0;
     }
     static void register_bar1_revoker(struct nv_rs_kms_memory *mem, struct test_bar1_revoker *rev) {
-        rev->base.revoke = on_bar1_revoke;
+        rev->base = (struct nv_rs_kms_bar1_revoker){ .revoke = on_bar1_revoke };
         rev->fired = 0;
         INIT_LIST_HEAD(&rev->base.link);
         mutex_lock(&mem->bar1_revoke_lock);
@@ -2206,6 +2224,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.ktime_ns += 20 * NSEC_PER_MSEC;
         mock_run_delayed_work(M.last_delayed_work);
         assert(g_drm_vblank_calls == 2 && g_last_vblank_head == 1);
+        assert(g_drm_hotplug_calls == 0);
         assert(M.last_hrtimer->active && M.active_hrtimers == 1);
         assert(M.last_hrtimer->expires > prev_expires);
         ops.disable_vblank(vdev, 1);
