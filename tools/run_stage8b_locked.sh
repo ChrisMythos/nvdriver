@@ -55,14 +55,9 @@ echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 
 echo "=== STAGE 8B ($TAG) ==="
-# Without a reliable cutoff an earlier run's note could authorize this restore.
-unset log
-log=$(sudo dmesg)
-DMESG_START_TS=$(printf '%s\n' "$log" | awk 'END {
-    if (!match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) exit 1
-    print substr($0, 2, RLENGTH - 2)
-}') || { echo "ABORT: cannot establish kernel log start time"; exit 1; }
-unset log
+# The number of the newest record of the kernel log. Without this cutoff an earlier run's note could authorize this
+# restore, and nobody could say later whether a record of this run is missing.
+LOG_START=$(sudo python3 tools/kernel_log.py --last) || { echo "ABORT: cannot establish where the kernel log starts"; exit 1; }
 # The GPU counts as dirty from here until a clean unload, so that a run which breaks off leaves the mark.
 # This is dirty_sentinel() of gpu_binding.py, whose restore refuses the GPU while the file exists. A reboot clears it.
 MARK="/run/nv-rs-dirty-$BDF"
@@ -125,10 +120,6 @@ cleanup_nvidia_rs() {
     teardown_nvidia_rs || true
 }
 trap cleanup_nvidia_rs EXIT
-# From this line on kernel_log.py shows whether the kernel log is whole. It comes before the load, because the GPU can be
-# opened before the driver logs its probe. Without it only the unload note counts.
-LOG_MARKER="nvidia_rs: run_stage8b.sh loads for $BDF, pid $$ after $DMESG_START_TS"
-put "$LOG_MARKER" /dev/kmsg || true
 if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
     root insmod kernel-open/nvidia_rs_dma_retention.ko
     HELPER_DONE=1
@@ -163,11 +154,9 @@ fi
 trap - EXIT
 
 log_of_this_run() {
-    log=$(sudo python3 tools/kernel_log.py) || return 1
-    printf '%s\n' "$log" | awk -v ts="$DMESG_START_TS" -v gpu="$BDF" '
-        $0 == "kernel log records are missing here"
-        match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/) && substr($0, 2, RLENGTH - 2) + 0 > ts + 0 &&
-            (/nvidia_rs/ || index($0, gpu))' > "$DMESG_OUT"
+    log=$(sudo python3 tools/kernel_log.py --after "$LOG_START") || return 1
+    printf '%s\n' "$log" | awk -v gpu="$BDF" '
+        /nvidia_rs/ || index($0, gpu) || $0 == "kernel log records are missing here"' > "$DMESG_OUT"
 }
 to_end log_of_this_run
 
@@ -175,19 +164,19 @@ echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 to_end grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
 # Require the driver's own message and reject contradictory unload results. GR starts in the first open, so without one
-# there is no such message. That counts only when the log shows it: the marker from before the load is there, then come the
-# probe and the end of the removal, up to which the trace was on. No record is missing in between, and there is no open or
-# bring-up step. kernel_log.py writes "userspace: " before what a program logged: that is only the marker, once.
-if ! to_end awk -v gpu="$BDF" -v marker="$LOG_MARKER" '
+# there is no such message. That counts only when the log shows it: there are the probe and then the end of the removal, up
+# to which the trace was on, and there is no open or bring-up step. No record may be missing from before the load to that
+# end, because the GPU can be opened before the driver logs its probe. A line that a program logged is no evidence:
+# kernel_log.py writes "userspace: " before it.
+if ! to_end awk -v gpu="$BDF" '
     BEGIN { own = "nvidia_rs " gpu ": "; prefix = own "bringup note 4752001a " }
     { sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "") }
     index($0, prefix) == 1 { seen = 1; if ($0 != prefix "00000000") failed = 1 }
     index($0, own "bringup note ") == 1 || $0 == "nvidia_rs: open-trace: glue-enter" { opened = 1 }
-    $0 == "userspace: " marker { whole = 1; markers++ }
-    $0 == "kernel log records are missing here" { whole = 0; probed = 0 }
-    whole && $0 == own "Rust PCI/DMA preparation complete; runtime engines armed for first open" { probed = 1 }
+    $0 == "kernel log records are missing here" && !removed { missing = 1 }
+    $0 == own "Rust PCI/DMA preparation complete; runtime engines armed for first open" { probed = 1 }
     probed && $0 == "nvidia_rs: open-trace: remove-exit" { removed = 1 }
-    END { exit !(seen && !failed || removed && !opened && markers == 1) }' "$DMESG_OUT"; then
+    END { exit !(seen && !failed || removed && !opened && !missing) }' "$DMESG_OUT"; then
     echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) of $BDF NOT observed, nor that nothing opened it!"
     echo "Leaving $BDF unbound. Do NOT open /dev/nvidia* on this GPU until root-caused."
     exit 2

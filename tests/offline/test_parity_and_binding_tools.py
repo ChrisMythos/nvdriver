@@ -828,14 +828,14 @@ class GpuBindingTests(unittest.TestCase):
 @contextlib.contextmanager
 def kmsg(log: str):
     """/dev/kmsg with the lines of `log`, which are as kernel_log.py prints them, or LOST, SKIPPED or FAILED, or records
-    of BROKEN."""
+    of BROKEN. The first one has the number 100."""
     records = []
     for sequence, line in enumerate(filter(None, log.splitlines()), 100):
         if time_and_text := re.fullmatch(r"\[ *(\d+)\.(\d+)\] (.*)", line):
             seconds, fraction, text = time_and_text.groups()
             program = text.startswith(kernel_log.USERSPACE)
             records.append(f"{14 if program else 6},{sequence},{seconds}{fraction:0<6},-,caller=T1;"
-                           f"{text.removeprefix(kernel_log.USERSPACE)}\n SUBSYSTEM=x\n DEVICE=y\n".encode())
+                           f"{text.removeprefix(kernel_log.USERSPACE)}\n SUBSYSTEM=x y=z\n DEVICE=+pci:0000:0b:00.0\n".encode())
         elif line in ("LOST", "FAILED"):
             records.append(BrokenPipeError() if line == "LOST" else OSError(errno.EIO, "x"))
         elif line != "SKIPPED":
@@ -845,22 +845,50 @@ def kmsg(log: str):
         yield
 
 
-# Each has one defect: no sequence, no time, no flags, no text, no end, a line that is no key=value.
-BROKEN = ("6,x%d,20300000,-;x|", "6,%d,,-;x|", "6,%d,20300000,;x|", "6,%d,20300000,-|", "6,%d,20300000,-;x", "6,%d,20300000,-;x|y|")
+# Each has one defect: no sequence, no time, no flags, no text, no end, a further line without space, without =, without key.
+BROKEN = ("6,x%d,20300000,-;x|", "6,%d,,-;x|", "6,%d,20300000,;x|", "6,%d,20300000,-|", "6,%d,20300000,-;x", "6,%d,20300000,-;x|y=z|",
+          "6,%d,20300000,-;x| y|", "6,%d,20300000,-;x| =z|")
 
 
 class KernelLogTests(unittest.TestCase):
     def test_the_log_is_printed_like_dmesg_and_says_where_records_are_missing(self) -> None:
-        first, second = "[    1.000005] a;b", "[12345.500000] nvidia_rs: c"
-        for log, want in (((first, second), [first, second]), ((), []), (("SKIPPED", first), [first]),
-                          *(((first, lost, second), [first, kernel_log.MISSING, second]) for lost in ("LOST", "SKIPPED", *BROKEN)),
-                          (("[    2.000000] userspace: nvidia_rs: c", first), ["[    2.000000] userspace: nvidia_rs: c", first]),
-                          ((first, "LOST"), [first, kernel_log.MISSING])):
+        first, second, third = "[    1.000005] a;b", "[12345.500000] nvidia_rs: c", "[12346.000000] userspace: nvidia_rs: c"
+        for log, want in (((first, second, third), [first, second, third]), ((), []), (("SKIPPED", first), [first]),
+                          *(((first, lost, second), [first, None, second]) for lost in ("LOST", "SKIPPED", *BROKEN)),
+                          ((first, "LOST"), [first, None]), (("LOST", first), [None, first])):
             with self.subTest(log=log), kmsg("\n".join(log)):
-                self.assertEqual(list(kernel_log.lines(0)), want)
+                self.assertEqual([record and record.line for record in kernel_log.records(0)], want)
+
+    def said(self, log, *arguments):
+        output = io.StringIO()
+        with (kmsg("\n".join(log)), mock.patch.object(sys, "argv", ["kernel_log.py", *arguments]),
+              contextlib.redirect_stdout(output)):
+            kernel_log.main()
+        return output.getvalue().splitlines()
+
+    def test_what_came_after_a_record_is_whole_only_from_the_next_number_on(self) -> None:
+        old, new, newer = "[    1.000000] old", "[    2.000000] new", "[    3.000000] newer"
+        missing = kernel_log.MISSING
+        self.assertEqual((self.said((old, old), "--last"), self.said((old, "LOST", new), "--last")), (["101"], ["102"]))
+        for log in ((), ("LOST",), (old, "LOST"), (old, BROKEN[0])):
+            with self.subTest(log=log), self.assertRaisesRegex(SystemExit, "is not known"):
+                self.said(log, "--last")
+        # The records have the numbers 100, 101 and so on.
+        for log, want in (((old, old, new, newer), [new, newer]), ((old, old), []), (("SKIPPED", "SKIPPED", new), [new]),
+                          (("SKIPPED", "SKIPPED", "SKIPPED", new), [missing, new]), ((old, old, "SKIPPED", new), [missing, new]),
+                          (("LOST", old, new), [new]), ((BROKEN[0], old, new), [new]), ((old, "LOST", new), [missing, new]),
+                          ((old, old, "LOST"), [missing]), ((old, old, new, "LOST", newer), [new, missing, newer])):
+            with self.subTest(log=log):
+                self.assertEqual(self.said(log, "--after", "101"), want)
+        # A number that comes again is not as documented.
+        records = [f"6,{number},1,-;x\n".encode() for number in (101, 102, 101, 103)]
+        with mock.patch.object(kernel_log.os, "read", side_effect=[*records, BlockingIOError()]):
+            self.assertEqual([record and record.sequence for record in kernel_log.records(0, 101)], [102, None, 101, None, 103])
+
+    def test_a_read_that_fails_is_not_the_end_of_the_log(self) -> None:
         for read, error in (({"side_effect": OSError(errno.EIO, "x")}, OSError), ({"return_value": b""}, EOFError)):
             with mock.patch.object(kernel_log.os, "read", **read), self.assertRaises(error):
-                list(kernel_log.lines(0))
+                list(kernel_log.records(0))
 
 
 class RunStage8bTests(unittest.TestCase):
@@ -869,6 +897,7 @@ class RunStage8bTests(unittest.TestCase):
     # The log of a run in which nothing opened the GPU, with open_trace=1.
     PROBED = f"[   20.1] nvidia_rs {BDF}: Rust PCI/DMA preparation complete; runtime engines armed for first open"
     REMOVED = "[   20.8] nvidia_rs: open-trace: remove-enter\n[   20.9] nvidia_rs: open-trace: remove-exit"
+    LAST = "python3 tools/kernel_log.py --last"
     CHECK = f"python3 tools/gpu_binding.py check {BDF} --lock-held"
     RESTORE = f"python3 tools/gpu_binding.py restore {BDF} --lock-held --after-teardown"
     CORE, HELPER = "nvidia_rs", "nvidia_rs_dma_retention"
@@ -880,7 +909,7 @@ class RunStage8bTests(unittest.TestCase):
                    driver="nvidia") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log. There
         "LOST" stands for a record that the reader is told was overwritten, "SKIPPED" for one that only its number shows,
-        "FAILED" for a read that fails and "MARKER" for the marker of the script once more.
+        and "FAILED" for a read that fails.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
         module gets a retained PCI claim ("before" the run or at the "unbind"). `dirty`: "mark" of an earlier run, or
@@ -929,7 +958,7 @@ class RunStage8bTests(unittest.TestCase):
             (root / "log").write_text(f"[   10.5] nvidia_rs {self.BDF}: bringup note 4752001a 00000000\n")  # an older run
             if bad_start:
                 with (root / "log").open("a") as log:
-                    log.write("no timestamp\n")
+                    log.write("FAILED\n")
             paths = {"DEVICES": device.parent, "ORIGINAL": drivers / "nvidia", "REPLACEMENT": module, "RUN_DIR": mark.parent,
                      "OLD_MARK_DIR": root / "old", "HOST_LOCK": root / "lock"}
             # The real check of gpu_binding.py on the paths of this fixture.
@@ -959,8 +988,7 @@ name=${{2##*/}}
     exit 1
 }}
 case "$1 $name" in
-"dmesg ") cat '{root}/log' ;;
-"python3 kernel_log.py") exec python3 '{root}/kernel_log.py' ;;
+"python3 kernel_log.py") shift 2; exec python3 '{root}/kernel_log.py' "$@" ;;
 "insmod nvidia_rs_dma_retention.ko") mkdir -p '{helper}/holders'; echo 0 > '{helper}/refcnt' ;;
 "insmod nvidia_rs.ko")
     {at_load or ':'}
@@ -977,9 +1005,8 @@ case "$1 $name" in
     esac
     [ "$3" != '{refused}' ] || exit 1 ;;
 "tee bind") mkdir '{gpu}' ;;
-"tee kmsg") printf '[   20.0] userspace: %s\\n' "$(cat)" | tee '{root}/marker' >> '{root}/log' ;;
 "tee unbind") {at_unbind or ':'}
-    rmdir '{gpu}'; [ '{claim}' != unbind ] || echo 2 > '{helper}/refcnt'; printf '%s\\n' "$NEW_LINES" | sed -e '/^MARKER$/{{r {root}/marker' -e 'd}}' >> '{root}/log' ;;
+    rmdir '{gpu}'; [ '{claim}' != unbind ] || echo 2 > '{helper}/refcnt'; printf '%s\\n' "$NEW_LINES" >> '{root}/log' ;;
 "rmmod nvidia_rs") rmdir '{module}' '{helper}/holders/nvidia_rs'; echo $(($(cat '{helper}/refcnt') - 1)) > '{helper}/refcnt' ;;
 "rmmod nvidia_rs_dma_retention") [ "$(cat '{helper}/refcnt')" = 0 ] || exit 1; rm -r '{helper}' ;;
 esac
@@ -991,7 +1018,7 @@ esac
             probe = f"{at_probe or ':'}{'; echo free; exit 1' if probe_fails else ''}"
             stubs["python3"] = (f'#!/bin/sh\n{group}\ncase "$1" in */dma_retention.py) {probe} ;; esac\n'
                                 f'exec {sys.executable} "$@"\n')
-            stubs["awk"] = (f'#!/bin/sh\n{group}\ncase "$2" in ts=*) {at_filter or ":"} ;; gpu=*) {at_verdict or ":"} ;; esac\n'
+            stubs["awk"] = (f'#!/bin/sh\n{group}\ncase "$2" in gpu=*) if [ -e filtered ]; then {at_verdict or ":"}; else touch filtered; {at_filter or ":"}; fi ;; esac\n'
                             f'exec {shutil.which("awk")} "$@"\n')
             for name, text in stubs.items():
                 (root / "bin" / name).write_text(text)
@@ -1036,7 +1063,7 @@ esac
     def test_unreadable_start_time_cannot_reuse_an_old_unload(self) -> None:
         proc, calls = self.run_script("", bad_start=True)
         self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(calls, [self.CHECK, "workload", "dmesg"])
+        self.assertEqual(calls, [self.CHECK, "workload", self.LAST])
 
     def test_helper_module_goes_in_first_and_out_last(self) -> None:
         loads, unloads = self.LOADS, self.UNLOADS
@@ -1090,7 +1117,7 @@ esac
     def test_mark_of_somebody_else_is_neither_shared_nor_taken_away(self) -> None:
         proc, calls = self.run_script(self.NOTE, at_baseline='touch "$mark"')  # after the check, before its own mark
         self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(calls, [self.CHECK, "workload", "dmesg", "mark"])
+        self.assertEqual(calls, [self.CHECK, "workload", self.LAST, "mark"])
         self.assert_restore_by_hand_is_refused()
 
     def test_second_run_neither_starts_nor_takes_the_mark_of_the_first(self) -> None:
@@ -1144,20 +1171,27 @@ esac
                                ((self.PROBED, self.NOTE.replace("00000000", "00000065"), self.REMOVED), False),
                                ((self.PROBED, step, self.NOTE, self.REMOVED), True),
                                ((self.PROBED.replace("b3:", "1a:"), self.REMOVED), False),
-                               ((self.PROBED.replace("20.1", " 9.1"), self.REMOVED), False),  # of an older run
                                ((self.PROBED.replace("engines armed for first open", "_engines=0"), self.REMOVED), False)):
             for stop in ("", "group TERM; sleep 0.1"):
                 with self.subTest(lines=lines, stop=stop):
                     proc, calls = self.run_script("\n".join(lines), at_load=stop)
                     self.assertEqual(proc.returncode, 2 if not allowed else 143 if stop else 0, proc.stdout + proc.stderr)
                     self.assertEqual((self.RESTORE in calls, self.mark), (allowed, not allowed))
-        # An open before the probe line was logged, and the log lost it: the rest looks as if nothing opened the GPU.
-        clean = f"{self.PROBED}\n{self.REMOVED}"
-        for options in ({"at_unbind": ': > "${mark%/run/*}/log"'}, {"refused": "tee kmsg"}):
+        clean, log = f"{self.PROBED}\n{self.REMOVED}", '"${mark%/run/*}/log"'
+        overwrite = f'sed -i "s/.*/SKIPPED/" {log}'
+        for options, status in (
+                # An open before the probe was logged and then overwritten: the rest looks as if nothing opened the GPU.
+                ({"at_load": f'echo "[   20.0] nvidia_rs: open-trace: glue-enter" >> {log}', "at_unbind": overwrite}, 2),
+                # Only what was there before the run is overwritten.
+                ({"at_unbind": overwrite}, 0)):
             with self.subTest(options=options):
                 proc, calls = self.run_script(clean, **options)
-                self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (2, False, True), proc.stdout + proc.stderr)
-                self.assertEqual(self.run_script(self.NOTE, **options)[0].returncode, 0)  # the note needs no marker
+                self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (status, not status, bool(status)),
+                                 proc.stdout + proc.stderr)
+                self.assertEqual(self.run_script(self.NOTE, **options)[0].returncode, 0)  # the note may stand alone
+        # The probe of an older run.
+        proc, calls = self.run_script(self.REMOVED, at_baseline=f"echo '{self.PROBED}' >> {log}")
+        self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (2, False, True), proc.stdout + proc.stderr)
         # The reader falls behind after it had the probe, so what it did not see may be an open.
         other = "[   20.3] usb 1-2: new device"
         for lost in ("LOST", "SKIPPED"):
@@ -1177,9 +1211,8 @@ esac
         self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (1, False, True), proc.stdout + proc.stderr)
         proc, _ = self.run_script("\n".join((other, self.PROBED, other, self.REMOVED, other)))
         self.assertEqual((proc.returncode, self.mark), (0, False), proc.stdout + proc.stderr)
-        # The marker is there before anything is loaded.
-        tee = next(i for i, call in enumerate(calls) if call == "tee /dev/kmsg")
-        self.assertLess(tee, next(i for i, call in enumerate(calls) if call.startswith("insmod")))
+        # The number is taken before anything is loaded.
+        self.assertLess(calls.index(self.LAST), next(i for i, call in enumerate(calls) if call.startswith("insmod")))
         # The driver still writes these lines.
         kernel = ROOT / "kernel-open/nvidia"
         for source, text in (("pci_driver.c", self.PROBED.split(": ", 1)[1]), ("pci_driver.c", 'nv_rs_open_trace("remove-exit")'),
@@ -1194,9 +1227,8 @@ esac
         for lines, allowed in (((program(self.NOTE),), False), ((self.PROBED, "LOST", program(self.NOTE), self.REMOVED), False),
                                ((program(self.PROBED), self.REMOVED), False), ((self.PROBED, program(self.REMOVED)), False),
                                ((self.PROBED, program(self.REMOVED), "LOST", self.REMOVED), False),
-                               # The marker again, after a gap or not: nobody can say which one is from before the load.
-                               (("LOST", "MARKER", self.PROBED, self.REMOVED), False), (("MARKER", self.PROBED, self.REMOVED), False),
-                               ((self.PROBED, self.REMOVED, "MARKER"), False), (("MARKER", self.NOTE), True),
+                               ((program(self.PROBED), "LOST", self.REMOVED), False),
+                               ((self.PROBED, program("[   20.4] nvidia_rs: open-trace: glue-enter"), self.REMOVED), True),
                                ((program(failed), self.NOTE), True), ((program(self.NOTE), failed), False)):
             with self.subTest(lines=lines):
                 proc, calls = self.run_script("\n".join(lines))
@@ -1235,7 +1267,7 @@ esac
                 modules = [c.split() for c in calls if c.startswith(("insmod", "rmmod"))]
                 self.assertEqual([f"{c[0]} {Path(c[1]).stem}" for c in modules], want)
                 # In the third case this run had the GPU first: it sets and clears the override, binds and unbinds.
-                self.assertEqual(len([c for c in calls if c.startswith("tee") and "kmsg" not in c]), 4 if options["rival"] == "trap" else 0)
+                self.assertEqual(len([c for c in calls if c.startswith("tee")]), 4 if options["rival"] == "trap" else 0)
                 self.assertNotIn(self.RESTORE, calls)
                 self.assert_restore_by_hand_is_refused()
 
@@ -1260,9 +1292,9 @@ esac
         for script in ("run_stage8b.sh", "run_stage8b_locked.sh"):
             subprocess.run(["sh", "-n", str(ROOT / "tools" / script)], check=True, timeout=60)
         note = "nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
-        proc, _ = self.run_script(f"[   10.5] {note}\n[  100.25] {note}")
+        proc, _ = self.run_script(f"[  100.25] {note}")  # after the older one
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("[   10.5]", proc.stdout)
+        self.assertNotIn("[   10.500000]", proc.stdout)
         self.assertIn(f"[  100.250000] {note}", proc.stdout)
 
 
