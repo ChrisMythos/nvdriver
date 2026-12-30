@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import inspect
 import io
+import itertools
 import json
 import os
 import shlex
@@ -809,8 +810,8 @@ class RunStage8bTests(unittest.TestCase):
     LOADS, UNLOADS = [f"insmod {HELPER}", f"insmod {CORE}"], [f"rmmod {CORE}", f"rmmod {HELPER}"]
 
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
-                   dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_restore="", probe_fails=False,
-                   lock_busy=False) -> tuple[subprocess.CompletedProcess, list[str]]:
+                   dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_restore="",
+                   at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False) -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
@@ -818,6 +819,8 @@ class RunStage8bTests(unittest.TestCase):
         the text of the old mark in the checkout. `rival`: another tool loads nvidia_rs, "before" the run, or for the GPU
         "first", "late" (so that only the driver of the GPU shows it) or in the "trap" (between the teardown and the exit
         trap). The `at_` options are shell commands, with $mark for the mark, $script for the process of the script and
+        `group SIGNAL` to signal the whole process group of the run, like a terminal does. `at_probe` is when the teardown
+        asks dma_retention.py, `at_filter` and `at_verdict` when awk reads the kernel log after it. In `sudo` there is also
         `look` for whether the lock is "busy" or "free" (self.lock). `probe_fails`: dma_retention.py says "free" and fails.
         self.mark tells whether the GPU is marked after, and then self.restore what the real gpu_binding.py restore said
         when somebody ran it by hand, and self.writes what that wrote."""
@@ -861,12 +864,14 @@ class RunStage8bTests(unittest.TestCase):
                 f"import os, sys\nfrom pathlib import Path\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport gpu_binding\n"
                 + "".join(f"gpu_binding.{name} = Path({str(path)!r})\n" for name, path in paths.items())
                 + "os.geteuid = lambda: 0\nraise SystemExit(gpu_binding.main(sys.argv[1:]))\n")
+            group = f"group() {{ kill -s \"$1\" -- -$(cat '{root}/pid'); }}"
             sudo = f"""#!/bin/bash
 for fd in /proc/$$/fd/*; do  # like sudo it closes descriptors
     fd=${{fd##*/}}; [ "$fd" -le 2 ] || [ "$fd" = 255 ] || eval "exec $fd>&-"
 done
 if [ "$1 $2 $5" = "sh -c " ]; then exec sh -c "$3" '{root}/lock'; fi  # host_lock() of dual_gpu_parity.py
 script=$(cat '{root}/pid') mark='{mark}'
+{group}
 look() {{ sleep 0.3; if flock -n '{root}/lock' true; then echo free; else echo busy; fi > '{root}/looked'; }}
 if flock -n '{root}/lock' true; then echo "$* without the lock" >> '{root}/calls'; exit 9; fi
 if [ "$1" = sh ]; then echo mark >> '{root}/calls'; exec "$@"; fi
@@ -903,8 +908,11 @@ esac
             stubs = {name: "#!/bin/sh\nexit 97\n" for name in ("insmod", "rmmod", "modprobe")}
             stubs |= {"sudo": sudo, "ps": "#!/bin/sh\n",
                       "timeout": f"#!/bin/sh\necho workload >> '{root}/calls'\nmark='{mark}'\n{at_baseline}\n"}
-            if probe_fails:
-                stubs["python3"] = (f'#!/bin/sh\ncase "$1" in */dma_retention.py) echo free; exit 1 ;; esac\nexec {sys.executable} "$@"\n')
+            probe = f"{at_probe or ':'}{'; echo free; exit 1' if probe_fails else ''}"
+            stubs["python3"] = (f'#!/bin/sh\n{group}\ncase "$1" in */dma_retention.py) {probe} ;; esac\n'
+                                f'exec {sys.executable} "$@"\n')
+            stubs["awk"] = (f'#!/bin/sh\n{group}\ncase "$2" in ts=*) {at_filter or ":"} ;; gpu=*) {at_verdict or ":"} ;; esac\n'
+                            f'exec {shutil.which("awk")} "$@"\n')
             for name, text in stubs.items():
                 (root / "bin" / name).write_text(text)
                 (root / "bin" / name).chmod(0o755)
@@ -913,12 +921,14 @@ esac
             script = script.replace("/sys/bus/", f"{root}/sys/bus/").replace("/sys/module/", f"{root}/sys/module/")
             script = script.replace("/run/nv-rs-dirty-", f"{root}/run/nv-rs-dirty-")
             (root / "tools/run_stage8b_locked.sh").write_text(script.replace("/proc/sys/", f"{root}/proc/sys/"))
-            # NV_RS_HOST_LOCK_FD: stdout is a pipe here, which must not pass for the lock.
-            env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines, "NV_RS_HOST_LOCK_FD": "1"}
+            env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines}
             with open(root / "lock", "w") as other:
                 if lock_busy:
                     fcntl.flock(other, fcntl.LOCK_EX)
-                proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True, check=False, timeout=60)
+                proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True, check=False, timeout=60,
+                                      start_new_session=True)
+            # However the run ended, its lock is free again when its last command is over.
+            self.assertEqual(subprocess.run(["flock", "-w", "5", str(root / "lock"), "true"], check=False).returncode, 0)
             self.mark, self.second = mark.exists(), (root / "second").read_text() if (root / "second").exists() else None
             self.lock = (root / "looked").read_text().strip() if (root / "looked").exists() else None
             calls = (root / "calls").read_text().splitlines()
@@ -1024,13 +1034,24 @@ esac
                     self.assert_restore_by_hand_is_refused()
 
     def test_signal_waits_until_the_gpu_is_back(self) -> None:
-        for step in ("at_release", "at_unbind", "at_workload", "at_restore"):
-            with self.subTest(step=step):
-                proc, calls = self.run_script(self.NOTE, **{step: "kill -TERM $script $PPID $$"})  # as from a terminal
-                self.assertEqual((proc.returncode, self.mark), (143, False), proc.stdout + proc.stderr)
+        for step, (name, status) in itertools.product(
+                ("at_release", "at_workload", "at_unbind", "at_probe", "at_filter", "at_verdict", "at_restore"),
+                (("INT", 130), ("TERM", 143), ("HUP", 129))):
+            with self.subTest(step=step, signal=name):
+                proc, calls = self.run_script(self.NOTE, **{step: f"group {name}; sleep 0.1"})
+                self.assertEqual((proc.returncode, self.mark), (status, False), proc.stdout + proc.stderr)
                 self.assertEqual(calls.count(self.RESTORE), 1)
                 # Nothing is loaded any more after a signal during the release.
                 self.assertEqual(len([c for c in calls if c.startswith(("insmod", "rmmod"))]), 0 if step == "at_release" else 4)
+
+    def test_signal_does_not_replace_a_missing_confirmation(self) -> None:
+        for lines, options in ((self.NOTE, {"at_probe": "group TERM", "probe_fails": True}), ("", {"at_filter": "group TERM"}),
+                               (self.NOTE, {"at_filter": "exit 1"}), (self.NOTE, {"at_verdict": "exit 1"})):
+            with self.subTest(options=options):
+                proc, calls = self.run_script(lines, **options)
+                self.assertNotIn(proc.returncode, (0, 143), proc.stdout + proc.stderr)
+                self.assertNotIn(self.RESTORE, calls)
+                self.assert_restore_by_hand_is_refused()
 
     def test_workload_can_be_ended_and_the_teardown_waits_for_it(self) -> None:
         for command, status in (("sh -c 'kill -TERM $$; echo ignored > looked'", 143),  # timeout ends it like this

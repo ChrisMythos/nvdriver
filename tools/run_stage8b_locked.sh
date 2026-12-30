@@ -5,14 +5,21 @@ set -eu
 [ "${1:-}" = --lock-held ] || { echo "ABORT: start tools/run_stage8b.sh, which takes the lock of the host"; exit 1; }
 shift
 
-# sudo closes the descriptor that holds the lock. The shell around it keeps that open until the command is over, also
-# when this script is killed. $1 is the trap of that shell: with "" the command ignores signals too, with : it does not.
-sudo_to_end() {
-    sh -c 'trap "$0" INT TERM HUP; sudo "$@"; exit $?' "$@"
+# Runs a command or function that a signal must not end, also one to the whole process group. "exit" makes the subshell
+# stay until the command is over: sudo closes the descriptor that holds the lock, the subshell keeps it open, also when
+# this script is killed. In a pipeline or $() the shell around this one would still end, so those belong into a function.
+to_end() {
+    (trap '' INT TERM HUP; "$@"; exit $?)
 }
 # For each command that changes the GPU or a module.
 root() {
-    sudo_to_end "" "$@"
+    to_end sudo "$@"
+}
+# put TEXT FILE writes to a file of root.
+put() {
+    root tee "$2" >/dev/null <<END
+$1
+END
 }
 
 BDF="${BDF:-0000:b3:00.0}"
@@ -37,7 +44,7 @@ for ko in kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko; do
     [ -f "$ko" ] || { echo "ABORT: $ko is missing, build it first"; exit 1; }
 done
 
-# Whether the helper module is not loaded or holds no retained PCI claim. Only while nvidia_rs is not loaded.
+# Whether the helper module is not loaded or holds no retained PCI claim. Only while nvidia_rs is not loaded, with to_end.
 helper_free() {
     helper=$(python3 tools/dma_retention.py /sys/module/nvidia_rs_dma_retention) && [ "$helper" = free ]
 }
@@ -84,12 +91,12 @@ teardown_nvidia_rs() {
         return 1
     fi
     if [ "$INSMOD_DONE" -eq 1 ] && [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
-        if ! echo "$BDF" | root tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
+        if ! put "$BDF" /sys/bus/pci/drivers/nvidia_rs/unbind; then
             rc=1
         fi
     fi
     if [ "$OVERRIDE_DONE" -eq 1 ]; then
-        if ! echo "" | root tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null; then
+        if ! put "" "/sys/bus/pci/devices/$BDF/driver_override"; then
             rc=1
         else
             OVERRIDE_DONE=0
@@ -109,7 +116,7 @@ teardown_nvidia_rs() {
             HELPER_DONE=0
         fi
     fi
-    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ] || ! helper_free; then
+    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ] || ! to_end helper_free; then
         rc=1
     fi
     return "$rc"
@@ -125,17 +132,18 @@ fi
 root insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
 INSMOD_DONE=1
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
-    echo nvidia_rs | root tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
+    put nvidia_rs "/sys/bus/pci/devices/$BDF/driver_override"
     OVERRIDE_DONE=1
-    echo "$BDF" | root tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null
+    put "$BDF" /sys/bus/pci/drivers/nvidia_rs/bind
 fi
 
 set +e
-sudo_to_end : timeout -k 5 30 python3 tools/rmapi_namespace_launcher.py \
+# Like to_end, but a signal ends the workload.
+(trap : INT TERM HUP; sudo timeout -k 5 30 python3 tools/rmapi_namespace_launcher.py \
     --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
     --bdf "0=$BDF" \
     --strace-out "$STRACE_OUT" \
-    -- target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
+    -- target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"; exit $?)
 HELLO_RC=$?
 echo "HELLO_RC=$HELLO_RC"
 teardown_nvidia_rs
@@ -148,17 +156,19 @@ if [ "$TEARDOWN_RC" -ne 0 ]; then
 fi
 trap - EXIT
 
-log=$(sudo dmesg)
-printf '%s\n' "$log" | awk -v ts="$DMESG_START_TS" -v gpu="$BDF" '
-    match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/) && substr($0, 2, RLENGTH - 2) + 0 > ts + 0 &&
-        (/nvidia_rs/ || index($0, gpu))' > "$DMESG_OUT"
-unset log
+log_of_this_run() {
+    log=$(sudo dmesg) || return 1
+    printf '%s\n' "$log" | awk -v ts="$DMESG_START_TS" -v gpu="$BDF" '
+        match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/) && substr($0, 2, RLENGTH - 2) + 0 > ts + 0 &&
+            (/nvidia_rs/ || index($0, gpu))' > "$DMESG_OUT"
+}
+to_end log_of_this_run
 
 echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
-grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
+to_end grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
 # Require the driver's own message and reject contradictory unload results.
-if ! awk -v gpu="$BDF" '
+if ! to_end awk -v gpu="$BDF" '
     BEGIN { prefix = "nvidia_rs " gpu ": bringup note 4752001a " }
     { sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "") }
     index($0, prefix) == 1 { seen = 1; if ($0 != prefix "00000000") failed = 1 }

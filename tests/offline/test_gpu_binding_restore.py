@@ -35,7 +35,7 @@ class RestoreTargetTests(unittest.TestCase):
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
                     rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=0, taken_by=None,
-                    in_rmmod=None, helper=None, core_arrives=False):
+                    in_rmmod=None, helper=None, core_arrives=False, override=None, stock_arrives=False):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
@@ -48,7 +48,9 @@ class RestoreTargetTests(unittest.TestCase):
         taken_by: the driver that the other tool binds to the target before it gives the lock back.
         in_rmmod: called with the directory of the marks and the arguments of subprocess.run().
         helper: reference count of nvidia_rs_dma_retention when only nvidia_rs, if loaded, uses it. core_arrives:
-        another tool loads nvidia_rs between two reads of that module."""
+        another tool loads nvidia_rs between two reads of that module.
+        override: the driver_override of the target, afterwards in self.override. stock_arrives: somebody binds the target
+        to nvidia between the first and the second look at the bindings. self.smi counts the calls of smi_row()."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
@@ -93,6 +95,16 @@ class RestoreTargetTests(unittest.TestCase):
 
             if target_driver != "missing":
                 add_gpu(self.target, target_driver)
+            override_file = devices / self.target / "driver_override"
+            if override is not None:
+                override_file.write_text(override + "\n")
+            looks, functions = [], gpu_binding.functions
+
+            def look():
+                looks.append(True)
+                if stock_arrives and len(looks) == 2:
+                    (devices / self.target / "driver").symlink_to(stock)
+                return functions()
             if peer_driver is not None:
                 add_gpu(self.peer, peer_driver, peer_class)
 
@@ -100,6 +112,9 @@ class RestoreTargetTests(unittest.TestCase):
                 add_gpu(self.extra, extra)
 
             def bind(path, bdf):
+                if path == override_file:
+                    path.write_text(bdf)
+                    return
                 self.assertIn(bdf, bdfs)
                 if (path.parent.name, path.name, bdf) in fail:
                     raise OSError(19, "No such device")
@@ -160,7 +175,8 @@ class RestoreTargetTests(unittest.TestCase):
                   mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
                   mock.patch.object(Path, "read_text", read),
                   mock.patch.object(gpu_binding, "blocked_nvidia_task", return_value=None),
-                  mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),
+                  mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}) as smi_row,
+                  mock.patch.object(gpu_binding, "functions", look),
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
                   mock.patch.object(gpu_binding, "write", side_effect=bind) as write,
                   contextlib.redirect_stderr(io.StringIO()) as err,
@@ -169,6 +185,7 @@ class RestoreTargetTests(unittest.TestCase):
                     code = gpu_binding.main([action, *bdfs, *options])
                 finally:
                     self.lock_free, self.stderr = lock_is_free(), err.getvalue()
+            self.smi, self.override = smi_row.call_count, override_file.read_text().strip() if override is not None else None
             self.writes, self.marked = write.call_count, (root / f"nv-rs-dirty-{self.target}").exists()
             binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
             return code, json.loads(out.getvalue()), rmmod.call_count, binds
@@ -415,25 +432,59 @@ class RestoreTargetTests(unittest.TestCase):
                 if state != "free":
                     self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
 
+    after_teardown = ("--lock-held", "--after-teardown")
+
+    def test_failed_bind_after_a_teardown_can_be_tried_again_by_hand(self):
+        # The teardown was clean, so the mark is gone before the bind and stays away. A refusal before that keeps it.
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                code, report, unloads, binds = self.run_restore(
+                    None, None, module_loaded=False, dirty=self.target, helper=int(refused),
+                    fail={("nvidia", "bind", self.target)}, options=self.after_teardown)
+                self.assertEqual((code, unloads, binds, self.writes), (1, 0, int(not refused), int(not refused)))
+                self.assertIn("is retained" if refused else "No such device", report["error"])
+                self.assertEqual((report["bindings_final"][self.target], self.marked), (None, refused))
+                self.assertNotIn("restored", report)
+                # By hand, with what that left behind and without the fault:
+                code, report, unloads, binds = self.run_restore(None, None, module_loaded=False,
+                                                                dirty=self.target if self.marked else None)
+                self.assertEqual((code, unloads, binds), (1, 0, 0) if refused else (0, 0, 1))
+                self.assertEqual(report["bindings_final"][self.target], None if refused else "nvidia")
+
+    def test_restore_by_hand_still_clears_a_driver_override(self):
+        for arrives in (False, True):  # and still accepts a GPU that got its driver back meanwhile
+            code, _, unloads, binds = self.run_restore(None, None, module_loaded=False, override="vfio-pci",
+                                                       stock_arrives=arrives, options=["--lock-held"])
+            self.assertEqual((code, unloads, binds, self.override), (0, 0, int(not arrives), ""))
+
     def test_restore_after_a_teardown_takes_the_mark_and_nothing_of_somebody_else(self):
-        options = ["--lock-held", "--after-teardown"]
-        code, report, unloads, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target, options=options)
-        self.assertEqual((code, unloads, binds, self.marked), (0, 0, 1, False), report["error"])
+        options = self.after_teardown
+        for override in (None, "(null)", "nvidia"):  # the last one lets nvidia bind
+            code, report, unloads, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target,
+                                                            override=override, options=options)
+            self.assertEqual((code, unloads, binds, self.writes, self.marked, self.override), (0, 0, 1, 1, False, override),
+                             report["error"])
         for driver, kwargs, said in (
                 # Another tool loaded nvidia_rs right after the teardown, for this GPU or another one.
                 ("nvidia_rs", {}, "after the teardown (now: nvidia_rs)"), (None, {}, "after the teardown (now: None)"),
                 (None, {"peer_driver": "nvidia_rs"}, "after the teardown"), ("vfio-pci", {"module_loaded": False}, "is held by"),
+                ("nvidia", {"module_loaded": False}, "after the teardown (now: nvidia)"),
+                (None, {"module_loaded": False, "stock_arrives": True}, "after the teardown (now: nvidia)"),
+                (None, {"module_loaded": False, "override": "vfio-pci"}, "driver_override of 0000:01:00.0 is vfio-pci"),
+                (None, {"module_loaded": False, "dirty": None}, "is missing, so this is not the end of a run"),
                 (None, {"module_loaded": False, "helper": 1}, "is retained"),
                 (None, {"module_loaded": False, "helper": 0, "core_arrives": True}, "is unknown")):
-            with self.subTest(driver=driver, kwargs=kwargs):
-                code, report, unloads, binds = self.run_restore(driver, kwargs.pop("peer_driver", None), dirty=self.target,
-                                                                options=options, **kwargs)
-                self.assertEqual((code, unloads, binds, self.unbinds, self.writes, self.marked), (1, 0, 0, 0, 0, True))
-                self.assertIn(said, report["error"])
-                self.assertEqual(report["bindings_final"][self.target], driver)
-        # Without its mark this is not the end of such a run.
-        code, _, unloads, binds = self.run_restore(None, None, module_loaded=False, options=options)
-        self.assertEqual((code, unloads, binds), (1, 0, 0))
+            for override in (kwargs.pop("override", "nvidia_rs"), None):  # refused with the reason `said` or for the first
+                with self.subTest(driver=driver, kwargs=kwargs, override=override):
+                    if override is None and "driver_override" in said:
+                        continue
+                    settings = {"peer_driver": None, "dirty": self.target, **kwargs, "override": override}
+                    code, report, unloads, binds = self.run_restore(driver, options=options, **settings)
+                    self.assertEqual((code, unloads, binds, self.unbinds, self.writes, self.smi), (1, 0, 0, 0, 0, 0))
+                    self.assertEqual((self.marked, self.override), (bool(settings["dirty"]), override))
+                    if override != "nvidia_rs":
+                        self.assertIn(said, report["error"])
+                    self.assertEqual(report["bindings_final"][self.target], "nvidia" if "stock_arrives" in kwargs else driver)
         for argv in (["restore", self.target, "--after-teardown"], ["cycle", self.target, *options],
                      ["restore", self.target, self.peer, *options]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:

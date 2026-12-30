@@ -113,6 +113,24 @@ def refuse_replacement():
         raise SystemExit("nvidia_rs is already loaded; restore first")
 
 
+def refuse_override(bdf):
+    """For a tool that gives a GPU back by itself: a driver_override that it did not set would keep `nvidia` away."""
+    override = DEVICES / bdf / "driver_override"
+    wanted = override.read_text().strip() if override.exists() else ""
+    if wanted not in ("", "(null)", "nvidia"):
+        raise SystemExit(f"the driver_override of {bdf} is {wanted}, which is not from this run; it stays as it is")
+
+
+def refuse_rival(bdf, driver):
+    """For the restore after a teardown, whose run left the GPU without a driver and marked, and unloaded nvidia_rs."""
+    if REPLACEMENT.exists() or driver is not None:
+        raise SystemExit(f"nvidia_rs was loaded or {bdf} was bound again after the teardown (now: {driver}); "
+                         "nothing was changed")
+    if not dirty_sentinel(bdf).exists():
+        raise SystemExit(f"{dirty_sentinel(bdf)} is missing, so this is not the end of a run; nothing was changed")
+    refuse_override(bdf)
+
+
 def lock_host(restore=()):
     """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
 
@@ -332,7 +350,9 @@ def restore_group(bdfs, report):
 
 def restore(bdf, report, after_teardown=False):
     """`after_teardown`: for a run that took nvidia_rs off this GPU and unloaded it, under the lock and with its mark still
-    set. An nvidia_rs that is there now belongs to somebody else, so nothing is unbound or unloaded."""
+    set. A driver or an nvidia_rs that is there now belongs to somebody else. So the bind is the only write, and the mark
+    stays when it is refused. The mark says that the teardown is not confirmed, not that the GPU has no driver: it is
+    gone before the bind and does not come back when the bind fails, so that a restore by hand can try again."""
     check_no_d_state()
     # Shared with the report, so every failure below keeps the steps done so far.
     steps = report["restore_steps"] = []
@@ -342,9 +362,8 @@ def restore(bdf, report, after_teardown=False):
     current = before[bdf]
     if current not in (None, "nvidia", "nvidia_rs"):
         raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
-    if after_teardown and (REPLACEMENT.exists() or current is not None):
-        raise SystemExit(f"nvidia_rs was loaded or {bdf} was bound again after the teardown (now: {current}); "
-                         "nothing was changed")
+    if after_teardown:
+        refuse_rival(bdf, current)
     peers = []
     if REPLACEMENT.exists() and not after_teardown:
         # Inspect the driver's own bindings, including functions outside the
@@ -379,7 +398,9 @@ def restore(bdf, report, after_teardown=False):
     if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
         raise SystemExit(f"{bdf} is no longer available for restore: {current_bindings.get(bdf)}")
     override = DEVICES / bdf / "driver_override"
-    if override.exists() and override.read_text().strip() not in ("", "(null)"):
+    if after_teardown:
+        refuse_rival(bdf, current_bindings[bdf])  # somebody can have been faster since the first look
+    elif override.exists() and override.read_text().strip() not in ("", "(null)"):
         write(override, "\n")
         steps.append("cleared driver_override")
     if current_bindings[bdf] is None:

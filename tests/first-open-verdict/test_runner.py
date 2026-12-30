@@ -24,15 +24,16 @@ class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
                  stock_driver=True, python_executable=None, log='nvidia_rs 0000:ee:00.0: inventory 000a00 140000a1\n',
                  failed_release=None, helper_there=False, refused=None, claim=None,
-                 missing=None, dirty=False, rival=False, at_unbind=None, ends=SystemExit):
+                 missing=None, dirty=False, override='(null)', rival=False, at_unbind=None, ends=SystemExit):
         # `refused` is an insmod or rmmod of a module that fails, or the unbind. `claim` says since when the helper
         # module holds a retained PCI claim: 'before' the run or from the 'unbind' on. `rival`: another tool loads
-        # nvidia_rs for this GPU first, 'late' so that only the driver of the GPU shows it, or
-        # 'later', right after the teardown looked for it. `at_unbind` is called in the unbind, `ends` is what the script ends with.
+        # nvidia_rs 'before' the run, or for this GPU first, 'late' so that only the driver of the GPU shows it, or
+        # 'later', right after the teardown looked for it. `restore_error`: the restore is 'refused' and keeps the mark, or
+        # its 'bind' fails or it raises that exception, both after it took the mark away. `at_unbind` is called in the unbind, `ends` is what the script ends with.
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         core, helper = 'nvidia_rs', 'nvidia_rs_dma_retention'
-        state = {'driver': 'nvidia', 'modules': [helper] if helper_there else [], 'claim': claim == 'before',
+        state = {'driver': 'nvidia', 'modules': [helper] * helper_there + [core] * (rival == 'before'), 'claim': claim == 'before',
                  'logs': 0, 'calls': [], 'report': None}
         mark = gpu_binding.dirty_sentinel('0000:ee:00.0')
         self.marks = {mark} if dirty else set()
@@ -52,6 +53,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 return 'Y\n' if runtime else 'N\n'
             if str(path) == '/sys/module/nvidia_rs/parameters/bringup':
                 return f'{bringup}\n'
+            if path == link.with_name('driver_override'):
+                return f'{override}\n'
             raise AssertionError(f'unexpected read: {path}')
         def read_bytes(path):
             self.assertIn(path, (ROOT / 'kernel-open/nvidia_rs.ko', ROOT / 'kernel-open/nvidia_rs_dma_retention.ko'))
@@ -65,7 +68,7 @@ class FirstOpenVerdict(unittest.TestCase):
                     state['modules'].append(core)
                     state['driver'] = core
                 return bound
-            return path == node or path in self.marks or path.parent == Path('/sys/module') and path.name in state['modules']
+            return path in (node, link.with_name('driver_override')) or path in self.marks or path.parent == Path('/sys/module') and path.name in state['modules']
         def write_text(path, text, *args, **kwargs):
             if path == Path('/dev/kmsg'):
                 state['marker'] = text.strip()
@@ -121,6 +124,8 @@ class FirstOpenVerdict(unittest.TestCase):
                 self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
                 rc = int(bool(restore_error) and command[2] == 'restore')
                 output = '{}'
+                if command[2] == 'restore' and restore_error != 'refused':
+                    self.marks.clear()
                 if command[2] == 'restore' and isinstance(restore_error, Exception):
                     raise restore_error
                 if command[2] == 'release' and failed_release is not None:
@@ -129,8 +134,6 @@ class FirstOpenVerdict(unittest.TestCase):
                     rc, output = 1, failed_release
                 elif rc == 0:
                     state['driver'] = None if command[2] == 'release' else 'nvidia'
-                    if command[2] == 'restore':
-                        self.marks.clear()
             else:
                 raise AssertionError(f'unexpected command: {command}')
             return subprocess.CompletedProcess(command, rc, output, '')
@@ -167,7 +170,7 @@ class FirstOpenVerdict(unittest.TestCase):
         self.restored = [str(ROOT / 'tools/gpu_binding.py'), 'restore', '0000:ee:00.0', '--lock-held', '--after-teardown'] in [call[1:] for call in state['calls']]
         self.assertLessEqual(self.marks, {mark})
         self.modules, self.driver = state['modules'], state['driver']
-        if claim == 'before' or dirty or ends is not SystemExit:
+        if claim == 'before' or rival == 'before' or dirty or override == 'vfio-pci' or ends is not SystemExit:
             self.assertIsNone(state['report'])
             return result.exception
         self.assertIsNotNone(state['report'])
@@ -179,7 +182,7 @@ class FirstOpenVerdict(unittest.TestCase):
             self.assertEqual(self.steps, [*(f'insmod {name}' for name in (*helpers, core)), 'unbind',
                                           *(f'rmmod {name}' for name in (core, *helpers))])
             self.assertTrue(self.restored)
-            self.assertEqual(bool(self.marks), bool(restore_error))
+            self.assertEqual(bool(self.marks), restore_error == 'refused')
         self.assertEqual(result.exception.code, 0 if state['report']['passed'] else 1)
         return state['report']
 
@@ -235,11 +238,14 @@ class FirstOpenVerdict(unittest.TestCase):
                 self.assertRaisesRegex(SystemExit, 'reboot before rebinding'):
             gpu_binding.refuse_dirty('0000:ee:00.0')
 
-    def test_an_earlier_unclean_run_stops_before_anything_changes(self):
-        for options in ({'helper_there': True, 'claim': 'before'}, {'dirty': True}):
+    def test_a_gpu_that_could_not_go_back_stops_the_run_before_anything_changes(self):
+        reboot = 'reboot before rebinding stock nvidia'
+        for options, said in (({'helper_there': True, 'claim': 'before'}, reboot), ({'dirty': True}, reboot),
+                              ({'rival': 'before'}, 'nvidia_rs is already loaded'),
+                              ({'override': 'vfio-pci'}, 'the driver_override of 0000:ee:00.0 is vfio-pci')):
             with self.subTest(options=options):
                 ended = self.exercise(runtime=True, **options)
-                self.assertIn('reboot before rebinding stock nvidia', ended.code)
+                self.assertIn(said, ended.code)
                 self.assertEqual((self.steps, self.restored, self.driver), ([], False, 'nvidia'))
                 self.assertEqual(bool(self.marks), 'dirty' in options)
 
@@ -334,7 +340,9 @@ class FirstOpenVerdict(unittest.TestCase):
             self.assertFalse(self.exercise(runtime=runtime, open_errno=errno.EIO)['passed'])
 
     def test_runtime_success_does_not_bypass_other_gates(self):
-        self.assertFalse(self.exercise(runtime=True, restore_error=True)['passed'])
+        for restore_error in ('refused', 'bind'):
+            report = self.exercise(runtime=True, restore_error=restore_error)
+            self.assertEqual((report['passed'], report['error']), (False, 'restore failed'))
         self.assertFalse(self.exercise(runtime=True, inventory=False)['passed'])
 
     def test_restore_that_times_out_keeps_the_report_and_the_first_failure(self):
