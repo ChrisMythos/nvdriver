@@ -823,6 +823,9 @@ class GpuBindingTests(unittest.TestCase):
 class RunStage8bTests(unittest.TestCase):
     BDF = "0000:b3:00.0"
     NOTE = f"[   20.5] nvidia_rs {BDF}: bringup note 4752001a 00000000"
+    # The log of a run in which nothing opened the GPU, with open_trace=1.
+    PROBED = f"[   20.1] nvidia_rs {BDF}: Rust PCI/DMA preparation complete; runtime engines armed for first open"
+    REMOVED = "[   20.8] nvidia_rs: open-trace: remove-enter\n[   20.9] nvidia_rs: open-trace: remove-exit"
     CHECK = f"python3 tools/gpu_binding.py check {BDF} --lock-held"
     RESTORE = f"python3 tools/gpu_binding.py restore {BDF} --lock-held --after-teardown"
     CORE, HELPER = "nvidia_rs", "nvidia_rs_dma_retention"
@@ -1073,12 +1076,35 @@ esac
                 self.assertEqual(len([c for c in calls if c.startswith(("insmod", "rmmod"))]), 0 if step == "at_release" else 4)
 
     def test_signal_during_the_load_skips_the_workload_but_not_the_restore(self) -> None:
-        proc, calls = self.run_script(self.NOTE, at_load="group TERM; sleep 0.1")
+        proc, calls = self.run_script(f"{self.PROBED}\n{self.REMOVED}", at_load="group TERM; sleep 0.1")
         self.assertEqual((proc.returncode, self.mark), (143, False), proc.stdout + proc.stderr)
         self.assertFalse([c for c in calls if c.startswith("timeout -k")])
+        self.assertIn(f"insmod kernel-open/nvidia_rs.ko pci_target={self.BDF} runtime_engines=1 open_trace=1", calls)
         self.assertEqual([c.split(".ko")[0].replace("kernel-open/", "") for c in calls if c.startswith(("insmod", "rmmod"))],
                          self.LOADS + self.UNLOADS)
         self.assertEqual(calls.count(self.RESTORE), 1)
+
+    def test_unload_without_a_note_needs_the_whole_log_of_a_gpu_that_nothing_opened(self) -> None:
+        step = f"[   20.5] nvidia_rs {self.BDF}: bringup note 4c4700f0 00000002"
+        for lines, allowed in (((self.PROBED, self.REMOVED), True), ((self.REMOVED,), False), ((self.PROBED,), False), ((), False),
+                               ((self.REMOVED, self.PROBED), False), ((self.PROBED, step, self.REMOVED), False),
+                               ((step, self.PROBED, self.REMOVED), False),
+                               ((self.PROBED, "[   20.5] nvidia_rs: open-trace: glue-enter", self.REMOVED), False),
+                               ((self.PROBED, self.NOTE.replace("00000000", "00000065"), self.REMOVED), False),
+                               ((self.PROBED, step, self.NOTE, self.REMOVED), True),
+                               ((self.PROBED.replace("b3:", "1a:"), self.REMOVED), False),
+                               ((self.PROBED.replace("20.1", " 9.1"), self.REMOVED), False),  # of an older run
+                               ((self.PROBED.replace("engines armed for first open", "_engines=0"), self.REMOVED), False)):
+            for stop in ("", "group TERM; sleep 0.1"):
+                with self.subTest(lines=lines, stop=stop):
+                    proc, calls = self.run_script("\n".join(lines), at_load=stop)
+                    self.assertEqual(proc.returncode, 2 if not allowed else 143 if stop else 0, proc.stdout + proc.stderr)
+                    self.assertEqual((self.RESTORE in calls, self.mark), (allowed, not allowed))
+        # The driver still writes these lines.
+        kernel = ROOT / "kernel-open/nvidia"
+        for source, text in (("pci_driver.c", self.PROBED.split(": ", 1)[1]), ("pci_driver.c", 'nv_rs_open_trace("remove-exit")'),
+                             ("gpu_owner.c", 'nv_rs_open_trace("glue-enter")'), ("gpu_owner.c", '"nvidia_rs: open-trace: %s')):
+            self.assertIn(text, (kernel / source).read_text())
 
     def test_signal_does_not_replace_a_missing_confirmation(self) -> None:
         for lines, options in ((self.NOTE, {"at_probe": "group TERM", "probe_fails": True}), ("", {"at_filter": "group TERM"}),

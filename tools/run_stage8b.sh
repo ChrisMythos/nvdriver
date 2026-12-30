@@ -7,7 +7,8 @@
 #      binds 0000:b3:00.0, and executes native-hello in a private mount namespace.
 #   4. Unbinds 0000:b3:00.0 before rmmod nvidia_rs and captures dmesg.
 #   5. Clean-unload safety gate: refuses to rebind stock nvidia if GR unload timed out
-#      (bringup note 4752001a 00000065), preventing stock nv_queue D-state hangs.
+#      (bringup note 4752001a 00000065), preventing stock nv_queue D-state hangs. A run that was stopped before
+#      anything opened the GPU has no such note; the open_trace lines of the driver have to show that then.
 #   6. Restores 0000:b3:00.0 to stock nvidia and runs post-run stock CUDA baseline.
 #
 # It holds the lock of gpu_binding.py and dual_gpu_parity.py from the first check to the restore, and always takes it
