@@ -132,7 +132,8 @@ node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
 def run(*command, json_report=False, timeout=300):
-    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
+    # The child inherits the lock of the host: it outlives this tool as long as the child works on the GPU.
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout, close_fds=False)
     step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
     if json_report:
@@ -146,8 +147,7 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    # A restore can wait 10 minutes for the lock of the host.
-    return run(sys.executable, str(BINDING), action, bdf, json_report=True, timeout=900)
+    return run(sys.executable, str(BINDING), action, bdf, "--lock-held", json_report=True, timeout=900)
 
 
 def driver():
@@ -167,8 +167,9 @@ def kernel_log():
 
 
 def teardown(owned):
-    """Take nvidia_rs off the GPU and unload the modules in `owned`.
+    """Take nvidia_rs off the GPU, unload the modules in `owned` and take the dirty mark off again.
 
+    An nvidia_rs that this run did not load belongs to somebody else: then nothing is changed.
     Returns why the original driver must not get the GPU back, or None when nothing speaks against it."""
     def rmmod(name):
         step = run("rmmod", name)
@@ -176,6 +177,8 @@ def teardown(owned):
         return step["exit_code"] == 0
 
     try:
+        if Path("/sys/module/nvidia_rs").exists() and MODULE.stem not in owned:
+            return "nvidia_rs is loaded, but not known to be from this run"
         if driver() == "nvidia_rs":
             # Once nvidia_rs has enabled DMA it pins itself until the GPU is unbound.
             step = run("sh", "-c", 'echo "$0" > /sys/bus/pci/drivers/nvidia_rs/unbind', bdf)
@@ -184,11 +187,11 @@ def teardown(owned):
                 return "the unbind from nvidia_rs failed"
         if not dma_retention.unload(owned, rmmod):
             return f"rmmod {owned[-1]} failed"
-        if Path("/sys/module/nvidia_rs").exists():
-            return "nvidia_rs is still loaded"
-        if dma_retention.holds_claim():
-            return f"{dma_retention.NAME} holds a retained PCI claim"
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        helper = dma_retention.state()
+        if helper != "free":
+            return f"the state of {dma_retention.NAME} is {helper}"
+        mark.unlink()
+    except (OSError, subprocess.TimeoutExpired) as error:
         return f"the teardown broke off ({error})"
     return None
 
@@ -218,8 +221,13 @@ report = {
     "steps": [], "passed": False,
 }
 report["module_parameters"] = extra
-if dma_retention.holds_claim():
-    parser.error(f"{dma_retention.NAME} holds a PCI claim retained by an earlier run; reboot first, nothing was changed")
+# Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
+gpu_binding.lock_host()
+gpu_binding.refuse_dirty(bdf)
+if (helper := dma_retention.state()) != "free":
+    parser.error(f"the state of {dma_retention.NAME} is {helper}: an earlier run may have left a "
+                 "retained PCI claim; reboot first, nothing was changed")
+mark = gpu_binding.dirty_sentinel(bdf)
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.
 FIRMWARE = ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw"
@@ -244,6 +252,8 @@ except OSError as error:
 failure = None
 loaded = []
 released = None  # not known yet
+# The GPU counts as dirty from here until a clean teardown, so that a run which is killed leaves the mark.
+mark.touch()
 try:
     step = binding("release")
     report["steps"].append(step)
@@ -268,7 +278,8 @@ try:
         if step["exit_code"] != 0:
             raise RuntimeError(f"insmod {ko.name} failed")
 
-    dma_retention.load(MODULE, insmod, loaded)
+    with gpu_binding.no_interrupt():  # Ctrl-C waits until `loaded` says what is loaded
+        dma_retention.load(MODULE, insmod, loaded)
     report["driver_after_load"] = driver()
     if report["driver_after_load"] != "nvidia_rs":
         raise RuntimeError(f"GPU is bound to {report['driver_after_load']}")
@@ -307,14 +318,15 @@ try:
 except Exception as error:  # the restore below must still run
     failure = str(error)
 finally:
-    unresolved = teardown(loaded) if released else None  # without a release nothing was loaded
+    unresolved = None
+    if released:
+        with gpu_binding.no_interrupt():
+            unresolved = teardown(loaded)
+    else:
+        mark.unlink(missing_ok=True)  # nvidia_rs was not loaded
     if unresolved:
         message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now and may still do DMA for nvidia_rs. "
-                   "Do not bind it to the original driver before a reboot")
-        try:
-            gpu_binding.dirty_sentinel(bdf).touch()  # gpu_binding.py restore refuses the GPU from here on
-        except OSError as error:
-            message += f" (could not mark it: {error})"
+                   f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
         failure = f"{failure}; {message}" if failure else message
     elif released:

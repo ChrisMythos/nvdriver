@@ -6,6 +6,7 @@ import subprocess, json, hashlib, os, sys
 import tempfile
 
 import dma_retention
+import gpu_binding
 
 R = Path(__file__).resolve().parent.parent
 SYS = Path('/sys')
@@ -32,6 +33,15 @@ def bindings():
 def main():
     if os.geteuid() != 0:
         raise SystemExit('Run with sudo; test node is root-only')
+    # No other tool loads nvidia_rs or gives a GPU back to its driver meanwhile.
+    lock = gpu_binding.lock_host()
+    try:
+        return run()
+    finally:
+        os.close(lock)
+
+
+def run():
     module = R / 'kernel-open/nvidia_rs.ko'
     module_sys = SYS / 'module/nvidia_rs'
     helper = dma_retention.beside(module)

@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools/vm"))
 
+import dma_retention
 import gpu_binding
 import probe_fb_stats
 import run_vfio_guest
@@ -34,7 +35,7 @@ class RestoreTargetTests(unittest.TestCase):
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
                     rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=0, taken_by=None,
-                    in_rmmod=None):
+                    in_rmmod=None, helper=None, core_arrives=False):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
@@ -45,7 +46,9 @@ class RestoreTargetTests(unittest.TestCase):
         lock_busy: seconds until another tool gives the lock of the host back. self.waited are the seconds that
         main() slept, self.lock_free tells if the lock is free afterwards, self.stderr is what main() said there.
         taken_by: the driver that the other tool binds to the target before it gives the lock back.
-        in_rmmod: called with the directory of the marks and the arguments of subprocess.run()."""
+        in_rmmod: called with the directory of the marks and the arguments of subprocess.run().
+        helper: reference count of nvidia_rs_dma_retention when only nvidia_rs, if loaded, uses it. core_arrives:
+        another tool loads nvidia_rs between two reads of that module."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
@@ -60,6 +63,21 @@ class RestoreTargetTests(unittest.TestCase):
                 (root / f"nv-rs-dirty-{dirty}").touch()
             if module_loaded:
                 module.mkdir(parents=True)
+            retention = root / "module" / dma_retention.NAME
+            if helper is not None:
+                (retention / "holders").mkdir(parents=True)
+                (retention / "refcnt").write_text(f"{helper}\n")
+                if module_loaded:
+                    (retention / "holders/nvidia_rs").touch()
+            real_read = Path.read_text
+
+            def read(path, *args, **kwargs):
+                text = real_read(path, *args, **kwargs)
+                if core_arrives and path == retention / "refcnt" and not (retention / "holders/nvidia_rs").exists():
+                    (retention / "holders/nvidia_rs").touch()
+                    path.write_text(f"{int(text) + 1}\n")
+                return text
+
             drivers = {"nvidia": stock, "nvidia_rs": replacement, "vfio-pci": root / "drivers/vfio-pci"}
 
             def add_gpu(bdf, name, device_class="0x030200"):
@@ -106,6 +124,9 @@ class RestoreTargetTests(unittest.TestCase):
                     (devices / entry.name / "driver").unlink()
                     entry.unlink()
                 module.rmdir()  # a successful rmmod removes /sys/module/nvidia_rs
+                if helper is not None:
+                    (retention / "holders/nvidia_rs").unlink()
+                    (retention / "refcnt").write_text(f"{helper - 1}\n")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
             def lock_is_free():
@@ -137,6 +158,7 @@ class RestoreTargetTests(unittest.TestCase):
                                       REPLACEMENT=module, RUN_DIR=root, OLD_MARK_DIR=root,
                                       time=SimpleNamespace(sleep=sleep, monotonic=lambda: self.waited)),
                   mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
+                  mock.patch.object(Path, "read_text", read),
                   mock.patch.object(gpu_binding, "blocked_nvidia_task", return_value=None),
                   mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
@@ -375,6 +397,22 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual((code, unloads, binds), (1, 1, 0))
         self.assertIn("had an unclean GR unload", report["error"])
         self.assertIsNone(report["bindings_final"][self.target])
+
+    def test_retained_claim_stops_the_bind(self):
+        for driver, peer, loaded, helper, arrives, unloads, state in (
+                (None, None, False, 0, False, 0, "free"), (None, None, False, 1, False, 0, "retained"),
+                ("nvidia_rs", None, True, 1, False, 1, "free"), ("nvidia_rs", None, True, 2, False, 1, "retained"),
+                # nvidia_rs stays for the peer and uses the helper.
+                (None, "nvidia_rs", True, 1, False, 0, "free"), (None, "nvidia_rs", True, 2, False, 0, "retained"),
+                # Another tool loads nvidia_rs in the middle of the last look.
+                (None, None, False, 1, True, 0, "unknown"), (None, None, False, 0, True, 0, "unknown")):
+            with self.subTest(driver=driver, peer=peer, helper=helper, arrives=arrives):
+                code, report, rmmods, binds = self.run_restore(driver, peer, module_loaded=loaded, helper=helper,
+                                                               core_arrives=arrives)
+                self.assertEqual((code, rmmods, binds), (int(state != "free"), unloads, int(state == "free")))
+                self.assertEqual(report["bindings_final"][self.target], "nvidia" if state == "free" else None)
+                if state != "free":
+                    self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
 
     def test_ctrl_c_waits_for_rmmod(self):
         over = []

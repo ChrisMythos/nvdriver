@@ -6,9 +6,10 @@ first. It can stay loaded across reloads of nvidia_rs, and it pins itself while 
 GPU whose DMA was not confirmed stopped. A tool uses a helper that is already there, unloads only the one it
 loaded itself, never forces it out, and does not give a GPU back to another driver while a claim is held.
 
-As a command, for the shell tools: `dma_retention.py /sys/module/nvidia_rs_dma_retention` exits 0 when the module
-in that directory is not loaded or holds no claim, and 1 when it does or when that cannot be read.
+As a command, for the shell tools: `dma_retention.py /sys/module/nvidia_rs_dma_retention [USER...]` prints state()
+of the module in that directory. Any other output, or none, means that nothing is known.
 """
+from collections.abc import Iterable
 from pathlib import Path
 import sys
 
@@ -25,13 +26,23 @@ def loaded(sysfs: Path = SYSFS) -> bool:
     return (sysfs / "module" / NAME).exists()
 
 
-def holds_claim(module: Path = SYSFS / "module" / NAME) -> bool:
-    """Whether the helper has a reference beyond one for each module that uses it. Only a retained claim takes one."""
+def state(module: Path = SYSFS / "module" / NAME, users: Iterable[str] = ()) -> str:
+    """"free": not loaded, or without a claim. "retained": it holds a claim. "unknown": neither can be said.
+
+    `users` are the modules that may use the helper now. Each takes one reference, and only a claim takes more. The
+    count and the users cannot be read at once, so a count that changes meanwhile or any other user is "unknown".
+    Before a GPU goes to another driver nvidia_rs is gone: leave `users` empty then and take nothing but "free"."""
+    if not module.exists():
+        return "free"
     try:
         references = int((module / "refcnt").read_text())
-    except FileNotFoundError:
-        return module.exists()  # not loaded, or this kernel does not say
-    return references > len(list((module / "holders").iterdir()))
+        holders = {holder.name for holder in (module / "holders").iterdir()}
+        again = int((module / "refcnt").read_text())
+    except (OSError, ValueError):
+        return "unknown"
+    if references != again or not holders <= set(users) or references < len(holders):
+        return "unknown"
+    return "retained" if references > len(holders) else "free"
 
 
 def load(core: Path, insmod, owned: list[str], sysfs: Path = SYSFS) -> None:
@@ -57,7 +68,6 @@ def unload(owned: list[str], rmmod) -> bool:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} /sys/module/{NAME}")
-    if holds_claim(Path(sys.argv[1])):
-        raise SystemExit(f"{NAME} holds a retained PCI claim")
+    if len(sys.argv) < 2:
+        raise SystemExit(f"usage: {sys.argv[0]} /sys/module/{NAME} [USER...]")
+    print(state(Path(sys.argv[1]), sys.argv[2:]))

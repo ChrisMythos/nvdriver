@@ -3,6 +3,8 @@
 summarize_original_dispatch, summarize_original_live_init, and
 reconcile_native_fifo_live_bootstrap hardening.
 """
+import fcntl
+import hashlib
 import importlib.util
 import io
 import json
@@ -31,6 +33,25 @@ def _load(name: str, rel: str):
 
 
 class LiveControlAndSummaryToolsTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        lock = mock.patch.object(_load("run_live_control", "tools/run_live_control.py").gpu_binding, "HOST_LOCK", Path(folder.name) / "lock")
+        self.host_lock = lock.start()
+        self.addCleanup(lock.stop)
+
+    def test_run_live_control_loads_nothing_while_another_tool_has_the_lock(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        with (open(self.host_lock, "w") as other, mock.patch.object(runner.os, "geteuid", return_value=0),
+              mock.patch.object(runner, "run", return_value=0) as run):
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(SystemExit, "is already running"):
+                runner.main()
+            run.assert_not_called()
+            fcntl.flock(other, fcntl.LOCK_UN)
+            self.assertEqual(runner.main(), 0)
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # main() gave it back
+
     def test_live_control_and_runner_import_cleanly_without_side_effects(self):
         live = _load("live_control_test", "tools/live_control_test.py")
         checks = []
@@ -281,6 +302,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 self.assertEqual((status, report["passed"]), (int(bool(refused)), not refused), report)
                 self.assertEqual(calls, want)
                 self.assertEqual(report["helper_already_loaded"], there)
+                self.assertEqual(report["helper_file_sha256"], hashlib.sha256(helper.encode()).hexdigest())
                 self.assertEqual([r["exit_code"] for r in report["runs"] if r["command"] in ("insmod", "rmmod")],
                                  [int(c == refused) for c in want])
 

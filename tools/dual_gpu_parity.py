@@ -196,13 +196,18 @@ def compare_suite_results(stock: dict, rust: dict) -> list[dict]:
 def teardown_nvidia_rs(
     bdf: str,
     modules: list[str],
+    override_set: bool,
     run_cmd=sh_to_end,
     path_exists=lambda p: Path(p).exists(),
+    helper_state=lambda: dma_retention.state(),
 ) -> list[str]:
     """Attempt every nvidia_rs teardown step and return any failure descriptions.
 
-    `modules` are the modules this run loaded, in that order."""
+    `modules` are the modules this run loaded, in that order, `override_set` says that it wrote the driver_override.
+    An nvidia_rs that this run did not load belongs to somebody else, and so does its GPU: then nothing is changed."""
     errors: list[str] = []
+    if "nvidia_rs" not in modules and path_exists("/sys/module/nvidia_rs"):
+        return ["nvidia_rs is loaded, but not known to be from this run; nothing was changed"]
 
     def _run_step(label: str, cmd: str) -> bool:
         try:
@@ -220,7 +225,7 @@ def teardown_nvidia_rs(
         if _run_step(f"unbind {bdf}", f"echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null") and path_exists(driver_link):
             errors.append(f"unbind {bdf} left {driver_link} present")
     override_path = f"/sys/bus/pci/devices/{bdf}/driver_override"
-    if path_exists(override_path):
+    if override_set:
         _run_step(f"clearing {override_path}", f"echo '' | sudo tee {override_path} >/dev/null")
 
     def _rmmod(module: str) -> bool:
@@ -233,11 +238,8 @@ def teardown_nvidia_rs(
             return False
         return True
 
-    if dma_retention.unload(modules, _rmmod):  # else the error is noted already
-        if path_exists("/sys/module/nvidia_rs"):
-            errors.append("nvidia_rs is loaded, but not known to be from this run")
-        elif dma_retention.holds_claim():
-            errors.append(f"{dma_retention.NAME} holds a retained PCI claim")
+    if dma_retention.unload(modules, _rmmod) and (helper := helper_state()) != "free":  # a refusal is noted already
+        errors.append(f"the state of {dma_retention.NAME} is {helper}")
     return errors
 
 
@@ -316,8 +318,8 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     if Path("/sys/module/nvidia_rs").exists():
         print("ABORT: nvidia_rs is already loaded, or something is still unloading it!")
         return 1
-    if dma_retention.holds_claim():
-        print(f"ABORT: {dma_retention.NAME} holds a PCI claim retained by an earlier run; reboot first!")
+    if (helper := dma_retention.state()) != "free":
+        print(f"ABORT: the state of {dma_retention.NAME} is {helper}: an earlier run may have left a retained PCI claim; reboot first!")
         return 1
 
     # 1. Run on stock NVIDIA driver
@@ -356,6 +358,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     dmesg_out = OUT_DIR / "dual-gpu-parity.dmesg"
     # Only what an insmod of this run put in: the teardown must not remove a module that somebody else loaded.
     ours: list[str] = []
+    override_set = False
     rust_proc = None
     rust_ms = 0.0
     cleanup_errors: list[str] = []
@@ -364,6 +367,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
             dma_retention.load(MODULE, lambda ko: sh_to_end(
                 f"sudo insmod {ko}" + (f" pci_target={rust_bdf} runtime_engines=1" if ko == MODULE else "")), ours)
         if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
+            override_set = True
             sh_to_end(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
             sh_to_end(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
 
@@ -379,7 +383,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     finally:
         # Always attempt every cleanup step even if bind or the workload raised, and record any failures.
         with no_interrupt():
-            cleanup_errors = teardown_nvidia_rs(rust_bdf, ours)
+            cleanup_errors = teardown_nvidia_rs(rust_bdf, ours, override_set)
             if cleanup_errors:
                 print(f"ERROR: nvidia_rs teardown failed: {'; '.join(cleanup_errors)}")
 

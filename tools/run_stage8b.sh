@@ -33,11 +33,14 @@ for ko in kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko; do
     [ -f "$ko" ] || { echo "ABORT: $ko is missing, build it first"; exit 1; }
 done
 
-# Exits 0 while the helper module holds no retained PCI claim.
+# Whether the helper module is not loaded or holds no retained PCI claim. Only while nvidia_rs is not loaded.
 helper_free() {
-    python3 tools/dma_retention.py /sys/module/nvidia_rs_dma_retention
+    [ "$(python3 tools/dma_retention.py /sys/module/nvidia_rs_dma_retention)" = free ]
 }
-helper_free || { echo "ABORT: a claim of an earlier run is retained; reboot first"; exit 1; }
+helper_free || { echo "ABORT: an earlier run may have left a retained PCI claim; reboot first"; exit 1; }
+# dirty_sentinel() of gpu_binding.py, whose restore refuses the GPU while this file exists. A reboot clears it.
+MARK="/run/nv-rs-dirty-$BDF"
+[ ! -e "$MARK" ] || { echo "ABORT: $BDF had an unclean unload in this boot ($MARK); reboot first"; exit 1; }
 
 echo "=== PRE-RUN STOCK BASELINE ==="
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
@@ -51,17 +54,24 @@ DMESG_START_TS=$(printf '%s\n' "$log" | awk 'END {
     print substr($0, 2, RLENGTH - 2)
 }') || { echo "ABORT: cannot establish kernel log start time"; exit 1; }
 unset log
-sudo python3 tools/gpu_binding.py release "$BDF" >/dev/null
+# The GPU counts as dirty from here until a clean unload, so that a run which breaks off leaves the mark.
+sudo touch "$MARK"
+sudo python3 tools/gpu_binding.py release "$BDF" >/dev/null || { sudo rm -f "$MARK"; exit 1; }
 INSMOD_DONE=0
 HELPER_DONE=0
+OVERRIDE_DONE=0
 teardown_nvidia_rs() {
     rc=0
+    if [ "$INSMOD_DONE" -ne 1 ] && [ -d /sys/module/nvidia_rs ]; then
+        echo "nvidia_rs is loaded, but not by this run; leaving it and $BDF alone"
+        return 1
+    fi
     if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
         if ! echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
             rc=1
         fi
     fi
-    if [ -e "/sys/bus/pci/devices/$BDF/driver_override" ]; then
+    if [ "$OVERRIDE_DONE" -eq 1 ]; then
         if ! echo "" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null; then
             rc=1
         fi
@@ -92,6 +102,7 @@ fi
 sudo insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
 INSMOD_DONE=1
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
+    OVERRIDE_DONE=1
     echo nvidia_rs | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
     echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null
 fi
@@ -109,6 +120,7 @@ TEARDOWN_RC=$?
 set -e
 if [ "$TEARDOWN_RC" -ne 0 ]; then
     echo "ERROR: nvidia_rs teardown failed; $BDF may remain bound. Check the device and module state."
+    echo "$MARK keeps gpu_binding.py from giving $BDF back to stock nvidia before a reboot."
     exit 2
 fi
 trap - EXIT
@@ -132,6 +144,7 @@ if ! awk -v gpu="$BDF" '
     echo "Leaving $BDF unbound. Do NOT open /dev/nvidia* on this GPU until root-caused."
     exit 2
 fi
+sudo rm "$MARK"
 
 echo "=== REBIND STOCK NVIDIA & POST-RUN BASELINE ==="
 sudo python3 tools/gpu_binding.py restore "$BDF" >/dev/null

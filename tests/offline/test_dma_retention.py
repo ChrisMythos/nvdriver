@@ -1,4 +1,4 @@
-"""tools/dma_retention.py: load and unload order, ownership, and whether the helper module holds a retained PCI claim."""
+"""tools/dma_retention.py: load and unload order, ownership, and what is known about a retained PCI claim."""
 from pathlib import Path
 import subprocess
 import sys
@@ -15,23 +15,52 @@ HELPER = dma_retention.NAME
 
 
 class DmaRetentionTests(unittest.TestCase):
-    def test_claim_is_a_reference_beyond_the_modules_that_use_it(self):
-        for refcnt, holders, claim in ((None, 0, False), ("0", 0, False), ("1", 1, False), ("1", 0, True), ("2", 1, True),
-                                       ("", 0, None), ("gone", 0, True)):
-            with self.subTest(refcnt=refcnt, holders=holders), tempfile.TemporaryDirectory() as td:
-                module = Path(td) / HELPER
-                if refcnt is not None:
-                    (module / "holders").mkdir(parents=True)
-                    if refcnt != "gone":  # a kernel without that file cannot say it
-                        (module / "refcnt").write_text(f"{refcnt}\n")
-                for n in range(holders):
-                    (module / "holders" / f"user{n}").touch()
-                if claim is None:
-                    self.assertRaises(ValueError, dma_retention.holds_claim, module)
-                else:
-                    self.assertEqual(dma_retention.holds_claim(module), claim)
-                status = subprocess.run([sys.executable, "-I", str(TOOL), str(module)], check=False, capture_output=True)
-                self.assertEqual(status.returncode, 0 if claim is False else 1)
+    @staticmethod
+    def helper(folder, refcnt, holders=()):
+        module = Path(folder) / HELPER
+        (module / "holders").mkdir(parents=True)
+        for name in holders:
+            (module / "holders" / name).touch()
+        if refcnt is not None:
+            (module / "refcnt").write_text(f"{refcnt}\n")
+        return module
+
+    def check(self, module, users, state):
+        self.assertEqual(dma_retention.state(module, users), state)
+        shown = subprocess.run([sys.executable, "-I", str(TOOL), str(module), *users], check=True, capture_output=True, text=True)
+        self.assertEqual(shown.stdout, f"{state}\n")
+
+    def test_claim_is_a_reference_beyond_the_expected_users(self):
+        core = ("nvidia_rs",)
+        for refcnt, holders, users, state in (
+                ("0", (), (), "free"), ("1", (), (), "retained"), ("1", core, core, "free"), ("2", core, core, "retained"),
+                # A user that is not expected: before a restore no nvidia_rs may be there.
+                ("1", core, (), "unknown"), ("2", core, (), "unknown"), ("2", ("nvidia_rs", "other"), core, "unknown"),
+                # What the kernel does not say, or not in a usable way.
+                (None, (), (), "unknown"), ("", (), (), "unknown"), ("many", (), (), "unknown"), ("0", core, core, "unknown")):
+            with self.subTest(refcnt=refcnt, holders=holders, users=users), tempfile.TemporaryDirectory() as td:
+                self.check(self.helper(td, refcnt, holders), users, state)
+        with tempfile.TemporaryDirectory() as td:
+            self.check(Path(td) / HELPER, (), "free")  # not loaded
+            module = self.helper(td, "0")
+            (module / "holders").rmdir()
+            self.check(module, (), "unknown")
+
+    def test_user_that_arrives_between_the_reads_does_not_hide_a_claim(self):
+        read = Path.read_text
+        for users in ((), ("nvidia_rs",)):
+            with self.subTest(users=users), tempfile.TemporaryDirectory() as td:
+                module = self.helper(td, "1")
+
+                def arrive(path, *args, _module=module, **kwargs):
+                    text = read(path, *args, **kwargs)
+                    if not (_module / "holders/nvidia_rs").exists():
+                        (_module / "holders/nvidia_rs").touch()
+                        (_module / "refcnt").write_text("2\n")
+                    return text
+
+                with mock.patch.object(Path, "read_text", arrive):
+                    self.assertEqual(dma_retention.state(module, users), "unknown")
 
     def test_only_what_this_run_put_in_is_owned_and_unloaded(self):
         with tempfile.TemporaryDirectory() as td:

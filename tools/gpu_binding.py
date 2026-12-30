@@ -11,9 +11,11 @@
 /dev/nvidia<minor> a process holds open (a monitor, nvidia-persistenced), and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
 would not remove another GPU, then verifies the target through nvidia-smi. `restore`
-and `cycle` refuse a GPU that dual_gpu_parity.py marked as dirty in this boot. While
-dual_gpu_parity.py or dev_reload.sh runs on this host, `release` and `cycle` refuse and
-`restore` waits for up to 10 minutes. Nothing here loads the replacement driver. Run
+and `cycle` refuse a GPU that dual_gpu_parity.py, run_hardware_first_open.py or
+run_stage8b.sh marked as dirty in this boot, and `restore` binds nothing while
+nvidia_rs_dma_retention may hold a retained PCI claim. While dual_gpu_parity.py,
+run_hardware_first_open.py, run_live_control.py or dev_reload.sh runs on this host,
+`release` and `cycle` refuse and `restore` waits for up to 10 minutes. Nothing here loads the replacement driver. Run
 with sudo.
 """
 import argparse
@@ -29,12 +31,17 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from . import dma_retention
+else:
+    import dma_retention
+
 DEV = Path("/dev")
 DEVICES = Path("/sys/bus/pci/devices")
 ORIGINAL = Path("/sys/bus/pci/drivers/nvidia")
 REPLACEMENT = Path("/sys/module/nvidia_rs")
-# The marks of dual_gpu_parity.py. Every checkout on the host sees them here, only root writes here, and a
-# reboot clears them. Older versions of that tool kept a mark in the checkout, with the boot id in it.
+# The marks of the tools that put a GPU on nvidia_rs. Every checkout on the host sees them here, only root writes here, and a
+# reboot clears them. Older versions of dual_gpu_parity.py kept a mark in the checkout, with the boot id in it.
 RUN_DIR = Path("/run")
 OLD_MARK_DIR = Path(__file__).resolve().parents[1] / "target/stage8b"
 # The lock of dev_reload.sh, one for the whole host, because nvidia_rs loads only once.
@@ -96,7 +103,8 @@ def lock_host(restore=()):
     released them does not try again. A GPU that got a driver during the wait belongs to somebody else now."""
     before = functions() if restore else {}
     lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    busy = f"dual_gpu_parity.py, dev_reload.sh or this tool is already running ({HOST_LOCK})"
+    busy = ("dual_gpu_parity.py, run_hardware_first_open.py, run_live_control.py, dev_reload.sh or gpu_binding.py "
+            f"is already running ({HOST_LOCK})")
     give_up = None
     try:
         while True:
@@ -316,6 +324,7 @@ def restore(bdf, report):
     current = before[bdf]
     if current not in (None, "nvidia", "nvidia_rs"):
         raise SystemExit(f"{bdf} is held by {current}; unbind that driver first")
+    peers = []
     if REPLACEMENT.exists():
         # Inspect the driver's own bindings, including functions outside the
         # display-class inventory, before any module-wide removal.
@@ -354,6 +363,11 @@ def restore(bdf, report):
         steps.append("cleared driver_override")
     if current_bindings[bdf] is None:
         refuse_dirty(bdf)
+        # The last look before the bind. nvidia_rs may only be there for the peers seen above.
+        helper = dma_retention.state(REPLACEMENT.with_name(dma_retention.NAME), ("nvidia_rs",) if peers else ())
+        if helper != "free":
+            raise SystemExit(f"{bdf} stays unbound: the state of {dma_retention.NAME} is {helper}, so a GPU may still do "
+                             "DMA for nvidia_rs; reboot before rebinding stock nvidia")
         write(ORIGINAL / "bind", bdf)
         steps.append("bound to nvidia")
     row = None
@@ -377,7 +391,7 @@ def main(argv=None):
                         help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
     parser.add_argument("--lock-held", action="store_true",
-                        help="only for dual_gpu_parity.py, which holds the lock of this host already")
+                        help="only for the tools that hold the lock of this host already")
     arguments = parser.parse_args(argv)
     report = {"action": arguments.action, "kernel": os.uname().release,
               "replacement_loaded_before": REPLACEMENT.exists()}

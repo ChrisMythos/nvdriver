@@ -60,11 +60,15 @@ LOCK_HOLD_OPEN=0
 STAGE_DIR=
 REPORT_REMOVED_BRIDGES_ON_EXIT=0
 RESTORE_PERSIST_ON_EXIT=0
+CORE_DOWN=0
 on_exit() {
     exit_rc=$?
     trap - 0
     if [ "$REPORT_REMOVED_BRIDGES_ON_EXIT" -ne 0 ]; then
         report_removed_bridges
+    fi
+    if [ "$CORE_DOWN" -ne 0 ]; then
+        report_core_down
     fi
     if [ "$RESTORE_PERSIST_ON_EXIT" -ne 0 ]; then
         restore_persistence || { [ "$exit_rc" -ne 0 ] || exit_rc=1; }
@@ -423,6 +427,19 @@ report_removed_bridges() {
     [ -z "$REMOVED_BRIDGES" ] || echo "left unloaded:$REMOVED_BRIDGES (load them again by hand)" >&2
 }
 
+# Named on every exit between the unload of the old core and the load of the new one. nvidia-persistenced stays
+# stopped then: without a core there is nothing for it to open.
+report_core_down() {
+    echo "no nvidia_rs is loaded now" >&2
+    [ "$PERSISTED" -eq 0 ] || echo "left stopped: nvidia-persistenced" >&2
+    # shellcheck disable=SC2086
+    [ -z "$SAVED_ALIASES" ] || echo "left unbound in /dev:" $SAVED_ALIASES >&2
+    display=
+    [ "$RELOAD_MODESET" -eq 0 ] || display="$display nvidia_rs_modeset"
+    [ "$RELOAD_DRM" -eq 0 ] || display="$display nvidia_rs_drm"
+    [ -z "$display" ] || echo "left unloaded:$display" >&2
+}
+
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
 # Snapshot all replacement and loaded-generation rollback modules into a private per-run
@@ -465,24 +482,43 @@ for b in $BRIDGES; do
 done
 verify_staged_set
 
-# Exits 0 while the loaded helper holds no retained PCI claim.
-helper_free() {
-    python3 -I tools/dma_retention.py /sys/module/nvidia_rs_dma_retention
+# state() of tools/dma_retention.py: free, retained or unknown. The arguments are the modules that may use the helper.
+helper_state() {
+    found=$(python3 -I tools/dma_retention.py /sys/module/nvidia_rs_dma_retention "$@") || found=
+    case "$found" in
+    free|retained) echo "$found" ;;
+    *) echo unknown ;;
+    esac
 }
 
 helper_srcversion() {
     cat /sys/module/nvidia_rs_dma_retention/srcversion 2>/dev/null
 }
 
-HELPER_OLD_SNAP=
-if [ -e /sys/module/nvidia_rs_dma_retention ] && { [ -e /sys/module/nvidia_rs ] || ! helper_free; }; then
-    # It has to stay if it holds a claim, and the unbind below can leave one.
-    HELPER_OLD_SNAP=$(snapshot_loaded_ko nvidia_rs_dma_retention "$HELPER_KO" "$STAGE_DIR/old")
-    if [ -n "$HELPER_OLD_SNAP" ]; then
-        check_staged_pair "$KO_SNAP" "$HELPER_OLD_SNAP"
-    elif [ -n "$(helper_srcversion)" ] || ! helper_free; then
-        echo "refusing: no module file matches the loaded nvidia_rs_dma_retention, so nothing shows that the new core fits it; unload both modules by hand first" >&2
+HELPER_OLD_ID=
+if [ -e /sys/module/nvidia_rs_dma_retention ]; then
+    if [ -e /sys/module/nvidia_rs ]; then
+        state=$(helper_state nvidia_rs)
+    else
+        state=$(helper_state)
+    fi
+    if [ "$state" = unknown ]; then
+        echo "refusing: cannot tell whether nvidia_rs_dma_retention holds a retained PCI claim; no reload attempted" >&2
         exit 1
+    fi
+    # It has to stay if it holds a claim, and the unbind below can leave one.
+    if [ "$state" = retained ] || [ -e /sys/module/nvidia_rs ]; then
+        helper_old=$(snapshot_loaded_ko nvidia_rs_dma_retention "$HELPER_KO" "$STAGE_DIR/old")
+        [ -z "$helper_old" ] || HELPER_OLD_ID=$(modinfo -F srcversion "$helper_old" 2>/dev/null)
+        if [ -n "$HELPER_OLD_ID" ]; then
+            check_staged_pair "$KO_SNAP" "$helper_old"
+        elif [ "$state" = retained ]; then
+            echo "refusing: nvidia_rs_dma_retention holds a retained PCI claim, so it has to stay until a reboot, and no module file shows that the new core fits it; no reload attempted" >&2
+            exit 1
+        elif [ -n "$(helper_srcversion)" ]; then
+            echo "refusing: no module file matches the loaded nvidia_rs_dma_retention, so nothing shows that the new core fits it if it has to stay; unload nvidia_rs and then the helper by hand first" >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -690,12 +726,19 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
         exit 1
     fi
+    CORE_DOWN=1
 fi
 
+state=free
+[ ! -e /sys/module/nvidia_rs_dma_retention ] || state=$(helper_state)
+if [ "$state" = unknown ]; then
+    echo "not loading the new core: cannot tell whether nvidia_rs_dma_retention holds a retained PCI claim" >&2
+    exit 1
+fi
 HELPER_INSERTED=0
-if [ -e /sys/module/nvidia_rs_dma_retention ] && ! helper_free; then
-    if [ -z "$HELPER_OLD_SNAP" ] || [ "$(helper_srcversion)" != "$(modinfo -F srcversion "$HELPER_OLD_SNAP" 2>/dev/null)" ]; then
-        echo "not loading the new core: nvidia_rs_dma_retention has to stay and is not known to fit it" >&2
+if [ "$state" = retained ]; then
+    if [ -z "$HELPER_OLD_ID" ] || [ "$(helper_srcversion)" != "$HELPER_OLD_ID" ]; then
+        echo "not loading the new core: nvidia_rs_dma_retention holds a retained PCI claim, so it has to stay until a reboot, and is not known to fit" >&2
         exit 1
     fi
     echo "keeping the loaded nvidia_rs_dma_retention" >&2
@@ -714,6 +757,7 @@ sudo insmod "$KO_SNAP" "$@" || {
     fi
     exit 1
 }
+CORE_DOWN=0
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 RESTORE_PERSIST_ON_EXIT=1

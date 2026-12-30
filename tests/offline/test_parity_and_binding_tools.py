@@ -158,7 +158,7 @@ class DualGpuParityTests(unittest.TestCase):
             with (mock.patch.object(sys, "argv", ["dual_gpu_parity", "--no-rebind"]),
                   mock.patch.object(Path, "exists", fake_exists),
                   mock.patch.object(Path, "is_file", lambda path: path in (dual_gpu_parity.MODULE, dual_gpu_parity.HELPER)),
-                  mock.patch.object(dual_gpu_parity.dma_retention, "holds_claim", return_value=False),
+                  mock.patch.object(dual_gpu_parity.dma_retention, "state", return_value="free"),
                   mock.patch.multiple(dual_gpu_parity, SUITE_BIN=suite, SUITE_SRC=suite,
                                       REPORT_OUT=report, OUT_DIR=base, host_lock=self.free_lock),
                   mock.patch.multiple(gpu_binding, RUN_DIR=base, OLD_MARK_DIR=base),
@@ -180,14 +180,15 @@ class DualGpuParityTests(unittest.TestCase):
         return subprocess.Popen(["sh", "-c", "echo locked; cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def run_pair(self, argv, unload_lines="", device_ids=None, marks=(), bound=(), fail=None, host_lock=None,
-                 teardown_errors=(), old_marks=None, loaded=None, missing=None, helper_there=False, claim=False, real_teardown=False):
+                 teardown_errors=(), old_marks=None, loaded=None, missing=None, helper_there=False, claim=False, real_teardown=False,
+                 rival_bound=False):
         """Run main() with every command recorded. Returns exit status, commands, files written and output.
 
         `marks` are the files in /run before the run, `old_marks` those in the checkout with their text. `bound`
         are the GPUs with a driver, `loaded` is (part of) the command with which nvidia_rs appears, "" for before
         the run, `missing` is a module file that was not built, `helper_there` that the helper module was loaded
         before or, as a function of the commands so far, whether it is now, `claim` that it holds a retained PCI
-        claim. `real_teardown` keeps teardown_nvidia_rs() and only records its commands. `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
+        claim, `rival_bound` that nvidia_rs has the GPU although the insmod of this run failed. `real_teardown` keeps teardown_nvidia_rs() and only records its commands. `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
         main() is returned as the status. Nothing here reads the PCI devices or /run of the host. `self.to_end` gets
         the commands that are waited for without a timeout, a teardown shows if Ctrl-C can reach it."""
         stock = {"passed": True, "uuid": "a" * 32, "kernel_digests": ["0x1234"]}
@@ -222,10 +223,11 @@ class DualGpuParityTests(unittest.TestCase):
             self.to_end.append(cmd)
             return fake_run(cmd)
 
-        def fake_teardown(bdf, modules):
+        def fake_teardown(bdf, modules, override_set):
             if real_teardown:
-                return teardown_nvidia_rs(bdf, modules, run_cmd=fake_run_to_end, path_exists=lambda p: Path(p).exists())
+                return teardown_nvidia_rs(bdf, modules, override_set, run_cmd=fake_run_to_end, path_exists=lambda p: Path(p).exists())
             blocked = signal.pthread_sigmask(signal.SIG_BLOCK, ()) >= set(gpu_binding.STOP_SIGNALS)
+            self.assertEqual(override_set, any("driver_override" in cmd for cmd in commands))
             commands.append(f"teardown {bdf} {' '.join(modules)}".rstrip()
                             + ("" if blocked else ", can be interrupted"))
             return list(teardown_errors)
@@ -242,10 +244,14 @@ class DualGpuParityTests(unittest.TestCase):
         def fake_exists(path, *args, **kwargs):
             if path.is_relative_to("/sys/bus/pci/devices"):
                 return path.name == "driver" and path.parent.name in bound
+            if path.is_relative_to("/sys/bus/pci/drivers/nvidia_rs"):
+                return rival_bound and any("insmod" in cmd and "nvidia_rs.ko" in cmd for cmd in commands)
             if path == Path("/sys/module/nvidia_rs"):
                 return loaded is not None and (not loaded or any(loaded in cmd for cmd in commands))
             if path == Path("/sys/module/nvidia_rs_dma_retention"):
                 return helper_there(commands) if callable(helper_there) else helper_there
+            if path.is_relative_to("/sys"):
+                raise AssertionError(f"looks at the host: {path}")
             return real_exists(path, *args, **kwargs)
 
         def fake_is_file(path, *args, **kwargs):
@@ -268,7 +274,7 @@ class DualGpuParityTests(unittest.TestCase):
                   mock.patch.object(Path, "read_text", fake_read),
                   mock.patch.object(Path, "exists", fake_exists),
                   mock.patch.object(Path, "is_file", fake_is_file),
-                  mock.patch.object(dual_gpu_parity.dma_retention, "holds_claim", return_value=claim),
+                  mock.patch.object(dual_gpu_parity.dma_retention, "state", return_value="retained" if claim else "free"),
                   mock.patch.multiple(dual_gpu_parity, SUITE_BIN=suite, SUITE_SRC=suite,
                                       REPORT_OUT=base / "tracked.json", OUT_DIR=base,
                                       host_lock=host_lock or self.free_lock),
@@ -372,19 +378,23 @@ class DualGpuParityTests(unittest.TestCase):
         for failing, loaded, loads, unloads in (
                 # Absent when this run looks, there when its own insmod runs. First the helper, then only the core.
                 ("nvidia_rs_dma_retention.ko", "nvidia_rs_dma_retention.ko", [helper], []),
-                ("nvidia_rs.ko", "nvidia_rs.ko", [helper, core], ["rmmod nvidia_rs_dma_retention"])):
+                ("nvidia_rs.ko", "nvidia_rs.ko", [helper, core], [])):
             with self.subTest(failing=failing):
                 status, commands, files, output = self.run_pair(
-                    [], fail=(failing, exists), loaded=loaded, real_teardown=True,
+                    [], fail=(failing, exists), loaded=loaded, real_teardown=True, rival_bound=True,
                     helper_there=lambda done: any("nvidia_rs_dma_retention.ko" in c for c in done)
                     and "sudo rmmod nvidia_rs_dma_retention" not in done)
                 self.assertIs(status, exists)
                 done = [c.removeprefix("sudo ").split(" pci_target")[0] for c in commands if "sudo insmod" in c or "sudo rmmod" in c]
                 self.assertEqual(done, loads + unloads)
+                # The other tool can have the GPU and its driver_override by now.
+                self.assertFalse([c for c in commands if "/unbind" in c or "driver_override" in c or "restore" in c])
                 self.assertIn("not known to be from this run", output)
                 self.assertIn(self.MARK, files)
 
     def test_ctrl_c_during_an_insmod_waits_until_the_module_counts_as_loaded(self) -> None:
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
         for step in ("nvidia_rs_dma_retention.ko", "nvidia_rs.ko"):
             with self.subTest(step=step):
                 status, commands, _, _ = self.run_pair(
@@ -396,10 +406,11 @@ class DualGpuParityTests(unittest.TestCase):
     def test_a_retained_claim_stops_the_run_or_fails_its_teardown(self) -> None:
         status, commands, _, output = self.run_pair([], self.V100_NOTE, claim=True, helper_there=True)
         self.assertEqual((status, commands), (1, []))
-        self.assertIn("holds a PCI claim", output)
-        with mock.patch.object(dual_gpu_parity.dma_retention, "holds_claim", return_value=True):
-            errors = dual_gpu_parity.teardown_nvidia_rs("0000:b3:00.0", [], path_exists=lambda _p: False)
-        self.assertEqual(errors, ["nvidia_rs_dma_retention holds a retained PCI claim"])
+        self.assertIn("the state of nvidia_rs_dma_retention is retained", output)
+        for state in ("retained", "unknown"):
+            errors = dual_gpu_parity.teardown_nvidia_rs("0000:b3:00.0", [], False, path_exists=lambda _p: False,
+                                                        helper_state=lambda _s=state: _s)
+            self.assertEqual(errors, [f"the state of nvidia_rs_dma_retention is {state}"])
 
     def test_module_file_missing_or_loaded_stops_before_any_command(self) -> None:
         for options, said in (({"missing": dual_gpu_parity.MODULE}, "nvidia_rs.ko is missing"),
@@ -682,8 +693,10 @@ class DualGpuParityTests(unittest.TestCase):
         errors = dual_gpu_parity.teardown_nvidia_rs(
             "0000:b3:00.0",
             modules=["nvidia_rs_dma_retention", "nvidia_rs"],
+            override_set=True,
             run_cmd=fake_run,
             path_exists=lambda _p: True,
+            helper_state=lambda: self.fail("nvidia_rs stays, so there is nothing to ask"),
         )
         self.assertEqual(len(calls), 3)
         self.assertTrue(any("unbind" in e for e in errors))
@@ -701,8 +714,10 @@ class DualGpuParityTests(unittest.TestCase):
         errors = dual_gpu_parity.teardown_nvidia_rs(
             "0000:b3:00.0",
             modules=["nvidia_rs_dma_retention", "nvidia_rs"],
+            override_set=True,
             run_cmd=fake_run,
             path_exists=lambda _p: True,
+            helper_state=lambda: self.fail("nvidia_rs stays, so there is nothing to ask"),
         )
         self.assertEqual(len(calls), 3)  # nvidia_rs stays, so its helper is still in use
         self.assertTrue(any("TimeoutExpired" in e for e in errors))
@@ -720,7 +735,7 @@ class DualGpuParityTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, int(module == _refused), "", "")
 
                 errors = dual_gpu_parity.teardown_nvidia_rs(
-                    "0000:b3:00.0", list(loaded), run_cmd=fake_run,
+                    "0000:b3:00.0", list(loaded), False, run_cmd=fake_run, helper_state=lambda: "free",
                     path_exists=lambda p, _loaded=loaded: Path(p).name in _loaded and p.startswith("/sys/module/"))
                 # A core that stays still uses the helper.
                 self.assertEqual(calls, ["nvidia_rs"] if refused == "nvidia_rs" else ["nvidia_rs", "nvidia_rs_dma_retention"])
@@ -759,11 +774,12 @@ class GpuBindingTests(unittest.TestCase):
 
 class RunStage8bTests(unittest.TestCase):
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
-                   ) -> tuple[subprocess.CompletedProcess, list[str]]:
+                   dirty=False, rival=False) -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log.
 
         `refused` is an insmod or rmmod that fails, `missing` a module that was not built, `claim` when the helper
-        module gets a retained PCI claim ("before" the run or at the "unbind")."""
+        module gets a retained PCI claim ("before" the run or at the "unbind"). `dirty`: an earlier run marked the
+        GPU. `rival`: another tool loads nvidia_rs for the GPU first. self.mark tells whether the GPU is marked after."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             gpu, module = root / "sys/bus/pci/drivers/nvidia_rs/0000:b3:00.0", root / "sys/module/nvidia_rs"
@@ -776,6 +792,10 @@ class RunStage8bTests(unittest.TestCase):
                 (helper / "holders").mkdir(parents=True)
                 (helper / "refcnt").write_text("1" if claim == "before" else "0")
             (root / "calls").touch()
+            mark = root / "run" / gpu_binding.dirty_sentinel("0000:b3:00.0").name
+            mark.parent.mkdir()
+            if dirty:
+                mark.touch()
             (root / "tools").mkdir()
             (root / "tools/dma_retention.py").symlink_to(ROOT / "tools/dma_retention.py")
             (root / "proc/sys/kernel/tainted").write_text("0\n")
@@ -790,7 +810,12 @@ name=${{2##*/}}
 case "$1 ${{2##*/}}" in
 "dmesg ") cat '{root}/log' ;;
 "insmod nvidia_rs_dma_retention.ko") mkdir -p '{helper}/holders'; echo 0 > '{helper}/refcnt' ;;
-"insmod nvidia_rs.ko") mkdir '{module}' '{helper}/holders/nvidia_rs'; echo 1 > '{helper}/refcnt' ;;
+"insmod nvidia_rs.ko") mkdir '{module}' '{helper}/holders/nvidia_rs'; echo 1 > '{helper}/refcnt'
+    if [ {int(rival)} = 1 ]; then mkdir '{gpu}'; exit 1; fi ;;
+"touch {mark.name}") touch '{mark}' ;;
+"rm {mark.name}") rm '{mark}' ;;
+"rm -f") rm -f "$3" ;;
+"python3 gpu_binding.py") [ "$3" != restore ] || [ ! -e '{mark}' ] || exit 1; [ "$3" != '{refused}' ] || exit 1 ;;
 "tee bind") mkdir '{gpu}' ;;
 "tee unbind") rmdir '{gpu}'; [ '{claim}' != unbind ] || echo 2 > '{helper}/refcnt'; printf '%s\\n' "$NEW_LINES" >> '{root}/log' ;;
 "rmmod nvidia_rs") rmdir '{module}' '{helper}/holders/nvidia_rs'; echo $(($(cat '{helper}/refcnt') - 1)) > '{helper}/refcnt' ;;
@@ -802,9 +827,11 @@ esac
                 (root / "bin" / name).chmod(0o755)
             script = (ROOT / "tools/run_stage8b.sh").read_text()
             script = script.replace("/sys/bus/", f"{root}/sys/bus/").replace("/sys/module/", f"{root}/sys/module/")
+            script = script.replace("/run/nv-rs-dirty-", f"{root}/run/nv-rs-dirty-")
             (root / "run.sh").write_text(script.replace("/proc/sys/", f"{root}/proc/sys/"))
             env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines}
             proc = subprocess.run(["sh", "run.sh"], cwd=root, env=env, capture_output=True, text=True, check=False, timeout=60)
+            self.mark = mark.exists()
             return proc, (root / "calls").read_text().splitlines()
 
     def test_unreadable_start_time_cannot_reuse_an_old_unload(self) -> None:
@@ -826,7 +853,10 @@ esac
                 ({"refused": unloads[1]}, [*loads, *unloads, unloads[1]], 2),
                 ({"claim": "unbind"}, [*loads, *unloads, unloads[1]], 2),
                 ({"claim": "unbind", "helper_there": True}, [loads[1], unloads[0]], 2),
-                ({"claim": "before", "helper_there": True}, [], 1),
+                ({"claim": "before", "helper_there": True}, [], 1), ({"dirty": True}, [], 1),
+                ({"refused": "release"}, [], 1),
+                # Another tool was faster: its module and its GPU stay, and so does the helper that it uses now.
+                ({"rival": True}, loads, 1),
                 ({"missing": helper}, [], 1), ({"missing": core}, [], 1)):
             with self.subTest(options=options):
                 proc, calls = self.run_script(note, **options)
@@ -834,7 +864,11 @@ esac
                 modules = [c.split() for c in calls if c.startswith(("insmod", "rmmod"))]
                 self.assertEqual([f"{c[0]} {Path(c[1]).stem}" for c in modules], want)
                 self.assertEqual("python3 tools/gpu_binding.py restore 0000:b3:00.0" in calls, status == 0)
-                if not want:
+                # A run that loaded something and did not unload it cleanly keeps gpu_binding.py from a restore.
+                self.assertEqual(self.mark, "dirty" in options or bool(want) and status != 0)
+                if "rival" in options:
+                    self.assertFalse([c for c in calls if c.startswith("tee")])
+                if not want and "refused" not in options:
                     self.assertEqual(calls, [])
 
     def test_only_the_unload_note_of_its_own_gpu_allows_the_restore(self) -> None:
@@ -852,6 +886,7 @@ esac
                 self.assertEqual(proc.returncode, 0 if allowed else 2, proc.stdout + proc.stderr)
                 self.assertEqual("python3 tools/gpu_binding.py restore 0000:b3:00.0" in calls, allowed)
                 self.assertEqual("UNSAFE TO REBIND" in proc.stdout, not allowed)
+                self.assertEqual(self.mark, not allowed)
 
     def test_shell_syntax_and_posix_awk_under_system_awk(self) -> None:
         subprocess.run(["sh", "-n", str(ROOT / "tools" / "run_stage8b.sh")], check=True, timeout=60)
