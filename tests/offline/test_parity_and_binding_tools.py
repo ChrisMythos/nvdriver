@@ -927,6 +927,7 @@ case "$1 $name" in
     esac
     [ "$3" != '{refused}' ] || exit 1 ;;
 "tee bind") mkdir '{gpu}' ;;
+"tee kmsg") printf '[   20.0] %s\\n' "$(cat)" >> '{root}/log' ;;
 "tee unbind") {at_unbind or ':'}
     rmdir '{gpu}'; [ '{claim}' != unbind ] || echo 2 > '{helper}/refcnt'; printf '%s\\n' "$NEW_LINES" >> '{root}/log' ;;
 "rmmod nvidia_rs") rmdir '{module}' '{helper}/holders/nvidia_rs'; echo $(($(cat '{helper}/refcnt') - 1)) > '{helper}/refcnt' ;;
@@ -1100,6 +1101,16 @@ esac
                     proc, calls = self.run_script("\n".join(lines), at_load=stop)
                     self.assertEqual(proc.returncode, 2 if not allowed else 143 if stop else 0, proc.stdout + proc.stderr)
                     self.assertEqual((self.RESTORE in calls, self.mark), (allowed, not allowed))
+        # An open before the probe line was logged, and the log lost it: the rest looks as if nothing opened the GPU.
+        clean = f"{self.PROBED}\n{self.REMOVED}"
+        for options in ({"at_unbind": ': > "${mark%/run/*}/log"'}, {"refused": "tee kmsg"}):
+            with self.subTest(options=options):
+                proc, calls = self.run_script(clean, **options)
+                self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (2, False, True), proc.stdout + proc.stderr)
+                self.assertEqual(self.run_script(self.NOTE, **options)[0].returncode, 0)  # the note needs no marker
+        # The marker is there before anything is loaded.
+        tee = next(i for i, call in enumerate(calls) if call == "tee /dev/kmsg")
+        self.assertLess(tee, next(i for i, call in enumerate(calls) if call.startswith("insmod")))
         # The driver still writes these lines.
         kernel = ROOT / "kernel-open/nvidia"
         for source, text in (("pci_driver.c", self.PROBED.split(": ", 1)[1]), ("pci_driver.c", 'nv_rs_open_trace("remove-exit")'),
@@ -1138,7 +1149,7 @@ esac
                 modules = [c.split() for c in calls if c.startswith(("insmod", "rmmod"))]
                 self.assertEqual([f"{c[0]} {Path(c[1]).stem}" for c in modules], want)
                 # In the third case this run had the GPU first: it sets and clears the override, binds and unbinds.
-                self.assertEqual(len([c for c in calls if c.startswith("tee")]), 4 if options["rival"] == "trap" else 0)
+                self.assertEqual(len([c for c in calls if c.startswith("tee") and "kmsg" not in c]), 4 if options["rival"] == "trap" else 0)
                 self.assertNotIn(self.RESTORE, calls)
                 self.assert_restore_by_hand_is_refused()
 
