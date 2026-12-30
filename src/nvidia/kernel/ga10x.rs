@@ -2427,6 +2427,12 @@ impl Ga10xGpu {
         }
     }
 
+    /// [`crate::ga10x_gsp::Ga10xGsp::take_timeout_event`]; none without a GSP-RM.
+    pub(crate) fn take_gsp_timeout_event(&mut self) -> Option<u64> {
+        // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+        (!self.gsp.is_null()).then(|| unsafe { (*self.gsp).take_timeout_event() }).flatten()
+    }
+
     /// Drops the record [`Self::peek_rc_notify`] returned.
     pub(crate) fn pop_rc_notify(&mut self) {
         if !self.gsp.is_null() {
@@ -7084,6 +7090,10 @@ fn run_sleep_restore(gpu_id: u32, wake_fn: impl FnOnce(&mut Ga10xGpu) -> i32) ->
         let rc = wake_fn(g);
         if rc != 0 {
             g.events().set_sleep_quiesced(true);
+        } else if !g.gsp.is_null() {
+            // An event pass that ran while the slot slept skipped this GPU.
+            // SAFETY: as in `peek_rc_notify`; the slot is still `SLEEPING`, so `g` is the only reference.
+            unsafe { (*g.gsp).ask_timeout_events() };
         }
         s.state.store(ACTIVE, Ordering::SeqCst);
         return rc;
@@ -8478,6 +8488,20 @@ pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: imp
 }
 
 #[cfg(test)]
+pub(crate) fn with_two_test_control_gpus_pair<T>(
+    gpu_a: u32,
+    gsp_a: &mut Ga10xGsp,
+    gpu_b: u32,
+    gsp_b: &mut Ga10xGsp,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
+    with_test_control_gpu_in_slot(0, gpu_a, gsp_a, || {
+        with_test_control_gpu_in_slot(1, gpu_b, gsp_b, run)
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn with_two_test_control_gpus<T>(
     gpu_a: u32,
     gpu_b: u32,
@@ -9703,6 +9727,31 @@ mod tests {
                 assert_eq!(rc_ok, 0);
                 assert!(!nv_rs_ga10x_asleep(gpu_id));
                 assert_eq!(with_active_events_irq(gpu_id, |_| 9u32), Some(9));
+
+                // A timeout whose event pass found the slot asleep asks for another one at the restore.
+                let asked = crate::ga10x_gsp::test_event_passes_asked;
+                assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
+                let before = asked();
+                assert_eq!(run_sleep_restore(gpu_id, |_| 0), 0);
+                assert_eq!(asked(), before);
+                let timed_out = |g: &mut Ga10xGpu| {
+                    g.test_gsp().rpc_timed_out();
+                    0
+                };
+                assert_eq!(run_sleep_save(gpu_id, timed_out), 0);
+                let before = asked();
+                // not by a restore that failed: that GPU is torn down
+                assert_eq!(run_sleep_restore(gpu_id, |_| EIO), EIO);
+                assert_eq!(asked(), before);
+                get(gpu_id).unwrap().events().set_sleep_quiesced(false);
+                assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
+                assert_eq!(run_sleep_restore(gpu_id, |_| 0), 0);
+                assert_eq!(asked(), before + 1);
+                // oldest first, each once
+                let g = get(gpu_id).unwrap();
+                (0..2).for_each(|_| g.test_gsp().rpc_timed_out());
+                let owed = [(); 4].map(|()| g.take_gsp_timeout_event());
+                assert!(matches!(owed, [Some(a), Some(b), Some(c), None] if a < b && b < c), "{owed:?}");
 
                 // Save again, then fail restore (e.g. powered == false on remove):
                 // slot transitions to ACTIVE for ga10x::end(), while ev.sleep_quiesced stays true

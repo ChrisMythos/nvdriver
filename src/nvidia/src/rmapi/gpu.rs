@@ -3165,9 +3165,11 @@ pub struct GpuFacts {
     /// Cached Tesla P40/P4 clocks or GV100 P-state rows.
     pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
-    /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
+    /// read after Devinit on Pascal/Volta (`0x20808540`/`0x20808546`); `None` falls back to board
+    /// constants on `0x20808546` and `NOT_SUPPORTED` on `0x20808540`.
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
-    /// The same on Maxwell. `None`: not read, or no engine; `0x20808546` then has no answer.
+    /// The same on Maxwell. `None`: not read, or no engine; `0x20808540`/`0x20808546` then have no
+    /// answer.
     pub maxwell_thermal_limits: Option<super::maxwell_therm::MaxwellThermalLimits>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
@@ -4302,15 +4304,14 @@ impl GpuFacts {
         self.known_live_ecc_subp_mask().unwrap_or(0)
     }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
-    /// object-version queries on GM107, Pascal and GV100; `None` on other chips, or when it was
-    /// not found. Stock 580.178.04 runs the same handlers on GP100 and GV100 (chip HAL 0x1d and
-    /// 0x23: `_nv037280rm`, `_nv037086rm`, `_nv037095rm`).
+    /// object-version queries on Maxwell, Pascal and GV100; `None` on other architectures, or when
+    /// it was not found. Stock 580.178.04 runs these handlers on GM107 through GV100 (chip HAL
+    /// 0x18 through 0x23).
     pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        let [architecture, implementation, _] = self.arch();
+        let architecture = self.arch()[0];
         self.gp100_inforom.filter(|ir| {
             ir.found
-                && (crate::gpu::inforom_locate::mounts_ri_inforom(architecture, implementation)
-                    || self.is_gv100())
+                && (crate::gpu::inforom_locate::mounts_ri_inforom(architecture) || self.is_gv100())
         })
     }
     /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.
@@ -11142,21 +11143,24 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Evaluates active `0x00da` semaphore surface waiters against their backing system memory
-    /// slots, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
-    /// For each waiter with `cur >= wait_val`: removes the waiter, writes `new_val` when
-    /// non-zero (`> cur`), updates monitored-fence threshold, and appends its notification target
-    /// to `out`. Repeats up to 4 passes when a `new_val` write may satisfy chained waiters on the
-    /// same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending for a
-    /// subsequent retry pass.
+    /// Polls registered `NV_SEMAPHORE_SURFACE` waiters whose backing slot value has reached
+    /// `wait_val`, matching 580.178.04 `_semsurfEventCallback` + `_semsurfNotifyCompleted`.
+    /// For each satisfied waiter: removes the waiter, writes `new_val` when non-zero (`> cur`),
+    /// updates monitored-fence threshold, and emits up to `out.len()` notification records.
+    /// Returns `(emitted, wrote_new)` where `wrote_new` is `true` if any RM waiter wrote
+    /// `new_val` to backing memory (even silently without a notification).
+    /// Loops up to 4 chained passes so an auto-update can immediately satisfy another waiter
+    /// on the same slot. Waiters that hit transient `BUSY_RETRY` on read/write remain pending
+    /// for a subsequent retry pass.
     #[inline(never)]
-    pub fn poll_semsurf_waiters(
+    pub fn poll_semsurf_waiters_with_writes(
         &mut self,
         gpu_filter: Option<u32>,
         os: &mut dyn OsMemory,
         out: &mut [FiredSemWaiter],
-    ) -> usize {
+    ) -> (usize, bool) {
         let mut emitted = 0usize;
+        let mut any_wrote_new = false;
         let mut chain_passes = 0u32;
         loop {
             let mut wrote_new = false;
@@ -11213,6 +11217,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         continue;
                     }
                     wrote_new = true;
+                    any_wrote_new = true;
                 }
                 *slot = None;
                 if need_dirty {
@@ -11250,7 +11255,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 break;
             }
         }
-        emitted
+        (emitted, any_wrote_new)
+    }
+
+    pub fn poll_semsurf_waiters(
+        &mut self,
+        gpu_filter: Option<u32>,
+        os: &mut dyn OsMemory,
+        out: &mut [FiredSemWaiter],
+    ) -> usize {
+        self.poll_semsurf_waiters_with_writes(gpu_filter, os, out).0
     }
     fn entry_slot(&self, client: u32, handle: u32) -> Option<usize> {
         if self.entry_index.is_active() {
@@ -17893,6 +17907,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            // `_nv058648rm` (`0x20808540`, 24 B): direct `_nv016237rm` without `_nv058647rm`'s
+            // GV100 hotspot/average (`OBJTHERM+0x7320`) conversion.
+            ctrl_ext2::CMD_THERM_8540 => {
+                crate::rmapi::nvml_ctrl::thermal_event_settings_for_gpu(gpu, params)
+            }
             // Tesla P40 and P4: the same set from the board's VBIOS.
             CMD_CLK_DOMAINS_GET_INFO
             | CMD_PERF_VPSTATES_GET_INFO
@@ -17999,6 +18018,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.therm_monitors_read) =>
             {
                 crate::rmapi::nvml_ctrl::therm_monitors_info_tesla(clocks, params)
+            }
+            ctrl_ext4::CMD_CLK_9025
+                if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.freq_ctrl_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_freq_controllers_info_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    params,
+                )
             }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(
@@ -20396,6 +20424,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 None => crate::rmapi::nvml_ctrl::volt_devices_get_info(None, params),
             },
+            // `_nv058681rm` (`0x2080b207`, 392 B): VOLT 3.x Voltage Device Table 1.0 control.
+            ctrl_ext2::CMD_VOLT_B2_B207 => {
+                crate::rmapi::nvml_ctrl::volt_devices_get_control_for_gpu(gpu, params)
+            }
             // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B209 => {
                 crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)

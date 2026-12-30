@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests/vm") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests/vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import KMS_DP_SLEEP_RESTORE_STUBS, cc_cmd, run_probe  # noqa: E402
 
 MODESET_DIR = ROOT / "kernel-open/nvidia-modeset"
 MODESET_SOURCE = MODESET_DIR / "nvidia_rs_modeset.c"
@@ -716,7 +716,12 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define lockdep_assert_held(m) assert((m)->held)
 static struct mutex nv_rs_dp_sink_lock;
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
-struct nv_rs_kms_memory { u64 handle_id, vram_offset; u8 block_linear, is_vidmem; u32 rm_ctxdma_handle; };
+struct nv_rs_kms_memory {
+    u64 handle_id, size, vram_offset;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks, rm_ctxdma_handle;
+};
+#include "nv_rs_surface_valid.h"
 struct nv_rs_kms_mode_timings {
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
@@ -755,6 +760,7 @@ struct nv_rs_kms_device {
         bool is_gsp_rm;
         u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
         u32 core_user_offset, win_user_offset[NV_RS_KMS_MAX_HEADS];
+        u8 generic_page_kind, page_kind_generation, sector_layout;
         void *os_device_ptr;
     } caps;
     void *disp_bar0;
@@ -852,9 +858,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
     return 0;
 }
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
-static bool kms_dp_link_down_test(const struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return false; }
-static void kms_dp_mark_sleep_restore(struct nv_rs_kms_device *d, u32 dpy, bool r) { (void)d; (void)dpy; (void)r; }
-static bool kms_dp_dpy_owned_by_other_head(const struct nv_rs_kms_device *d, const struct nv_rs_kms_head_state *hs, u32 dpy) { (void)d; (void)hs; (void)dpy; return false; }
+__KMS_DP_SLEEP_RESTORE_STUBS__
 static u32 kms_dp_pending_dsc_mask(struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return true; }
 static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 a, u32 c) { (void)hs; (void)a; (void)c; }
@@ -1140,7 +1144,13 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static int kms_hw_commit_head(",
             )
         ]
-        program = "\n\n".join([COMMIT_HARNESS_HEADER, *funcs, COMMIT_TEST_MAIN])
+        program = "\n\n".join(
+            [
+                COMMIT_HARNESS_HEADER.replace("__KMS_DP_SLEEP_RESTORE_STUBS__", KMS_DP_SLEEP_RESTORE_STUBS),
+                *funcs,
+                COMMIT_TEST_MAIN,
+            ]
+        )
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "hdmi_commit_probe"
             subprocess.run(
