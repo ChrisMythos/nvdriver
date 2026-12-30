@@ -215,7 +215,8 @@ class TestDevLoopScripts(unittest.TestCase):
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
                         selected_bound=False, late_gpu=None, helper="loaded",
-                        helper_srcversion="HELPER", old_helper=None, late_srcversion=None):
+                        helper_srcversion="HELPER", old_helper=None, late_srcversion=None,
+                        failing_read=""):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
 
         helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
@@ -223,7 +224,8 @@ class TestDevLoopScripts(unittest.TestCase):
         "unreadable" (the same, from the unload of the core on), "absent" (not loaded, as in a fresh load)
         or "missing" (not built). helper_srcversion is what the kernel says about the loaded one, HELPER for the one
         in the build tree and None for a kernel that says nothing. late_srcversion is what it says after the unload of
-        the core. old_helper is an installed copy."""
+        the core. old_helper is an installed copy. failing_read: the read of the identity of the loaded helper ("cat")
+        or of its copy ("modinfo") prints the right one, but ends with an error; cat only after the unload of the core."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -447,12 +449,16 @@ class TestDevLoopScripts(unittest.TestCase):
                 '[ "$1" = -F ] || exit 1\n'
                 'case "$2" in\n'
                 'srcversion|vermagic)\n'
+                '  case "$TEST_FAILING_READ:$3" in modinfo:*/old/*) grep -a -m1 "^$2=" "$3" | sed "s/^$2=//"; exit 1 ;; esac\n'
                 '  val=$(grep -a -m1 "^$2=" "$3" 2>/dev/null | sed "s/^$2=//")\n'
                 '  if [ -n "$val" ]; then printf "%s\\n" "$val"; exit 0; fi\n'
                 '  cat "$3.$2" 2>/dev/null || exit 1 ;;\n'
                 '*) exit 1 ;;\n'
                 'esac\n',
             }
+            if failing_read == "cat":
+                commands["cat"] = ('/bin/cat "$@" || exit\n'
+                                   'case "$*" in */nvidia_rs_dma_retention/srcversion) [ -d "$TEST_ROOT/sys/module/nvidia_rs" ] ;; esac\n')
             for name, body in commands.items():
                 command = bin_dir / name
                 command.write_text("#!/bin/sh\n" + body)
@@ -499,6 +505,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
                        TEST_BRIDGE_FAIL=bridge_insmod_fail,
                        TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)), TEST_HELPER=helper,
+                       TEST_FAILING_READ=failing_read,
                        TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
@@ -626,6 +633,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 # A pinned one cannot be unloaded by hand.
                 ({"helper": "pinned", **rebuilt}, 1, pinned), ({"helper": "pinned", "helper_srcversion": None}, 1, pinned),
                 ({"helper": "pinned", "helper_srcversion": None, "fresh": True}, 1, pinned),
+                ({"helper": "pinned", "failing_read": "modinfo"}, 1, pinned),
                 # Nothing says whether it holds a claim.
                 ({"helper": "unknown"}, 1, unknown), ({"helper": "unknown", "fresh": True}, 1, unknown)):
             with self.subTest(said=said, **{k: v for k, v in options.items() if k in ("helper", "fresh")}):
@@ -643,6 +651,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 # The helper was checked, but it is another one now, or the kernel stopped naming it.
                 ({"helper": "late", "late_srcversion": "OTHER"}, 1, "rmmod nvidia_rs"),
                 ({"helper": "late", "late_srcversion": ""}, 1, "rmmod nvidia_rs"),
+                # The right name, but from a command that failed.
+                ({"helper": "late", "failing_read": "cat"}, 1, "rmmod nvidia_rs"),
                 # The count cannot be read any more.
                 ({"helper": "unreadable"}, 1, "rmmod nvidia_rs"),
                 # rmmod fails, but not because of a claim.

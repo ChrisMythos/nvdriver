@@ -169,6 +169,7 @@ class RestoreTargetTests(unittest.TestCase):
                     code = gpu_binding.main([action, *bdfs, *options])
                 finally:
                     self.lock_free, self.stderr = lock_is_free(), err.getvalue()
+            self.writes = write.call_count
             binds = sum(1 for call in write.call_args_list if call.args[0] == stock / "bind")
             return code, json.loads(out.getvalue()), rmmod.call_count, binds
 
@@ -413,6 +414,22 @@ class RestoreTargetTests(unittest.TestCase):
                 self.assertEqual(report["bindings_final"][self.target], "nvidia" if state == "free" else None)
                 if state != "free":
                     self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
+
+    def test_cycle_and_check_refuse_a_claim_before_the_release(self):
+        for action in ("cycle", "check"):
+            for helper, loaded, state in ((1, False, "retained"), ("?", False, "unknown"), (2, True, "retained")):
+                with self.subTest(action=action, helper=helper):
+                    code, report, unloads, binds = self.run_restore("nvidia", None, module_loaded=loaded, helper=helper,
+                                                                    action=action)
+                    self.assertEqual((code, unloads, binds, self.unbinds, self.writes), (1, 0, 0, 0, 0))
+                    self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
+                    self.assertNotIn("released", report)
+                    self.assertEqual(report["bindings_final"][self.target], "nvidia")
+        # check also knows the marks, and changes nothing when all is well.
+        for dirty, helper, status in ((self.target, None, 1), (self.peer, 0, 0), (None, None, 0)):
+            with self.subTest(dirty=dirty, helper=helper):
+                code, report, _, _ = self.run_restore("nvidia", None, module_loaded=False, helper=helper, dirty=dirty, action="check")
+                self.assertEqual((code, self.writes, report["bindings_final"][self.target]), (status, 0, "nvidia"))
 
     def test_ctrl_c_waits_for_rmmod(self):
         over = []

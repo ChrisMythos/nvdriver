@@ -177,9 +177,10 @@ def teardown(owned):
         return step["exit_code"] == 0
 
     try:
-        if Path("/sys/module/nvidia_rs").exists() and MODULE.stem not in owned:
+        core_is_ours = MODULE.stem in owned
+        if not core_is_ours and (Path("/sys/module/nvidia_rs").exists() or driver() == "nvidia_rs"):
             return "nvidia_rs is loaded, but not known to be from this run"
-        if driver() == "nvidia_rs":
+        if core_is_ours and driver() == "nvidia_rs":
             # Once nvidia_rs has enabled DMA it pins itself until the GPU is unbound.
             step = run("sh", "-c", 'echo "$0" > /sys/bus/pci/drivers/nvidia_rs/unbind', bdf)
             report["steps"].append(step)
@@ -224,9 +225,7 @@ report["module_parameters"] = extra
 # Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
 gpu_binding.lock_host()
 gpu_binding.refuse_dirty(bdf)
-if (helper := dma_retention.state()) != "free":
-    parser.error(f"the state of {dma_retention.NAME} is {helper}: an earlier run may have left a "
-                 "retained PCI claim; reboot first, nothing was changed")
+gpu_binding.refuse_claim()
 mark = gpu_binding.dirty_sentinel(bdf)
 # The firmware container is data copied from the user's own driver. Install it
 # where the kernel firmware loader looks so the inventory can report it.
@@ -253,7 +252,7 @@ failure = None
 loaded = []
 released = None  # not known yet
 # The GPU counts as dirty from here until a clean teardown, so that a run which is killed leaves the mark.
-mark.touch()
+mark.touch(exist_ok=False)
 try:
     step = binding("release")
     report["steps"].append(step)

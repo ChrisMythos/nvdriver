@@ -215,10 +215,10 @@ snapshot_loaded_ko() {
     [ -n "$want" ] || return 0
     for src in "$(modinfo -n "$mod" 2>/dev/null)" "$fallback"; do
         [ -f "$src" ] || continue
-        [ "$(modinfo -F srcversion "$src" 2>/dev/null)" = "$want" ] || continue
+        got=$(modinfo -F srcversion "$src" 2>/dev/null) && [ "$got" = "$want" ] || continue
         dest="$dest_dir/$(basename "$src")"
         if cp "$src" "$dest" 2>/dev/null &&
-           [ "$(modinfo -F srcversion "$dest" 2>/dev/null)" = "$want" ]; then
+           got=$(modinfo -F srcversion "$dest" 2>/dev/null) && [ "$got" = "$want" ]; then
             echo "$dest"
             return 0
         fi
@@ -509,7 +509,7 @@ if [ -e /sys/module/nvidia_rs_dma_retention ]; then
     # It has to stay if it holds a claim, and the unbind below can leave one.
     if [ "$state" = retained ] || [ -e /sys/module/nvidia_rs ]; then
         helper_old=$(snapshot_loaded_ko nvidia_rs_dma_retention "$HELPER_KO" "$STAGE_DIR/old")
-        [ -z "$helper_old" ] || HELPER_OLD_ID=$(modinfo -F srcversion "$helper_old" 2>/dev/null)
+        [ -z "$helper_old" ] || HELPER_OLD_ID=$(modinfo -F srcversion "$helper_old" 2>/dev/null) || HELPER_OLD_ID=
         if [ -n "$HELPER_OLD_ID" ]; then
             check_staged_pair "$KO_SNAP" "$helper_old"
         elif [ "$state" = retained ]; then
@@ -737,7 +737,8 @@ if [ "$state" = unknown ]; then
 fi
 HELPER_INSERTED=0
 if [ "$state" = retained ]; then
-    if [ -z "$HELPER_OLD_ID" ] || [ "$(helper_srcversion)" != "$HELPER_OLD_ID" ]; then
+    helper_id=$(helper_srcversion) || helper_id=
+    if [ -z "$helper_id" ] || [ "$helper_id" != "$HELPER_OLD_ID" ]; then
         echo "not loading the new core: nvidia_rs_dma_retention holds a retained PCI claim, so it has to stay until a reboot, and is not known to fit" >&2
         exit 1
     fi

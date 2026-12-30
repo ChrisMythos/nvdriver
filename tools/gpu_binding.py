@@ -2,6 +2,7 @@
 """Release one NVIDIA GPU from the original driver and restore it afterwards.
 
   status                 record every NVIDIA display function and its driver
+  check <bdf>            change nothing, but refuse like cycle when the GPU could not go back to `nvidia`
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
   restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
   restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
@@ -11,11 +12,11 @@
 /dev/nvidia<minor> a process holds open (a monitor, nvidia-persistenced), and
 refuses when nvidia_rs is already loaded. `restore` checks that unloading
 would not remove another GPU, then verifies the target through nvidia-smi. `restore`
-and `cycle` refuse a GPU that dual_gpu_parity.py, run_hardware_first_open.py or
-run_stage8b.sh marked as dirty in this boot, and `restore` binds nothing while
-nvidia_rs_dma_retention may hold a retained PCI claim. While dual_gpu_parity.py,
-run_hardware_first_open.py, run_live_control.py or dev_reload.sh runs on this host,
-`release` and `cycle` refuse and `restore` waits for up to 10 minutes. Nothing here loads the replacement driver. Run
+`cycle` and `check` refuse a GPU that dual_gpu_parity.py, run_hardware_first_open.py or
+run_stage8b.sh marked as dirty in this boot. While nvidia_rs_dma_retention may hold a
+retained PCI claim, `restore` binds nothing, and `cycle` and `check` refuse. While
+dual_gpu_parity.py, run_hardware_first_open.py, run_stage8b.sh, run_live_control.py or
+dev_reload.sh runs on this host, `release`, `cycle` and `check` refuse and `restore` waits for up to 10 minutes. Nothing here loads the replacement driver. Run
 with sudo.
 """
 import argparse
@@ -96,6 +97,16 @@ def refuse_dirty(bdf):
                          "reboot before rebinding stock nvidia")
 
 
+def refuse_claim(nvidia_rs_stays=False):
+    """Refuse unless it is certain that nvidia_rs_dma_retention holds no PCI claim. It does not say for which GPU.
+
+    `nvidia_rs_stays`: nvidia_rs is loaded for other GPUs, so it may use that module. Any other user is a refusal."""
+    helper = dma_retention.state(REPLACEMENT.with_name(dma_retention.NAME), (REPLACEMENT.name,) if nvidia_rs_stays else ())
+    if helper != "free":
+        raise SystemExit(f"the state of {dma_retention.NAME} is {helper}, so a GPU may still do DMA for nvidia_rs; "
+                         "reboot before rebinding stock nvidia")
+
+
 def lock_host(restore=()):
     """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
 
@@ -103,8 +114,8 @@ def lock_host(restore=()):
     released them does not try again. A GPU that got a driver during the wait belongs to somebody else now."""
     before = functions() if restore else {}
     lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    busy = ("dual_gpu_parity.py, run_hardware_first_open.py, run_live_control.py, dev_reload.sh or gpu_binding.py "
-            f"is already running ({HOST_LOCK})")
+    busy = ("dual_gpu_parity.py, run_hardware_first_open.py, run_stage8b.sh, run_live_control.py, dev_reload.sh "
+            f"or gpu_binding.py is already running ({HOST_LOCK})")
     give_up = None
     try:
         while True:
@@ -363,11 +374,7 @@ def restore(bdf, report):
         steps.append("cleared driver_override")
     if current_bindings[bdf] is None:
         refuse_dirty(bdf)
-        # The last look before the bind. nvidia_rs may only be there for the peers seen above.
-        helper = dma_retention.state(REPLACEMENT.with_name(dma_retention.NAME), ("nvidia_rs",) if peers else ())
-        if helper != "free":
-            raise SystemExit(f"{bdf} stays unbound: the state of {dma_retention.NAME} is {helper}, so a GPU may still do "
-                             "DMA for nvidia_rs; reboot before rebinding stock nvidia")
+        refuse_claim(bool(peers))  # the last look before the bind
         write(ORIGINAL / "bind", bdf)
         steps.append("bound to nvidia")
     row = None
@@ -386,7 +393,7 @@ def restore(bdf, report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("action", choices=("status", "release", "restore", "cycle"))
+    parser.add_argument("action", choices=("status", "check", "release", "restore", "cycle"))
     parser.add_argument("bdf", nargs="*",
                         help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
@@ -417,6 +424,8 @@ def main(argv=None):
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action != "release" else ():
                 refuse_dirty(name)
+            if arguments.action in ("check", "cycle"):
+                refuse_claim(REPLACEMENT.exists())  # before the release: the GPU could not go back
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)
             if len(arguments.bdf) > 1:

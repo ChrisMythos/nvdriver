@@ -27,7 +27,8 @@ class FirstOpenVerdict(unittest.TestCase):
                  missing=None, dirty=False, rival=False, at_unbind=None, ends=SystemExit):
         # `refused` is an insmod or rmmod of a module that fails, or the unbind. `claim` says since when the helper
         # module holds a retained PCI claim: 'before' the run or from the 'unbind' on. `rival`: another tool loads
-        # nvidia_rs for this GPU first. `at_unbind` is called in the unbind, `ends` is what the script ends with.
+        # nvidia_rs for this GPU first, 'late' so that only the driver of the GPU shows it, or
+        # 'later', right after the teardown looked for it. `at_unbind` is called in the unbind, `ends` is what the script ends with.
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         core, helper = 'nvidia_rs', 'nvidia_rs_dma_retention'
@@ -57,6 +58,14 @@ class FirstOpenVerdict(unittest.TestCase):
             if path.name == missing:
                 raise FileNotFoundError(2, 'No such file or directory', str(path))
             return b'fixture module'
+        def exists(path):
+            if path == link:
+                bound = state['driver'] is not None
+                if state.pop('later', False):
+                    state['modules'].append(core)
+                    state['driver'] = core
+                return bound
+            return path == node or path in self.marks or path.parent == Path('/sys/module') and path.name in state['modules']
         def write_text(path, text, *args, **kwargs):
             if path == Path('/dev/kmsg'):
                 state['marker'] = text.strip()
@@ -84,8 +93,11 @@ class FirstOpenVerdict(unittest.TestCase):
                 # DMA ownership pins a bound nvidia_rs, a claim or nvidia_rs the helper.
                 in_use = state['driver'] == core if name == core else state['claim'] or core in state['modules']
                 if rival and command[0] == 'insmod' and name == core:
-                    state['modules'].append(core)
-                    state['driver'] = core
+                    state['later'] = rival == 'later'
+                    if rival is True:
+                        state['modules'].append(core)
+                    if rival != 'later':
+                        state['driver'] = core
                     return subprocess.CompletedProcess(command, 1, '', 'insmod: ERROR: File exists')
                 self.assertTrue(self.marks)
                 rc = int(f'{command[0]} {name}' == refused or command[0] == 'rmmod' and in_use)
@@ -137,12 +149,11 @@ class FirstOpenVerdict(unittest.TestCase):
                 ('os.open', open_device), ('os.close', lambda fd: self.assertEqual(fd, 12345)),
                 ('pathlib.Path.read_text', read_text), ('pathlib.Path.read_bytes', read_bytes),
                 ('pathlib.Path.write_text', write_text), ('pathlib.Path.write_bytes', lambda *a: self.fail('unexpected write')),
-                ('pathlib.Path.exists', lambda path: path == node or path == link and state['driver'] is not None or
-                 path in self.marks or path.parent == Path('/sys/module') and path.name in state['modules']), ('pathlib.Path.resolve', fake_resolve),
-                ('pathlib.Path.touch', lambda path: self.marks.add(path)),
+                ('pathlib.Path.exists', exists), ('pathlib.Path.resolve', fake_resolve),
+                ('pathlib.Path.touch', lambda path, exist_ok: self.assertFalse(exist_ok or path in self.marks) or self.marks.add(path)),
                 ('pathlib.Path.unlink', lambda path, missing_ok=False: self.marks.remove(path)),
                 ('gpu_binding.lock_host', lambda: setattr(self, 'locked', True)),
-                ('dma_retention.state', lambda: 'retained' if state['claim'] and helper in state['modules'] else 'free'),
+                ('dma_retention.state', lambda *_: 'retained' if state['claim'] and helper in state['modules'] else 'free'),
             ):
                 stack.enter_context(patch(target, replacement))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -204,7 +215,10 @@ class FirstOpenVerdict(unittest.TestCase):
                 ({'claim': 'unbind', 'helper_there': True}, [loads[1], *unloads[:2]],
                  'the state of nvidia_rs_dma_retention is retained', None, 1),
                 # Another tool was faster: its module and its GPU stay as they are.
-                ({'rival': True}, loads, 'nvidia_rs is loaded, but not known to be from this run', 'nvidia_rs', 2)):
+                ({'rival': True}, loads, 'nvidia_rs is loaded, but not known to be from this run', 'nvidia_rs', 2),
+                ({'rival': 'late'}, loads, 'nvidia_rs is loaded, but not known to be from this run', 'nvidia_rs', 1),
+                # It uses the helper of this run now.
+                ({'rival': 'later'}, [*loads, unloads[2]], 'rmmod nvidia_rs_dma_retention failed', 'nvidia_rs', 2)):
             with self.subTest(options=options):
                 report = self.exercise(runtime=True, **options)
                 self.assertFalse(report['passed'])
@@ -220,10 +234,10 @@ class FirstOpenVerdict(unittest.TestCase):
             gpu_binding.refuse_dirty('0000:ee:00.0')
 
     def test_an_earlier_unclean_run_stops_before_anything_changes(self):
-        for options, status in (({'helper_there': True, 'claim': 'before'}, 2), ({'dirty': True}, None)):
+        for options in ({'helper_there': True, 'claim': 'before'}, {'dirty': True}):
             with self.subTest(options=options):
                 ended = self.exercise(runtime=True, **options)
-                self.assertEqual(ended.code if status else 'reboot' in ended.code, status or True)
+                self.assertIn('reboot before rebinding stock nvidia', ended.code)
                 self.assertEqual((self.steps, self.restored, self.driver), ([], False, 'nvidia'))
                 self.assertEqual(bool(self.marks), 'dirty' in options)
 

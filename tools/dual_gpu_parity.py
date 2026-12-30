@@ -68,6 +68,10 @@ PROFILES = {
 }
 
 
+LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs or gives a GPU back is running, "
+             "or sudo or flock failed!")
+
+
 def host_lock() -> subprocess.Popen:
     """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed.
 
@@ -206,7 +210,9 @@ def teardown_nvidia_rs(
     `modules` are the modules this run loaded, in that order, `override_set` says that it wrote the driver_override.
     An nvidia_rs that this run did not load belongs to somebody else, and so does its GPU: then nothing is changed."""
     errors: list[str] = []
-    if "nvidia_rs" not in modules and path_exists("/sys/module/nvidia_rs"):
+    driver_link = f"/sys/bus/pci/drivers/nvidia_rs/{bdf}"
+    core_is_ours = "nvidia_rs" in modules
+    if not core_is_ours and (path_exists("/sys/module/nvidia_rs") or path_exists(driver_link)):
         return ["nvidia_rs is loaded, but not known to be from this run; nothing was changed"]
 
     def _run_step(label: str, cmd: str) -> bool:
@@ -220,8 +226,7 @@ def teardown_nvidia_rs(
             return False
         return True
 
-    driver_link = f"/sys/bus/pci/drivers/nvidia_rs/{bdf}"
-    if path_exists(driver_link):
+    if core_is_ours and path_exists(driver_link):
         if _run_step(f"unbind {bdf}", f"echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null") and path_exists(driver_link):
             errors.append(f"unbind {bdf} left {driver_link} present")
     override_path = f"/sys/bus/pci/devices/{bdf}/driver_override"
@@ -281,8 +286,7 @@ def main() -> int:
             signal.signal(stop, signal.default_int_handler)
     with host_lock() as lock:
         if lock.stdout.readline() != "locked\n":
-            print(f"ABORT: cannot lock {HOST_LOCK}: another dual_gpu_parity.py or dev_reload.sh is running, "
-                  "or sudo or flock failed!")
+            print(LOCK_BUSY)
             return 1
         return run_parity(args, profile, stock_bdf, rust_bdf)
 
@@ -367,8 +371,9 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
             dma_retention.load(MODULE, lambda ko: sh_to_end(
                 f"sudo insmod {ko}" + (f" pci_target={rust_bdf} runtime_engines=1" if ko == MODULE else "")), ours)
         if not Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
-            override_set = True
-            sh_to_end(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
+            with no_interrupt():
+                sh_to_end(f"echo nvidia_rs | sudo tee /sys/bus/pci/devices/{rust_bdf}/driver_override >/dev/null")
+                override_set = True
             sh_to_end(f"echo {rust_bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null")
 
         t1 = time.monotonic()
