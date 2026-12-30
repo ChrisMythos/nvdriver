@@ -4,10 +4,14 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
-import shlex
 import subprocess
 import tempfile
 import unittest
+
+try:
+    from ._compiler import cc_cmd as _c_compiler
+except ImportError:
+    from _compiler import cc_cmd as _c_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 C_HARNESS = Path(__file__).with_suffix(".c")
@@ -39,10 +43,6 @@ def section(source: str, start: str, end: str = "\n}\n") -> str:
     return source[first : source.index(end, first) + len(end)]
 
 
-def _c_compiler() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
-
-
 def _extract_worker() -> str:
     owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
     waits = [section(owner, f"#define NV_RS_RUNTIME_{name}_MS", "\n") for name in ("TICK", "FAST_TICK")]
@@ -63,6 +63,9 @@ def _extract_worker() -> str:
             "int nv_rs_runtime_request_hshub_update(",
             "int nv_rs_runtime_request_gr_reset(",
             "static bool nv_rs_gpu_owner_runtime_reclaim_locked(",
+            "static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,\n"
+            "                                               unsigned int timeout_ms, bool wait_forever,\n"
+            "                                               unsigned long deadline, bool *out_retired)\n{\n",
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",
             "static int open_gpu_locked(",

@@ -1306,6 +1306,78 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
     }
 
+    fn device_caps_v1(cmd: u32) -> bool {
+        use crate::rmapi::ctrl_ext3::{
+            CMD_DEV_FB_1301, CMD_DEV_FIFO_1701, CMD_DEV_GR_1102, CMD_DEV_HOST_1401,
+        };
+        matches!(
+            cmd,
+            CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
+        )
+    }
+
+    /// Native R580 GET_CAPS uses a 16-byte header with an embedded NvP64.
+    fn r580_caps_v1_header(top: &[u8]) -> bool {
+        top.len() == 0x20
+            && word(top, 12) & server::CONTROL_FLAG_SERIALIZED == 0
+            && word(top, 24) == 16
+            && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
+    }
+
+    /// Use the issuing file or its registered target. With no file record the
+    /// legacy R580 ABI applies even when the host advertises another release.
+    fn r580_caps_v1_user(&self, file_owner: u64, owner: u64) -> bool {
+        owner != server::KERNEL_MODESET_OWNER
+            && self
+                .caller_negotiated_major(file_owner, owner, 0, None)
+                .is_none_or(|major| major == 580)
+    }
+
+    fn r580_ce_caps_v1(top: &[u8]) -> bool {
+        Self::r580_caps_v1_header(top) && word(top, 8) == crate::rmapi::ctrl_ext6::CMD_CE_2A01
+    }
+
+    /// The same file's ABI must admit both the embedded copy and the subsequent dispatch.
+    pub fn r580_ce_caps_v1_for_file(&self, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+        Self::r580_ce_caps_v1(top) && self.r580_caps_v1_user(file_owner, owner)
+    }
+
+    fn empty_device_caps_v1(top: &[u8], params: &[u8]) -> bool {
+        params.len() == 16
+            && word(params, 0) == 0
+            && Self::r580_caps_v1_header(top)
+            && Self::device_caps_v1(word(top, 8))
+    }
+
+    /// Stock R580 clears the embedded pointer on zero-size GR, FB, HOST and FIFO
+    /// requests. The individual handlers still decide the control status.
+    pub fn clear_empty_device_caps_v1(
+        &self,
+        file_owner: u64,
+        owner: u64,
+        top: &[u8],
+        params: &mut [u8],
+    ) {
+        if Self::empty_device_caps_v1(top, params) && self.r580_caps_v1_user(file_owner, owner) {
+            set_quad(params, 8, 0);
+        }
+    }
+
+    /// Candidate userspace table only. The adapter must check the issuing file's release before
+    /// using it. Leave the stateless planner (also used for kernel pointers) unchanged.
+    pub fn ce_caps_v1_nested(top: &[u8], params: &[u8]) -> Option<Nested> {
+        if params.len() != 16 || !Self::r580_ce_caps_v1(top) {
+            return None;
+        }
+        // ctrl2080ce.h: ceEngineType, capsTblSize, capsTbl. Only the two-byte table is valid.
+        let ptr = quad(params, 8);
+        (word(params, 4) == 2 && ptr != 0).then_some(Nested {
+            input: ptr,
+            output: ptr,
+            len: 2,
+        })
+    }
+
     /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
     /// A control that failed keeps the caller's bytes unless its method is exported with
     /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
@@ -1321,6 +1393,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         word(top, offset) == 0
             || server::control_info(word(top, 8))
                 .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+    }
+
+    /// Stock 580.178.04 TU102 and AD102 return the cleared GET_CAPS header despite
+    /// INVALID_ARGUMENT. Only copy a device header when the pointer actually changed:
+    /// an already-null table may belong to another release. CE has its size at +4.
+    pub fn params_copy_out_for_block(
+        escape: u32,
+        top: &[u8],
+        params: &[u8],
+        had_nonzero_tail: bool,
+    ) -> bool {
+        Self::params_copy_out(escape, top)
+            || (params.len() == 16
+                && quad(params, 8) == 0
+                && ((had_nonzero_tail && Self::empty_device_caps_v1(top, params))
+                    || (Self::r580_ce_caps_v1(top) && word(params, 4) == 0))
+                && word(top, 28) == status::INVALID_ARGUMENT.0)
     }
 
     /// The nested buffers of a control request, when the command has some: 0x80170d
@@ -1391,7 +1480,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if matches!(cmd, 0x80_1102 | 0x80_1301 | 0x80_1401 | 0x80_1701) && params.len() == 16 {
+        if Self::device_caps_v1(cmd) && params.len() == 16 {
             // NV0080_CTRL_CMD_{GR,FB,HOST,FIFO}_GET_CAPS: { u32 capsTblSize; u32 pad; NvP64 capsTbl; }
             let len = word(params, 0);
             let ptr = quad(params, 8);
@@ -1482,12 +1571,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
         // { u32 capsTblSize @ 0, u32 pad @ 4, NvP64 capsTbl @ 8, u32 instanceId @ 16 }.
         if cmd == 0x80_1c01 && params.len() == 24 {
-            let len = word(params, 0);
+            let len = crate::rmapi::providers::nvdec_caps::TABLE_BYTES;
             let ptr = quad(params, 8);
-            return (len == 8 && ptr != 0).then_some(Nested {
+            return (word(params, 0) as usize == len && ptr != 0).then_some(Nested {
                 input: ptr,
                 output: ptr,
-                len: len as usize,
+                len,
             });
         }
         // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
@@ -3253,7 +3342,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_backing: Some(phys_backing),
             pending_cleanup: true,
             hw_mapped: false,
-            mem_mapper_cleanup: true,
+            mem_mapper: true,
             dma_sparse: false,
             made: None,
         };
@@ -3261,7 +3350,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .reserve_unconfirmed_dma_map(record)
             .ok_or(status::NO_MEMORY)?;
-        if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
+        if !self.classes.memory.pin_bind(phys_gpu, phys_backing) {
             self.classes.discard_unconfirmed_dma_map(slot);
             // The discarded cleanup record can be the last reference to a deferred native root.
             self.classes.retry_pending_native_root_releases(engine);
@@ -3285,7 +3374,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.classes.retry_pending_native_root_releases(engine);
     }
 
-    /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
+    /// Completes a checked MAP: the reserved record, with its pin, becomes that of the bind, or of what a rollback left.
     #[inline(never)]
     pub fn complete_mem_mapper_dma_map(
         &mut self,
@@ -3293,21 +3382,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         pin: MemMapperMapPin,
         dma_sparse: bool,
-        outcome: Result<(), (NvStatus, u64, bool)>,
+        outcome: Result<crate::rmapi::gpu::BoundMemory, (NvStatus, u64, bool)>,
     ) -> Result<bool, u32> {
-        if let Err((_, touched, false)) = outcome {
-            self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
-        } else {
-            if outcome.is_ok() {
-                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
-                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
-                self.classes.memory.keep_in_place(gpu, backing);
+        match outcome {
+            Ok(bound) => self.classes.commit_bind(pin.slot, bound, dma_sparse),
+            Err((_, touched, false)) => {
+                self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
             }
-            self.release_mem_mapper_map_pin(os, engine, pin);
+            Err(_) => self.release_mem_mapper_map_pin(os, engine, pin),
         }
         super::mem_mapper::classify_mm_map_result(
-            outcome.map_err(|(st, _, confirmed)| (st, confirmed)),
+            outcome
+                .map(|_| ())
+                .map_err(|(st, _, confirmed)| (st, confirmed)),
         )
+    }
+
+    /// A memory mapper's unmap of `range` in the virtual `object`, (client, handle): `unmap` clears the entries and invalidates the TLB. If it fails the
+    /// binds stay on record, and hold their memory.
+    #[inline(never)]
+    pub fn unbind_mem_mapper(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        object: (u32, u32),
+        space: (u32, u64, u64),
+        range: core::ops::Range<u64>,
+        unmap: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let (va, end) = (range.start, range.end);
+        let split = self
+            .classes
+            .split_bind(object, space, va, end)
+            .map_err(|st| st.0)?;
+        if let Err(st) = unmap() {
+            if let Some(split) = split {
+                self.classes.join_bind(split);
+            }
+            return Err(st);
+        }
+        self.classes.cut_binds(os, engine, space, va, end);
+        Ok(())
     }
 
     /// Transfers the pre-acquired pin to the part of the reserved range touched by a failed MAP.
@@ -3814,7 +3929,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_backing: Some(plan.mem.backing),
             pending_cleanup: true,
             hw_mapped: engine.has_engine(),
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: plan.dma_sparse,
             made: None,
         }
@@ -3895,9 +4010,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     phys_backing: Some(backing),
                     pending_cleanup: false,
                     hw_mapped: engine.has_engine(),
-                    mem_mapper_cleanup: false,
+                    mem_mapper: false,
                     dma_sparse: plan.dma_sparse,
-                    made: crate::rmapi::gpu::DmaMapMade::new(plan.mem_off_aligned, plan.flags),
+                    made: crate::rmapi::gpu::DmaMapMade::new(
+                        plan.mem_off_aligned,
+                        plan.flags,
+                        plan.kind_override,
+                    ),
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
@@ -4488,37 +4607,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             word(top, 12),
             word(top, 16),
         );
-        // `_rmAllocMemoryLocalPrivileged` (`0x3f`): requires `NVOS02_FLAGS_ALLOC_NONE`
-        // (`(flags >> 16) & 3 == 1`), writes `limit = 0xffff_ffff`, allocates class `0x3f`.
-        if class == 0x3f {
-            if ((flags >> 16) & 3) != 1 {
-                return status::INVALID_FLAGS;
-            }
-            crate::le::idx::zero(&mut top[24..32]);
-            set_quad(top, 32, 0xffff_ffff);
-            let mut alloc = Alloc {
-                root,
-                parent,
-                new,
-                class: 0x3f,
-                flags: 0,
-            };
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                nice: &mut self.gpu_nice,
-                os,
-                engine,
-                nested: &mut [],
-            };
-            let rc = self
-                .server
-                .alloc(caller, &mut alloc, false, &mut [], &mut bound);
-            if rc == status::OK {
-                set_word(top, 8, alloc.new);
-            }
-            return rc;
-        }
         // `_rmAllocMemoryLocalUser` (`0x40` with `NVOS02_FLAGS_ALLOC_NONE`, REA `0x133050`):
         // tries `0xc2` (24-byte params) first; on `NV_ERR_INSUFFICIENT_PERMISSIONS` (`0x1b`,
         // non-admin caller), falls back to `_rmAllocGetHeapSize` + class `0x70`
@@ -5420,6 +5508,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let result = self.control(
                     os, engine, caller, file_owner, &request, params, nested, writes,
                 );
+                if !kernel && result == status::INVALID_ARGUMENT {
+                    self.clear_empty_device_caps_v1(file_owner, caller.owner, top, params);
+                }
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
@@ -5494,10 +5585,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rc
             }
             escape::RM_ALLOC_MEMORY
-                if matches!(
-                    word(top, 12),
-                    memory::CLASS_SYSTEM | 0x3f | memory::CLASS_VIDEO
-                ) =>
+                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
                 let st = self.alloc_legacy_memory(os, engine, caller, top);
                 if st == status::OK {
@@ -5773,11 +5861,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
-            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
-            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
-                self.negotiated_major(file_owner)
-            } else {
-                None
+            // The native NVDEC converter follows the same issuing file as the GSP route.
+            let userspace_major = match request.cmd {
+                crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY => self.negotiated_major(file_owner),
+                0x80_1c01 => self.explicit_major_for(file_owner, caller.owner),
+                _ => None,
             };
             let mut bound = Bound {
                 classes: &mut self.classes,
@@ -8284,6 +8372,50 @@ mod version_negotiation_tests {
         // and with no negotiation anywhere it is not R620, while the advertised version is
         assert_eq!(node.negotiated_major(quiet_fd), Some(620));
         assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
+    }
+
+    #[test]
+    fn r580_caps_v1_uses_file_release_even_on_a_host_advertising_r620() {
+        use crate::rmapi::abi::{self, Abi};
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let (quiet, r570, r580, r595, r620) = (1, 2, 3, 4, 5);
+        for (fd, version) in [
+            (r570, &b"570.124.06"[..]),
+            (r580, b"580.178.04"),
+            (r595, b"595.44.02"),
+            (r620, b"620.85.02"),
+        ] {
+            assert_eq!(run_version_ioctl(&mut node, fd, true, 0, version).0, 0);
+        }
+        assert_eq!(node.negotiated_major(quiet), Some(620));
+        let cases = [
+            (quiet, quiet, true),
+            (quiet, r580, true),
+            (quiet, r620, false),
+            (r580, r620, true),
+            (r620, r580, false),
+            (r570, r580, false),
+            (r595, r580, false),
+            (r580, server::KERNEL_MODESET_OWNER, false),
+        ];
+        abi::set_thread_override(Some(Abi::R580));
+        let results = cases.map(|(file, owner, _)| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 24, 16);
+            set_word(&mut top, 8, crate::rmapi::ctrl_ext6::CMD_CE_2A01);
+            let stage_ce = node.r580_ce_caps_v1_for_file(file, owner, &top);
+            set_word(&mut top, 8, crate::rmapi::ctrl_ext3::CMD_DEV_HOST_1401);
+            let mut params = [0u8; 16];
+            set_quad(&mut params, 8, 0x1234_0000);
+            node.clear_empty_device_caps_v1(file, owner, &top, &mut params);
+            (stage_ce, quad(&params, 8))
+        });
+        abi::set_thread_override(None);
+        for ((file, owner, enabled), result) in cases.into_iter().zip(results) {
+            let pointer = if enabled { 0 } else { 0x1234_0000 };
+            assert_eq!(result, (enabled, pointer), "file {file}, owner {owner}");
+        }
     }
 
     #[test]
