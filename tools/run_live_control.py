@@ -156,6 +156,7 @@ def run():
                         staging.cleanup()
                 except OSError as e:
                     fail(f'could not remove staged {CONTROL_NODE}: {e}')
+            # The unload order is the shared one in dma_retention.unload(). This tool keeps its own runs list and report.
             dma_retention.unload(loaded, rmmod)
             # Also for a helper that was there before, which is not in `loaded`.
             if problem := dma_retention.problem(helper_sys):

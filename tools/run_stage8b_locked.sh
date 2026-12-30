@@ -82,6 +82,8 @@ fi
 INSMOD_DONE=0
 HELPER_DONE=0
 OVERRIDE_DONE=0
+# Own copy of the teardown order, on purpose: it is shell and cannot call tools/dma_retention.py for the unload. The
+# order is the same as dma_retention.unload() (last loaded first) and the claim check is dma_retention.py's state().
 teardown_nvidia_rs() {
     rc=0
     if [ "$INSMOD_DONE" -ne 1 ] && { [ -d /sys/module/nvidia_rs ] || [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; }; then

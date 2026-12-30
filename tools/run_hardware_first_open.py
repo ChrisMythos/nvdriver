@@ -171,7 +171,10 @@ def teardown(owned):
     """Take nvidia_rs off the GPU and unload the modules in `owned`.
 
     An nvidia_rs that this run did not load belongs to somebody else: then nothing is changed.
-    Returns why the original driver must not get the GPU back, or None when nothing speaks against it."""
+    Returns why the original driver must not get the GPU back, or None when nothing speaks against it.
+
+    Own copy of the order, on purpose: each step is recorded in this tool's report, and the unbind runs through run().
+    The shared rules stay in dma_retention.unload() and dma_retention.problem()."""
     def rmmod(name):
         step = run("rmmod", name)
         report["steps"].append(step)

@@ -213,6 +213,8 @@ def teardown_nvidia_rs(
 
     `modules` are the modules this run loaded, in that order, `override_set` says that it wrote the driver_override.
     An nvidia_rs that this run did not load belongs to somebody else, and so does its GPU: then nothing is changed."""
+    # Own copy of the teardown order, on purpose: its steps run through this tool's sudo commands and record errors
+    # per step. The shared rules stay in dma_retention.unload() (last loaded first) and dma_retention.problem() (claim).
     errors: list[str] = []
     driver_link = f"/sys/bus/pci/drivers/nvidia_rs/{bdf}"
     core_is_ours = "nvidia_rs" in modules
