@@ -531,6 +531,10 @@ static _Thread_local bool shared_sem_adv_armed;
 static _Thread_local u64 shared_sem_adv_off;
 static _Thread_local u64 shared_sem_adv_val;
 
+static inline bool shared_sem_matches(u64 token)
+{
+    return shared_sem_on && token == shared_sem_token;
+}
 static inline bool shared_sem_range_ok(u64 offset, size_t length)
 {
     return offset <= sizeof(shared_sem_mem) &&
@@ -591,7 +595,7 @@ static void need_fake_sem(const char *name)
 u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *value)
 {
     (void)gpu;
-    if (shared_sem_on && token == shared_sem_token)
+    if (shared_sem_matches(token))
         return shared_sem_read_bytes(offset, value, sizeof(*value));
     (void)token;
     (void)offset;
@@ -602,7 +606,7 @@ u32 nv_rs_rmapi_os_kernel_read_u32_status(u32 gpu, u64 token, u64 offset, u32 *v
 u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *value)
 {
     (void)gpu;
-    if (shared_sem_on && token == shared_sem_token)
+    if (shared_sem_matches(token))
         return shared_sem_read_bytes(offset, value, sizeof(*value));
     (void)token;
     (void)offset;
@@ -612,7 +616,7 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *v
 }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
-    if (shared_sem_on && token == shared_sem_token) {
+    if (shared_sem_matches(token)) {
         if (!shared_sem_range_ok(offset, length))
             return 0x1f;
         memcpy(shared_sem_mem + (size_t)offset, bytes, length);
@@ -2261,7 +2265,7 @@ static u32 shared_sem_cmpxchg_bytes(const char *name, u64 token, u64 offset,
                                     const void *expected, const void *desired,
                                     void *prev, size_t width)
 {
-    if (!shared_sem_on || token != shared_sem_token) {
+    if (!shared_sem_matches(token)) {
         fprintf(stderr, "unexpected kernel call: %s\n", name);
         abort();
     }
@@ -2300,7 +2304,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_map_video, u32, u64, u64, u64 
 u32 nv_rs_rmapi_os_kernel_read(u32 gpu, u64 token, u64 offset, uint8_t *out, size_t len)
 {
     (void)gpu;
-    if (!shared_sem_on || token != shared_sem_token) {
+    if (!shared_sem_matches(token)) {
         fputs("unexpected kernel call: nv_rs_rmapi_os_kernel_read\n", stderr);
         abort();
     }
