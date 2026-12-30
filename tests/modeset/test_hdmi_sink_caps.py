@@ -998,6 +998,7 @@ int main(void)
     assert(ev_n >= 3U);
     assert(ev_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && ev_log[1].aux_held);
     assert(ev_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[2].arg == 1U && ev_log[2].aux_held);
+    assert(fail_logs == 0U);
 
     /* B. Hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE: returns -EBUSY (retryable
      * by DRM), unlocks AUX, rolls back via SET_HDMI_ENABLE(0); if rollback fails,
@@ -1005,6 +1006,7 @@ int main(void)
     dev.heads[0].hw_active = false;
     dev.heads[0].hw_dpy_id = 0U;
     ev_n = 0U; kickoff_calls = 0U;
+    fail_logs = 0U;
     mock_disable_rc = 0x56U;
     mock_bump_dev_on_enable = &dev;
     mock_bump_dpy_on_enable = 0x2000U;
@@ -1012,6 +1014,8 @@ int main(void)
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(kickoff_calls == 0U && !dev.heads[0].hw_active);
     assert(dev.hdmi_pending_disable_mask == 0x2000U);
+    /* Logged: the stale enable, the RM refusal and the failed rollback. */
+    assert(fail_logs >= 3U);
     /* Head disable retries the pending rollback disable and returns -EBUSY while RM refuses. */
     {
         struct nv_rs_kms_head_commit off;
