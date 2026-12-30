@@ -9,6 +9,7 @@ from unittest import mock
 
 if __package__:
     from .cc_helper import (
+        KMS_FAIL_NOOP_STUB,
         KMS_DP_SLEEP_RESTORE_STUBS,
         KMS_HDMI_COMMIT_NOOP_STUBS,
         KMS_HW_DETACH_HEAD_CORE_STUB,
@@ -18,6 +19,7 @@ if __package__:
     )
 else:
     from cc_helper import (
+        KMS_FAIL_NOOP_STUB,
         KMS_DP_SLEEP_RESTORE_STUBS,
         KMS_HDMI_COMMIT_NOOP_STUBS,
         KMS_HW_DETACH_HEAD_CORE_STUB,
@@ -7618,8 +7620,7 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (v
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }}
-static inline int kms_fail_stub(int st) {{ return st; }}
-#define kms_fail(st, fmt, ...) kms_fail_stub((int)(st))
+{KMS_FAIL_NOOP_STUB}
 {KMS_HDMI_COMMIT_NOOP_STUBS}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{
