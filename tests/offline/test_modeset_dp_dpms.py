@@ -363,6 +363,7 @@ static u32 mock_dp_ctrl_last_bw = 0U;
 static u32 mock_dp_ctrl_last_lanes = 0U;
 static bool mock_flush_enter_fail = false;
 static u32 mock_dp2x_rc = 0U;
+static u32 mock_dp2x_fake_err = 0U;
 static u32 mock_hdmi_obs_gen = 0U;
 static u32 mock_hdmi_begin_calls = 0U;
 static u32 mock_hdmi_note_calls = 0U;
@@ -448,6 +449,7 @@ static void reset_mock(struct nv_rs_kms_device *dev) {
     mock_dp_ctrl_last_lanes = 0U;
     mock_flush_enter_fail = false;
     mock_dp2x_rc = 0U;
+    mock_dp2x_fake_err = 0U;
     mock_kzalloc_fail = false;
     mock_hdmi_obs_gen = 0U;
     mock_hdmi_begin_calls = 0U;
@@ -678,9 +680,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         memcpy(&ctrl_cmd, p + 0x08, 4);
         memcpy(&data_in, p + 0x0c, 4);
         record_ev(cmd, dpy, ctrl_cmd, 0U, 0U, data_in);
-        if (mock_dp2x_rc != 0U &&
-            (ctrl_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U)
-            return mock_dp2x_rc;
+        {
+            const bool is_fake =
+                (ctrl_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
+            if (!is_fake && mock_dp2x_rc != 0U)
+                return mock_dp2x_rc;
+            if (is_fake && mock_dp2x_fake_err != 0U)
+                memcpy(p + 0x14, &mock_dp2x_fake_err, 4);
+        }
         return 0U;
     }
     if (cmd == NV0073_CMD_DP_CTRL) {
@@ -1487,7 +1494,7 @@ int main(void) {
                 idx_fake = i;
                 assert(((evs[i].arg >> 8) & 0xffU) == 0x1eU && (evs[i].arg & 0x1fU) == 4U);
             }
-            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U)
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U && idx_fx == 999U)
                 idx_fx = i;
         }
         assert(idx_fe < idx_real && idx_real < idx_fake && idx_fake < idx_fx && idx_fx < 999U);
@@ -1568,7 +1575,7 @@ int main(void) {
                 idx_fake = i;
                 assert((evs[i].aux_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) == 0U);
             }
-            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U)
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U && idx_fx == 999U)
                 idx_fx = i;
         }
         assert(idx_fe < idx_dsc && idx_dsc < idx_fake && idx_fake < idx_fx && idx_fx < 999U);
@@ -1599,6 +1606,7 @@ int main(void) {
     mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
     mock_dpms_attr = 3;
     mock_dp2x_rc = 0x1fU;
+    mock_dp2x_fake_err = 0x1U; /* fake DP2X stages must continue despite non-zero reply err (M1) */
     ev_n = 0U;
     assert(send_dpms(&mf, DP, 0) == -EIO);
     {
@@ -1618,7 +1626,7 @@ int main(void) {
                 fake_stages++;
                 assert(evs[i].arg == ((0x0cU << 4) | 4U)); /* max UHBR20 x4 */
             }
-            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U)
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U && idx_fx == 999U)
                 idx_fx = i;
         }
         assert(fake_stages == 4U);

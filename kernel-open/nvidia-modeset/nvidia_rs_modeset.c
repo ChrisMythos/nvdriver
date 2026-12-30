@@ -6912,6 +6912,8 @@ static bool kms_dp2x_run_stages_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		0x00000007U, /* SETTING_TRUE | SET_CDS     (3 << 1) */
 		0x00000009U, /* SETTING_TRUE | SET_POST_LT (4 << 1) */
 	};
+	const bool is_fake =
+		(extra_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
 	u32 i;
 
 	for (i = 0; i < ARRAY_SIZE(stages); i++) {
@@ -6927,7 +6929,9 @@ static bool kms_dp2x_run_stages_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    NV0073_CMD_DP2X_LINK_TRAINING_CTRL,
 				    params, sizeof(params));
 		memcpy(&err, params + 0x14, sizeof(err));
-		if (st != 0 || err != 0)
+		/* Stock dp_evoadapter2x.cpp:631-635, 675-785: during fake training (force),
+		 * polling short-circuits to success so only RM status != 0 stops the sequence. */
+		if (st != 0 || (!is_fake && err != 0))
 			return false;
 	}
 	return true;
@@ -6938,11 +6942,12 @@ static bool kms_dp2x_run_stages_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
  * Tries each GPU-supported UHBR rate that carries req_mbps on `lanes` in ascending
  * order so a sink lacking an intermediate rate (e.g. UHBR13.5) cleanly falls through
  * to a higher mutually supported rate (e.g. UHBR20). Checks both RM control status
- * and the reply `err` field (+0x14) after every stage. On a failed retrain while
+ * and the reply `err` field (+0x14) after every normal stage. On a failed retrain while
  * `head` is live, sends stock fake link training (DONOT_TOGGLE_TRANSMISSION) at the
  * highest supported UHBR rate before leaving flush mode (dp_connectorimpl.cpp:4611,
- * dp_evoadapter2x.cpp:624-627). Returns true only when SOR flush entry, all four
- * training stages for a candidate rate, and SOR flush exit succeed. */
+ * dp_evoadapter2x.cpp:631-635), checking only RM status per stage. Returns true only
+ * when SOR flush entry, all four training stages for a candidate rate, and SOR flush
+ * exit succeed. */
 static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 sor, u32 head, u32 lanes, u64 req_mbps,
 				    u32 uhbr_mask)

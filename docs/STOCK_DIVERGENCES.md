@@ -2625,17 +2625,23 @@ Existing entries keep their original numbers.
      and relies on `dp_link_down_mask` and `kms_dp_link_is_lost_locked()` to decide whether to retrain.
   5. **Adaptive-Sync post-wake re-enable omitted:** nvdriver does not program VRR or DPCD `0x107` yet, so
      `nvDPLibSetAdaptiveSync` is not called after D0 wake.
-  6. **Active-head retrain path after `SD-2334` (`#2334`):** because `SD-2334` now turns off any running head
-     before modeset link training, DPMS ON (`kms_dp_set_power_state_gsp` -> `kms_train_dp_link_locked`) is the
-     remaining path that retrains an active head in place under SOR flush mode (matching stock
-     `dp_deviceimpl.cpp:1361` / `assessLink()`). It matches stock's live-head flush-mode protection
-     (`dp_connectorimpl.cpp:4611-4613, 6001-6008`, `dp_evoadapter.cpp:1020-1021`, `dp_evoadapter2x.cpp:624-627`):
-     never training a live head when flush mode is refused, and sending `FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION`
-     (DP 1.x bit 11 / DP 2.x bit 19) before leaving flush mode on a failed retrain across UHBR, DSC, and
-     uncompressed SST. Note: `#2334` observed GSP-RM returning `0xffff` on live-head `DP_CTRL` on an RTX 2080
-     (TU104) without a prior `MAIN_LINK_CTRL(POWERDOWN)`; if GSP-RM also returns `0xffff` on DPMS ON on Turing,
-     fake link training still runs before leaving flush mode and DPMS ON returns `-EIO` with attribute rollback
-     (and `hw_detach_pending` for DSC heads) rather than leaving flush mode with an unprogrammed active head.
+
+  **Active-head retrain path after `SD-2334` (`#2334`):** because `SD-2334` now turns off any running head
+  before modeset link training, DPMS ON (`kms_dp_set_power_state_gsp` -> `kms_train_dp_link_locked`) is the
+  remaining path that retrains an active head in place under SOR flush mode (matching stock
+  `dp_deviceimpl.cpp:1361` / `assessLink()`). It matches stock's live-head flush-mode protection
+  (`dp_connectorimpl.cpp:4611-4613, 6001-6008`, `dp_evoadapter.cpp:1020-1021`, `dp_evoadapter2x.cpp:631-635`):
+  never training a live head when flush mode is refused, and attempting `FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION`
+  (DP 1.x bit 11 / DP 2.x bit 19, ignoring reply `err` bits on DP 2.x fake stages as in stock) before leaving
+  flush mode on a failed retrain across UHBR, DSC, and uncompressed SST. On the DSC failure path, fake link
+  training omits `ENABLE_FEC_TRUE` (whereas stock's `getMaxLinkConfig()` carries `bFECEnable`; per
+  `ctrl0073dp.h:351-358`, `ENABLE_FEC` only writes sink `FEC_READY` without changing GPU-side FEC during
+  training, and the failure path clears `FEC_READY` immediately afterwards). Note: `#2334` observed GSP-RM
+  returning `0xffff` on live-head `DP_CTRL` on an RTX 2080 (TU104) without a prior `MAIN_LINK_CTRL(POWERDOWN)`;
+  if GSP-RM also returns `0xffff` on DPMS ON on Turing, the driver attempts fake link training before leaving
+  flush mode (ignoring the fake-training result, as in stock — so if GSP-RM also refuses fake `DP_CTRL`, flush
+  mode is still left without a programmed link) and DPMS ON returns `-EIO` with attribute rollback (and
+  `hw_detach_pending` for DSC heads).
 
   Additionally, when post-detach or device-close DSC cleanup (`kms_dp_teardown_dsc_gsp`) temporarily wakes a
   DPMS-OFF sink to clear DPCD `0x00160`/`0x00120`, `kms_dp_restore_sleep_locked()` restores DPCD `0x00600` D3
