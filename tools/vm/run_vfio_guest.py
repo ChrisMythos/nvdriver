@@ -323,9 +323,12 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                 "version": module_version(dst_dir / "nvidia.ko")}
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
+# nvidia_rs imports from this module, and insmod resolves no dependencies: the guest loads it first.
+RUST_HELPER_KO = "nvidia_rs_dma_retention.ko"
+
 def stage_rust_module(dst_dir: Path, src_dir: Optional[Path] = None) -> Dict[str, str]:
-    """Copy kernel-open/nvidia_rs.ko (opened O_NOFOLLOW, regular file) into `dst_dir`; the generated init
-    loads only that copy (a guest script may name the live file: it is digested in `ignored_inputs`). A missing module is refused here, before the lock and any unbind. Returns {path, sha256}."""
+    """Copy kernel-open/nvidia_rs.ko and its helper module (opened O_NOFOLLOW, regular files) into `dst_dir`; the generated init
+    loads only those copies (a guest script may name the live files: they are digested in `ignored_inputs`). A missing module is refused here, before the lock and any unbind. Returns {path, sha256, helper_sha256}."""
     src_dir = src_dir or ROOT / "kernel-open"
     try:
         dfd = os.open(src_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -334,9 +337,11 @@ def stage_rust_module(dst_dir: Path, src_dir: Optional[Path] = None) -> Dict[str
     try:
         dst_dir.mkdir(parents=True, exist_ok=True)
         ko = stage_kmod(Path("nvidia_rs.ko"), dst_dir, "nvidia_rs", dir_fd=dfd)
+        helper = stage_kmod(Path(RUST_HELPER_KO), dst_dir, Path(RUST_HELPER_KO).stem, dir_fd=dfd)
     finally:
         os.close(dfd)
-    return {"path": str(src_dir / "nvidia_rs.ko"), "sha256": file_sha256(str(ko))}
+    return {"path": str(src_dir / "nvidia_rs.ko"), "sha256": file_sha256(str(ko)),
+            "helper_sha256": file_sha256(str(helper))}
 
 def check_clean_unload(out: str, driver: str) -> bool:
     """Verify clean driver teardown for pre-GSP (GV100/Maxwell/Pascal) and GSP-RM GPUs."""
@@ -1490,6 +1495,7 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
         return None
 
 LIVE_RUST_MODULE = "kernel-open/nvidia_rs.ko"  # git-ignored; a guest script (gb202_reload.sh) may insmod it from /repo
+LIVE_RUST_HELPER = f"kernel-open/{RUST_HELPER_KO}"
 
 def _lexists(p: Path) -> bool:
     """False only for a path that is not there; any other lookup error (EACCES, EIO) propagates as unknown,
@@ -1503,17 +1509,19 @@ def _lexists(p: Path) -> bool:
 
 def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, Optional[str]]:
     r = repo or ROOT
-    mod = r / LIVE_RUST_MODULE
-    try:
-        mod_digest = file_sha256(str(mod)) if _lexists(mod) else "absent"
-    except OSError:
-        mod_digest = None  # unknown, like an unreadable directory
-    return {**{rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}, LIVE_RUST_MODULE: mod_digest}
+    digests = {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}
+    for rel in (LIVE_RUST_MODULE, LIVE_RUST_HELPER):
+        mod = r / rel
+        try:
+            digests[rel] = file_sha256(str(mod)) if _lexists(mod) else "absent"
+        except OSError:
+            digests[rel] = None  # unknown, like an unreadable directory
+    return digests
 
 # Accepted limits (named in the report as `provenance_note`): an edit made and reverted between the two digests
 # is not seen; other git-ignored files a custom --cmd uses are not fingerprinted, so a pass is not proof that
 # two runs executed identical workloads unless the command only uses the digested directories.
-PROVENANCE_NOTE = ("tree, the two ignored workload directories, the live kernel-open/nvidia_rs.ko, the host nvidia userspace and the host GPU firmware "
+PROVENANCE_NOTE = ("tree, the two ignored workload directories, the live kernel-open/nvidia_rs.ko and its helper module, the host nvidia userspace and the host GPU firmware "
                    "are digested before the guest starts and after it exits; a change reverted in between is not seen, "
                    "and other git-ignored files and other host /usr files (python, libc, /usr/local/cuda) used by a "
                    "custom --cmd are not fingerprinted")
@@ -2750,6 +2758,7 @@ def build_initramfs(
         if rust_ko is None:
             raise ValueError("the Rust driver needs its staged nvidia_rs.ko (stage_rust_module)")
         shutil.copyfile(rust_ko, fs / "kmods/nvidia_rs.ko")
+        shutil.copyfile(rust_ko.with_name(RUST_HELPER_KO), fs / "kmods" / RUST_HELPER_KO)
 
     if driver == "stock":
         stock_dir_init = 'STOCK_DIR="/kmods/stock"'
@@ -2779,7 +2788,7 @@ if rmmod nvidia; then mark "NV_RS_VFIO_RMMOD_OK"; else mark "NV_RS_VFIO_RMMOD_FA
 """
     else:
         load_block = f"""
-if insmod /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
+if insmod /kmods/{RUST_HELPER_KO} && insmod /kmods/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
     mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS"
 else
     mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
@@ -4047,10 +4056,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                  f"{'; unreadable: ' + ', '.join(names) if names else ''}); "
                  "such a run could not pass, so nothing was locked or unbound")
 
-    live_ko = base["config"]["ignored_inputs"].get(LIVE_RUST_MODULE)
-    if rust_module and live_ko != rust_module["sha256"]:  # rebuilt between staging and the digest: the guest would load another module
-        ap.error(f"the staged nvidia_rs.ko ({rust_module['sha256']}) is not the live {LIVE_RUST_MODULE} ({live_ko}); "
-                 "it was rebuilt while the run was prepared, nothing was locked or unbound")
+    for rel, key in ((LIVE_RUST_MODULE, "sha256"), (LIVE_RUST_HELPER, "helper_sha256")) if rust_module else ():
+        live_ko = base["config"]["ignored_inputs"].get(rel)
+        if live_ko != rust_module[key]:  # rebuilt between staging and the digest: the guest would load another module
+            ap.error(f"the staged {Path(rel).name} ({rust_module[key]}) is not the live {rel} ({live_ko}); "
+                     "it was rebuilt while the run was prepared, nothing was locked or unbound")
 
     # Last step of "prepare": from the next line on, the lock, the unbinds and QEMU may be touched.
     publish_json(report_out, {"run_id": run_id, **base, "phase": "hardware", "state": "started", "passed": False,

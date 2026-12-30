@@ -354,9 +354,10 @@ class VfioParityDiffTests(unittest.TestCase):
 
     @staticmethod
     def _stage_rust_ko(repo: Path) -> None:
-        ko = repo / vdiff._rvg().LIVE_RUST_MODULE
-        ko.parent.mkdir(parents=True, exist_ok=True)
-        ko.write_bytes(b"KO")
+        for rel in (vdiff._rvg().LIVE_RUST_MODULE, vdiff._rvg().LIVE_RUST_HELPER):
+            ko = repo / rel
+            ko.parent.mkdir(parents=True, exist_ok=True)
+            ko.write_bytes(b"KO")
 
     @classmethod
     def _fake_repo_with_rust_ko(cls, td: str) -> Path:
@@ -366,18 +367,19 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_live_mode_refuses_missing_rust_ko_before_stock_arm(self) -> None:
         rvg = vdiff._rvg()
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "empty-repo"
-            repo.mkdir()
-            out = Path(td) / "o"
-            err = io.StringIO()
-            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
-                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("stock arm must not run")), \
-                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
-                vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
-            self.assertEqual(stop.exception.code, 2)
-            self.assertIn("nvidia_rs.ko", err.getvalue())
-            self.assertFalse(out.exists())
+        for missing in (rvg.LIVE_RUST_MODULE, rvg.LIVE_RUST_HELPER):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td:
+                repo = self._fake_repo_with_rust_ko(td)
+                (repo / missing).unlink()
+                out = Path(td) / "o"
+                err = io.StringIO()
+                with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                        mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("stock arm must not run")), \
+                        contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(str(repo / missing), err.getvalue())
+                self.assertFalse(out.exists())
 
     def test_live_mode_runs_each_arm_in_its_own_directory_inside_the_parity_directory(self) -> None:
         rvg = vdiff._rvg()

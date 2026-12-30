@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Boot a disposable QEMU/KVM guest running the host Linux kernel, load standalone
-nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko (zero stock modules),
+nvidia_rs_dma_retention.ko + nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko (zero stock modules),
 execute tools/desktop_drm_smoke.c (bare run: /dev/dri/card0 and /dev/nvidia-rs-modeset),
 and verify clean module unload with zero kernel oops/warnings.
 """
@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from emulated_qemu import qemu_command
 from run_vfio_guest import stage_busybox  # noqa: E402
 
-PROJECT_MODULES = ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
+# In load order: insmod resolves no dependencies, and nvidia_rs imports from nvidia_rs_dma_retention.
+PROJECT_MODULES = ("nvidia_rs_dma_retention.ko", "nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
 PROJECT_MODULE_NAMES = {Path(m).stem.replace("-", "_") for m in PROJECT_MODULES}
 
 
@@ -223,7 +224,7 @@ def main() -> int:
                 timeout=TOOL_TIMEOUT,
             )
 
-    for ko in ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"):
+    for ko in PROJECT_MODULES:
         if not (ROOT / "kernel-open" / ko).exists():
             print(f"ERROR: missing kernel-open/{ko}; run 'make modules' first", file=sys.stderr)
             return 2
@@ -268,6 +269,7 @@ shutdown_guest() {{
 }}
 echo NV_RS_DESKTOP_VM_START
 {dep_lines}
+insmod /mods/nvidia_rs_dma_retention.ko || {{ echo NV_RS_MOD_FAIL nvidia_rs_dma_retention; shutdown_guest; }}
 insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; shutdown_guest; }}
 insmod /mods/nvidia_rs_modeset.ko virtual_display=1 virtual_heads={virtual_heads} || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; shutdown_guest; }}
 insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; shutdown_guest; }}
@@ -296,7 +298,7 @@ for output in /sys/class/drm/card0-*; do
         echo "NV_RS_DESKTOP_ROUTE $name $rc $(cat /tmp/route.json)"
     fi
 done
-if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs; then
+if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs && rmmod nvidia_rs_dma_retention; then
     echo NV_RS_DESKTOP_CLEAN_UNLOAD
 else
     echo NV_RS_DESKTOP_UNLOAD_FAIL
