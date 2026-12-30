@@ -2633,10 +2633,12 @@ Existing entries keep their original numbers.
   (`dp_connectorimpl.cpp:4611-4613, 6001-6008`, `dp_evoadapter.cpp:1020-1021`, `dp_evoadapter2x.cpp:631-635`):
   never training a live head when flush mode is refused, and attempting `FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION`
   (DP 1.x bit 11 / DP 2.x bit 19, ignoring reply `err` bits on DP 2.x fake stages as in stock) before leaving
-  flush mode on a failed retrain across UHBR, DSC, and uncompressed SST. On the DSC failure path, fake link
-  training omits `ENABLE_FEC_TRUE` (whereas stock's `getMaxLinkConfig()` carries `bFECEnable`; per
-  `ctrl0073dp.h:351-358`, `ENABLE_FEC` only writes sink `FEC_READY` without changing GPU-side FEC during
-  training, and the failure path clears `FEC_READY` immediately afterwards). Note: `#2334` observed GSP-RM
+  flush mode on a failed retrain across UHBR, DSC, and uncompressed SST (the pre-existing DP 2.x UHBR helper
+  still omits stock's `RESET_LINK` and stage-completion polling, `dp_evoadapter2x.cpp:477, 714-757, 862-874, 1100-1217`).
+  On the DSC failure path, fake link training omits `ENABLE_FEC_TRUE` (whereas stock's `getMaxLinkConfig()` carries
+  `bFECEnable`; per `ctrl0073dp.h:351-358`, `ENABLE_FEC` only writes sink `FEC_READY` without changing GPU-side FEC
+  during training, and the failure path attempts to clear `FEC_READY` immediately afterward; if that AUX write
+  fails, the bit stays set until a later teardown retries it). Note: `#2334` observed GSP-RM
   returning `0xffff` on live-head `DP_CTRL` on an RTX 2080 (TU104) without a prior `MAIN_LINK_CTRL(POWERDOWN)`;
   if GSP-RM also returns `0xffff` on DPMS ON on Turing, the driver attempts fake link training before leaving
   flush mode (ignoring the fake-training result, as in stock — so if GSP-RM also refuses fake `DP_CTRL`, flush
