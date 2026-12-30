@@ -125,6 +125,10 @@ cleanup_nvidia_rs() {
     teardown_nvidia_rs || true
 }
 trap cleanup_nvidia_rs EXIT
+# The kernel log loses its oldest lines first: as long as this one is there, nothing after it is missing. It comes before
+# the load, because the GPU can be opened before the driver logs its probe. Without it only the unload note counts.
+LOG_MARKER="nvidia_rs: run_stage8b.sh loads for $BDF, pid $$"
+put "$LOG_MARKER" /dev/kmsg || true
 if [ ! -d /sys/module/nvidia_rs_dma_retention ]; then
     root insmod kernel-open/nvidia_rs_dma_retention.ko
     HELPER_DONE=1
@@ -170,14 +174,16 @@ echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 to_end grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
 # Require the driver's own message and reject contradictory unload results. GR starts in the first open, so without one
-# there is no such message. That counts only when the log shows it: it begins with the probe of this run, so nothing is
-# lost, the trace is on until the removal is over, and no open or bring-up step is in between.
-if ! to_end awk -v gpu="$BDF" '
+# there is no such message. That counts only when the log shows it: the marker from before the load is there, so nothing
+# is lost, then come the probe and the end of the removal, up to which the trace was on, and there is no open or bring-up
+# step.
+if ! to_end awk -v gpu="$BDF" -v marker="$LOG_MARKER" '
     BEGIN { own = "nvidia_rs " gpu ": "; prefix = own "bringup note 4752001a " }
     { sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "") }
     index($0, prefix) == 1 { seen = 1; if ($0 != prefix "00000000") failed = 1 }
     index($0, own "bringup note ") == 1 || $0 == "nvidia_rs: open-trace: glue-enter" { opened = 1 }
-    $0 == own "Rust PCI/DMA preparation complete; runtime engines armed for first open" { probed = 1 }
+    $0 == marker { whole = 1 }
+    whole && $0 == own "Rust PCI/DMA preparation complete; runtime engines armed for first open" { probed = 1 }
     probed && $0 == "nvidia_rs: open-trace: remove-exit" { removed = 1 }
     END { exit !(seen && !failed || removed && !opened) }' "$DMESG_OUT"; then
     echo "UNSAFE TO REBIND STOCK NVIDIA: clean GR unload (4752001a 00000000) of $BDF NOT observed, nor that nothing opened it!"
