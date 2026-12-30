@@ -467,6 +467,7 @@ STUB_TOOL = '''#!/bin/sh
 echo "$(basename "$0") $*" >> "$STUB_LOG"
 case "$(basename "$0")" in
   rmmod) [ -n "$STUB_RMMOD_SLEEP" ] && sleep "$STUB_RMMOD_SLEEP"
+         [ "$(grep -c '^rmmod' "$STUB_LOG")" != "$STUB_RMMOD_FAILS" ] || exit 1  # only the one with that number
          unbound=$(cat "$STUB_DRV/unbind" 2>/dev/null)
          [ -n "$unbound" ] && rm -f "$STUB_DRV/$unbound"
          if [ "$1" = nvidia_rs ] && [ -z "$unbound" ]; then
@@ -628,8 +629,7 @@ class ShellTests(unittest.TestCase):
         (self.tmp / "modules").write_text(self.DISPLAY)
         out, text, _ = self.run_script()
         self.assertIs(out["passed"], True, text)
-        self.assertEqual([line for line in self.log.read_text().splitlines() if line.startswith(("rmmod", "claim?", "insmod"))],
-                         ["claim? nvidia_rs", *self.RELOAD, "claim? nvidia_rs", *self.RELOAD])
+        self.assertEqual(self.reload_calls(), self.RELOADS)
 
     # The steps that ask in a clean run: the start, then after each unbind and each rmmod.
     CLAIM_STEPS = ("claim", "unbind_rmmod", "rmmod", "unbind", "unbind_big", "rmmod_big")
@@ -640,8 +640,12 @@ class ShellTests(unittest.TestCase):
     RELOAD = ("claim? nvidia_rs", "rmmod nvidia_rs_drm", "claim? nvidia_rs", "rmmod nvidia_rs_modeset", "claim? nvidia_rs",
               "rmmod nvidia_rs", "claim? ", "insmod /fake/nvidia_rs.ko pci_target=0000:01:00.0 runtime_engines=1 gsp_abi=580 "
               "driver_version=580.178.04")
+    RELOADS = ["claim? nvidia_rs", *RELOAD, "claim? nvidia_rs", *RELOAD]
     # What touches the GPU, puts a module in or takes one out.
     GPU_OPS = ("fill", "scan", "big", "pramin", "insmod", "rmmod")
+
+    def reload_calls(self):
+        return [line for line in self.log.read_text().splitlines() if line.startswith(("rmmod", "claim?", "insmod"))]
 
     def stopped_at(self, query, steps=CLAIM_STEPS, modules=None, **env):
         """Runs the script with STUB_CLAIM before that query, and checks that nothing touches the GPU after it."""
@@ -685,12 +689,35 @@ class ShellTests(unittest.TestCase):
                 text = self.stopped_at(query, STUB_CLAIM=claim)
                 self.assertIn(f"nvidia_rs_dma_retention {said}: DMA of 0000:01:00.0 may still run", text)
 
-    def test_a_claim_after_a_display_module_went_stops_the_next_rmmod(self):
-        for query, claim in ((3, "echo 2 > refcnt"), (4, "echo junk > refcnt"), (8, "echo junk > refcnt"), (9, "echo 2 > refcnt")):
-            with self.subTest(query=query):
-                self.stopped_at(query, self.DISPLAY_STEPS, self.DISPLAY, STUB_CLAIM=claim)
-        # Also when that rmmod failed: the claim outweighs its status, and the GPU is not bound back.
-        self.stopped_at(3, self.DISPLAY_STEPS, self.DISPLAY, STUB_CLAIM="echo 2 > refcnt", STUB_RMMOD_RC="1")
+    def display_rmmod_with_a_claim(self, query):
+        """The query comes after the rmmod of a display module, which went or failed."""
+        end = [i for i, call in enumerate(self.RELOADS) if call.startswith("claim?")][query - 1]
+        rmmod = [call for call in self.RELOADS[:end] if call.startswith("rmmod")]
+        for claim, said in (("echo 2 > refcnt", "is retained"), ("echo junk > refcnt", "is unknown")):
+            for fails in ("", str(len(rmmod))):
+                with self.subTest(rmmod=rmmod[-1], fails=fails, said=said):
+                    text = self.stopped_at(query, self.DISPLAY_STEPS, self.DISPLAY, STUB_CLAIM=claim, STUB_RMMOD_FAILS=fails)
+                    self.assertIn(f"nvidia_rs_dma_retention {said}: DMA", text)
+                    self.assertEqual(self.reload_calls(), self.RELOADS[:end + 1])
+
+    def test_a_claim_after_the_first_rmmod_of_drm_stops_the_next(self):
+        self.display_rmmod_with_a_claim(3)
+
+    def test_a_claim_after_the_first_rmmod_of_modeset_stops_the_next(self):
+        self.display_rmmod_with_a_claim(4)
+
+    def test_a_claim_after_the_second_rmmod_of_drm_stops_the_next(self):
+        self.display_rmmod_with_a_claim(8)
+
+    def test_a_claim_after_the_second_rmmod_of_modeset_stops_the_next(self):
+        self.display_rmmod_with_a_claim(9)
+
+    def test_a_display_module_that_stays_without_a_claim_only_fails_the_unload(self):
+        (self.tmp / "modules").write_text(self.DISPLAY)
+        out, text, _ = self.run_script(STUB_RMMOD_FAILS="2")
+        self.assertEqual((out["failed_step"], out["steps"]["rmmod"], out["steps"]["insmod"]), ("rmmod", 1, 255), text)
+        self.assertEqual(self.reload_calls()[:6], self.RELOADS[:6])
+        self.assertEqual((out["steps"]["bind_rmmod"], out["steps"]["scan_unbind"]), (0, 0))  # bound back, and (c) runs
 
     def test_a_failed_query_is_no_answer(self):
         self.assertIn("nvidia_rs_dma_retention is unknown", self.stopped_at(1, STUB_CLAIM=":", STUB_CLAIM_RC="1"))
