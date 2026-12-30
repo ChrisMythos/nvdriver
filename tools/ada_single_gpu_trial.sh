@@ -177,7 +177,7 @@ export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1
 FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
 FWPROF_NAMES="gsp_ga10x.bin ucodes_ga10x.bin"
 # Step budgets in seconds (the watchdog adds 60 s of grace to each).
-B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
+B_INSMOD=180 B_NODES=60 B_FIRST_OPEN=240 B_SMI=120 B_FB_STATS=60 B_CUDA_BASIC=180 B_PARITY=900 B_PERF=600 PERF_RUNS=3 B_VULKAN=120 B_MODPROBE=60
 VULKAN=${VULKAN:-0}
 VULKAN_MODULES="nvidia_rs_modeset nvidia_rs_drm"
 VULKAN_LIBS="libGLX_nvidia libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp libnvidia-tls libEGL_nvidia libnvidia-eglcore"
@@ -201,13 +201,28 @@ die_disarmed() {
     echo "stopped: $*" >> "$RUN/summary.txt"
     die "$*"
 }
-sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+sha_of() { # sha_of FILE: its SHA-256; fails, and prints nothing, unless sha256sum succeeded with a whole digest
+    local sum
+    sum=$(sha256sum "$1" 2>/dev/null) && [[ ${sum%% *} =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "${sum%% *}"
+}
 # The release of the installed (reference) kernel driver, e.g. 615.71.09; empty when none is loaded.
 ref_release() { head -n 1 /proc/driver/nvidia/version 2>/dev/null | grep -oE '[[:space:]][0-9]+\.[0-9]+(\.[0-9]+)?([[:space:]]|$)' | head -n 1 | tr -d '[:space:]'; }
 REF_FILES="reference-parity.json reference-parity.err reference-perf.jsonl reference-perf.err reference-fb-stats.json
     reference-fb-stats.err reference-capture-cuda-basic.jsonl reference-cuda-basic.out reference-capture-smi-q.jsonl
     reference-smi-q.out"
-sha_ok() { [ -f "$1" ] && [ "$(sha_of "$1")" = "$2" ]; }
+sha_ok() { local sum; [ -f "$1" ] && sum=$(sha_of "$1") && [ "$sum" = "$2" ]; }
+module_sums() { # the config lines with the SHA-256 of each module in PREP; fails when one cannot be hashed
+    local m key sum
+    for m in nvidia_rs nvidia_rs_dma_retention $([ "$VULKAN" != 1 ] || echo "$VULKAN_MODULES"); do
+        case $m in
+            nvidia_rs) key=KO_SHA256 ;;
+            nvidia_rs_dma_retention) key=HELPER_SHA256 ;;
+            *) key=SHA256_$m ;;
+        esac
+        sum=$(sha_of "$PREP/$m.ko") || return
+        echo "$key=$sum"
+    done
+}
 cfg() { sed -n "s/^$1=//p" "$CONF" | tail -n 1; }
 write_atomic() { printf '%s\n' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }
 # Monotonic seconds since boot: wall-clock steps (NTP, RTC in local time) must not move deadlines.
@@ -476,19 +491,15 @@ vulkan_deps() { # vulkan_deps DIR
 }
 
 worst_case_minutes() {
+    # the eight steps both forms run, then what only one of them or an option adds
+    local s=$(( 300 + 2 * B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY + 8 * 70 + 240 + 59 ))
+    [ "${SKIP_PERF:-0}" = 1 ] || s=$(( s + PERF_RUNS * (B_PERF + 70) ))
     if [ "$TRIAL_FORM" != 580 ]; then
-        local perf_prof=0
-        [ "${SKIP_PERF:-0}" = 1 ] || perf_prof=$(( PERF_RUNS * (B_PERF + 70) ))
-        echo $(( (300 + 2 * B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY + 7 * 70 \
-                  + perf_prof + 240 + 59) / 60 ))
-        return
+        s=$(( s + B_FB_STATS + 70 ))
+    elif [ "$VULKAN" = 1 ]; then
+        s=$(( s + $(vulkan_deps "$PREP" | wc -l) * (B_MODPROBE + 70) + 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
     fi
-    local perf=0
-    [ "${SKIP_PERF:-0}" = 1 ] || perf=$(( PERF_RUNS * (B_PERF + 70) ))
-    local vk=0
-    [ "$VULKAN" != 1 ] || vk=$(( $(vulkan_deps "$PREP" | wc -l) * (B_MODPROBE + 70) + 2 * (B_INSMOD + 70) + B_VULKAN + 70 ))
-    echo $(( (300 + 2 * B_INSMOD + B_NODES + B_FIRST_OPEN + 2 * B_SMI + B_CUDA_BASIC + B_PARITY \
-              + 8 * 70 + perf + vk + 240 + 59) / 60 ))
+    echo $(( s / 60 ))
 }
 
 # The reference run's health gate (AGENTS.md section 2): new oops/machine-check/soft-lockup taint bits or a task
@@ -708,15 +719,13 @@ prepare() {
 
     local prepared_key
     prepared_key=$(gate_key) || die "cannot identify the prepared source tree"
+    local sums
+    sums=$(module_sums) || die "cannot hash the modules in $PREP"
     {
         echo "KREL=$krel"
         echo "BDF=$bdf"
         echo "DEVID=$devid"
-        echo "KO_SHA256=$(sha_of "$PREP/nvidia_rs.ko")"
-        echo "HELPER_SHA256=$(sha_of "$PREP/nvidia_rs_dma_retention.ko")"
-        if [ "$VULKAN" = 1 ]; then
-            for m in $VULKAN_MODULES; do echo "SHA256_$m=$(sha_of "$PREP/$m.ko")"; done
-        fi
+        echo "$sums"
         echo "GIT_REV=$(git -C "$REPO" describe --always --dirty --abbrev=12)"
         echo "PREPARED=$(date -Iseconds)"
         # the driver the reference results were recorded on: a run is compared only with its own release's
@@ -1251,7 +1260,7 @@ EOF
         required "nvidia-smi -q"
         recorded "capture-$TRIAL_FORM-smi-q.jsonl" "nvidia-smi -q"
         # the FB split as nvidia_rs reports it, before any CUDA load (compared with reference-fb-stats.json)
-        step fb_stats 60 "${NS[@]}" python3 "$REPO/tools/probe_fb_stats.py"
+        step fb_stats "$B_FB_STATS" "${NS[@]}" python3 "$REPO/tools/probe_fb_stats.py"
         # rc 3: the probe's own deadline expired, a timeout like 124 (2: queries completed, some failed)
         [ "$STEP_RC" -ne 3 ] || STEP_RC=124
         gate "the FB accounting probe ($TRIAL_REL)"

@@ -245,10 +245,10 @@ class PublishPairTests(unittest.TestCase):
     def test_a_reload_without_a_repository_core_takes_the_kept_one_that_goes_with_the_bridge(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()
         choice = source[source.index("RS_FROM_KEPT=0"):source.index("# A teardown that fails while the old")]
-        self.assertIn('[ ! -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]', choice)
+        self.assertIn('[ "${RS_SRC}" = "${MOD_DIR}/nvidia_rs.ko" ]', choice)
         # both cores are checked against the bridge this reload installs, not the installed one
         self.assertIn('nv_rs_core_goes_with "${BRIDGE_SRC}" "${KEPT_RS_KO}"', choice)
-        self.assertIn('stage_module "${KEPT_RS_KO}" nvidia_rs.ko', choice)
+        self.assertLess(choice.index('RS_SRC="${KEPT_RS_KO}"'), choice.index('stage_module "${RS_SRC}" nvidia_rs.ko'))
         # only a mismatch (exit 1) of the installed core selects it, not a check that could not be made (exit 2)
         self.assertIn('nv_rs_core_goes_with "${BRIDGE_SRC}" "${MOD_DIR}/nvidia_rs.ko"; [ "$?" -eq 1 ]; }', choice)
         self.assertLess(source.index("BRIDGE_SRC="), source.index("RS_FROM_KEPT=0"))

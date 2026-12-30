@@ -75,7 +75,8 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
         bridge_ko = work / "kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
         bridge_ko.parent.mkdir(parents=True)
         bridge_ko.write_bytes(bridge)
-        (work / "kernel-open/nvidia_rs.ko").write_bytes(core)
+        if core is not None:
+            (work / "kernel-open/nvidia_rs.ko").write_bytes(core)
         if helper is not None:
             (work / "kernel-open/nvidia_rs_dma_retention.ko").write_bytes(helper)
         (work / "stock").mkdir()
