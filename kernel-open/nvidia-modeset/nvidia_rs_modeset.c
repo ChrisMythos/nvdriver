@@ -7192,6 +7192,7 @@ static bool kms_dp_sink_store_checked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return true;
 }
 
+/* silent-ok: without the unplug check, false only means nothing to publish. */
 static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 			      const struct nv_rs_kms_dp_sink *slot, u32 gen)
 {
