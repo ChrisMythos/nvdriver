@@ -852,6 +852,9 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
     return 0;
 }
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
+static bool kms_dp_link_down_test(const struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return false; }
+static void kms_dp_mark_sleep_restore(struct nv_rs_kms_device *d, u32 dpy, bool r) { (void)d; (void)dpy; (void)r; }
+static bool kms_dp_dpy_owned_by_other_head(const struct nv_rs_kms_device *d, const struct nv_rs_kms_head_state *hs, u32 dpy) { (void)d; (void)hs; (void)dpy; return false; }
 static u32 kms_dp_pending_dsc_mask(struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return true; }
 static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 a, u32 c) { (void)hs; (void)a; (void)c; }

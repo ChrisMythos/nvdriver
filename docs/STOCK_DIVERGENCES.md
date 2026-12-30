@@ -2610,7 +2610,7 @@ Existing entries keep their original numbers.
   deliberate divergences:
   1. **Error propagation and attribute rollback:** failed `0x00600` writes, failed eDP `MAIN_LINK_CTRL(POWERUP)`,
      failed `MAIN_LINK_CTRL(POWERDOWN)` (when `0x00600` was not written and `GET_EDP_DATA` did not confirm the
-     panel was already off), and failed wake retrains / DSC plan mismatches (including repeated DPMS ON while
+     panel was already off or in D3), and failed wake retrains / DSC plan mismatches (including repeated DPMS ON while
      `hw_detach_pending` awaits a full modeset) return `-EIO` so `nv_rs_modeset_set_dpy_attribute` rolls the
      DPMS attribute back to its previous value; when D3 `0x00600` fails, `MAIN_LINK_CTRL(POWERDOWN)` is skipped
      so the link stays consistent with the rolled-back ON attribute.
@@ -2656,7 +2656,11 @@ Existing entries keep their original numbers.
   retries up to 3 times and logs a failed disable if still failing; a subsequent cleanup retry, disconnect probe,
   or non-DSC/UHBR modeset clears `dsc_teardown_sleep_mask` directly, while a subsequent DSC modeset clears
   `dp_link_down_mask` so any retained `dsc_teardown_sleep_mask` bit retires as a no-op on the next teardown
-  without putting the awake sink to sleep).
+  without putting the awake sink to sleep). The same `dsc_teardown_sleep_mask` / `kms_dp_record_rollback_cleanup`
+  mechanism also restores sleep when a modeset wakes a DPMS-OFF sink and then aborts (either after failed link
+  training in `kms_train_dp_link_gsp`, or after a post-training ring-space abort in `kms_hw_commit_head`, which
+  re-arms `dp_link_down_mask` unless the sink was disconnected or another head owns it), retaining a retry
+  obligation in `dsc_teardown_sleep_mask` and `hw_pending_cleanup_dpy_mask` if sleep restoration fails.
 - **Why:** returning `-EIO` prevents userspace from believing DPMS succeeded when the sink stayed off or DSC
   retraining failed (and keeps attribute state aligned with hardware); tracking failed post-detach sleep restores
   in `dsc_teardown_sleep_mask` avoids silently leaving a DPMS-OFF sink awake in D0 after DSC cleanup; the
@@ -2673,7 +2677,8 @@ Existing entries keep their original numbers.
   sink expects a `0x00600` read on ON, or a VRR monitor loses `MSA_TIMING_PAR_IGNORE_EN` (`DPCD 0x107`) across a
   DPMS cycle once VRR is implemented.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_write_power_state_locked`,
-  `kms_dp_wake_if_down_locked`, `kms_dp_restore_sleep_locked`, `kms_dp_teardown_dsc_locked_ex`,
+  `kms_dp_wake_if_down_locked`, `kms_dp_restore_sleep_locked`, `kms_dp_mark_sleep_restore`,
+  `kms_dp_teardown_dsc_locked_ex`, `kms_dp_dpy_owned_by_other_head`, `kms_dp_record_rollback_cleanup`,
   `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_head_is_live`, `kms_dp2x_run_stages_gsp`,
   `kms_train_dp2x_uhbr_gsp`, `kms_dp_fake_train_locked`, `kms_train_dp_link_locked`,
   `kms_dp_set_power_state_gsp`, `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),

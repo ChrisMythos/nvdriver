@@ -7890,6 +7890,26 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
+/* Records that a modeset woke a DPMS-OFF sink and then aborted before scanout,
+ * arming dsc_teardown_sleep_mask so rollback cleanup restores D3/eDP sleep (and
+ * retains a retry obligation on failure). When rearm_link_down is true (the
+ * modeset aborted after link training already cleared dp_link_down_mask),
+ * re-arms dp_link_down_mask unless a disconnect was observed. */
+static void kms_dp_mark_sleep_restore(struct nv_rs_kms_device *dev, u32 dpy_id,
+				      bool rearm_link_down)
+{
+	if (!dev || dpy_id == 0U)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	if ((dev->dsc_disconnected_mask & dpy_id) == 0U) {
+		if (rearm_link_down)
+			kms_dp_link_down_set(dev, dpy_id);
+		if (kms_dp_link_down_test(dev, dpy_id))
+			dev->dsc_teardown_sleep_mask |= dpy_id;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 /* Wakes a DPMS-powered-down sink (dp_link_down_mask set) back to D0 before AUX
  * or link-training traffic. Returns true if it powered up eDP or issued a D0 write.
  * Caller holds kms_dp_aux_mutex(dev, dpy_id). */
@@ -8691,13 +8711,23 @@ rm_sst:
 
 /* Stock dp_connectorimpl.cpp:3420-3422 powers up the eDP main link on every
  * attach; also wakes any DPMS-powered-down DP/eDP sink to D0 before training
- * when a modeset follows DPMS OFF directly. */
-static void kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
+ * when a modeset follows DPMS OFF directly. Returns true if it woke a DPMS-OFF
+ * sink (eDP power-up while down or DPCD D0 write). */
+static bool kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *dev, u32 dpy_id)
 {
+	bool woke = false;
+
 	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
-	if ((READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U)
+	if ((READ_ONCE(dev->edp_dpy_mask) & dpy_id) != 0U) {
+		bool was_down = kms_dp_link_down_test(dev, dpy_id);
+
 		(void)kms_dp_main_link_ctrl_gsp(dev, dpy_id, true);
-	kms_dp_wake_if_down_locked(dev, dpy_id, false, true);
+		if (was_down)
+			woke = true;
+	}
+	if (kms_dp_wake_if_down_locked(dev, dpy_id, false, true))
+		woke = true;
+	return woke;
 }
 
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -8707,12 +8737,14 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				  bool prev_dsc_enabled,
 				  struct nv_rs_dp_dsc_plan *out_plan)
 {
-	bool ok;
+	bool woke, ok;
 
 	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-	kms_dp_prepare_modeset_power_locked(dev, dpy_id);
+	woke = kms_dp_prepare_modeset_power_locked(dev, dpy_id);
 	ok = kms_train_dp_link_locked(dev, dpy_id, sor, head, sor_proto, mode, pclk_hz,
 				      is_10bpc, prev_dsc_enabled, out_plan);
+	if (!ok && woke)
+		kms_dp_mark_sleep_restore(dev, dpy_id, false);
 	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 	return ok;
 }
@@ -8867,7 +8899,7 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 				wrote_dpcd = true;
 			}
 		}
-		if (wrote_dpcd)
+		if (wrote_dpcd || (is_edp && edp_data_ok && (!panel_power_on || !dpcd_was_d0)))
 			kms_dp_link_down_set(dev, dpy_id);
 		/* stock divergence SD-4854: guard against blanking another active head on a shared SOR. */
 		if (!kms_dp_sor_shared_with_other_dpy_locked(dev, dpy_id)) {
@@ -8878,11 +8910,10 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			} else {
 				pr_warn("nvidia_rs_modeset: DP_MAIN_LINK_CTRL dpy 0x%x powerdown: st=0x%x\n",
 					dpy_id, st);
-				if (!wrote_dpcd &&
-				    (!can_dpcd_power || (is_edp && (!edp_data_ok || panel_power_on)))) {
+				if (!wrote_dpcd && (!can_dpcd_power || (is_edp && !edp_data_ok))) {
 					/* stock divergence SD-4854: propagate MAIN_LINK_CTRL(POWERDOWN)
 					 * failure as -EIO when 0x00600 was not written and GET_EDP_DATA
-					 * did not confirm the panel was already off. */
+					 * did not confirm the panel was already off or in D3. */
 					rc = -EIO;
 				}
 			}
@@ -9243,6 +9274,22 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 	return kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U)) ? 0 : -ETIMEDOUT;
 }
 
+static bool kms_dp_dpy_owned_by_other_head(const struct nv_rs_kms_device *dev,
+					   const struct nv_rs_kms_head_state *hs,
+					   u32 dpy_id)
+{
+	u32 h;
+
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+		const struct nv_rs_kms_head_state *oh = &dev->heads[h];
+
+		if (oh != hs && (oh->hw_active || oh->hw_detach_pending) &&
+		    oh->hw_dpy_id == dpy_id)
+			return true;
+	}
+	return false;
+}
+
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 					   struct nv_rs_kms_head_state *hs,
 					   u32 skip_dpy_mask)
@@ -9253,22 +9300,11 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 
 	for (bit = 0; bit < 32 && pending != 0U; bit++) {
 		u32 dpy = 1U << bit;
-		u32 h;
-		bool owned_elsewhere = false;
 
 		if (!(pending & dpy))
 			continue;
 		pending &= ~dpy;
-		for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-			const struct nv_rs_kms_head_state *oh = &dev->heads[h];
-
-			if (oh != hs && (oh->hw_active || oh->hw_detach_pending) &&
-			    oh->hw_dpy_id == dpy) {
-				owned_elsewhere = true;
-				break;
-			}
-		}
-		if (owned_elsewhere) {
+		if (kms_dp_dpy_owned_by_other_head(dev, hs, dpy)) {
 			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else if ((kms_dp_pending_dsc_mask(dev) & dpy) == 0U ||
 			   kms_dp_teardown_dsc_gsp(dev, dpy)) {
@@ -9284,6 +9320,10 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 					   struct nv_rs_kms_head_state *hs,
 					   u32 dpy_id)
 {
+	if (kms_dp_dpy_owned_by_other_head(dev, hs, dpy_id)) {
+		kms_dp_update_head_cleanup(hs, 0U, dpy_id);
+		return;
+	}
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U) {
 		if (!kms_dp_teardown_dsc_gsp(dev, dpy_id))
 			kms_dp_update_head_cleanup(hs, dpy_id, 0U);
@@ -10272,6 +10312,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 sor;
 		u32 sor_proto;
 		int link_rc = 0;
+		bool dp_was_link_down = false;
 		bool hdmi_aux_held = false;
 		bool hdmi_enabled_by_commit = false;
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
@@ -10392,6 +10433,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		}
+		dp_was_link_down = kms_dp_link_down_test(dev, commit->dpy_id);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 			link_rc = kms_enable_hdmi_gsp(dev, commit->dpy_id, true, tmds_hz,
 						      &hdmi_aux_held);
@@ -10412,8 +10454,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		if (link_rc == 0 && !adopted &&
 		    !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U))
+					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
+			if (dp_was_link_down &&
+			    !kms_dp_link_down_test(dev, commit->dpy_id) &&
+			    !kms_dp_dpy_owned_by_other_head(dev, hs, commit->dpy_id))
+				kms_dp_mark_sleep_restore(dev, commit->dpy_id, true);
 			link_rc = -EBUSY;
+		}
 		if (link_rc != 0) {
 			if (hdmi_enabled_by_commit) {
 				if (hdmi_aux_held) {

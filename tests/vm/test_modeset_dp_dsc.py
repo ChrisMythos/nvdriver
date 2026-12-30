@@ -2430,6 +2430,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static inline bool kms_dp_link_down_test("),
+            extract_function(source, "static inline void kms_dp_link_down_set("),
             extract_function(source, "static inline void kms_dp_link_down_clear("),
             extract_function(source, "static bool kms_dp_sink_store_checked("),
             extract_function(source, "static void kms_dp_sink_store("),
@@ -2452,6 +2453,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked("),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected("),
+            extract_function(source, "static void kms_dp_mark_sleep_restore("),
             extract_function(source, "static bool kms_dp_wake_if_down_locked("),
             extract_function(source, "static bool kms_dp_restore_sleep_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
@@ -2468,7 +2470,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
-            extract_function(source, "static void kms_dp_prepare_modeset_power_locked("),
+            extract_function(source, "static bool kms_dp_prepare_modeset_power_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
             extract_function(source, "static void kms_hw_push_dsc_core("),
         ]
@@ -2579,8 +2581,12 @@ fn main() {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
-        drain_fn = extract_function(source, "static void kms_dp_update_head_cleanup(") + "\n" + extract_function(
-            source, "static bool kms_dp_drain_head_pending_mask("
+        drain_fn = (
+            extract_function(source, "static void kms_dp_update_head_cleanup(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_dpy_owned_by_other_head(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         )
         quiesce_enable_fn = extract_function(
             source, "static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t   u32 head, u32 new_dpy_id, bool audio_returns)\n{"
@@ -4404,8 +4410,12 @@ int main(void)
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
-        drain_fn = extract_function(source, "static void kms_dp_update_head_cleanup(") + "\n" + extract_function(
-            source, "static bool kms_dp_drain_head_pending_mask("
+        drain_fn = (
+            extract_function(source, "static void kms_dp_update_head_cleanup(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_dpy_owned_by_other_head(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         )
         rollback_fn = extract_function(source, "static void kms_dp_record_rollback_cleanup(")
         quiesce_enable_fn = extract_function(
@@ -4470,6 +4480,7 @@ typedef int32_t s32;
 static u32 warnings;
 #define pr_warn_ratelimited(...) ((void)warnings++)
 static int nv_rs_kms_lock;
+static int nv_rs_dp_sink_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
@@ -4523,6 +4534,7 @@ struct nv_rs_kms_device {{
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask, dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u32 hdmi_pending_disable_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -4545,6 +4557,8 @@ struct nv_rs_kms_mem_entry {{ u32 pad; struct nv_rs_kms_memory mem; u8 scanout_v
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
 static bool mock_core_room_ok = true;
+static u32 mock_core_room_fail_ge = 0U;
+static u32 sleep_restored_mask = 0U;
 static bool mock_idle_ok = true;
 static bool mock_link_train_ok = true;
 static bool check_detach, expected_addr, audio_preserved;
@@ -4633,6 +4647,8 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
     if (pb == win_pb_watch)
         win_room = n;
     if (!mock_make_room_ok || !(pb == win_pb_watch ? mock_win_room_ok : mock_core_room_ok))
+        return false;
+    if (pb != win_pb_watch && mock_core_room_fail_ge != 0U && n >= mock_core_room_fail_ge)
         return false;
     /* A smaller request does not take back what an earlier one of the same commit found free. */
     if (pb != win_pb_watch && core_room < n)
@@ -4731,11 +4747,16 @@ static int __attribute__((unused)) kms_set_monitor_power_gsp(struct nv_rs_kms_de
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     teardown_calls++;
     if (!mock_teardown_ok &&
-        ((dev->dsc_teardown_sink_mask | dev->dsc_teardown_fec_mask) & dpy_id) != 0U)
+        ((dev->dsc_teardown_sink_mask | dev->dsc_teardown_fec_mask |
+          dev->dsc_teardown_sleep_mask) & dpy_id) != 0U)
         return false;
+    if ((dev->dsc_teardown_sleep_mask & dpy_id) != 0U &&
+        (dev->dp_link_down_mask & dpy_id) != 0U)
+        sleep_restored_mask |= dpy_id;
     dev->dsc_teardown_sink_mask &= ~dpy_id;
     dev->dsc_teardown_fec_mask &= ~dpy_id;
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
+    dev->dsc_teardown_sleep_mask &= ~dpy_id;
     return true;
 }}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
@@ -4751,6 +4772,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
     memset(out_plan, 0, sizeof(*out_plan));
     if (!mock_link_train_ok)
         return false;
+    dev->dp_link_down_mask &= ~dpy_id;
     if (mock_link_train_dsc) {{
         out_plan->dsc_enabled = 1U;
         out_plan->dsc_ctrl_val = 0xd5c0U;
@@ -4771,8 +4793,11 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static bool ca_use_rgb8(")}
 {extract_function(source, "static int kms_validate_output_bpc_locked(")}
 {kms_fail_macro(source)}
+{extract_function(source, "static inline bool kms_dp_link_down_test(")}
+{extract_function(source, "static inline void kms_dp_link_down_set(")}
 {extract_function(source, "static bool kms_dp_is_disconnected(")}
 {extract_function(source, "static void kms_dp_clear_disconnected(")}
+{extract_function(source, "static void kms_dp_mark_sleep_restore(")}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -5399,6 +5424,55 @@ int main(void) {{
             }}
         }}
         core_pb_watch = NULL;
+    }}
+    /* Ring-space failure (-EBUSY) after DP link training cleared dp_link_down_mask on a
+     * DPMS-OFF sink must re-arm dp_link_down_mask, restore sleep via rollback cleanup, and
+     * retain a retry obligation when teardown fails. */
+    {{
+        struct nv_rs_kms_head_commit c;
+
+        memset(&dev, 0, sizeof(dev));
+        dev.rm_disp_ready = true;
+        dev.connector_probe_ok = true;
+        dev.has_physical_connectors = true;
+        dev.hw_channels_ready = true;
+        dev.caps.core_channel_class = 0xc77dU;
+        dev.caps.window_channel_class = 0xc67eU;
+        dev.caps.max_sors = 4U;
+        dev.disp_bar0 = bar0;
+        dev.core_pb.cpu_va = &pb;
+        dev.dp_link_down_mask = 0x0800U;
+        memset(&c, 0, sizeof(c));
+        c.head = 0U;
+        c.enable = 1U;
+        c.dpy_id = 0x0800U;
+        c.connector_type = NV_RS_KMS_CONN_DP;
+        c.fb_format = 8U;
+        c.mode.pixel_clock_khz = 148500U;
+        c.mode.hdisplay = 1920U; c.mode.hsync_start = 2008U; c.mode.hsync_end = 2052U; c.mode.htotal = 2200U;
+        c.mode.vdisplay = 1080U; c.mode.vsync_start = 1084U; c.mode.vsync_end = 1089U; c.mode.vtotal = 1125U;
+        mock_make_room_ok = true;
+        mock_core_room_ok = true;
+        mock_link_train_ok = true;
+        mock_link_train_dsc = false;
+        mock_teardown_ok = true;
+        mock_core_room_fail_ge = 400U;
+        sleep_restored_mask = 0U;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+        assert((dev.dp_link_down_mask & 0x0800U) != 0U);
+        assert(sleep_restored_mask == 0x0800U);
+        assert(dev.dsc_teardown_sleep_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
+
+        /* Same abort when sleep restore fails: retains both sleep mask and head retry mask. */
+        mock_teardown_ok = false;
+        sleep_restored_mask = 0U;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+        assert((dev.dp_link_down_mask & 0x0800U) != 0U);
+        assert(sleep_restored_mask == 0U);
+        assert((dev.dsc_teardown_sleep_mask & 0x0800U) != 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x0800U) != 0U);
+        mock_teardown_ok = true;
+        mock_core_room_fail_ge = 0U;
     }}
     return 0;
 }}
@@ -7547,6 +7621,9 @@ static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u3
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d; return 0U; }}
 static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+static bool kms_dp_link_down_test(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
+static void kms_dp_mark_sleep_restore(struct nv_rs_kms_device *d, u32 dpy, bool r) {{ (void)d; (void)dpy; (void)r; }}
+static bool kms_dp_dpy_owned_by_other_head(const struct nv_rs_kms_device *d, const struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; return false; }}
 {extract_function(source, "static void kms_dp_update_head_cleanup(")}
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{
     (void)d; (void)hs; (void)skip; return true;

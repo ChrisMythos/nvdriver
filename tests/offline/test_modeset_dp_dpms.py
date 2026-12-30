@@ -243,6 +243,7 @@ struct nv_rs_kms_head_state {
     bool hw_dsc_enabled;
     bool hw_10bpc;
     u32 hw_dpy_id;
+    u32 hw_pending_cleanup_dpy_mask;
     u32 hw_sor;
     u32 hw_sor_proto;
     u32 hw_fb_format;
@@ -363,6 +364,7 @@ static u32 mock_dp_ctrl_last_bw = 0U;
 static u32 mock_dp_ctrl_last_lanes = 0U;
 static bool mock_flush_enter_fail = false;
 static u32 mock_dp2x_rc = 0U;
+static u32 mock_dp2x_normal_err = 0U;
 static u32 mock_dp2x_fake_err = 0U;
 static u32 mock_hdmi_obs_gen = 0U;
 static u32 mock_hdmi_begin_calls = 0U;
@@ -449,6 +451,7 @@ static void reset_mock(struct nv_rs_kms_device *dev) {
     mock_dp_ctrl_last_lanes = 0U;
     mock_flush_enter_fail = false;
     mock_dp2x_rc = 0U;
+    mock_dp2x_normal_err = 0U;
     mock_dp2x_fake_err = 0U;
     mock_kzalloc_fail = false;
     mock_hdmi_obs_gen = 0U;
@@ -685,6 +688,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
                 (ctrl_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U;
             if (!is_fake && mock_dp2x_rc != 0U)
                 return mock_dp2x_rc;
+            if (!is_fake && mock_dp2x_normal_err != 0U)
+                memcpy(p + 0x14, &mock_dp2x_normal_err, 4);
             if (is_fake && mock_dp2x_fake_err != 0U)
                 memcpy(p + 0x14, &mock_dp2x_fake_err, 4);
         }
@@ -1295,10 +1300,22 @@ int main(void) {
     mock_dpms_attr = 0;
     mock_main_link_powerdown_rc = 0x1fU;
     assert(send_dpms(&mf, EDP, 3) == 0);
-    assert(mock_dpms_attr == 3);
+    assert(mock_dpms_attr == 3 && (dev.dp_link_down_mask & EDP) != 0U);
+
+    /* Repeated eDP OFF while panel power rail is still on but DPCD is already D3:
+     * skips 0x600 write and succeeds even if redundant MAIN_LINK_CTRL(POWERDOWN) fails. */
+    dev.dp_link_down_mask &= ~EDP;
+    mock_dpms_attr = 3;
+    mock_dpcd_600_wr_attempts = 0U;
+    mock_edp_data = NV0073_DP_GET_EDP_DATA_PANEL_POWER_ON |
+                    NV0073_DP_GET_EDP_DATA_DPCD_POWER_STATE_D3;
+    assert(send_dpms(&mf, EDP, 3) == 0);
+    assert(mock_dpcd_600_wr_attempts == 0U && mock_dpms_attr == 3);
+    assert((dev.dp_link_down_mask & EDP) != 0U);
 
     dev.dp_link_down_mask &= ~EDP;
     mock_dpms_attr = 0;
+    mock_edp_data = 0U;
     mock_edp_data_rc = 0x1fU;
     assert(send_dpms(&mf, EDP, 3) == -EIO);
     assert(mock_dpcd_600_wr_attempts == 0U);
@@ -1630,6 +1647,42 @@ int main(void) {
                 idx_fx = i;
         }
         assert(fake_stages == 4U);
+        assert(idx_fe < idx_real && idx_real < idx_fake_first && idx_fake_last < idx_fx && idx_fx < 999U);
+    }
+    assert_all_locks_released(&dev, &mf);
+
+    /*    7h. Separate normal-stage UHBR reply-error test (st == 0, reply err != 0):
+     *        normal DP2X stages MUST reject non-zero reply err even when RM status is 0,
+     *        then run all 4 fake stages before the first flush exit. */
+    mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+    mock_dpms_attr = 3;
+    mock_dp2x_rc = 0U;
+    mock_dp2x_normal_err = 0x1U;
+    mock_dp2x_fake_err = 0x1U;
+    ev_n = 0U;
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    {
+        u32 idx_fe = 999U, idx_real = 999U, idx_fake_first = 999U, idx_fake_last = 0U, idx_fx = 999U;
+        u32 normal_stages = 0U, fake_stages = 0U;
+        for (u32 i = 0U; i < ev_n; i++) {
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 1U && idx_fe == 999U)
+                idx_fe = i;
+            if (evs[i].cmd == NV0073_CMD_DP2X_LINK_TRAINING_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U) {
+                idx_real = i;
+                normal_stages++;
+            }
+            if (evs[i].cmd == NV0073_CMD_DP2X_LINK_TRAINING_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U) {
+                if (idx_fake_first == 999U)
+                    idx_fake_first = i;
+                idx_fake_last = i;
+                fake_stages++;
+            }
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U && idx_fx == 999U)
+                idx_fx = i;
+        }
+        assert(normal_stages == 2U && fake_stages == 4U);
         assert(idx_fe < idx_real && idx_real < idx_fake_first && idx_fake_last < idx_fx && idx_fx < 999U);
     }
     assert_all_locks_released(&dev, &mf);
@@ -2164,6 +2217,108 @@ int main(void) {
     assert(mock_dpcd_600_wr_attempts == 0U);
     assert_all_locks_released(&dev, &mf);
 
+    /*     10e. Modeset abort after waking a DPMS-OFF sink restores D3/eDP sleep via
+     *          dsc_teardown_sleep_mask + kms_dp_record_rollback_cleanup(), retains retry
+     *          on D3 failure, skips sleep restore when another head owns the display, and
+     *          handles post-training commit aborts by re-arming dp_link_down_mask unless
+     *          disconnected. */
+    {
+        struct nv_rs_kms_mode_timings m = {
+            .pixel_clock_khz = 148500U, .hdisplay = 1920U, .htotal = 2200U,
+            .vdisplay = 1080U, .vtotal = 1125U,
+        };
+        struct nv_rs_dp_dsc_plan plan;
+
+        /* 10e-1: Failed uncompressed SST modeset training on DPMS-OFF DP sink restores D3. */
+        reset_device(&dev, &mf, DP, DP2, EDP);
+        reset_mock(&dev);
+        seed_sink(&dev, DP);
+        assert(send_dpms(&mf, DP, 3) == 0);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        mock_dp_ctrl_rc = 0x1fU;
+        memset(&plan, 0, sizeof(plan));
+        mutex_lock(&dev.commit_lock);
+        assert(!kms_train_dp_link_gsp(&dev, DP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                      &m, 148500000ULL, false, false, &plan));
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+        assert((dev.dsc_teardown_sleep_mask & DP) != 0U);
+        assert((kms_dp_pending_dsc_mask(&dev) & DP) != 0U);
+        kms_dp_record_rollback_cleanup(&dev, &dev.heads[0], DP);
+        mutex_unlock(&dev.commit_lock);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        assert((dev.dp_link_down_mask & DP) != 0U);
+        assert(dev.dsc_teardown_sleep_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
+
+        /* 10e-2: Failed uncompressed SST modeset training on DPMS-OFF eDP restores D3 + POWERDOWN. */
+        seed_sink(&dev, EDP);
+        assert(send_dpms(&mf, EDP, 3) == 0);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        ev_n = 0U;
+        mutex_lock(&dev.commit_lock);
+        assert(!kms_train_dp_link_gsp(&dev, EDP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                      &m, 148500000ULL, false, false, &plan));
+        assert((dev.dsc_teardown_sleep_mask & EDP) != 0U);
+        kms_dp_record_rollback_cleanup(&dev, &dev.heads[0], EDP);
+        mutex_unlock(&dev.commit_lock);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        assert(find_ev(NV0073_CMD_DP_MAIN_LINK_CTRL, EDP, 0U, 0U, 0U) >= 0);
+        assert(dev.dsc_teardown_sleep_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
+
+        /* 10e-3: Failed D3 sleep restore during rollback retains retry obligation until retry succeeds. */
+        mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+        mock_dpcd_600_wr_fail_d3 = true;
+        mutex_lock(&dev.commit_lock);
+        assert(!kms_train_dp_link_gsp(&dev, DP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                      &m, 148500000ULL, false, false, &plan));
+        kms_dp_record_rollback_cleanup(&dev, &dev.heads[0], DP);
+        mutex_unlock(&dev.commit_lock);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+        assert((dev.dsc_teardown_sleep_mask & DP) != 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & DP) != 0U);
+        mock_dpcd_600_wr_fail_d3 = false;
+        assert(kms_dp_teardown_dsc_gsp(&dev, DP) == true);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        assert(dev.dsc_teardown_sleep_mask == 0U);
+
+        /* 10e-4: Rollback skips sleep restore when another active head owns the display. */
+        dev.heads[0].hw_pending_cleanup_dpy_mask = DP;
+        dev.heads[1].hw_active = true;
+        dev.heads[1].hw_dpy_id = DP;
+        mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D0_NORMAL;
+        kms_dp_mark_sleep_restore(&dev, DP, false);
+        assert((dev.dsc_teardown_sleep_mask & DP) != 0U);
+        kms_dp_record_rollback_cleanup(&dev, &dev.heads[0], DP);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & DP) == 0U);
+        dev.heads[1].hw_active = false;
+        dev.heads[1].hw_dpy_id = 0U;
+        dev.dsc_teardown_sleep_mask = 0U;
+
+        /* 10e-5: Post-training commit abort re-arms dp_link_down_mask and restores D3;
+         *        disconnected sinks never get re-armed. */
+        mock_dp_ctrl_rc = 0U;
+        mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+        kms_dp_link_down_set(&dev, DP);
+        mutex_lock(&dev.commit_lock);
+        assert(kms_train_dp_link_gsp(&dev, DP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                     &m, 148500000ULL, false, false, &plan));
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
+        assert((dev.dp_link_down_mask & DP) == 0U);
+        kms_dp_mark_sleep_restore(&dev, DP, true);
+        assert((dev.dp_link_down_mask & DP) != 0U && (dev.dsc_teardown_sleep_mask & DP) != 0U);
+        kms_dp_record_rollback_cleanup(&dev, &dev.heads[0], DP);
+        mutex_unlock(&dev.commit_lock);
+        assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D3_PWRDWN);
+        assert((dev.dp_link_down_mask & DP) != 0U && dev.dsc_teardown_sleep_mask == 0U);
+
+        kms_dp_link_down_clear(&dev, DP);
+        dev.dsc_disconnected_mask |= DP;
+        kms_dp_mark_sleep_restore(&dev, DP, true);
+        assert((dev.dp_link_down_mask & DP) == 0U && (dev.dsc_teardown_sleep_mask & DP) == 0U);
+        dev.dsc_disconnected_mask &= ~DP;
+        assert_all_locks_released(&dev, &mf);
+    }
+
     /* 11. Non-DP (HDMI) routing, DP++ signal-protocol classification, removing device,
      *     and multi-bit displayId guards. */
     {
@@ -2321,17 +2476,21 @@ class ModesetDpDpmsTests(unittest.TestCase):
                 "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{",
             ),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked("),
+            extract_function(source, "static void kms_dp_update_head_cleanup("),
             extract_function(
                 source,
                 "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{",
             ),
             extract_function(source, "static bool kms_dp_is_disconnected("),
             extract_function(source, "static void kms_dp_clear_disconnected("),
+            extract_function(source, "static void kms_dp_mark_sleep_restore("),
             extract_function(source, "static bool kms_dp_wake_if_down_locked("),
             extract_function(source, "static bool kms_dp_restore_sleep_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_teardown_dsc_gsp("),
+            extract_function(source, "static bool kms_dp_dpy_owned_by_other_head("),
+            extract_function(source, "static void kms_dp_record_rollback_cleanup("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
@@ -2339,7 +2498,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static void kms_dp_fake_train_locked("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
-            extract_function(source, "static void kms_dp_prepare_modeset_power_locked("),
+            extract_function(source, "static bool kms_dp_prepare_modeset_power_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
             "static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id, bool connected, u32 gen);",
             extract_function(source, "static bool kms_dp_sor_shared_with_other_dpy_locked("),

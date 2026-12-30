@@ -104,8 +104,12 @@ static bool sequence_ok = true;
 static bool kms_dp_teardown_dsc_locked_ex(struct nv_rs_kms_device *d, u32 dpy, bool restore_sleep) {
     (void)d; assert(restore_sleep); in_sequence(dpy); return sequence_ok;
 }
-static void kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *d, u32 dpy) {
+static bool kms_dp_prepare_modeset_power_locked(struct nv_rs_kms_device *d, u32 dpy) {
     (void)d; (void)dpy;
+    return false;
+}
+static void kms_dp_mark_sleep_restore(struct nv_rs_kms_device *d, u32 dpy, bool rearm) {
+    (void)d; (void)dpy; (void)rearm;
 }
 static bool kms_train_dp_link_locked(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 head, u32 proto,
                                      const struct nv_rs_kms_mode_timings *mode, u64 pclk, bool bpc10,
