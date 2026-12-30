@@ -510,6 +510,11 @@ class RestoreTargetTests(unittest.TestCase):
             with self.subTest(override=override):
                 code, report, _, _ = self.run_restore("nvidia", None, module_loaded=False, override=override, action="check")
                 self.assertEqual((code, self.writes, self.override), (status, 0, override), report["error"])
+        for driver, name in (("missing", "missing"), ("vfio-pci", "vfio-pci"), (None, "None")):
+            with self.subTest(driver=driver):
+                code, report, _, _ = self.run_restore(driver, None, module_loaded=False, action="check")
+                self.assertEqual((code, self.writes, self.smi), (1, 0, 0))
+                self.assertIn(f"is bound to {name}, not the original driver", report["error"])
         # check also knows the marks, and changes nothing when all is well.
         for dirty, helper, status in ((self.target, None, 1), (self.peer, 0, 0), (None, None, 0)):
             with self.subTest(dirty=dirty, helper=helper):

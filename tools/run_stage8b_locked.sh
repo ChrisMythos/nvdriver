@@ -138,13 +138,14 @@ if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
 fi
 
 set +e
+HELLO_RC=0
+# A signal during the load is no reason to start the workload, but the GPU still goes back below.
 # Like to_end, but a signal ends the workload.
-(trap : INT TERM HUP; sudo timeout -k 5 30 python3 tools/rmapi_namespace_launcher.py \
+[ -n "$STOP" ] || (trap : INT TERM HUP; sudo timeout -k 5 30 python3 tools/rmapi_namespace_launcher.py \
     --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
     --bdf "0=$BDF" \
     --strace-out "$STRACE_OUT" \
-    -- target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"; exit $?)
-HELLO_RC=$?
+    -- target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"; exit $?) || HELLO_RC=$?
 echo "HELLO_RC=$HELLO_RC"
 teardown_nvidia_rs
 TEARDOWN_RC=$?

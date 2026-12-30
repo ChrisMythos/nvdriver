@@ -828,8 +828,9 @@ class RunStage8bTests(unittest.TestCase):
     LOADS, UNLOADS = [f"insmod {HELPER}", f"insmod {CORE}"], [f"rmmod {CORE}", f"rmmod {HELPER}"]
 
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
-                   dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_restore="",
-                   at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False, override="") -> tuple[subprocess.CompletedProcess, list[str]]:
+                   dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_load="", at_restore="",
+                   at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False, override="",
+                   driver="nvidia") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
@@ -840,7 +841,7 @@ class RunStage8bTests(unittest.TestCase):
         `group SIGNAL` to signal the whole process group of the run, like a terminal does. `at_probe` is when the teardown
         asks dma_retention.py, `at_filter` and `at_verdict` when awk reads the kernel log after it. In `sudo` there is also
         `look` for whether the lock is "busy" or "free" (self.lock). `probe_fails`: dma_retention.py says "free" and fails.
-        `override`: the GPU is with nvidia and has this driver_override, afterwards in self.override.
+        `override`: the driver_override of the GPU, afterwards in self.override. `driver` has the GPU before the run.
         self.mark tells whether the GPU is marked after, and then self.restore what the real gpu_binding.py restore said
         when somebody ran it by hand, and self.writes what that wrote."""
         with tempfile.TemporaryDirectory() as td:
@@ -853,9 +854,9 @@ class RunStage8bTests(unittest.TestCase):
                 path.mkdir(parents=True)
             (device / "vendor").write_text("0x10de\n")
             (device / "class").write_text("0x030200\n")
+            (drivers / driver).mkdir(exist_ok=True)
+            (device / "driver").symlink_to(drivers / driver)
             if override:
-                (drivers / "nvidia").mkdir()
-                (device / "driver").symlink_to(drivers / "nvidia")
                 (device / "driver_override").write_text(override + "\n")
             for ko in {self.CORE, self.HELPER} - {missing}:
                 (root / "kernel-open" / f"{ko}.ko").touch()
@@ -908,6 +909,7 @@ case "$1 $name" in
 "dmesg ") cat '{root}/log' ;;
 "insmod nvidia_rs_dma_retention.ko") mkdir -p '{helper}/holders'; echo 0 > '{helper}/refcnt' ;;
 "insmod nvidia_rs.ko")
+    {at_load or ':'}
     case '{rival}' in first|late) mkdir '{gpu}'; [ '{rival}' = late ] || mkdir '{module}'; exit 1 ;; esac
     mkdir '{module}' '{helper}/holders/nvidia_rs'; echo 1 > '{helper}/refcnt' ;;
 "rm {mark.name}") rm '{mark}' ;;
@@ -916,7 +918,7 @@ case "$1 $name" in
     [ "$5" = --lock-held ] || exit 9
     case "$3" in
     check) shift 2; exec python3 '{root}/check.py' "$@" ;;
-    release) {at_release or ':'} ;;
+    release) {at_release or ':'}; [ "$3" = '{refused}' ] || rm '{device}/driver' ;;
     restore) [ "$6" = --after-teardown ] || exit 9; {at_restore or ':'}; rm '{mark}' ;;
     esac
     [ "$3" != '{refused}' ] || exit 1 ;;
@@ -1014,7 +1016,7 @@ esac
         for options, calls_want in (
                 ({"missing": self.HELPER}, []), ({"missing": self.CORE}, []),
                 ({"claim": "before", "helper_there": True}, [self.CHECK]), ({"rival": "before"}, [self.CHECK]),
-                ({"override": "vfio-pci"}, [self.CHECK]), ({"override": "nvidia "}, [self.CHECK]),
+                ({"driver": "vfio-pci"}, [self.CHECK]), ({"override": "vfio-pci"}, [self.CHECK]), ({"override": "nvidia "}, [self.CHECK]),
                 ({"dirty": "mark"}, [self.CHECK]), ({"dirty": boot}, [self.CHECK]), ({"lock_busy": True}, [])):
             with self.subTest(options=options):
                 proc, calls = self.run_script(self.NOTE, **options)
@@ -1068,6 +1070,14 @@ esac
                 self.assertEqual(calls.count(self.RESTORE), 1)
                 # Nothing is loaded any more after a signal during the release.
                 self.assertEqual(len([c for c in calls if c.startswith(("insmod", "rmmod"))]), 0 if step == "at_release" else 4)
+
+    def test_signal_during_the_load_skips_the_workload_but_not_the_restore(self) -> None:
+        proc, calls = self.run_script(self.NOTE, at_load="group TERM; sleep 0.1")
+        self.assertEqual((proc.returncode, self.mark), (143, False), proc.stdout + proc.stderr)
+        self.assertFalse([c for c in calls if c.startswith("timeout -k")])
+        self.assertEqual([c.split(".ko")[0].replace("kernel-open/", "") for c in calls if c.startswith(("insmod", "rmmod"))],
+                         self.LOADS + self.UNLOADS)
+        self.assertEqual(calls.count(self.RESTORE), 1)
 
     def test_signal_does_not_replace_a_missing_confirmation(self) -> None:
         for lines, options in ((self.NOTE, {"at_probe": "group TERM", "probe_fails": True}), ("", {"at_filter": "group TERM"}),

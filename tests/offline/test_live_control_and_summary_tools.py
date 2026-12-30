@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -249,14 +250,20 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
     def test_run_live_control_loads_the_helper_first_and_leaves_one_that_was_there(self):
         runner = _load("run_live_control", "tools/run_live_control.py")
         core, helper = "nvidia_rs", "nvidia_rs_dma_retention"
-        for there, refused, want in (  # nothing else fails here, so only a refusal can fail the run
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        for there, refused, want, *more in (  # nothing else fails here, so only a refusal can fail the run
                 (False, "", ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper]),
                 (True, "", ["insmod " + core, "rmmod " + core]),
                 (False, "insmod " + helper, ["insmod " + helper]),
                 (False, "insmod " + core, ["insmod " + helper, "insmod " + core, "rmmod " + helper]),
                 (False, "rmmod " + core, ["insmod " + helper, "insmod " + core, "rmmod " + core]),
-                (False, "rmmod " + helper, ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper])):
-            with self.subTest(there=there, refused=refused), tempfile.TemporaryDirectory() as tmp:
+                (False, "rmmod " + helper, ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper]),
+                # Ctrl-C right after the kernel took the helper: it is known to be loaded and goes again.
+                (False, "", ["insmod " + helper, "insmod " + core, "rmmod " + core, "rmmod " + helper], "KeyboardInterrupt"),
+                # nvidia_rs leaves a claim behind in a helper that this run does not unload.
+                (True, "", ["insmod " + core, "rmmod " + core], f"the state of {helper} is retained after the run")):
+            error = more[0] if more else None
+            with self.subTest(there=there, refused=refused, error=error), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "kernel-open").mkdir()
                 for ko in (core, helper):
@@ -269,10 +276,11 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 (sysfs / "class/misc/nvidia-rsctl/dev").write_text("10:42\n")
                 (sysfs / "module").mkdir()
                 if there:
-                    (sysfs / "module" / helper).mkdir()
+                    (sysfs / "module" / helper / "holders").mkdir(parents=True)
+                    (sysfs / "module" / helper / "refcnt").write_text("0\n")
                 calls = []
 
-                def fake_run(cmd, *, _calls=calls, _refused=refused, _sysfs=sysfs, **_kwargs):
+                def fake_run(cmd, *, _calls=calls, _refused=refused, _sysfs=sysfs, _error=error, **_kwargs):
                     if cmd[0] not in ("insmod", "rmmod"):
                         return subprocess.CompletedProcess(cmd, 0, "{}", "")  # a probe that passes
                     _calls.append(f"{cmd[0]} {Path(cmd[1]).stem}")
@@ -282,8 +290,12 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     if cmd[0] == "insmod":
                         params.mkdir(parents=True)
                         (params / "pci_target").write_text("\n")
+                        if _error == "KeyboardInterrupt" and len(_calls) == 1:
+                            signal.raise_signal(signal.SIGINT)
                     else:
                         shutil.rmtree(params.parent)
+                        if _error and "retained" in _error:
+                            (_sysfs / "module" / helper / "refcnt").write_text("1\n")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
                 with (
@@ -299,12 +311,31 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 ):
                     status = runner.main()
                 report = json.loads(output.getvalue())
-                self.assertEqual((status, report["passed"]), (int(bool(refused)), not refused), report)
+                failed = bool(refused or error)
+                self.assertEqual((status, report["passed"]), (int(failed), not failed), report)
+                if error:
+                    self.assertEqual(report["error"], error)
                 self.assertEqual(calls, want)
                 self.assertEqual(report["helper_already_loaded"], there)
                 self.assertEqual(report["helper_file_sha256"], hashlib.sha256(helper.encode()).hexdigest())
                 self.assertEqual([r["exit_code"] for r in report["runs"] if r["command"] in ("insmod", "rmmod")],
                                  [int(c == refused) for c in want])
+
+    def test_run_live_control_refuses_a_claim_before_loading_any(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        for count, state in (("1", "retained"), ("?", "unknown")):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "kernel-open").mkdir()
+                for ko in ("nvidia_rs.ko", "nvidia_rs_dma_retention.ko"):
+                    (root / "kernel-open" / ko).touch()
+                (root / "sys/module/nvidia_rs_dma_retention/holders").mkdir(parents=True)
+                (root / "sys/module/nvidia_rs_dma_retention/refcnt").write_text(f"{count}\n")
+                with (mock.patch.object(runner, "R", root), mock.patch.object(runner, "SYS", root / "sys"),
+                      mock.patch.object(runner.os, "geteuid", return_value=0),
+                      mock.patch.object(runner.subprocess, "run", side_effect=AssertionError("nothing may run")),
+                      self.assertRaisesRegex(SystemExit, f"nvidia_rs_dma_retention is {state}")):
+                    runner.main()
 
     def test_run_live_control_refuses_a_missing_module_before_loading_any(self):
         runner = _load("run_live_control", "tools/run_live_control.py")

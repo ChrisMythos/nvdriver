@@ -50,6 +50,9 @@ def run():
             raise SystemExit(f'Missing built kernel module: {ko}')
     if module_sys.exists():
         raise SystemExit('Refusing to replace an already loaded module')
+    helper_sys = SYS / 'module' / dma_retention.NAME
+    if (state := dma_retention.state(helper_sys)) != 'free':
+        raise SystemExit(f'The state of {dma_retention.NAME} is {state}: it may hold a retained PCI claim; reboot first')
     compat_bin = R / 'target/compat32-rust-driver'
     if not compat_bin.is_file():
         raise SystemExit(f'Missing compat32 test binary: {compat_bin}')
@@ -67,6 +70,10 @@ def run():
         'pci_before': before,
     }
 
+    def fail(reason):
+        nonlocal failure
+        failure = f'{failure}; {reason}' if failure else reason
+
     def insmod(ko):
         r = subprocess.run(
             ['insmod', str(ko), *(['pci_target='] if ko == module else [])],
@@ -79,7 +86,6 @@ def run():
         r.check_returncode()
 
     def rmmod(name):
-        nonlocal failure
         try:
             r = subprocess.run(
                 ['rmmod', name],
@@ -91,11 +97,12 @@ def run():
             runs.append({'command': 'rmmod', 'module': name, 'exit_code': r.returncode, 'stderr': r.stderr})
         except (OSError, subprocess.TimeoutExpired) as e:
             runs.append({'command': 'rmmod', 'module': name, 'exit_code': -1, 'stderr': str(e)})
-            failure = f'{failure}; rmmod failed: {e}' if failure else f'rmmod failed: {e}'
+            fail(f'rmmod failed: {e}')
         return runs[-1]['exit_code'] == 0
 
     try:
-        dma_retention.load(module, insmod, loaded, SYS)
+        with gpu_binding.no_interrupt():  # Ctrl-C waits until `loaded` says what is loaded
+            dma_retention.load(module, insmod, loaded, SYS)
         pci_target = (module_sys / 'parameters/pci_target').read_text(encoding='utf-8').strip()
         report['pci_target'] = pci_target
         if pci_target != '':
@@ -146,8 +153,9 @@ def run():
                 out_path.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
             r.check_returncode()
     except BaseException as e:
-        failure = str(e)
-    finally:
+        failure = str(e) or type(e).__name__
+    # Ctrl-C waits until everything is cleaned up and reported.
+    with gpu_binding.no_interrupt():
         if staging is not None:
             try:
                 try:
@@ -158,9 +166,11 @@ def run():
                 finally:
                     staging.cleanup()
             except OSError as e:
-                cleanup_failure = f'could not remove staged {CONTROL_NODE}: {e}'
-                failure = f'{failure}; {cleanup_failure}' if failure else cleanup_failure
+                fail(f'could not remove staged {CONTROL_NODE}: {e}')
         dma_retention.unload(loaded, rmmod)
+        # Also for a helper that was there before, which is not in `loaded`.
+        if (state := dma_retention.state(helper_sys)) != 'free':
+            fail(f'the state of {dma_retention.NAME} is {state} after the run')
         report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
         report['passed'] = (
             failure is None
@@ -168,7 +178,7 @@ def run():
             and report['module_unloaded']
             and report['pci_before'] == report['pci_after']
         )
-    print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2))
     return 0 if report['passed'] else 1
 
 

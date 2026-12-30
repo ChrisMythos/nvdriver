@@ -2,7 +2,7 @@
 """Release one NVIDIA GPU from the original driver and restore it afterwards.
 
   status                 record every NVIDIA display function and its driver
-  check <bdf>            change nothing, but refuse when the GPU could not be released or not go back to `nvidia`
+  check <bdf>            change nothing, but refuse a GPU that `nvidia` does not have or could not get back
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
   restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
   restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
@@ -276,11 +276,17 @@ def write(path, text):
         handle.write(text)
 
 
-def release(bdf, report):
-    check_no_d_state()
+def with_stock(bdf):
+    """The bindings, or a refusal when the GPU is not there or not with the original driver."""
     before = functions()
     if before.get(bdf) != "nvidia":
-        raise SystemExit(f"{bdf} is bound to {before.get(bdf)}, not the original driver")
+        raise SystemExit(f"{bdf} is bound to {before.get(bdf, 'missing')}, not the original driver")
+    return before
+
+
+def release(bdf, report):
+    check_no_d_state()
+    before = with_stock(bdf)
     refuse_replacement()
     row = smi_row(bdf)
     if row is None:
@@ -466,8 +472,9 @@ def main(argv=None):
             if arguments.action in ("check", "cycle"):  # before the release: the GPU could not go back
                 refuse_replacement()
                 refuse_claim()
-            if arguments.action == "check":  # cycle clears it
-                refuse_override(bdf)
+            if arguments.action == "check":
+                with_stock(bdf)
+                refuse_override(bdf)  # cycle clears it
             if arguments.action in ("release", "cycle"):
                 release(bdf, report)
             if len(arguments.bdf) > 1:
