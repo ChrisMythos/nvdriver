@@ -24,6 +24,7 @@ MODINFO=${RELOAD_MODINFO:-modinfo}
 READELF=${RELOAD_READELF:-readelf}
 DMESG=${RELOAD_DMESG:-dmesg}
 UPTIME=${RELOAD_UPTIME:-/proc/uptime}
+MODULES=${RELOAD_MODULES:-/proc/modules}
 BIG_PCT=${RELOAD_BIG_PCT:-90}
 PY=${RELOAD_PY:-python3}
 TMP=${RELOAD_TMP:-/tmp/reload$$}
@@ -187,8 +188,9 @@ pin_state() {
 }
 
 # An opened GPU pins nvidia_rs (DMA ownership) until it is unbound, so the caller unbinds first.
+# nvidia_rs imports from nvidia_rs_dma_retention, which cannot go before it and stays loaded for the next insmod.
 unload() {
-    for m in $(awk '$1 ~ /^nvidia_rs_/ { print $1 }' /proc/modules 2>/dev/null); do
+    for m in $(awk '$1 ~ /^nvidia_rs_/ && $1 != "nvidia_rs_dma_retention" { print $1 }' "$MODULES" 2>/dev/null); do
         "$RMMOD" "$m" || return
     done
     "$RMMOD" nvidia_rs && return

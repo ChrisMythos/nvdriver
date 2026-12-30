@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Safely reload Stage 1 live desktop stack:
-#   nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko
+#   nvidia_rs_dma_retention.ko + nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko
 # for the installed driver release (tools/desktop_release.sh: 580.x or a compiled-in driver profile's release such as
 # 615.71.09; NV_RS_DRIVER_VERSION overrides). For a driver profile build the bridge with
 # `make modeset-bridge NV_RS_MODESET_RELEASE=<release>`.
@@ -62,7 +62,7 @@ STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 # desktop lock is held until the trap has run.
 # Set the path before installing the trap: even early failures must ignore an inherited cleanup path.
 trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")" \
-    "${NV_RS_RUNNING_BRIDGE}.new"
+    "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_dma_retention.ko")" "${NV_RS_RUNNING_BRIDGE}.new"
     rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 stage_module() { # stage_module SRC [NAME]: prints the private copy's path (NAME, else SRC's); fails when SRC is
     # missing or cannot be copied
@@ -97,6 +97,22 @@ else
     RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
 fi
 BRIDGE_KO="$(stage_module "${BRIDGE_SRC}")" || exit 1
+# nvidia_rs.ko imports from nvidia_rs_dma_retention.ko, which comes from the same place, and insmod by path resolves no
+# dependencies. A core from before that module (installed, or kept beside it) needs none: HELPER_KO is empty then.
+RS_DEPENDS="$(modinfo -F depends "${RS_KO}")" || {
+    echo "error: cannot read what ${RS_KO} depends on; nothing was replaced or torn down" >&2
+    exit 1
+}
+HELPER_KO=""
+case ",${RS_DEPENDS}," in
+    *,nvidia_rs_dma_retention,*)
+        HELPER_SRC="${MOD_DIR}/nvidia_rs_dma_retention.ko"
+        if [ -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]; then
+            HELPER_SRC="${REPO_ROOT}/kernel-open/nvidia_rs_dma_retention.ko"
+        fi
+        HELPER_KO="$(stage_module "${HELPER_SRC}")" || exit 1
+        ;;
+esac
 # A teardown that fails while the old nvidia_rs.ko is still loaded restores the removed bridge on that old core, which
 # the bridge this reload installs need not load against: the installed bridge, the one the running core was loaded
 # with (by the boot hook or the previous reload), is kept for that case.
@@ -420,6 +436,31 @@ fi
 # repository build when present, else the installed one): the copies this reload installs and loads must load
 # together, or a new bridge beside an older core would be installed, and refused at the load after the teardown.
 nv_rs_check_module_pair "${BRIDGE_KO}" "${RS_KO}" "the modeset bridge and nvidia_rs.ko this reload installs" || exit 1
+if [ -n "${HELPER_KO}" ]; then
+    nv_rs_check_module_pair "${RS_KO}" "${HELPER_KO}" \
+        "the nvidia_rs.ko and nvidia_rs_dma_retention.ko this reload installs" || exit 1
+    # The helper is installed before the core and the bridge. When their publication fails or is cut off, the installed
+    # core stays with the new helper, so it has to load against that one too.
+    if [ -f "${MOD_DIR}/nvidia_rs.ko" ] && ! cmp -s -- "${HELPER_KO}" "${MOD_DIR}/nvidia_rs_dma_retention.ko" &&
+        ! nv_rs_check_module_pair "${MOD_DIR}/nvidia_rs.ko" "${HELPER_KO}" \
+            "the installed nvidia_rs.ko and the nvidia_rs_dma_retention.ko this reload installs"; then
+        echo "       install the whole set with tools/install_desktop_boot.sh, then run the reload again" >&2
+        exit 1
+    fi
+fi
+# The loaded helper is replaced once the old core is gone. It stays while it holds a retained PCI claim (a GPU whose DMA
+# was not confirmed stopped), which ends with a reboot: refused here, before the teardown.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+    HELPER_USERS=()
+    if [ -d /sys/module/nvidia_rs ]; then HELPER_USERS=(nvidia_rs); fi
+    HELPER_STATE="$(python3 -I "${REPO_ROOT}/tools/dma_retention.py" /sys/module/nvidia_rs_dma_retention \
+        "${HELPER_USERS[@]}")" || HELPER_STATE=unknown
+    if [ "${HELPER_STATE}" != free ]; then
+        echo "error: the state of the loaded nvidia_rs_dma_retention is ${HELPER_STATE}: it may hold a retained PCI" \
+            "claim, and the new nvidia_rs could not take that GPU. Reboot first; nothing was replaced or torn down" >&2
+        exit 1
+    fi
+fi
 # The Stage 2 entry loads the installed nvidia_rs_modeset.ko on the core this reload installs, and a load that
 # fails after the teardown puts a running Stage 2 back on it: a core that lacks what that module imports (a base
 # artifact installed over a newer Stage 2) is refused too.
@@ -440,8 +481,10 @@ fi
 
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
+REPLACEMENTS=("${RS_KO}" "${BRIDGE_KO}")
+if [ -n "${HELPER_KO}" ]; then REPLACEMENTS+=("${HELPER_KO}"); fi
 SIGN_TARGETS=()
-for ko in "${RS_KO}" "${BRIDGE_KO}"; do
+for ko in "${REPLACEMENTS[@]}"; do
     if ! module_matches_mok "${ko}"; then
         SIGN_TARGETS+=("${ko}")
     fi
@@ -482,7 +525,7 @@ if [ "${#SIGN_TARGETS[@]}" -gt 0 ]; then
     echo "=== Signing required Stage 1 modules ==="
     nv_rs_sign_modules "${REPO_ROOT}" "${SIGN_TARGETS[@]}"
 fi
-for ko in "${RS_KO}" "${BRIDGE_KO}"; do
+for ko in "${REPLACEMENTS[@]}"; do
     if [ "${VERIFY_SIGNATURES}" -eq 1 ] && ! module_matches_mok "${ko}"; then
         echo "error: module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${ko}" >&2
         exit 1
@@ -535,6 +578,10 @@ install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bri
 # either would refuse, and reports the pair apart instead.
 core_goes_with_installed() { # core_goes_with_installed BRIDGE CORE: PAIRS for nv_rs_publish_pair
     nv_rs_core_goes_with "$1" "$2" || return $?
+    # the helper is in place already
+    if [ -n "${HELPER_KO}" ]; then
+        nv_rs_core_goes_with "$2" "${HELPER_KO}" || return $?
+    fi
     # the Stage 2 entry also loads the installed nvidia_rs_modeset.ko and nvidia_rs_drm.ko on the core, and DRM
     # imports from both
     if [ -n "${STAGE2_MODESET_KO}" ]; then
@@ -544,16 +591,26 @@ core_goes_with_installed() { # core_goes_with_installed BRIDGE CORE: PAIRS for n
         fi
     fi
 }
+if [ -n "${HELPER_KO}" ]; then
+    install -m 0644 "${HELPER_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_dma_retention.ko")"
+    if ! nv_rs_publish "${MOD_DIR}/nvidia_rs_dma_retention.ko" 0644; then
+        echo "error: cannot rename the new modules into ${MOD_DIR}; nothing was replaced or torn down" >&2
+        exit 1
+    fi
+fi
 PUBLISHED=0
 nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644 core_goes_with_installed ||
     PUBLISHED=$?
+if [ "${PUBLISHED}" -ne 0 ] && [ -n "${HELPER_KO}" ]; then
+    echo "note: the new nvidia_rs_dma_retention.ko is in ${MOD_DIR}; the nvidia_rs.ko there loads against it too" >&2
+fi
 if [ "${PUBLISHED}" -eq 1 ]; then
     echo "error: cannot rename the new modules into ${MOD_DIR}; the installed nvidia_rs.ko and bridge are a pair" \
         "and nothing was torn down" >&2
     exit 1
 elif [ "${PUBLISHED}" -eq 3 ]; then
-    echo "error: cannot check which nvidia_rs.ko in ${MOD_DIR} goes with the installed bridge (above); nothing was" \
-        "replaced or torn down" >&2
+    echo "error: cannot check which nvidia_rs.ko in ${MOD_DIR} goes with the installed bridge (above); neither was" \
+        "replaced and nothing was torn down" >&2
     exit 1
 elif [ "${PUBLISHED}" -ne 0 ]; then
     # PAIRS checks the whole set the entries load on the core: the bridge and the Stage 2 modules
@@ -722,6 +779,17 @@ post_load_failed() { # post_load_failed REASON: exits 1
     rollback_teardown "${reason}"
 }
 
+load_helper() { # after the old core is gone: loads the helper this reload installs, in place of one that is loaded
+    [ -n "${HELPER_KO}" ] || return 0
+    # A plain rmmod fails when the teardown left a claim, and then nvidia_rs could not take the GPU again.
+    if [ -d /sys/module/nvidia_rs_dma_retention ] && ! rmmod nvidia_rs_dma_retention; then
+        echo "error: nvidia_rs_dma_retention stays loaded. It holds a PCI claim when DMA of a GPU was not confirmed" \
+            "stopped: reboot" >&2
+        return 1
+    fi
+    insmod "${HELPER_KO}"
+}
+
 load_stage1() { # load_stage1 MODULE: loads one Stage 1 module and its device node, or recovers
     local rc=0
     restore_module "$1" || rc=$?
@@ -799,6 +867,7 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
+load_helper || post_load_failed "loading nvidia_rs_dma_retention failed"
 # uvm_sysfs_compat: libcuda checks /sys/module/nvidia_uvm/initstate before it opens /dev/nvidia-uvm and otherwise
 # asks nvidia-modprobe -u for the stock module (masked above): without it cuInit fails with 999
 insmod "${RS_KO}" \

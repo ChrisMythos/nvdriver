@@ -525,6 +525,8 @@ class ShellTests(unittest.TestCase):
         self.pcidev.mkdir()
         (self.pcidev / "enable").write_text("")
         (self.tmp / "uptime").write_text("123.45 99.0\n")
+        # The modules of the test host do not matter.
+        (self.tmp / "modules").write_text("nvidia_rs 1 1 - Live 0x0\nnvidia_rs_dma_retention 1 1 nvidia_rs, Live 0x0\n")
 
     def tool(self, name, body):
         path = self.tmp / "bin" / name
@@ -559,6 +561,7 @@ class ShellTests(unittest.TestCase):
             "RELOAD_MODINFO": p(self.tmp / "bin/modinfo"), "RELOAD_DMESG": p(self.tmp / "bin/dmesg"),
             "RELOAD_READELF": p(self.tmp / "bin/readelf"), "STUB_NOTEFILE": str(self.notefile),
             "RELOAD_UPTIME": p(self.tmp / "uptime"), "RELOAD_PCIDEV": p(self.pcidev),
+            "RELOAD_MODULES": p(self.tmp / "modules"),
             "REAL_HELPER_DIR": str(HERE), "STUB_LOG": str(self.log), "STUB_DMESG": str(self.dmesg),
             "STUB_HZ_LINE": HZ_LINE, "STUB_SRCFILE": str(self.tmp / "sys/module/nvidia_rs/srcversion"),
             "STUB_DRV": p(self.drv),
@@ -595,6 +598,15 @@ class ShellTests(unittest.TestCase):
             self.assertEqual((out["steps"][unbind], out["steps"][rmmod]), (0, 0), text)
             self.assertLess(text.index(f"RELOAD_LOG step {unbind} rc=0"), text.index(f"RELOAD_LOG step {rmmod} rc=0"))
         self.assertNotIn("Resource temporarily unavailable", text)
+
+    def test_the_helper_that_nvidia_rs_imports_from_stays_loaded(self):
+        # As /proc/modules lists them: the newest first, and the helper cannot go while nvidia_rs is in.
+        (self.tmp / "modules").write_text("nvidia_rs_drm 1 0 - Live 0x0\nnvidia_rs_modeset 1 1 nvidia_rs_drm, Live 0x0\n"
+                                          "nvidia_rs 1 1 nvidia_rs_modeset, Live 0x0\nnvidia_rs_dma_retention 1 1 nvidia_rs, Live 0x0\n")
+        out, text, _ = self.run_script()
+        self.assertIs(out["passed"], True, text)
+        self.assertEqual([line for line in self.log.read_text().splitlines() if line.startswith("rmmod")],
+                         ["rmmod nvidia_rs_drm", "rmmod nvidia_rs_modeset", "rmmod nvidia_rs"] * 2)
 
     def test_refcount_and_holders_are_logged_before_each_rmmod(self):
         (self.tmp / "sys/module/nvidia_rs/holders/nvidia_rs_drm").write_text("")

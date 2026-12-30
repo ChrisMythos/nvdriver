@@ -236,6 +236,7 @@ class PublishPairTests(unittest.TestCase):
         check = source[source.index("core_goes_with_installed() {"):]
         check = check[:check.index("\n}\n")]
         self.assertIn('nv_rs_core_goes_with "$1" "$2"', check)
+        self.assertIn('nv_rs_core_goes_with "$2" "${HELPER_KO}"', check)
         self.assertIn('nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2"', check)
         # nvidia_rs_drm.ko imports from the core and from nvidia_rs_modeset.ko
         self.assertIn('nv_rs_core_goes_with "${STAGE2_DRM_KO}" "$2" "${STAGE2_MODESET_KO}"', check)

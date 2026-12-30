@@ -26,6 +26,33 @@ REPORTS = (
 )
 
 
+class TestAdaTrialModules(unittest.TestCase):
+    def test_the_helper_is_prepared_checked_and_loaded_like_the_core(self):
+        source = SCRIPT.read_text()
+        copy = source.index('cp -f "$REPO/kernel-open/nvidia_rs.ko" "$REPO/kernel-open/nvidia_rs_dma_retention.ko" "$PREP/"')
+        self.assertLess(source.index('rm -f "$PREP/nvidia_rs.ko" "$PREP/nvidia_rs_dma_retention.ko"'), copy)
+        self.assertIn('echo "HELPER_SHA256=$(sha_of "$PREP/nvidia_rs_dma_retention.ko")"', source)
+        steps = [source.index(text) for text in (
+            'cp "$PREP/nvidia_rs.ko" "$PREP/nvidia_rs_dma_retention.ko" "$stage/"',
+            'sha_ok "$HELPER_KO" "$(cfg HELPER_SHA256)" || die',
+            "Type YES to start",
+            'step insmod_helper "$B_INSMOD" insmod "$HELPER_KO"',
+            'finish "insmod nvidia_rs_dma_retention failed',
+            'step insmod "$B_INSMOD" insmod "$KO"')]
+        self.assertEqual(steps, sorted(steps))
+        self.assertRegex(source, r'(?m)^CONFLICTING_MODULES=".* nvidia_rs_dma_retention"$')
+
+    def test_the_worst_case_counts_both_loads(self):
+        source = SCRIPT.read_text()
+        function = re.search(r"(?ms)^worst_case_minutes\(\) \{\n.*?^\}", source).group()
+        budgets = "B_NODES=0 B_FIRST_OPEN=0 B_SMI=0 B_CUDA_BASIC=0 B_PARITY=0 B_PERF=0 PERF_RUNS=0 VULKAN=0 SKIP_PERF=1"
+        for form, gates in (("580", 8), ("615", 7)):
+            minutes = [int(subprocess.run(["bash", "-c", f"TRIAL_FORM={form} {budgets} B_INSMOD={budget}\n{function}\nworst_case_minutes"],
+                                          capture_output=True, text=True, check=True, timeout=SUBPROCESS_TIMEOUT).stdout)
+                       for budget in (0, 600)]
+            self.assertEqual(minutes, [(300 + gates * 70 + 240 + 59) // 60, (300 + gates * 70 + 240 + 59) // 60 + 20])
+
+
 class TestAdaTrialGate(unittest.TestCase):
     def setUp(self):
         isolate_git_env(self)
