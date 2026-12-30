@@ -2045,7 +2045,6 @@ pub type MapUsers<'a> = (&'a [u32], u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stay {
     /// The request named a place, a protection, a display use, or contiguous memory; or it was made without `gtt_evict`.
-    /// Or a memory mapper has mapped it.
     Requested = 1,
     /// Compressed.
     PageKind,
@@ -3394,6 +3393,14 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Whether a kernel write is already handled by the provider in one call
+    /// (including providers that make overlapping DMA unmaps non-destructive).
+    /// Semaphore-surface callers must not multiply a provider's wait/retry work.
+    /// Providers that return transient BUSY_RETRY without handling it use the
+    /// bounded caller retry path instead.
+    fn kernel_write_retries_busy(&self) -> bool {
+        false
+    }
     /// Reads `bytes.len()` bytes from byte `offset` of a page allocation through its kernel
     /// mapping (`memdescGetKernelMapping`), or answers `NOT_SUPPORTED` if unavailable.
     fn kernel_read(
@@ -3472,6 +3479,10 @@ pub trait OsMemory {
     fn read_kernel_callback_ex(&self, _addr: u64) -> Option<(u64, u64)> {
         None
     }
+    fn supports_semsurf_callbacks(&self, _gpu: u32) -> bool {
+        false
+    }
+    fn schedule_semsurf_work(&mut self) {}
     /// Notifies the OS/kernel layer that a kernel callback event registration (`0x78`/`0x7e`)
     /// is being destroyed so queued callbacks for `(client, handle)` can be neutralized/drained.
     fn cancel_kernel_event(&mut self, _gpu: u32, _client: u32, _handle: u32) {}
@@ -4159,7 +4170,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     // Only displaced grants that have never been exposed through their host token.
     promotions: DynVec<(usize, OsToken, Backing), A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
-    /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
+    /// `memory`) and of the binds of it by memory mappers, allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
     dma_refs_disabled: bool,
     /// Per-`objects`-slot cached VA-space root stamp for `Backing::Virtual` and
@@ -4640,6 +4651,16 @@ impl<A: RmAlloc> Table<A> {
     /// Pins a backing referenced by an FD export slot so freeing the source handle does not
     /// release OS pages / VRAM / user-page locks before a peer imports it.
     pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        let pinned = self.pin_bind(gpu, backing);
+        if pinned {
+            self.end_return(backing);
+        }
+        pinned
+    }
+
+    /// [`Self::pin_export`] for a bind of a memory mapper, whose record a return finds: memory that is away still
+    /// returns.
+    pub(super) fn pin_bind(&mut self, gpu: u32, backing: Backing) -> bool {
         #[cfg(test)]
         {
             self.pin_export_calls += 1;
@@ -4652,7 +4673,6 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
-        self.end_return(backing);
         self.video_cache_on_add(gpu, backing);
         true
     }
@@ -4875,7 +4895,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// A new user of `backing` other than the kernel's own pins ends the return of that memory: a system alias, export
     /// or CPU pin may outlive its RM handle.
-    fn end_return(&mut self, backing: Backing) {
+    pub(super) fn end_return(&mut self, backing: Backing) {
         if let Backing::System { pages, .. } = backing {
             self.forget_promotion(|_, token| token == pages);
         }
@@ -5349,7 +5369,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// The first mapped object from note `next` on that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before
     /// it was mapped, took from video memory: the object, its old place, and in `pins` its mappings' pins. Any other user
-    /// it got since then has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
+    /// it got since then, except the binds of a memory mapper, has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
     /// mappings. `next` is then the note after it. None while the number of mappings is not known: one more would keep
     /// pointing to the system pages.
     pub(super) fn select_return(
@@ -5449,16 +5469,6 @@ impl<A: RmAlloc> Table<A> {
         }
         self.video_use[slot] = 1;
         self.touch_video(slot);
-    }
-
-    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
-    /// `pin_export` has already ended its return to video memory.
-    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
-        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
-            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
-                *stamp = 0;
-            }
-        }
     }
 
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
@@ -6924,7 +6934,8 @@ impl<A: RmAlloc> Table<A> {
         Ok(victim)
     }
 
-    fn bump_dma_ref(&mut self, client: u32, handle: u32, delta: i32) {
+    /// Does not end the return of memory that is away.
+    pub(super) fn bump_dma_ref(&mut self, client: u32, handle: u32, delta: i32) {
         if self.dma_refs_disabled || handle == 0 {
             return;
         }
@@ -6938,7 +6949,6 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if delta > 0 {
-            self.touch_video(slot);
             self.dma_refs[slot] = self.dma_refs[slot].saturating_add(1);
         } else {
             self.dma_refs[slot] = self.dma_refs[slot].saturating_sub(1);
@@ -7815,6 +7825,7 @@ impl<A: RmAlloc> Table<A> {
         if m.memory != m.dma {
             self.bump_dma_ref(m.client, m.memory, 1);
         }
+        self.touch_object(m.client, m.memory);
         if m.reserves_va {
             if m.root_stamped {
                 let ext = Extent {
@@ -9443,6 +9454,47 @@ impl<A: RmAlloc> Table<A> {
             &self.scratch.as_slice()[..merged_len],
             region,
         ))
+    }
+    /// True when `region` on `gpu` is completely free for VF admission:
+    /// no scrub hold, no live video objects, export pins, CPU-map pins, live or
+    /// quarantined dynamic BAR1 mappings (after retrying pending unmaps), pinned
+    /// scrub spans, or queued/parked CE scrub spans overlap `region`.
+    /// Settles any scrub fault and collects scrub spans reached by the current
+    /// scrub fence before checking for overlap.
+    #[inline(never)]
+    pub fn video_region_free_for_vf(
+        &mut self,
+        engine: &mut dyn super::channel::Engine,
+        gpu: u32,
+        region: Extent,
+    ) -> bool {
+        if region.base > region.last {
+            return false;
+        }
+        if !self
+            .video_heap_stats_with_base_and_engine(engine, gpu, region)
+            .is_ok_and(|(used, _, _)| used == 0)
+        {
+            return false;
+        }
+        // Settle before collect, matching `scrub_freed_video`: a faulted or held
+        // scrubber must not drop spans via a stale semaphore sample. Keep the hold
+        // check afterwards because `scrub_hold_overflow` survives `clear_video_hold`.
+        if matches!(
+            super::channel::settle_scrub_fault(self, engine, gpu),
+            super::channel::ScrubSettle::Held
+        ) || self.video_held(gpu)
+        {
+            return false;
+        }
+        if let Some(done) = engine.video_scrub_sample(gpu) {
+            self.collect_scrubbed(gpu, done);
+        }
+        !self
+            .scrub_spans
+            .iter()
+            .flatten()
+            .any(|span| span.gpu == gpu && span.base <= region.last && region.base <= span.last)
     }
     /// Calls `each(pid, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
