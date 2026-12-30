@@ -98,6 +98,7 @@
 #include "nv_rs_kms_abi.h"
 #include "nv_rs_surface_valid.h"
 #include "nv_rs_trace_emit.h"
+#include "../nvidia/nv_rs_pci_id.h"
 
 /*
  * RHEL_RELEASE_CODE/RHEL_RELEASE_VERSION only exist on RHEL-family kernels.
@@ -755,6 +756,7 @@ static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) unmap cannot return -EBUSY */
 static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
 {
 	(void)nv_rs_gem_unmap_bar1_wc_until(nv_gem, false, 0);
@@ -1119,6 +1121,7 @@ static int nv_rs_prime_fence_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) prime fence BAR1 unmap cannot return -EBUSY */
 static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem)
 {
 	(void)nv_rs_prime_fence_unmap_bar1_until(nv_gem, false, 0);
@@ -1220,6 +1223,7 @@ static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 	return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) fbdev BAR1 unmap cannot return -EBUSY */
 static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem)
 {
 	(void)nv_rs_fbdev_unmap_bar1_until(nv_gem, true, false, 0);
@@ -7376,11 +7380,8 @@ static int __init nv_rs_drm_init(void)
 		struct pci_dev *pdev = nv_rs_drm_find_gpu_pci();
 		u32 fallback_id = 0;
 
-		if (pdev) {
-			fallback_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
-				      ((u32)pdev->bus->number << 8) |
-				      (u32)PCI_SLOT(pdev->devfn);
-		}
+		if (pdev)
+			fallback_id = nv_rs_pci_dev_id32(pdev);
 		ret = nv_rs_drm_register_gpu(fallback_id, pdev);
 		if (pdev)
 			pci_dev_put(pdev);
