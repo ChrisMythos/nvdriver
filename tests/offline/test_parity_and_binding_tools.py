@@ -828,7 +828,7 @@ class GpuBindingTests(unittest.TestCase):
 @contextlib.contextmanager
 def kmsg(log: str):
     """/dev/kmsg with the lines of `log`, which are as kernel_log.py prints them, or LOST, SKIPPED or FAILED, or records
-    of BROKEN. The first one has the number 100."""
+    of BROKEN. The first one has the number 100, and AGAIN is that one once more."""
     records = []
     for sequence, line in enumerate(filter(None, log.splitlines()), 100):
         if time_and_text := re.fullmatch(r"\[ *(\d+)\.(\d+)\] (.*)", line):
@@ -838,6 +838,8 @@ def kmsg(log: str):
                            f"{text.removeprefix(kernel_log.USERSPACE)}\n SUBSYSTEM=x y=z\n DEVICE=+pci:0000:0b:00.0\n".encode())
         elif line in ("LOST", "FAILED"):
             records.append(BrokenPipeError() if line == "LOST" else OSError(errno.EIO, "x"))
+        elif line == "AGAIN":
+            records.append(records[0])
         elif line != "SKIPPED":
             records.append((line % sequence).replace("|", "\n").encode())
     with (mock.patch.object(kernel_log.os, "read", side_effect=[*records, BlockingIOError()]),
@@ -880,10 +882,18 @@ class KernelLogTests(unittest.TestCase):
                           ((old, old, "LOST"), [missing]), ((old, old, new, "LOST", newer), [new, missing, newer])):
             with self.subTest(log=log):
                 self.assertEqual(self.said(log, "--after", "101"), want)
-        # A number that comes again is not as documented.
-        records = [f"6,{number},1,-;x\n".encode() for number in (101, 102, 101, 103)]
-        with mock.patch.object(kernel_log.os, "read", side_effect=[*records, BlockingIOError()]):
-            self.assertEqual([record and record.sequence for record in kernel_log.records(0, 101)], [102, None, 101, None, 103])
+        for number in ("-1", "", "x"):
+            with (self.subTest(number=number), self.assertRaises(SystemExit) as refused,
+                  contextlib.redirect_stderr(io.StringIO())):
+                self.said((old, new), "--after", number)
+            self.assertEqual(refused.exception.code, 2)
+        # Numbers have to grow, also where nothing is printed.
+        for log in ((old, "AGAIN"), (old, new, "AGAIN"), (old, new, newer, "AGAIN"), (old, new, "LOST", "AGAIN")):
+            for arguments in ((), ("--last",), ("--after", "100"), ("--after", "101")):
+                with self.subTest(log=log, arguments=arguments), self.assertRaisesRegex(ValueError, "gives record 100 after"):
+                    self.said(log, *arguments)
+        with mock.patch.object(kernel_log.os, "read", side_effect=[b"6,0,1,-;x\n", b"6,1,1,-;y\n", BlockingIOError()]):
+            self.assertEqual([record.sequence for record in kernel_log.records(0, 0)], [1])
 
     def test_a_read_that_fails_is_not_the_end_of_the_log(self) -> None:
         for read, error in (({"side_effect": OSError(errno.EIO, "x")}, OSError), ({"return_value": b""}, EOFError)):
@@ -905,11 +915,11 @@ class RunStage8bTests(unittest.TestCase):
 
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
                    dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_load="", at_restore="",
-                   at_probe="", at_filter="", at_verdict="", probe_fails=False, lock_busy=False, override="",
+                   at_probe="", at_filter="", at_verdict="", at_last="", probe_fails=False, lock_busy=False, override="",
                    driver="nvidia") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log. There
         "LOST" stands for a record that the reader is told was overwritten, "SKIPPED" for one that only its number shows,
-        and "FAILED" for a read that fails.
+        "FAILED" for a read that fails and "AGAIN" for the note of an older run, read once more.
 
         `refused` is an insmod, rmmod or tee that fails, `missing` a module that was not built, `claim` when the helper
         module gets a retained PCI claim ("before" the run or at the "unbind"). `dirty`: "mark" of an earlier run, or
@@ -917,7 +927,7 @@ class RunStage8bTests(unittest.TestCase):
         "first", "late" (so that only the driver of the GPU shows it) or in the "trap" (between the teardown and the exit
         trap). The `at_` options are shell commands, with $mark for the mark, $script for the process of the script and
         `group SIGNAL` to signal the whole process group of the run, like a terminal does. `at_probe` is when the teardown
-        asks dma_retention.py, `at_filter` and `at_verdict` when awk reads the kernel log after it. In `sudo` there is also
+        asks dma_retention.py, `at_last` when the script asks for the number of the newest record, `at_filter` and `at_verdict` when awk reads the kernel log after it. In `sudo` there is also
         `look` for whether the lock is "busy" or "free" (self.lock). `probe_fails`: dma_retention.py says "free" and fails.
         `override`: the driver_override of the GPU, afterwards in self.override. `driver` has the GPU before the run.
         self.mark tells whether the GPU is marked after, and then self.restore what the real gpu_binding.py restore said
@@ -988,7 +998,7 @@ name=${{2##*/}}
     exit 1
 }}
 case "$1 $name" in
-"python3 kernel_log.py") shift 2; exec python3 '{root}/kernel_log.py' "$@" ;;
+"python3 kernel_log.py") if [ "$3" = --last ]; then {at_last or ':'}; fi; shift 2; exec python3 '{root}/kernel_log.py' "$@" ;;
 "insmod nvidia_rs_dma_retention.ko") mkdir -p '{helper}/holders'; echo 0 > '{helper}/refcnt' ;;
 "insmod nvidia_rs.ko")
     {at_load or ':'}
@@ -1064,6 +1074,13 @@ esac
         proc, calls = self.run_script("", bad_start=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(calls, [self.CHECK, "workload", self.LAST])
+        for options in ({"at_baseline": 'echo AGAIN >> "${mark%/run/*}/log"'},
+                        *({"at_last": f"printf '{said}'; exit 0"} for said in ("", "\\n", "garbage\\n", "-1\\n", "7\\n8\\n", " 7\\n"))):
+            with self.subTest(options=options):
+                proc, calls = self.run_script(self.NOTE, **options)
+                self.assertEqual((proc.returncode, self.mark), (1, False), proc.stdout + proc.stderr)
+                self.assertIn("ABORT: cannot establish where the kernel log starts", proc.stdout)
+                self.assertEqual(calls, [self.CHECK, "workload", self.LAST])
 
     def test_helper_module_goes_in_first_and_out_last(self) -> None:
         loads, unloads = self.LOADS, self.UNLOADS
@@ -1206,9 +1223,11 @@ esac
             with self.subTest(broken=broken):
                 proc, calls = self.run_script(f"{self.PROBED}\n{broken}\n{self.REMOVED}")
                 self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (2, False, True), proc.stdout + proc.stderr)
-        # A read that fails ends the run, whatever was read before.
-        proc, calls = self.run_script(f"{self.PROBED}\n{self.REMOVED}\n{self.NOTE}\nFAILED")
-        self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (1, False, True), proc.stdout + proc.stderr)
+        # A read that fails ends the run, whatever was read before, and so does the note of an older run that comes again.
+        for lines in ((self.PROBED, self.REMOVED, self.NOTE, "FAILED"), (self.PROBED, step, "AGAIN", self.REMOVED)):
+            with self.subTest(lines=lines):
+                proc, calls = self.run_script("\n".join(lines))
+                self.assertEqual((proc.returncode, self.RESTORE in calls, self.mark), (1, False, True), proc.stdout + proc.stderr)
         proc, _ = self.run_script("\n".join((other, self.PROBED, other, self.REMOVED, other)))
         self.assertEqual((proc.returncode, self.mark), (0, False), proc.stdout + proc.stderr)
         # The number is taken before anything is loaded.

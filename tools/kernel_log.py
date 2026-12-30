@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Print the kernel log like dmesg, with the line MISSING wherever records are missing and with USERSPACE before the
-text of each record that a program wrote to /dev/kmsg.
+"""Print the kernel log in the format of dmesg, with the line MISSING wherever records are missing and with USERSPACE
+before the text of each record that a program wrote to /dev/kmsg. It starts at the oldest record, also after a
+`dmesg --clear`.
 
 dmesg leaves the sequence numbers out, and goes on without a word when the kernel overwrites records that it has not
 read yet. It does not say either who wrote a line. This is for a tool that concludes something from a line of the
@@ -27,8 +28,10 @@ class Record(NamedTuple):
 
 def records(fd: int, last: int | None = None) -> Iterator[Record | None]:
     """The log from the oldest record to the newest one, or what came after the one with the number `last`. None stands
-    for missing records. `fd` is /dev/kmsg, opened with O_NONBLOCK."""
-    first = expected = None if last is None else last + 1
+    for missing records. Numbers that do not grow are an error: such a record could be from before `last`. `fd` is
+    /dev/kmsg, opened with O_NONBLOCK."""
+    read = -1
+    expected = None if last is None else last + 1
     unclear = False  # whether something was missing since the record before
     while True:
         try:
@@ -46,7 +49,10 @@ def records(fd: int, last: int | None = None) -> Iterator[Record | None]:
             unclear = True
             continue
         priority, sequence, time = (int(field) for field in fields.groups()[:3])
-        if first is not None and expected == first and sequence < first:
+        if sequence <= read:
+            raise ValueError(f"/dev/kmsg gives record {sequence} after record {read}")
+        read = sequence
+        if last is not None and sequence <= last:
             unclear = False  # what was missing is older still
             continue
         if unclear or expected not in (None, sequence):
@@ -62,6 +68,8 @@ def main() -> None:
     which.add_argument("--last", action="store_true", help="print only the number of the newest record")
     which.add_argument("--after", type=int, metavar="NUMBER", help="print only what came after this record")
     arguments = parser.parse_args()
+    if arguments.after is not None and arguments.after < 0:
+        parser.error("the number of a record is not negative")
     newest = None
     for record in records(os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK), arguments.after):
         newest = record

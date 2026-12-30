@@ -57,7 +57,10 @@ timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello
 echo "=== STAGE 8B ($TAG) ==="
 # The number of the newest record of the kernel log. Without this cutoff an earlier run's note could authorize this
 # restore, and nobody could say later whether a record of this run is missing.
-LOG_START=$(sudo python3 tools/kernel_log.py --last) || { echo "ABORT: cannot establish where the kernel log starts"; exit 1; }
+LOG_START=$(sudo python3 tools/kernel_log.py --last) || LOG_START=
+case "$LOG_START" in
+    "" | *[!0-9]*) echo "ABORT: cannot establish where the kernel log starts"; exit 1 ;;
+esac
 # The GPU counts as dirty from here until a clean unload, so that a run which breaks off leaves the mark.
 # This is dirty_sentinel() of gpu_binding.py, whose restore refuses the GPU while the file exists. A reboot clears it.
 MARK="/run/nv-rs-dirty-$BDF"
