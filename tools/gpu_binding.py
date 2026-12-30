@@ -256,9 +256,12 @@ def blocked_nvidia_task():
     if result.returncode != 0 or not tasks:
         raise OSError(f"ps lists no tasks: {result.stderr.strip() or f'exit status {result.returncode}'}")
     for line in tasks:
-        if not re.fullmatch(r"[A-Za-z][<NLsl+]*(\s.*)?", line):  # a state with its flags, and a name that can be empty
+        # A state of ps(1), or P for a parked kernel thread, with its flags. Then the name, which a program can make empty.
+        if not re.fullmatch(r"[DIPRSTtWXZ][<NLsl+]*(\s.*)?", line):
             raise OSError(f"ps lists something that is not a task: {line!r}")
         parts = line.split(None, 1)
+        if line.startswith("D") and len(parts) < 2:
+            raise OSError("ps lists a blocked task without a name")
         if len(parts) == 2 and parts[0].startswith("D") and ("nv_open_q" in parts[1] or "nvidia" in parts[1]):
             return line.strip()
     return None
@@ -271,8 +274,8 @@ def kernel_health():
     tainted = None
     try:
         task = blocked_nvidia_task()
-        text = TAINTED.read_text()  # after the listing, which takes longer: an oops meanwhile counts
-        if not re.fullmatch(r"[0-9]+\n?", text):
+        text = TAINTED.read_bytes()  # after the listing, which takes longer: an oops meanwhile counts
+        if not re.fullmatch(rb"[0-9]+\n?", text):
             raise ValueError(f"{TAINTED} says {text!r}")
         tainted = int(text)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
@@ -381,9 +384,11 @@ def release(bdf, report):
     row = smi_row(bdf)
     if row is None:
         raise SystemExit(f"nvidia-smi does not list {bdf}")
+    refuse_unhealthy()  # again after each use of the driver
     busy = compute_processes(bdf)
     if busy or row["memory_used_mib"] != 0:
         raise SystemExit(f"{bdf} is in use: {busy or row}")
+    refuse_unhealthy()  # before the look at the open files, which has to be the last one before the unbind
     # A monitor shows up neither as a compute process nor as used memory. The original driver
     # waits in its remove path until every open file of the GPU is closed, so the unbind would hang.
     holders = open_holders(bdf)
@@ -498,6 +503,7 @@ def restore(bdf, report, after_teardown=None):
                 now = functions().get(bdf)
                 where = f"bound to {now}" if now else "unbound"
                 raise SystemExit(f"could not unload nvidia_rs; {bdf} is {where}")
+    refuse_unhealthy()  # the unbind or the rmmod can have ended in an oops. It takes a while, so the looks below come after it
     current_bindings = functions()
     if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
         raise SystemExit(f"{bdf} is no longer available for restore: {current_bindings.get(bdf)}")
@@ -510,7 +516,6 @@ def restore(bdf, report, after_teardown=None):
     if current_bindings[bdf] is None:
         refuse_dirty(bdf, bool(after_teardown))
         refuse_claim(bool(peers))
-        refuse_unhealthy()  # the unbind or the rmmod can have ended in an oops
         if after_teardown:
             take_mark(bdf, after_teardown)  # looks at the mark once more, right before the bind
         write(ORIGINAL / "bind", bdf)
@@ -550,9 +555,8 @@ def main(argv=None):
     if arguments.after_teardown and (arguments.action != "restore" or len(arguments.bdf) != 1 or not arguments.lock_held):
         parser.error("--after-teardown is for restore of one GPU with --lock-held")
     report = {"action": arguments.action, "kernel": os.uname().release}
-    if arguments.action != "health":
-        report["replacement_loaded_before"] = REPLACEMENT.exists()
     if arguments.action == "status":
+        report["replacement_loaded_before"] = REPLACEMENT.exists()
         report["bindings"] = functions()
     elif arguments.action == "health":
         report["tainted"], report["error"] = kernel_health()
@@ -571,6 +575,7 @@ def main(argv=None):
         if len(set(arguments.bdf)) != len(arguments.bdf):
             parser.error("each GPU may be given once")
         bdf = arguments.bdf[0]
+        report["replacement_loaded_before"] = REPLACEMENT.exists()
         report["bdf"] = bdf if len(arguments.bdf) == 1 else arguments.bdf
         failure = None
         lock = None

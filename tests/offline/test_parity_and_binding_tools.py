@@ -864,14 +864,14 @@ class DualGpuParityTests(unittest.TestCase):
 
 class GpuBindingTests(unittest.TestCase):
     def test_health_fails_closed(self) -> None:
-        tasks = "Ss   systemd\nS    nv_open_q\nI<   kworker/0:0H\nSLl+ a b\nR\n"
+        tasks = "Ss   systemd\nS    nv_open_q\nI<   kworker/0:0H\nSLl+ a b\nR\nP    cpuhp/9\nD    jbd2/sda1-8\nZ    x <defunct>\n"
         healthy = subprocess.CompletedProcess(["ps"], 0, tasks, "")
         for tainted, ps, said in (("0\n", healthy, None), ("12417\n", healthy, "the kernel has oopsed in this boot (tainted=12417)"),
                                   ("12289\n", healthy, None), ("", healthy, "cannot tell"), ("x\n", healthy, "cannot tell"),
                                   (None, healthy, "cannot tell"),
-                                  *((text, healthy, "cannot tell") for text in ("1_0\n", "-256\n", "+0\n", " 0\n", "0\n\n", "0x0\n", "\u0660\n")),
+                                  *((text, healthy, "cannot tell") for text in ("1_0\n", "-256\n", "+0\n", " 0\n", "0\n\n", "0\r\n", "0\r", "0x0\n", "\u0660\n")),
                                   *(("0\n", subprocess.CompletedProcess(["ps"], 0, listing, ""), "cannot tell")
-                                    for listing in ("STAT COMMAND\n", "\n", f"{tasks}\n\n", f"{tasks}12 S x\n", "error: x\n")),
+                                    for listing in ("D\n", "Dl\n", "D   \n", f"{tasks}D\n", f"{tasks}Q bogus\n", "A x\n", "STAT COMMAND\n", "\n", f"{tasks}\n\n", f"{tasks}12 S x\n", "error: x\n")),
                                   ("0\n", subprocess.CompletedProcess(["ps"], 1, tasks, "permission denied"), "permission denied"),
                                   ("0\n", subprocess.CompletedProcess(["ps"], 0, "", ""), "ps lists no tasks"),
                                   ("0\n", subprocess.TimeoutExpired(["ps"], 15), "cannot tell"),
@@ -884,7 +884,7 @@ class GpuBindingTests(unittest.TestCase):
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=lambda *_a, ps=ps, **_k: mock.Mock(side_effect=[ps])()) as run,
                   contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error):
                 if tainted is not None:
-                    gpu_binding.TAINTED.write_text(tainted)
+                    gpu_binding.TAINTED.write_bytes(tainted.encode())
                 self.assertEqual(gpu_binding.main(["health"]), int(said is not None))
                 self.assertEqual(run.call_args.args, (["ps", "-eLo", "stat=,comm="],))  # every thread
                 self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
@@ -1014,7 +1014,7 @@ class RunStage8bTests(unittest.TestCase):
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
                    dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_load="", at_restore="",
                    at_probe="", at_filter="", at_verdict="", at_last="", probe_fails=False, lock_busy=False, override="",
-                   driver="nvidia", tainted="0", ps="echo Ss systemd") -> tuple[subprocess.CompletedProcess, list[str]]:
+                   driver="nvidia", tainted="0", ps="echo Ss systemd", bdf=None) -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log. There
         "LOST" stands for a record that the reader is told was overwritten, "SKIPPED" for one that only its number shows,
         "FAILED" for a read that fails and "AGAIN" for the note of an older run, read once more.
@@ -1028,6 +1028,7 @@ class RunStage8bTests(unittest.TestCase):
         asks dma_retention.py, `at_last` when the script asks for the number of the newest record, `at_filter` and `at_verdict` when awk reads the kernel log after it. In `sudo` there is also
         `look` for whether the lock is "busy" or "free" (self.lock). `probe_fails`: dma_retention.py says "free" and fails.
         `tainted` is the taint before the run, in $tainted for the `at_` options, `ps` what that command does.
+        `bdf` is BDF in the environment.
         `override`: the driver_override of the GPU, afterwards in self.override. `driver` has the GPU before the run.
         self.mark tells whether the GPU is marked after, and then self.restore what the real gpu_binding.py restore said
         when somebody ran it by hand, and self.writes what that wrote."""
@@ -1136,7 +1137,7 @@ esac
             script = script.replace("/sys/bus/", f"{root}/sys/bus/").replace("/sys/module/", f"{root}/sys/module/")
             script = script.replace("/run/nv-rs-dirty-", f"{root}/run/nv-rs-dirty-")
             (root / "tools/run_stage8b_locked.sh").write_text(script.replace("/proc/sys/", f"{root}/proc/sys/"))
-            env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines}
+            env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "NEW_LINES": unload_lines, **({"BDF": bdf} if bdf is not None else {})}
             with open(root / "lock", "w") as other:
                 if lock_busy:
                     fcntl.flock(other, fcntl.LOCK_EX)
@@ -1186,6 +1187,21 @@ esac
         # Any other failure of the workload is a result, and the GPU goes back.
         proc, calls = self.run_script(self.NOTE, at_workload="exit 1")
         self.assertEqual((proc.returncode, self.mark, calls.count(self.RESTORE), calls.count("workload")), (1, False, 1, 2))
+
+    def test_address_in_capitals_names_the_same_gpu_and_mark(self) -> None:
+        for lines, status in ((self.NOTE, 0), ("", 2)):
+            with self.subTest(lines=lines):
+                (_, usual), (proc, calls) = self.run_script(lines), self.run_script(lines, bdf=self.BDF.upper())
+                paths = re.compile(r"\S*/sys/")  # of the fixture
+                self.assertEqual((proc.returncode, [paths.sub("/sys/", c) for c in calls]), (status, [paths.sub("/sys/", c) for c in usual]),
+                                 proc.stdout + proc.stderr)
+                self.assertNotIn("B3:", proc.stdout + proc.stderr + "".join(calls))
+                if status:
+                    self.assert_restore_by_hand_is_refused()
+        for bdf in ("b3:00.0", "0000:b3:00.0 ", "0000:b3:00.8", "../b3"):
+            with self.subTest(bdf=bdf):
+                proc, calls = self.run_script(self.NOTE, bdf=bdf)
+                self.assertEqual((proc.returncode, calls, self.mark), (2, [f"python3 tools/gpu_binding.py check {bdf} --lock-held"], False))
 
     def test_baseline_that_timed_out_ends_the_run(self) -> None:
         proc, calls = self.run_script(self.NOTE, at_baseline="exit 124")

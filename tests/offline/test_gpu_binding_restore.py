@@ -40,7 +40,7 @@ class RestoreTargetTests(unittest.TestCase):
                     dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
                     rmmod_timeout=False, dirty=None, action="restore", options=(), lock_busy=0, taken_by=None,
                     in_rmmod=None, helper=None, core_arrives=False, override=None, stock_arrives=False, mark="", unhealthy=None,
-                    rows=({"memory_used_mib": 0},), bind_error=None):
+                    rows=({"memory_used_mib": 0},), bind_error=None, at_health=None):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
@@ -49,7 +49,7 @@ class RestoreTargetTests(unittest.TestCase):
         rmmod_timeout: rmmod does not return in time and the module stays loaded.
         dirty: the GPU that a run of dual_gpu_parity.py in this boot has marked, `mark` what is in that file.
         unhealthy: why nothing may touch a GPU now, or a list with that for each look, whose last one stays.
-        rows: the same for what smi_row() returns or raises. bind_error: what `fail` raises instead of ENODEV.
+        at_health: called at each of these looks. rows: the same for what smi_row() returns or raises. bind_error: what `fail` raises instead of ENODEV.
         lock_busy: seconds until another tool gives the lock of the host back. self.waited are the seconds that
         main() slept, self.lock_free tells if the lock is free afterwards, self.stderr is what main() said there.
         taken_by: the driver that the other tool binds to the target before it gives the lock back.
@@ -192,7 +192,7 @@ class RestoreTargetTests(unittest.TestCase):
                                       time=SimpleNamespace(sleep=sleep, monotonic=lambda: self.waited)),
                   mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
                   mock.patch.object(Path, "read_text", read),
-                  mock.patch.object(gpu_binding, "kernel_health", lambda: (0, reasons())),
+                  mock.patch.object(gpu_binding, "kernel_health", lambda: (0, reasons(at_health and at_health()))),
                   mock.patch.object(gpu_binding, "smi_row", side_effect=each(rows)) as smi_row,
                   mock.patch.object(gpu_binding, "functions", look),
                   mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
@@ -536,13 +536,37 @@ class RestoreTargetTests(unittest.TestCase):
 
     def test_host_that_gets_unhealthy_in_a_restore_is_not_touched_again(self):
         oops = "the kernel has oopsed"
-        # The looks are at the entry, before the bind and before each nvidia-smi.
+        # The looks are at the entry, before the last look at the bindings and before each nvidia-smi.
         for looks, binds_want, smi in ((1, 0, 0), (2, 1, 0), (3, 1, 1), (4, 1, 2)):
             with self.subTest(looks=looks):
                 code, report, _, binds = self.run_restore(None, None, module_loaded=False, dirty=self.target, mark=OWN_MARK,
                                                           options=self.after_teardown, unhealthy=[None] * looks + [oops], rows=[None])
                 self.assertEqual((code, binds, self.smi, bool(self.marked)), (1, binds_want, smi, not binds_want))
                 self.assertIn(oops, report["error"])
+
+    def test_what_changes_during_the_last_look_at_the_health_stops_the_bind(self):
+        mark, other = f"nv-rs-dirty-{self.target}", f"{OTHER}\n"
+        for options, change, said in (
+                ((), lambda root: (root / mark).write_text(other), "had an unclean GR unload"),
+                ((), lambda root: (root / f"devices/{self.target}/driver").symlink_to(root / "devices"), "no longer available"),
+                (self.after_teardown, lambda root: (root / mark).write_text(other), "is not the mark of this run"),
+                (self.after_teardown, lambda root: (root / "module/nvidia_rs").mkdir(parents=True), "nvidia_rs was loaded"),
+                (self.after_teardown, lambda root: (root / f"devices/{self.target}/driver_override").write_text("vfio-pci\n"), "driver_override"),
+                (self.after_teardown, lambda root: (root / "module/nvidia_rs_dma_retention/refcnt").write_text("1\n"), "is retained")):
+            looks = []
+
+            def look(change=change, looks=looks):
+                looks.append(True)
+                if len(looks) == 2:  # the last one before the bind
+                    change(gpu_binding.RUN_DIR)
+
+            with self.subTest(said=said, options=options):
+                code, report, _, binds = self.run_restore(
+                    None, None, module_loaded=False, dirty=self.target if options else None, mark=OWN_MARK, options=options,
+                    helper=0, at_health=look)
+                self.assertEqual((code, binds, self.smi), (1, 0, 0), report["error"])
+                self.assertIn(said, report["error"])
+                self.assertEqual(bool(self.marked), bool(options) or "unclean" in said)
 
     def test_group_restore_ends_after_a_stop_condition(self):
         both, late = [self.target, self.peer], subprocess.TimeoutExpired(["nvidia-smi"], 120)
@@ -688,6 +712,7 @@ class RestoreTargetTests(unittest.TestCase):
 
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
+              mock.patch.object(gpu_binding, "REPLACEMENT", None),  # refused before any look at the host
               contextlib.redirect_stderr(io.StringIO())):
             for argv in (["release", self.target, self.peer], ["restore", self.target, self.target]):
                 with self.subTest(argv=argv), self.assertRaises(SystemExit):
@@ -704,8 +729,19 @@ class ReleaseOpenFileTests(unittest.TestCase):
     nodes = {"nvidia0": "/dev/zero", "nvidia1": "/dev/null", "nvidia1 (deleted)": "/dev/null",
              "nvidiactl": "/dev/urandom", "loop": "loop"}
 
-    def run_release(self, processes, minors=None, broken_fd=False, missing=()):
-        """processes: name -> the /dev files it holds open. Returns the error and the unbinds."""
+    def run_release(self, processes, minors=None, broken_fd=False, missing=(), unhealthy_at=0):
+        """processes: name -> the /dev files it holds open. unhealthy_at: the look at the health that fails, from 1 on.
+        Returns the error and the unbinds. self.order is what release() did."""
+        order = self.order = []
+
+        def health():
+            order.append("health")
+            if order.count("health") == unhealthy_at:
+                raise gpu_binding.HostStop("the kernel has oopsed")
+
+        def does(step, result):
+            return lambda *_args, **_kwargs: order.append(step) or result
+
         minors = {self.target: 1, self.peer: 0} if minors is None else minors
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -729,11 +765,11 @@ class ReleaseOpenFileTests(unittest.TestCase):
                 (proc / "200/fd").write_text("not a directory")
             before, report = {self.target: "nvidia", self.peer: "nvidia"}, {}
             with (mock.patch.object(gpu_binding, "REPLACEMENT", root / "no-module"),
-                  mock.patch.object(gpu_binding, "refuse_unhealthy"),
+                  mock.patch.object(gpu_binding, "refuse_unhealthy", health),
                   mock.patch.object(gpu_binding, "functions",
                                     side_effect=[before, {**before, self.target: None}]),
-                  mock.patch.object(gpu_binding, "smi_row", return_value={"memory_used_mib": 0}),
-                  mock.patch.object(gpu_binding, "compute_processes", return_value=[]),
+                  mock.patch.object(gpu_binding, "smi_row", does("smi", {"memory_used_mib": 0})),
+                  mock.patch.object(gpu_binding, "compute_processes", does("apps", [])),
                   mock.patch.object(gpu_binding, "DEV", dev),
                   mock.patch.object(probe_fb_stats, "open", lambda path: open(f"{root}{path}"), create=True),
                   mock.patch.object(run_vfio_guest, "find_nvidia_dev_holders", functools.partial(
@@ -748,6 +784,15 @@ class ReleaseOpenFileTests(unittest.TestCase):
                     # run_hardware_first_open.py takes this as "nothing was changed".
                     self.assertNotIn("released", report)
             return error, [call.args for call in write.call_args_list]
+
+    def test_health_is_looked_at_again_after_each_use_of_the_driver(self):
+        whole = ["health", "smi", "health", "apps", "health"]
+        self.assertEqual(self.run_release({})[0], None)
+        self.assertEqual(self.order, whole)
+        for look in (1, 2, 3):
+            with self.subTest(look=look):
+                error, writes = self.run_release({}, unhealthy_at=look)
+                self.assertEqual((error, writes, self.order), ("the kernel has oopsed", [], whole[:2 * look - 1]))
 
     def test_an_idle_gpu_is_released(self):
         error, writes = self.run_release({"bash": []})

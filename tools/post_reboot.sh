@@ -36,7 +36,7 @@ say "post-reboot check $STAMP kernel $(uname -r)"
 # 1. The machine is clean (no kernel oops taint bit, no stuck driver tasks).
 UP=$(cut -d. -f1 /proc/uptime)
 say "uptime ${UP}s, taint $(cat /proc/sys/kernel/tainted)"
-healthy "before the baseline"
+healthy "at the start"
 pgrep -x native-hello >/dev/null && fail "a native-hello process exists"
 [ -e /sys/module/nvidia_rs ] && fail "nvidia_rs is loaded"
 [ "$(cat /sys/devices/system/cpu/online)" = "0-63" ] || fail "not all CPUs are online"
@@ -57,10 +57,12 @@ grep -q "580.178.04" /proc/driver/nvidia/version || fail "original driver is not
 SMI=$(timeout 120 nvidia-smi --query-gpu=pci.bus_id,memory.used --format=csv,noheader,nounits 2>&1) \
     || fail "nvidia-smi failed or timed out: $SMI"
 say "$SMI"
+healthy "after nvidia-smi"
 [ "$(printf '%s\n' "$SMI" | wc -l)" -eq 8 ] || fail "nvidia-smi does not list eight GPUs"
 APPS=$(timeout 120 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>&1) \
     || fail "nvidia-smi compute-apps query failed or timed out: $APPS"
 [ -z "$APPS" ] || fail "GPU compute processes are running: $APPS"
+healthy "after the look at the compute processes"
 
 # 4. Original-driver baseline: the native CUDA kernel on the test GPU.
 HELLO="$ROOT/target/hardware-hello"
@@ -69,6 +71,7 @@ OUT=$(timeout 600 "$HELLO/native-hello" "$HELLO/native_hello.sm70.cubin" "$PCI" 
     || fail "native-hello failed on the original driver: $OUT"
 say "baseline: $OUT"
 printf '%s' "$OUT" | grep -q '"verified_words": *64' || fail "baseline did not verify 64 words"
+healthy "after the baseline"
 say "PASS: machine is healthy and the original driver runs CUDA on $PCI"
 
 if [ "$FIRST_OPEN" -eq 0 ]; then

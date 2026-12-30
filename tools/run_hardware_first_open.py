@@ -5,8 +5,9 @@ This is replacement-driver hardware execution. It releases the GPU from the
 original driver, loads nvidia_rs for that one function with the read-only
 register inventory enabled, opens its device node once, unloads the module and
 rebinds the GPU to the original driver. The restore step always runs, with four
-exceptions. If a step timed out after the release, also the first open itself, the GPU
-stays without the original driver in this boot. The same holds if nvidia_rs could not be
+exceptions. If a step timed out after the release, the first open itself did or gave no
+answer, or the host is not healthy after the load, the GPU stays without the original
+driver in this boot. The same holds if nvidia_rs could not be
 taken off the GPU and unloaded, or a PCI claim is retained: the GPU may still do DMA for
 it. If the release was refused before it changed anything, or failed with the GPU still on
 the original driver, the GPU stays as it was, with its driver_override. If the release
@@ -92,10 +93,11 @@ TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"
 PROBE_TIMEOUT = 30
 OPEN_TIMEOUT = 60  # seconds for the first open, which brings the GPU up, and its close
 KILL_TIMEOUT = 10
-# Prints the errno when the open fails.
+# Prints 0 or the errno.
 OPEN_ONCE = """import os, sys
 try:
     os.close(os.open(sys.argv[1], os.O_RDWR))
+    print(0)
 except OSError as error:
     print(error.errno)
 """
@@ -146,11 +148,11 @@ node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 def run(*command, json_report=False, timeout=300):
     # The child inherits the lock of the host: it outlives this tool as long as the child works on the GPU.
-    global timed_out
+    global stopped
     try:
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout, close_fds=False)
-    except subprocess.TimeoutExpired as error:
-        timed_out = error  # here, because a Ctrl-C that waited can replace this exception
+    except subprocess.TimeoutExpired:
+        stopped = "a step timed out"  # here, because a Ctrl-C that waited can replace this exception
         raise
     step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
@@ -170,28 +172,27 @@ def binding(action):
 
 
 def open_once():
-    """Open and close the device node in a process of its own, for at most OPEN_TIMEOUT. Returns the errno or None.
+    """Open and close the device node in a process of its own, for at most OPEN_TIMEOUT. Returns 0 or the errno.
 
-    That process is `opener`. After a timeout it can still be there: SIGKILL does not end a call that the kernel works on.
+    Only an answer of that process that is not ETIMEDOUT leaves `stopped` alone. That process is `opener`. After a timeout it can still be there: SIGKILL does not end a call that the kernel works on.
     It has the lock of the host as long as it lives."""
-    global opener, timed_out
+    global opener, stopped
     with gpu_binding.no_interrupt():  # else Ctrl-C starts the teardown while the open goes on
+        stopped = "it is not known how the first open ended"
         opener = subprocess.Popen([sys.executable, "-c", OPEN_ONCE, str(node)], stdout=subprocess.PIPE, text=True,
                                   close_fds=False)
         try:
             output, _ = opener.communicate(timeout=OPEN_TIMEOUT)
-            if opener.returncode != 0:
-                raise RuntimeError(f"the first open ended with status {opener.returncode}")
-            result = int(output) if output.strip() else None
-            if result == errno.ETIMEDOUT:
-                timed_out = TimeoutError(result, "the first open timed out in the driver")
-            return result
-        except subprocess.TimeoutExpired as error:
-            timed_out = error
+        except subprocess.TimeoutExpired:
+            stopped = "a step timed out"
             opener.kill()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 opener.communicate(timeout=KILL_TIMEOUT)
             raise
+        if opener.returncode != 0 or not re.fullmatch(r"[0-9]+\n", output):
+            raise RuntimeError(f"the first open ended with status {opener.returncode} and said {output!r}")
+        stopped = "a step timed out" if int(output) == errno.ETIMEDOUT else None
+        return int(output)
 
 
 def driver():
@@ -240,6 +241,48 @@ def teardown(owned):
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"the teardown broke off ({error})"
     return None
+
+
+def add_failure(text):
+    global failure
+    failure = f"{failure}; {text}" if failure else text
+
+
+def clean_up():
+    """Give the GPU back after a clean teardown, or say why not."""
+    global failure
+    unresolved = None
+    if released:
+        if opener is not None and opener.poll() is None:  # no teardown while it uses the GPU
+            unresolved = f"process {opener.pid} is still in the first open, so nvidia_rs stays loaded"
+        else:
+            unresolved = teardown(loaded) or stopped
+        if unresolved is None:
+            try:
+                step = binding("restore")
+            except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
+                step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
+            report["steps"].append(step)
+            if step["exit_code"] != 0 and failure is None:
+                failure = "restore failed"
+    else:
+        try:
+            gpu_binding.take_mark(bdf, token)  # nvidia_rs was not loaded
+        except (OSError, SystemExit) as error:
+            add_failure(str(error))
+    if unresolved:
+        message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now and may still do DMA for nvidia_rs. "
+                   f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
+    elif released is None:
+        # The release was killed, crashed or timed out. A restore clears a driver_override, also
+        # on a GPU that was never released, so that is left to the operator.
+        message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
+                   f"bound to {driver()} now. If it was released, run "
+                   f"sudo python3 tools/gpu_binding.py restore {bdf}")
+    else:
+        return
+    print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
+    add_failure(message)
 
 
 def proc_text(path):
@@ -298,8 +341,11 @@ except OSError as error:
 failure = None
 loaded = []
 released = None  # not known yet
-timed_out = None  # the first timeout, a stop signal (AGENTS.md)
+stopped = None  # why the original driver must not get the GPU back even after a clean teardown (stop signals of AGENTS.md)
 opener = None
+# SIGTERM and SIGHUP end this tool like Ctrl-C, with the cleanup below, until it is over.
+stops = gpu_binding.stops_like_ctrl_c()
+stops.__enter__()
 # The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
 gpu_binding.set_mark(bdf, token)
 try:
@@ -353,10 +399,13 @@ try:
             break
         time.sleep(0.1)
     else:
-        timed_out = TimeoutError(errno.ETIMEDOUT, f"{node} did not appear")
-        raise timed_out
+        stopped = "a step timed out"
+        raise RuntimeError(f"{node} did not appear")
+    if problem := gpu_binding.kernel_health()[1]:  # the load can have ended in an oops
+        stopped = "this host is not healthy"
+        raise RuntimeError(f"{problem}. Stop all GPU work")
     open_errno = open_once()
-    if open_errno is None:
+    if open_errno == 0:
         report["first_open"] = "succeeded"
     else:
         report["first_open"] = errno.errorcode.get(open_errno, str(open_errno))
@@ -370,41 +419,8 @@ try:
 except Exception as error:  # the restore below must still run
     failure = str(error)
 finally:
-    unresolved = None
-    if released:
-        with gpu_binding.no_interrupt():
-            if opener is not None and opener.poll() is None:  # no teardown while it uses the GPU
-                unresolved = f"process {opener.pid} is still in the first open, so nvidia_rs stays loaded"
-            else:
-                unresolved = teardown(loaded)
-            if unresolved is None and timed_out:
-                unresolved = "a step timed out"
-            if unresolved is None:
-                try:
-                    step = binding("restore")
-                except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
-                    step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
-                report["steps"].append(step)
-                if step["exit_code"] != 0 and failure is None:
-                    failure = "restore failed"
-    else:
-        try:
-            gpu_binding.take_mark(bdf, token)  # nvidia_rs was not loaded
-        except (OSError, SystemExit) as error:
-            failure = f"{failure}; {error}"
-    if unresolved:
-        message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now and may still do DMA for nvidia_rs. "
-                   f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
-        print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
-        failure = f"{failure}; {message}" if failure else message
-    elif released is None:
-        # The release was killed, crashed or timed out. A restore clears a driver_override, also
-        # on a GPU that was never released, so that is left to the operator.
-        message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
-                   f"bound to {driver()} now. If it was released, run "
-                   f"sudo python3 tools/gpu_binding.py restore {bdf}")
-        print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
-        failure = f"{failure}; {message}"
+    with gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
+        clean_up()
 try:
     dmesg_status, dmesg_error, lines = kernel_log()
 except subprocess.TimeoutExpired as error:

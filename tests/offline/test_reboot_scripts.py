@@ -60,7 +60,7 @@ cat*) echo nop ;;
 */tools/run_hardware_first_open.py*) echo first-open >> '{root}/calls' ;;
 *) exit 97 ;;
 esac""",
-                "bin/nvidia-smi": 'case "$1" in *compute*) ;; *) seq 8 ;; esac',
+                "bin/nvidia-smi": f"case \"$1\" in *compute*) echo apps >> '{root}/calls' ;; *) echo smi >> '{root}/calls'; seq 8 ;; esac",
                 "bin/pgrep": "exit 1",
                 "target/hardware-hello/native-hello": f"echo baseline >> '{root}/calls'; echo '\"verified_words\": 64'",
             }
@@ -77,16 +77,20 @@ esac""",
             return proc, calls.read_text().split() if calls.exists() else []
 
     def test_post_reboot_looks_at_the_health_before_each_baseline_and_at_the_end(self) -> None:
-        whole = ["health", "baseline", "first-open", "health", "baseline", "health"]
-        for unhealthy, calls_want, said in (((), whole, ""), ((1,), whole[:1], "before the baseline"),
-                                            ((2,), whole[:4], "after the restore"), ((3,), whole, "after the second baseline")):
+        whole = ["health", "smi", "health", "apps", "health", "baseline", "health", "first-open", "health", "baseline", "health"]
+        for unhealthy, calls_want, said in (((), whole, ""), ((1,), whole[:1], "at the start"), ((2,), whole[:3], "after nvidia-smi"),
+                                            ((3,), whole[:5], "after the look at the compute processes"), ((4,), whole[:7], "after the baseline"),
+                                            ((5,), whole[:9], "after the restore"), ((6,), whole, "after the second baseline")):
             with self.subTest(unhealthy=unhealthy):
                 proc, calls = self.run_post_reboot("--first-open", unhealthy=unhealthy)
                 self.assertEqual((proc.returncode, calls), (int(bool(unhealthy)), calls_want), proc.stdout + proc.stderr)
                 if unhealthy:
                     self.assertIn(f"FAIL: this machine is not healthy {said}: reason", proc.stdout)
         proc, calls = self.run_post_reboot()
-        self.assertEqual((proc.returncode, calls), (0, whole[:2]), proc.stdout + proc.stderr)
+        self.assertEqual((proc.returncode, calls), (0, whole[:7]), proc.stdout + proc.stderr)
+        proc, calls = self.run_post_reboot(unhealthy=(4,))
+        self.assertEqual((proc.returncode, calls), (1, whole[:7]), proc.stdout + proc.stderr)
+        self.assertNotIn("PASS", proc.stdout)
 
     def test_emergency_reboot_rejects_missing_or_unknown_mode(self) -> None:
         for argv in ([], ["--bogus"]):
