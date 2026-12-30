@@ -160,9 +160,12 @@ def run():
             # Also for a helper that was there before, which is not in `loaded`.
             if problem := dma_retention.problem(helper_sys):
                 fail(f'{problem} after the run')
-            if stops := gpu_binding.waiting_stops():  # it ends the run below, after the report
+            report.update(runs=runs, pci_after=bindings(), module_unloaded=not module_sys.exists())
+            # The last look before the verdict. A signal that waits ends the run below, after the report; one that comes
+            # while the report is printed is only in the exit status.
+            if stops := gpu_binding.waiting_stops():
                 fail(f'interrupted by {", ".join(stops)} during the cleanup')
-            report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
+            report['error'] = failure
             report['passed'] = (
                 failure is None
                 and all(r['exit_code'] == 0 for r in runs)

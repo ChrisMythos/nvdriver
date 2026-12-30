@@ -20,6 +20,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
+import stop_signals
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -35,8 +37,8 @@ def _load(name: str, rel: str):
 
 def drive_live_control(root, event):
     """run_live_control.py with modules that exist only in `root`, for a process of its own. `event`: a signal that the
-    process gets while the helper goes in, with "rmmod " before it while the helper goes out, or "str" for a probe whose
-    error is interrupted while it becomes text."""
+    process gets while the helper goes in, with "rmmod " before it while the helper goes out and with "bindings " during
+    the last look at the GPUs, or "str" for a probe whose error is interrupted while it becomes text."""
     root = Path(root)
     runner = _load("run_live_control", "tools/run_live_control.py")
     node, sysfs = root / "nvidia-rsctl", root / "sys"
@@ -74,11 +76,19 @@ def drive_live_control(root, event):
             os.kill(os.getpid(), getattr(signal, name_of_signal))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    looks = []
+
+    def bindings():
+        looks.append(event)
+        if when == "bindings" and len(looks) == 2:
+            os.kill(os.getpid(), getattr(signal, name_of_signal))
+        return {}
+
     def node_stat(path):
         info = os.lstat(path)
         return mock.Mock(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))
 
-    with (mock.patch.multiple(runner, R=root, SYS=sysfs, CONTROL_NODE=node, bindings=dict),
+    with (mock.patch.multiple(runner, R=root, SYS=sysfs, CONTROL_NODE=node, bindings=bindings),
           mock.patch.object(runner.gpu_binding, "HOST_LOCK", root / "lock"),
           mock.patch.object(runner.os, "geteuid", return_value=0), mock.patch.object(runner.subprocess, "run", fake_run),
           mock.patch.object(runner.Path, "lstat", node_stat),
@@ -387,13 +397,16 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         for event, prefix, status, error in (("SIGTERM", "", 1, "KeyboardInterrupt"), ("SIGHUP", "", 1, "KeyboardInterrupt"),
                                              ("SIGHUP", "trap '' HUP; ", 0, None), ("str", "", 130, "the run broke off"),
                                              ("rmmod SIGTERM", "", 130, "interrupted by SIGTERM during the cleanup"),
-                                             ("rmmod SIGHUP", "trap '' HUP; ", 0, None)):
+                                             ("rmmod SIGHUP", "trap '' HUP; ", 0, None),
+                                             ("bindings SIGTERM", "", 130, "interrupted by SIGTERM during the cleanup"),
+                                             ("bindings SIGHUP", "trap '' HUP; ", 0, None)):
             with self.subTest(event=event, prefix=prefix), tempfile.TemporaryDirectory() as tmp:
                 code = ("import sys; sys.path.insert(0, sys.argv[1]); import test_live_control_and_summary_tools as t; "
                         "t.drive_live_control(*sys.argv[2:])")
                 proc = subprocess.run(["sh", "-c", prefix + 'exec "$@"', "sh", sys.executable, "-c", code,
                                        str(Path(__file__).parent), tmp, event],
-                                      capture_output=True, text=True, check=False, timeout=60)
+                                      capture_output=True, text=True, check=False, timeout=60,
+                                      preexec_fn=stop_signals.by_default)
                 self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
                 report = json.loads(proc.stdout)
                 self.assertEqual((report["passed"], report["error"]), (error is None, error))
