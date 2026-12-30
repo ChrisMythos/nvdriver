@@ -350,6 +350,21 @@ static void check_usage_layer(const u8 *usage, u32 layer, u8 want_usable,
     assert(rd64(e + 16U) == want_fmts);
 }
 
+static void check_zero_usage(const u8 *usage)
+{
+    for (u32 j = 0U; j < 192U; j++)
+        assert(usage[j] == 0U);
+}
+
+static void check_cmd8_rejected(struct nv_rs_modeset_file *file,
+                                const struct nv_rs_kms_ioctl_params *vp,
+                                const u8 *rep)
+{
+    assert(nv_rs_modeset_validate_mode(file, vp) == 0);
+    assert(rep[0] == 0U);
+    check_zero_usage(rep + 160U);
+}
+
 static void check_sync_range(const u8 *r, u32 want_src, u32 want_cnt, u32 want_low, u32 want_high)
 {
     assert(rd32(r + 0U) == want_src);
@@ -567,8 +582,7 @@ int main(void)
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
         assert(buf[0xd0U + 1U] == 0U);
         check_sync_range(buf + 0xd0U + 88U + 76U, 3U, 1U, 70000U, 80000U);
-        for (u32 j = 0U; j < 192U; j++)
-            assert(buf[0xd0U + 312U + j] == 0U);
+        check_zero_usage(buf + 0xd0U + 312U);
 
         memset(vbuf, 0, sizeof(vbuf));
         wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
@@ -584,12 +598,9 @@ int main(void)
                                 1920U, 2008U, 2052U, 2200U,
                                 1080U, 1084U, 1089U, 1125U,
                                 0U, 0U, 1U, 0U, 1U, 0U, 0U);
-        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-        assert(vbuf[0x120U] == 0U);
+        check_cmd8_rejected(&file, &vp, vbuf + 0x120U);
         check_sync_range(vbuf + 0x120U + 4U + 4U, 1U, 1U, 60000U, 80000U);
         check_sync_range(vbuf + 0x120U + 4U + 76U, 3U, 1U, 70000U, 80000U);
-        for (u32 j = 0U; j < 192U; j++)
-            assert(vbuf[0x120U + 160U + j] == 0U);
 
         /* MAJOR 2a: Zero-HFP 1080p60 DTD yields EDID limits [67500, 67500, 60000, 60000],
          * displacing an excluding V CLIENT_AFTER_EDID 70-80 Hz -> EDID V wins, valid=1, usage set. */
@@ -703,14 +714,10 @@ int main(void)
         assert(buf[0xd0U + 1U] == 0U);
         check_sync_range(buf + 0xd0U + 88U + 4U, 3U, 2U, 100000U, 120000U);
         check_sync_range(buf + 0xd0U + 88U + 76U, 3U, 2U, 70000U, 80000U);
-        for (u32 j = 0U; j < 192U; j++)
-            assert(buf[0xd0U + 312U + j] == 0U);
+        check_zero_usage(buf + 0xd0U + 312U);
 
         vbuf[12U + 12U + 0U] = 1U;
-        assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-        assert(vbuf[0x120U] == 0U);
-        for (u32 j = 0U; j < 192U; j++)
-            assert(vbuf[0x120U + 160U + j] == 0U);
+        check_cmd8_rejected(&file, &vp, vbuf + 0x120U);
 
         /* 4c. Invalid CLIENT_BEFORE_EDID (high < low, sentinel range[1]) WITHOUT bypass flags:
          *     resolver zeroes all 72 bytes and falls back to CONSERVATIVE_DEFAULTS -> mode VALID
@@ -753,8 +760,7 @@ int main(void)
         assert(nv_rs_modeset_validate_mode_index(&file, &p) == 0);
         assert(buf[0xd0U + 0U] == 0U && buf[0xd0U + 1U] == 0U);
         check_sync_range(buf + 0xd0U + 88U + 4U, 2U, 1U, 152000U, 152000U);
-        for (u32 j = 0U; j < 192U; j++)
-            assert(buf[0xd0U + 312U + j] == 0U);
+        check_zero_usage(buf + 0xd0U + 312U);
         u32 written = rd32(buf + 0xd0U + 308U);
         assert(written > 1U && info_str[written - 1U] == '\0');
         assert(strstr(info_str, "Mode is rejected:") != NULL);
@@ -963,10 +969,7 @@ int main(void)
                                     1U, dscan, 1U, 0U, 1U, 0U, 1U);
             wr32(vbuf + 0x120U - 16U, (u32)sizeof(info_str));
             wr64(vbuf + 0x120U - 8U, (u64)(uintptr_t)info_str);
-            assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-            assert(vbuf[0x120U] == 0U);
-            for (u32 j = 0U; j < 192U; j++)
-                assert(vbuf[0x120U + 160U + j] == 0U);
+            check_cmd8_rejected(&file, &vp, vbuf + 0x120U);
             assert(strstr(info_str, "1920 x 1080 @ 48 Hz (HDMI 3D)\n") != NULL);
             assert(strstr(info_str, "  Pixel Clock      : 74.25 MHz (HDMI 3D)\n") != NULL);
             assert(strstr(info_str, dscan ? "  Extra            : Interlace DoubleScan\n"
@@ -1011,10 +1014,7 @@ int main(void)
                                     0U, 0U, 1U, 0U, 0U, 1U, 0U);
             wr32(vbuf615 + 0x130U - 16U, (u32)sizeof(info615));
             wr64(vbuf615 + 0x130U - 8U, (u64)(uintptr_t)info615);
-            assert(nv_rs_modeset_validate_mode(&file, &vp615) == 0);
-            assert(vbuf615[0x130U] == 0U);
-            for (u32 j = 0U; j < 192U; j++)
-                assert(vbuf615[0x130U + 160U + j] == 0U);
+            check_cmd8_rejected(&file, &vp615, vbuf615 + 0x130U);
             assert(strstr(info615, "Requested output color is unsupported") != NULL);
             file.abi = NV_RS_KMS_CLIENT_580;
         }
@@ -1031,10 +1031,7 @@ int main(void)
                                         1920U, 2008U, 2052U, bad_totals[k][0],
                                         1080U, 1084U, 1089U, bad_totals[k][1],
                                         0U, 0U, 1U, 0U, 1U, 0U, 0U);
-                assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
-                assert(vbuf[0x120U] == 0U);
-                for (u32 j = 0U; j < 192U; j++)
-                    assert(vbuf[0x120U + 160U + j] == 0U);
+                check_cmd8_rejected(&file, &vp, vbuf + 0x120U);
             }
         }
     }
