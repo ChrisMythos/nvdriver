@@ -35,7 +35,8 @@ def _load(name: str, rel: str):
 
 def drive_live_control(root, event):
     """run_live_control.py with modules that exist only in `root`, for a process of its own. `event`: a signal that the
-    process gets while the helper goes in, or "str" for a probe whose error is interrupted while it becomes text."""
+    process gets while the helper goes in, with "rmmod " before it while the helper goes out, or "str" for a probe whose
+    error is interrupted while it becomes text."""
     root = Path(root)
     runner = _load("run_live_control", "tools/run_live_control.py")
     node, sysfs = root / "nvidia-rsctl", root / "sys"
@@ -49,7 +50,13 @@ def drive_live_control(root, event):
         def __str__(self):
             raise KeyboardInterrupt
 
-    def fake_run(cmd, **_kwargs):
+    real_run, (when, _, name_of_signal) = subprocess.run, event.rpartition(" ")
+
+    def fake_run(cmd, **kwargs):
+        inherited = real_run(["sh", "-c", "ls -l /proc/$$/fd"], capture_output=True, text=True, check=True,
+                             close_fds=kwargs.get("close_fds", True)).stdout
+        if f"{root / 'lock'}\n" not in inherited:
+            raise AssertionError(f"{cmd[0]} does not hold the lock")
         if cmd[0] not in ("insmod", "rmmod"):
             if event == "str":
                 raise Interrupted
@@ -61,10 +68,10 @@ def drive_live_control(root, event):
         if cmd[0] == "insmod":
             params.mkdir(parents=True)
             (params / "pci_target").write_text("\n")
-            if name == "nvidia_rs_dma_retention" and event != "str":
-                os.kill(os.getpid(), getattr(signal, event))
         else:
             shutil.rmtree(params.parent)
+        if name == "nvidia_rs_dma_retention" and event != "str" and cmd[0] == (when or "insmod"):
+            os.kill(os.getpid(), getattr(signal, name_of_signal))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def node_stat(path):
@@ -378,7 +385,9 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
     def test_run_live_control_cleans_up_whatever_ends_it(self):
         helper = "nvidia_rs_dma_retention"
         for event, prefix, status, error in (("SIGTERM", "", 1, "KeyboardInterrupt"), ("SIGHUP", "", 1, "KeyboardInterrupt"),
-                                             ("SIGHUP", "trap '' HUP; ", 0, None), ("str", "", 130, "the run broke off")):
+                                             ("SIGHUP", "trap '' HUP; ", 0, None), ("str", "", 130, "the run broke off"),
+                                             ("rmmod SIGTERM", "", 130, "interrupted by SIGTERM during the cleanup"),
+                                             ("rmmod SIGHUP", "trap '' HUP; ", 0, None)):
             with self.subTest(event=event, prefix=prefix), tempfile.TemporaryDirectory() as tmp:
                 code = ("import sys; sys.path.insert(0, sys.argv[1]); import test_live_control_and_summary_tools as t; "
                         "t.drive_live_control(*sys.argv[2:])")

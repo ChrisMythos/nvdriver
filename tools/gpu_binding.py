@@ -178,6 +178,11 @@ def no_interrupt():
         signal.pthread_sigmask(signal.SIG_SETMASK, before)  # One that waited arrives here.
 
 
+def waiting_stops():
+    """The names of the stop signals that arrive at the end of the no_interrupt() block this is called in."""
+    return sorted(stop.name for stop in signal.sigpending() if stop in STOP_SIGNALS and signal.getsignal(stop) != signal.SIG_IGN)
+
+
 @contextlib.contextmanager
 def stops_like_ctrl_c():
     """SIGTERM and a closed terminal end the block like Ctrl-C does, with its cleanup. nohup stays in force."""

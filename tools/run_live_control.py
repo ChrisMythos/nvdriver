@@ -30,6 +30,11 @@ def bindings():
     return d
 
 
+def execute(command, **options):
+    # The command inherits the lock of main(): when this process is killed, the command keeps it until it is over.
+    return subprocess.run(command, check=False, capture_output=True, text=True, timeout=30, close_fds=False, **options)
+
+
 def main():
     if os.geteuid() != 0:
         raise SystemExit('Run with sudo; test node is root-only')
@@ -76,25 +81,13 @@ def run():
         failure = f'{failure}; {reason}' if failure else reason
 
     def insmod(ko):
-        r = subprocess.run(
-            ['insmod', str(ko), *(['pci_target='] if ko == module else [])],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        r = execute(['insmod', str(ko), *(['pci_target='] if ko == module else [])])
         runs.append({'command': 'insmod', 'module': ko.stem, 'exit_code': r.returncode, 'stderr': r.stderr})
         r.check_returncode()
 
     def rmmod(name):
         try:
-            r = subprocess.run(
-                ['rmmod', name],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            r = execute(['rmmod', name])
             runs.append({'command': 'rmmod', 'module': name, 'exit_code': r.returncode, 'stderr': r.stderr})
         except (OSError, subprocess.TimeoutExpired) as e:
             runs.append({'command': 'rmmod', 'module': name, 'exit_code': -1, 'stderr': str(e)})
@@ -132,14 +125,7 @@ def run():
             [py, str(R / 'tools/probe_original_clients.py'), '/dev/nvidia-rsctl'],
             [py, str(R / 'tools/probe_original_software_controls_replay.py')],
         ]:
-            r = subprocess.run(
-                command,
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env={**os.environ, 'NV_RS_NODE': '/dev/nvidia-rsctl'},
-            )
+            r = execute(command, env={**os.environ, 'NV_RS_NODE': '/dev/nvidia-rsctl'})
             runs.append({'command': command, 'exit_code': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})
             if command[-1].endswith('live_control_test.py') and r.returncode == 0:
                 indeterminate = json.loads(r.stdout).get('indeterminate', [])
@@ -174,6 +160,8 @@ def run():
             # Also for a helper that was there before, which is not in `loaded`.
             if problem := dma_retention.problem(helper_sys):
                 fail(f'{problem} after the run')
+            if stops := gpu_binding.waiting_stops():  # it ends the run below, after the report
+                fail(f'interrupted by {", ".join(stops)} during the cleanup')
             report.update(runs=runs, error=failure, pci_after=bindings(), module_unloaded=not module_sys.exists())
             report['passed'] = (
                 failure is None
