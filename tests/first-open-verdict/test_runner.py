@@ -170,8 +170,11 @@ class FirstOpenVerdict(unittest.TestCase):
                     self.marks.clear()
                 if command[2] == 'restore' and isinstance(restore_error, Exception):
                     raise restore_error
+                if command[2] == 'release' and stop and stop[0] == 'release':
+                    signal.raise_signal(stop[1])
                 if command[2] == 'release' and failed_release is not None:
                     if isinstance(failed_release, Exception):
+                        state['driver'] = 'nvidia' if unbind_failed else None
                         raise failed_release
                     rc, output = 1, failed_release
                     if '"released"' in output and not unbind_failed:
@@ -267,7 +270,7 @@ class FirstOpenVerdict(unittest.TestCase):
         self.assertIsNotNone(state['report'])
         if failed_release is not None:
             self.assertEqual(self.steps, [])
-            self.assertEqual(bool(self.marks), foreign_mark)
+            self.assertEqual(bool(self.marks), foreign_mark or 'NOT RESTORED: ' in state['report']['error'])
         elif refused is None and times_out is None and not no_node and not open_hangs and health == ((0, None),) and not answer and open_errno != errno.ETIMEDOUT and claim is None and not rival:
             helpers = [] if helper_there else [helper]
             self.assertEqual(self.steps, [*(f'insmod {name}' for name in (*helpers, core)), 'unbind',
@@ -430,6 +433,28 @@ class FirstOpenVerdict(unittest.TestCase):
         # nohup stays in force.
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         self.assertTrue(self.exercise(runtime=True, stop=('open', signal.SIGHUP))['passed'])
+
+    def test_a_release_that_timed_out_keeps_the_mark_and_recommends_no_restore(self):
+        self.usual_stops()
+        timeout = subprocess.TimeoutExpired(['gpu_binding.py', 'release'], 900)
+        for unbind_failed, stop in itertools.product((True, False), (None, *gpu_binding.STOP_SIGNALS)):
+            with self.subTest(unbind_failed=unbind_failed, stop=stop):
+                self.exercise(runtime=True, failed_release=timeout, unbind_failed=unbind_failed,
+                              **({'stop': ('release', stop), 'ends': KeyboardInterrupt} if stop else {}))
+                self.assertEqual((self.steps, self.restored, self.trace), ([], False, []))
+                self.assertIn('NOT RESTORED: a step timed out, and it is not known whether the release changed anything. '
+                              f"0000:ee:00.0 is bound to {'nvidia' if unbind_failed else None} now. Do not bind it", self.stderr)
+                self.assertNotIn('gpu_binding.py restore', self.stderr)
+                self.assert_restore_by_hand_is_refused()
+
+    def test_a_stop_signal_waits_for_the_answer_of_the_release(self):
+        self.usual_stops()
+        for stop in gpu_binding.STOP_SIGNALS:
+            for options, restored in (({}, True), ({'failed_release': '{"error": "busy"}'}, False)):
+                with self.subTest(stop=stop.name, options=options):
+                    self.exercise(runtime=True, stop=('release', stop), ends=KeyboardInterrupt, **options)
+                    self.assertEqual((self.restored, self.driver, self.modules, self.marks), (restored, 'nvidia', [], set()))
+                    self.assertNotIn('NOT RESTORED', self.stderr)
 
     def test_a_mark_that_changed_during_a_refused_release_stays(self):
         report = self.exercise(runtime=True, failed_release='{"error": "busy"}', foreign_mark=True)

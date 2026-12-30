@@ -13,8 +13,8 @@ teardown, and then nothing is torn down either. The restore itself can fail too:
 tool then says which driver the GPU has and whether its dirty mark is still there. If
 the release was refused before it changed anything, or failed with the GPU still on
 the original driver, the GPU stays as it was, with its driver_override. If the release
-failed without a readable report, nobody knows whether it changed anything: the tool
-then leaves the GPU alone and says how to restore it by hand.
+timed out or failed without a readable report, nobody knows whether it changed
+anything: the tool then leaves the GPU alone, and its dirty mark stays until a reboot.
 
 Settings made on that GPU with nvidia-smi under the original driver (persistence
 mode, compute mode, application clocks, power limit) are neither saved nor put back.
@@ -299,22 +299,17 @@ def clean_up():
                 # Here as well, because a stop signal that waits ends this tool before its report.
                 why = step.get("error") or step.get("report", {}).get("error") or step.get("stderr") or f"exit status {step['exit_code']}"
                 print(f"RESTORE FAILED: {why}\n{bdf} is bound to {driver()} now, and {mark} is {mark_state()}", file=sys.stderr)
-    else:
+    elif released is False and not stopped:
         try:
             gpu_binding.take_mark(bdf, token)  # nvidia_rs was not loaded
         except (OSError, SystemExit) as error:
             add_failure(str(error))
-    if unresolved:
-        message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now and may still do DMA for nvidia_rs. "
-                   f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
-    elif released is None:
-        # The release was killed, crashed or timed out. A restore clears a driver_override, also
-        # on a GPU that was never released, so that is left to the operator.
-        message = (f"NOT RESTORED: it is not known whether the release changed anything. {bdf} is "
-                   f"bound to {driver()} now. If it was released, run "
-                   f"sudo python3 tools/gpu_binding.py restore {bdf}")
-    else:
+    else:  # the release timed out, was killed or crashed: it can be stuck in the original driver, so the mark stays
+        unresolved = f"{stopped or 'the release gave no answer'}, and it is not known whether the release changed anything"
+    if unresolved is None:
         return
+    message = (f"NOT RESTORED: {unresolved}. {bdf} is bound to {driver()} now{' and may still do DMA for nvidia_rs' if released else ''}. "
+               f"Do not bind it to the original driver before a reboot; {mark} makes gpu_binding.py refuse that")
     print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
     add_failure(message)
 
@@ -383,18 +378,19 @@ stops = contextlib.ExitStack()
 gpu_binding.set_mark(bdf, token)
 stops.enter_context(gpu_binding.stops_like_ctrl_c())  # SIGTERM and SIGHUP lead to the cleanup below too, like Ctrl-C
 try:
-    step = binding("release")
-    report["steps"].append(step)
-    if step["exit_code"] == 0:
-        released = True
-    elif "report" not in step:
-        raise RuntimeError("release failed without a readable report")
-    else:
-        # gpu_binding.py puts `released` into its report right before its first write.
-        tried = "released" in step["report"]
-        released = tried and driver() != "nvidia"  # else the unbind failed, and there is nothing to restore
-        raise RuntimeError("release failed" if tried else
-                           f"release refused, nothing was changed: {step['report'].get('error')}")
+    with gpu_binding.no_interrupt():  # Ctrl-C waits until `released` says what the release did, and does not kill it
+        step = binding("release")
+        report["steps"].append(step)
+        if step["exit_code"] == 0:
+            released = True
+        elif "report" not in step:
+            raise RuntimeError("release failed without a readable report")
+        else:
+            # gpu_binding.py puts `released` into its report right before its first write.
+            tried = "released" in step["report"]
+            released = tried and driver() != "nvidia"  # else the unbind failed, and there is nothing to restore
+            raise RuntimeError("release failed" if tried else
+                               f"release refused, nothing was changed: {step['report'].get('error')}")
     need_health("after the release")
     parameters = [f"pci_target={bdf}", "hardware_inventory=1",
                   f"bringup={arguments.bringup}",

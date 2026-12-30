@@ -125,7 +125,8 @@ class FailedRelease(unittest.TestCase):
     def assert_left_to_the_operator(self, report):
         self.assertIn("NOT RESTORED", report["error"])
         self.assertIn("0000:ee:00.0 is bound to nvidia now", report["error"])
-        self.assertIn("run sudo python3 tools/gpu_binding.py restore 0000:ee:00.0", report["error"])
+        self.assertIn("Do not bind it to the original driver before a reboot", report["error"])  # its mark stays
+        self.assertNotIn("gpu_binding.py restore", report["error"])
         self.assertNotIn("nothing was changed", report["error"])
 
     def test_a_release_without_a_readable_report_is_left_to_the_operator(self):
@@ -138,7 +139,7 @@ class FailedRelease(unittest.TestCase):
                 self.assert_left_to_the_operator(report)
 
     def test_a_release_that_timed_out_is_left_to_the_operator(self):
-        report, actions = self.run_with(subprocess.TimeoutExpired("gpu_binding.py", 300))
+        report, actions = self.run_with(subprocess.TimeoutExpired("gpu_binding.py", 300), unbind_failed=True)
         self.assertEqual(actions, [])
         self.assertIn("timed out", report["error"])
         self.assert_left_to_the_operator(report)
