@@ -12,33 +12,33 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
 
-import check_ctrl_ext_commands as gate  # noqa: E402
+with mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+    import check_ctrl_ext_commands as gate
 
 TESTS_FILE = "use super::*;\n\n#[test]\nfn dispatches() {}\n"
 
 
+def _capture_gate() -> tuple[int, str, str]:
+    """Run the gate; return its exit code, stdout and stderr."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = gate.main()
+    return code, out.getvalue(), err.getvalue()
+
+
 class CheckCtrlExtCommandsTests(unittest.TestCase):
     def run_gate(self, files: dict[str, str]) -> tuple[int, str, str]:
-        """Run the gate over `files`; return its exit code, stdout and stderr."""
-        out, err = io.StringIO(), io.StringIO()
+        """Run the gate over `files` instead of the repository's batches."""
         with tempfile.TemporaryDirectory() as directory:
             for name, text in files.items():
                 (Path(directory) / name).write_text(text, encoding="utf-8")
-            with (
-                mock.patch.object(gate, "RMAPI", Path(directory)),
-                contextlib.redirect_stdout(out),
-                contextlib.redirect_stderr(err),
-            ):
-                code = gate.main()
-        return code, out.getvalue(), err.getvalue()
+            with mock.patch.object(gate, "RMAPI", Path(directory)):
+                return _capture_gate()
 
     def test_repository_batches_pass(self) -> None:
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = gate.main()
-        self.assertEqual((code, err.getvalue()), (0, ""))
+        code, _, err = _capture_gate()
+        self.assertEqual((code, err), (0, ""))
 
     def test_unit_test_files_are_not_batches(self) -> None:
         code, out, err = self.run_gate(
