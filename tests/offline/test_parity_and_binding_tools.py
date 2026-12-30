@@ -85,24 +85,12 @@ class DualGpuParityTests(unittest.TestCase):
         for stop in gpu_binding.STOP_SIGNALS:  # main() changes them
             self.addCleanup(signal.signal, stop, signal.getsignal(stop))
 
-    def test_health_requires_a_successful_process_listing(self) -> None:
-        for ps, said in ((subprocess.CompletedProcess(["ps"], 1, "", "process list unavailable"), "process list unavailable"),
-                         (subprocess.CompletedProcess(["ps"], 0, "", ""), "ps lists no tasks"),
-                         (subprocess.TimeoutExpired(["ps"], 15), "timed out"), (FileNotFoundError(2, "no ps"), "no ps")):
-            with (self.subTest(ps=ps), mock.patch.object(dual_gpu_parity.Path, "read_text", return_value="0"),
-                  mock.patch.object(subprocess, "run", side_effect=[ps]), contextlib.redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(dual_gpu_parity.check_health(), (0, False))
-                self.assertIn(said, output.getvalue())
-
-    def test_health_detects_an_oops_and_a_blocked_nvidia_task(self) -> None:
-        for taint, listing, healthy in ((12288, "STAT COMMAND\nS nvidia-helper\n", True),
-                                        (12288, "STAT COMMAND\nD nv_open_q\n", False),
-                                        (12288 | 128, "STAT COMMAND\nS nvidia-helper\n", False)):
-            with self.subTest(taint=taint, listing=listing):
-                ps = subprocess.CompletedProcess(["ps"], 0, listing, "")
-                with (mock.patch.object(dual_gpu_parity.Path, "read_text", return_value=str(taint)),
-                      mock.patch.object(subprocess, "run", return_value=ps), contextlib.redirect_stdout(io.StringIO())):
-                    self.assertEqual(dual_gpu_parity.check_health(), (taint, healthy))
+    def test_health_is_told_by_the_value_that_it_judged(self) -> None:
+        for told, want in (((12288, None), (12288, True)), ((128, "oops"), (128, False)), ((None, "cannot tell"), (None, False))):
+            with (self.subTest(told=told), mock.patch.object(dual_gpu_parity, "kernel_health", side_effect=[told]),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(dual_gpu_parity.check_health(), want)
+                self.assertEqual("UNHEALTHY" in output.getvalue(), not want[1])
 
     def test_dmesg_timestamp_and_filter(self) -> None:
         sample = "\n".join([
@@ -191,7 +179,7 @@ class DualGpuParityTests(unittest.TestCase):
 
     def run_pair(self, argv, unload_lines="", device_ids=None, marks=(), bound=(), fail=None, host_lock=None,
                  teardown_errors=(), old_marks=None, loaded=None, missing=None, helper_there=False, claim=False, real_teardown=False,
-                 rival_bound=False, override=None, suite_status=0, foreign_mark=False):
+                 rival_bound=False, override=None, suite_status=0, foreign_mark=False, health=lambda _commands: (0, None)):
         """Run main() with every command recorded. Returns exit status, commands, files written and output.
 
         `marks` are the files in /run before the run, `old_marks` those in the checkout with their text. `bound`
@@ -200,7 +188,8 @@ class DualGpuParityTests(unittest.TestCase):
         before or, as a function of the commands so far, whether it is now, `claim` that it holds a retained PCI
         claim, `rival_bound` that nvidia_rs has the GPU although the insmod of this run failed, `override` the
         driver_override of every GPU before the run, `suite_status` what the suite on nvidia_rs ends with, `foreign_mark` that
-        somebody else marks the GPU right before this run does. The token in the mark is TOKEN in the commands. `real_teardown` keeps teardown_nvidia_rs() and only records its
+        somebody else marks the GPU right before this run does. `health` is what kernel_health() says after the commands
+        so far. The token in the mark is TOKEN in the commands. `real_teardown` keeps teardown_nvidia_rs() and only records its
         commands. `fail` is (part of a command, exception it raises, or a function to call). An exception that leaves
         main() is returned as the status. Nothing here reads the PCI devices or /run of the host. `self.to_end` gets
         the commands that are waited for without a timeout, a teardown shows if Ctrl-C can reach it."""
@@ -220,18 +209,17 @@ class DualGpuParityTests(unittest.TestCase):
                 fail[1]()
             out = ""
             status = 0
-            if "nv-rs-dirty-" in cmd:  # the real command, on the file of this fixture
-                path = "/nv-rs-dirty-" + cmd.split("/nv-rs-dirty-")[1]
-                script = cmd.removeprefix("sudo ").removesuffix(f" {gpu_binding.RUN_DIR}{path}")
-                if foreign_mark and "set -C" in cmd:
-                    Path(f"{gpu_binding.RUN_DIR}{path}").write_text("another run\n")
-                done = subprocess.run([*shlex.split(script), f"{gpu_binding.RUN_DIR}{path}"], check=False, capture_output=True)
-                if done.returncode and _kwargs.get("check", True):
-                    raise subprocess.CalledProcessError(done.returncode, cmd)
+            if marking := re.search(r"gpu_binding.py (mark|unmark) (\S+) --lock-held --token (\S+)$", cmd):
+                action, bdf, token = marking.groups()  # the real functions, on the files of this fixture
+                if foreign_mark and action == "mark":
+                    gpu_binding.dirty_sentinel(bdf).write_text("another run\n")
+                try:
+                    (gpu_binding.set_mark if action == "mark" else gpu_binding.take_mark)(bdf, gpu_binding.run_token(token))
+                except (OSError, SystemExit):
+                    if _kwargs.get("check", True):
+                        raise subprocess.CalledProcessError(1, cmd) from None
             elif "gpu_binding.py restore" in cmd:
-                sentinel = gpu_binding.dirty_sentinel(cmd.split(" restore ")[1].split()[0])
-                self.assertEqual(sentinel.read_text(), cmd.split(" --after-teardown ")[1] + "\n")  # else the real one binds nothing
-                sentinel.unlink()
+                gpu_binding.take_mark(*re.search(r" restore (\S+) --lock-held --after-teardown (\S+)$", cmd).groups())
             elif cmd == "sudo dmesg":
                 out = next(logs)
             elif "rmapi_namespace_launcher" in cmd:
@@ -309,7 +297,7 @@ class DualGpuParityTests(unittest.TestCase):
                                       REPORT_OUT=base / "tracked.json", OUT_DIR=base,
                                       host_lock=host_lock or self.free_lock),
                   mock.patch.multiple(gpu_binding, RUN_DIR=run, OLD_MARK_DIR=base),
-                  mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, True)),
+                  mock.patch.object(dual_gpu_parity, "kernel_health", lambda: health(commands)),
                   mock.patch.object(dual_gpu_parity, "sh", side_effect=fake_run),
                   mock.patch.object(dual_gpu_parity, "sh_to_end", side_effect=fake_run_to_end),
                   mock.patch.object(dual_gpu_parity, "teardown_nvidia_rs", side_effect=fake_teardown),
@@ -327,7 +315,7 @@ class DualGpuParityTests(unittest.TestCase):
         return status, commands, files, output.getvalue()
 
     MARK = "nv-rs-dirty-0000:b3:00.0"
-    SET_MARK = f"sudo sh -c 'set -C; echo TOKEN > \"$0\"' /run/{MARK}"
+    SET_MARK = "sudo python3 ROOT/tools/gpu_binding.py mark 0000:b3:00.0 --lock-held --token TOKEN"
     TEARDOWN = "teardown 0000:b3:00.0 nvidia_rs_dma_retention nvidia_rs"
     V100_NOTE = "[   2.0] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
     P100_PAIR = ["--gpu", "p100", "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:42:00.0"]
@@ -394,7 +382,53 @@ class DualGpuParityTests(unittest.TestCase):
                 status, commands, files, _ = self.run_pair(argv, self.V100_NOTE, foreign_mark=True, bound=("0000:b3:00.0",))
                 self.assertIsInstance(status, subprocess.CalledProcessError)
                 self.assertEqual(files[self.MARK], "another run\n")
-                self.assertFalse([c for c in commands if "gpu_binding.py" in c or "insmod" in c])
+                self.assertFalse([c for c in commands if "release" in c or "insmod" in c])
+
+    def test_mark_that_changed_meanwhile_stays(self) -> None:
+        mark = lambda: gpu_binding.dirty_sentinel("0000:b3:00.0")  # noqa: E731
+        for change in (lambda: mark().write_text("another run\n"), lambda: mark().write_bytes(mark().read_bytes() + b"another run\n")):
+            def refused(change=change):
+                change()
+                raise subprocess.CalledProcessError(1, "release")
+
+            for argv, fail in ((["--no-rebind"], ("rmapi_namespace_launcher", change)), ([], ("gpu_binding.py release", refused))):
+                with self.subTest(argv=argv):
+                    status, commands, files, _ = self.run_pair(argv, self.V100_NOTE, fail=fail, bound=("0000:b3:00.0",))
+                    self.assertIsInstance(status, subprocess.CalledProcessError)
+                    self.assertTrue(files[self.MARK].endswith("another run\n"))
+                    self.assertIn(" unmark ", commands[-1])
+
+    def test_unhealthy_host_stops_the_run_before_the_next_open(self) -> None:
+        bad = (128, "the kernel has oopsed")
+        baseline = lambda commands: [c for c in commands if "native-hello" in c]  # noqa: E731
+        # Before the run, then at the restore, with a host that looks healthy again later, then in the last baseline.
+        self.assertEqual(self.run_pair([], self.V100_NOTE, health=lambda _commands: bad)[:3], (1, [], {}))
+        looks = []
+
+        def once_after_the_restore(commands):
+            looks.append(any("restore" in c for c in commands))
+            return bad if looks.count(True) == 1 else (0, None)
+
+        for argv, health, baselines in (([], once_after_the_restore, 0), ([], lambda c: bad if baseline(c) else (0, None), 1),
+                                        (["--no-rebind"], lambda c: bad if self.TEARDOWN in c else (0, None), 0),
+                                        ([], lambda c: (None, "cannot tell") if baseline(c) else (0, None), 1)):
+            with self.subTest(argv=argv, baselines=baselines):
+                status, commands, files, _ = self.run_pair(argv, self.V100_NOTE, health=health)
+                self.assertEqual((status, len(baseline(commands))), (1, baselines))
+                self.assertIs(json.loads(files["tracked.json"])["healthy_after"], False)
+
+    def test_oops_during_the_look_at_the_tasks_stops_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "TAINTED", Path(td, "tainted")):
+            for tainted in ("128\n", ""):
+                gpu_binding.TAINTED.write_text("0\n")
+
+                def tasks(tainted=tainted):
+                    gpu_binding.TAINTED.write_text(tainted)
+
+                with self.subTest(tainted=tainted), mock.patch.object(gpu_binding, "blocked_nvidia_task", tasks):
+                    status, commands, files, output = self.run_pair([], self.V100_NOTE, health=lambda _commands: gpu_binding.kernel_health())
+                    self.assertEqual((status, commands, files), (1, [], {}))
+                    self.assertIn("UNHEALTHY", output)
 
     def test_unclean_unload_blocks_a_rebind_of_that_gpu_only(self) -> None:
         ids = {"0000:1a:00.0": "0x1db5", "0000:1b:00.0": "0x1db5"}
@@ -463,7 +497,7 @@ class DualGpuParityTests(unittest.TestCase):
     def test_fixture_refuses_to_look_at_the_host(self) -> None:
         for look in (Path.read_text, Path.exists, Path.is_file):
             with self.subTest(look=look.__name__), self.assertRaisesRegex(AssertionError, "looks at the host: /sys/module/other"):
-                self.run_pair([], fail=("set -C", lambda _n=look.__name__: getattr(Path("/sys/module/other"), _n)()))
+                self.run_pair([], fail=(" mark ", lambda _n=look.__name__: getattr(Path("/sys/module/other"), _n)()))
 
     def test_ctrl_c_during_an_insmod_waits_until_the_module_counts_as_loaded(self) -> None:
         before = signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -550,7 +584,7 @@ class DualGpuParityTests(unittest.TestCase):
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as under nohup
         seen = []
-        self.run_pair([], self.V100_NOTE, fail=("set -C", lambda: seen.extend(
+        self.run_pair([], self.V100_NOTE, fail=(" mark ", lambda: seen.extend(
             signal.getsignal(stop) for stop in (signal.SIGTERM, signal.SIGHUP))))
         self.assertEqual(seen, [signal.default_int_handler, signal.SIG_IGN])
         self.assertEqual([signal.getsignal(stop) for stop in (signal.SIGTERM, signal.SIGHUP)], [signal.SIG_DFL, signal.SIG_IGN])
@@ -593,9 +627,9 @@ class DualGpuParityTests(unittest.TestCase):
             self.assertIn(self.MARK, files)
 
     def test_failure_before_insmod_leaves_no_new_mark(self) -> None:
-        for step in ("set -C", "gpu_binding.py release"):
+        for step in (" mark ", "gpu_binding.py release"):
             for marks in ((), (self.MARK,)):
-                if marks and step == "set -C":
+                if marks and step == " mark ":
                     continue  # A mark that is there already is not set again.
                 with self.subTest(step=step, marks=marks):
                     fail = (step, subprocess.CalledProcessError(1, step))
@@ -604,7 +638,7 @@ class DualGpuParityTests(unittest.TestCase):
                     self.assertIs(status, fail[1])
                     self.assertEqual([name for name in files if name.startswith("nv-rs")], list(marks))
                     self.assertFalse([c for c in commands if "insmod" in c])
-                    self.assertEqual([c for c in commands if "release" in c] != [], step != "set -C")
+                    self.assertEqual([c for c in commands if "release" in c] != [], step != " mark ")
 
     def test_failed_teardown_blocks_a_rebind_despite_the_unload_note(self) -> None:
         status, commands, files, output = self.run_pair([], self.V100_NOTE, teardown_errors=["rmmod nvidia_rs failed (rc=1)"])
@@ -830,11 +864,14 @@ class DualGpuParityTests(unittest.TestCase):
 
 class GpuBindingTests(unittest.TestCase):
     def test_health_fails_closed(self) -> None:
-        tasks = "STAT COMMAND\nSs systemd\nS nv_open_q\n"
+        tasks = "Ss   systemd\nS    nv_open_q\nI<   kworker/0:0H\nSLl+ a b\nR\n"
         healthy = subprocess.CompletedProcess(["ps"], 0, tasks, "")
         for tainted, ps, said in (("0\n", healthy, None), ("12417\n", healthy, "the kernel has oopsed in this boot (tainted=12417)"),
                                   ("12289\n", healthy, None), ("", healthy, "cannot tell"), ("x\n", healthy, "cannot tell"),
                                   (None, healthy, "cannot tell"),
+                                  *((text, healthy, "cannot tell") for text in ("1_0\n", "-256\n", "+0\n", " 0\n", "0\n\n", "0x0\n", "\u0660\n")),
+                                  *(("0\n", subprocess.CompletedProcess(["ps"], 0, listing, ""), "cannot tell")
+                                    for listing in ("STAT COMMAND\n", "\n", f"{tasks}\n\n", f"{tasks}12 S x\n", "error: x\n")),
                                   ("0\n", subprocess.CompletedProcess(["ps"], 1, tasks, "permission denied"), "permission denied"),
                                   ("0\n", subprocess.CompletedProcess(["ps"], 0, "", ""), "ps lists no tasks"),
                                   ("0\n", subprocess.TimeoutExpired(["ps"], 15), "cannot tell"),
@@ -842,11 +879,15 @@ class GpuBindingTests(unittest.TestCase):
                                   ("0\n", subprocess.CompletedProcess(["ps"], 0, f"{tasks}Dl nvidia-smi\n", ""), "D-state NVIDIA")):
             with (self.subTest(tainted=tainted, ps=ps), tempfile.TemporaryDirectory() as td,
                   mock.patch.object(gpu_binding, "TAINTED", Path(td, "tainted")),
-                  mock.patch.object(gpu_binding.subprocess, "run", side_effect=lambda *_a, ps=ps, **_k: mock.Mock(side_effect=[ps])()),
+                  # Not one look at the modules of this host.
+                  mock.patch.object(gpu_binding, "REPLACEMENT", None),
+                  mock.patch.object(gpu_binding.subprocess, "run", side_effect=lambda *_a, ps=ps, **_k: mock.Mock(side_effect=[ps])()) as run,
                   contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error):
                 if tainted is not None:
                     gpu_binding.TAINTED.write_text(tainted)
                 self.assertEqual(gpu_binding.main(["health"]), int(said is not None))
+                self.assertEqual(run.call_args.args, (["ps", "-eLo", "stat=,comm="],))  # every thread
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
                 self.assertIn(said or "", error.getvalue())
                 if said is None:
                     gpu_binding.refuse_unhealthy()
@@ -965,13 +1006,15 @@ class RunStage8bTests(unittest.TestCase):
     TOKEN = "00112233-4455-6677-8899-aabbccddeeff"
     RESTORE = f"python3 tools/gpu_binding.py restore {BDF} --lock-held --after-teardown {TOKEN}"
     HEALTH = "python3 tools/gpu_binding.py health"
+    SET_MARK = f"python3 tools/gpu_binding.py mark {BDF} --lock-held --token {TOKEN}"
+    TAKE_MARK = SET_MARK.replace(" mark ", " unmark ")
     CORE, HELPER = "nvidia_rs", "nvidia_rs_dma_retention"
     LOADS, UNLOADS = [f"insmod {HELPER}", f"insmod {CORE}"], [f"rmmod {CORE}", f"rmmod {HELPER}"]
 
     def run_script(self, unload_lines: str, *, bad_start=False, helper_there=False, refused="", missing="", claim="",
                    dirty="", rival="", at_unbind="", at_workload="", at_baseline="", at_release="", at_load="", at_restore="",
                    at_probe="", at_filter="", at_verdict="", at_last="", probe_fails=False, lock_busy=False, override="",
-                   driver="nvidia", tainted="0", ps="echo STAT COMMAND; echo Ss systemd") -> tuple[subprocess.CompletedProcess, list[str]]:
+                   driver="nvidia", tainted="0", ps="echo Ss systemd") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log. There
         "LOST" stands for a record that the reader is told was overwritten, "SKIPPED" for one that only its number shows,
         "FAILED" for a read that fails and "AGAIN" for the note of an older run, read once more.
@@ -1047,7 +1090,6 @@ script=$(cat '{root}/pid') mark='{mark}' tainted='{root}/proc/sys/kernel/tainted
 {group}
 look() {{ sleep 0.3; if flock -n '{root}/lock' true; then echo free; else echo busy; fi > '{root}/looked'; }}
 if flock -n '{root}/lock' true; then echo "$* without the lock" >> '{root}/calls'; exit 9; fi
-if [ "$1" = sh ]; then echo mark >> '{root}/calls'; exec "$@"; fi
 echo "$*" >> '{root}/calls'
 name=${{2##*/}}
 [ "$1 ${{name%.ko}}" != '{refused}' ] || {{
@@ -1061,12 +1103,11 @@ case "$1 $name" in
     {at_load or ':'}
     case '{rival}' in first|late) mkdir '{gpu}'; [ '{rival}' = late ] || mkdir '{module}'; exit 1 ;; esac
     mkdir '{module}' '{helper}/holders/nvidia_rs'; echo 1 > '{helper}/refcnt' ;;
-"rm {mark.name}") rm '{mark}' ;;
 "timeout -k") {at_workload or ':'} ;;
 "python3 gpu_binding.py")
     [ "$3" = health ] || [ "$5" = --lock-held ] || exit 9
     case "$3" in
-    check|health) shift 2; exec python3 '{root}/check.py' "$@" ;;
+    check|health|mark|unmark) shift 2; exec python3 '{root}/check.py' "$@" ;;
     release) {at_release or ':'}; [ "$3" = '{refused}' ] || rm '{device}/driver' ;;
     restore) {{ [ "$6" = --after-teardown ] && [ "$7" = "$(cat '{mark}')" ]; }} || exit 9; {at_restore or ':'}; rm '{mark}' ;;
     esac
@@ -1113,7 +1154,7 @@ esac
                 with (mock.patch.multiple(gpu_binding, **paths), mock.patch.object(gpu_binding, "write") as write,
                       mock.patch.object(gpu_binding, "subprocess", mock.Mock(run=run, Popen=run, TimeoutExpired=TimeoutError)),
                       mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
-                      mock.patch.object(gpu_binding, "unhealthy", return_value=None),
+                      mock.patch.object(gpu_binding, "kernel_health", return_value=(0, None)),
                       mock.patch.object(gpu_binding, "smi_row", return_value={}),
                       mock.patch.object(gpu_binding.time, "sleep"),
                       contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said):
@@ -1138,6 +1179,7 @@ esac
                     self.assertEqual(calls.count("workload"), 1)  # the baseline before the run
                     self.assertFalse([c for c in calls if "gpu_binding.py restore" in c or "gpu_binding.py health" in c])
                     # nvidia_rs could go on with DMA, so the teardown runs.
+                    self.assertEqual(len([c for c in calls if c.startswith("tee") and c.endswith("/nvidia_rs/unbind")]), 1)
                     self.assertEqual([f"{c.split()[0]} {Path(c.split()[1]).stem}" for c in calls if c.startswith(("insmod", "rmmod"))],
                                      self.LOADS + self.UNLOADS)
                     self.assert_restore_by_hand_is_refused()
@@ -1150,8 +1192,9 @@ esac
         self.assertEqual((proc.returncode, calls), (124, [self.CHECK, "workload"]))
 
     UNHEALTHY = (({"tainted": "128"}, "the kernel has oopsed"), ({"tainted": "12417"}, "the kernel has oopsed"),
-                 ({"tainted": ""}, "cannot tell"), ({"ps": "exit 1"}, "cannot tell"), ({"ps": "echo STAT COMMAND; exit 1"}, "cannot tell"),
-                 ({"ps": ":"}, "cannot tell"), ({"ps": "echo STAT COMMAND; echo D nv_open_q"}, "D-state NVIDIA kernel task"))
+                 ({"tainted": ""}, "cannot tell"), ({"ps": "exit 1"}, "cannot tell"), ({"ps": "echo Ss systemd; exit 1"}, "cannot tell"),
+                 ({"ps": ":"}, "cannot tell"), ({"ps": "echo STAT COMMAND"}, "cannot tell"),
+                 ({"ps": "echo Ss systemd; echo D nv_open_q"}, "D-state NVIDIA kernel task"))
 
     def test_unhealthy_host_stops_the_run_before_the_first_baseline(self) -> None:
         for options, said in self.UNHEALTHY:
@@ -1163,16 +1206,22 @@ esac
         proc, calls = self.run_script(self.NOTE, tainted="12289")  # P, O and E are what these modules leave
         self.assertEqual((proc.returncode, calls[-1]), (0, self.HEALTH), proc.stdout + proc.stderr)
 
-    def test_unhealthy_host_after_the_restore_fails_the_run(self) -> None:
-        later = '[ ! -e restored ] || { %s; }; echo STAT COMMAND'
+    def test_unhealthy_host_after_the_restore_gets_no_second_baseline(self) -> None:
+        later = '[ ! -e restored ] || { %s; }; echo Ss systemd'
         for options, said in (({"at_restore": 'echo 128 > "$tainted"'}, "the kernel has oopsed"),
                               *(({"at_restore": "touch restored", "ps": later % ps}, said) for ps, said in (
                                   ("exit 1", "cannot tell"), ("exit 0", "cannot tell"), ("echo D nvidia", "D-state NVIDIA kernel task")))):
             with self.subTest(options=options):
                 proc, calls = self.run_script(self.NOTE, **options)
-                self.assertEqual((proc.returncode, calls[-2:]), (3, ["workload", self.HEALTH]), proc.stdout + proc.stderr)
+                self.assertEqual((proc.returncode, calls[-2:]), (3, [self.RESTORE, self.HEALTH]), proc.stdout + proc.stderr)
+                self.assertEqual(calls.count("workload"), 1)
                 self.assertIn(said, proc.stderr)
                 self.assertIn("Stop all GPU work", proc.stdout)
+
+    def test_unhealthy_host_after_the_second_baseline_fails_the_run(self) -> None:
+        proc, calls = self.run_script(self.NOTE, at_baseline='[ -e first ] && echo 128 > "$tainted"; touch first')
+        self.assertEqual((proc.returncode, calls[-4:]), (3, [self.RESTORE, self.HEALTH, "workload", self.HEALTH]), proc.stdout + proc.stderr)
+        self.assertIn("the kernel has oopsed", proc.stderr)
 
     def test_unreadable_start_time_cannot_reuse_an_old_unload(self) -> None:
         proc, calls = self.run_script("", bad_start=True)
@@ -1232,13 +1281,18 @@ esac
         proc, calls = self.run_script(self.NOTE, refused="release")
         # The stub refuses by action, so nothing was released and nothing was loaded.
         self.assertEqual((proc.returncode, self.mark), (1, False), proc.stderr)
-        self.assertEqual(calls[-3:-1], ["mark", f"python3 tools/gpu_binding.py release {self.BDF} --lock-held"])
-        self.assertTrue(calls[-1].startswith("rm "), calls)
+        release = f"python3 tools/gpu_binding.py release {self.BDF} --lock-held"
+        self.assertEqual(calls[-3:], [self.SET_MARK, release, self.TAKE_MARK])
+        # Somebody else changed it meanwhile.
+        proc, calls = self.run_script(self.NOTE, refused="release", at_release='echo another run >> "$mark"')
+        self.assertEqual((proc.returncode, calls[-3:]), (1, [self.SET_MARK, release, self.TAKE_MARK]), proc.stderr)
+        self.assertIn("is not the mark of this run", proc.stderr)
+        self.assert_restore_by_hand_is_refused()
 
     def test_mark_of_somebody_else_is_neither_shared_nor_taken_away(self) -> None:
         proc, calls = self.run_script(self.NOTE, at_baseline='touch "$mark"')  # after the check, before its own mark
         self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(calls, [self.CHECK, "workload", self.LAST, "mark"])
+        self.assertEqual(calls, [self.CHECK, "workload", self.LAST, self.SET_MARK])
         self.assert_restore_by_hand_is_refused()
 
     def test_second_run_neither_starts_nor_takes_the_mark_of_the_first(self) -> None:
@@ -1249,7 +1303,7 @@ esac
                 self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
                 self.assertIn("another tool that loads nvidia_rs", self.second)
                 self.assertIn("rc=1", self.second)
-                self.assertEqual((calls.count(self.CHECK), calls.count("workload"), calls.count("mark")), (1, 1 + (status == 0), 1))
+                self.assertEqual((calls.count(self.CHECK), calls.count("workload"), calls.count(self.SET_MARK)), (1, 1 + (status == 0), 1))
                 if status:
                     self.assert_restore_by_hand_is_refused()
 

@@ -25,16 +25,18 @@ fi
 
 say() { printf '%s\n' "$*" | tee -a "$LOG"; }
 fail() { say "FAIL: $*"; say "Stopped. Log: $LOG"; exit 1; }
+# No kernel oops in this boot and no stuck driver task, or it cannot be told. As root, who sees every task.
+healthy() {
+    PROBLEM=$(sudo -n python3 "$ROOT/tools/gpu_binding.py" health 2>&1 >/dev/null) \
+        || fail "this machine is not healthy $1: ${PROBLEM:-no reason given}"
+}
 
 say "post-reboot check $STAMP kernel $(uname -r)"
 
 # 1. The machine is clean (no kernel oops taint bit, no stuck driver tasks).
 UP=$(cut -d. -f1 /proc/uptime)
-TAINT=$(cat /proc/sys/kernel/tainted)
-say "uptime ${UP}s, taint $TAINT"
-[ $((TAINT & 128)) -eq 0 ] || fail "kernel taint $TAINT has oops bit (128) set"
-STUCK=$(ps -eLo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' || true)
-[ -z "$STUCK" ] || fail "stuck driver tasks in D state: $STUCK"
+say "uptime ${UP}s, taint $(cat /proc/sys/kernel/tainted)"
+healthy "before the baseline"
 pgrep -x native-hello >/dev/null && fail "a native-hello process exists"
 [ -e /sys/module/nvidia_rs ] && fail "nvidia_rs is loaded"
 [ "$(cat /sys/devices/system/cpu/online)" = "0-63" ] || fail "not all CPUs are online"
@@ -92,8 +94,10 @@ say "driver after: $AFTER_DRV"
 [ "$AFTER_DRV" = "nvidia" ] || fail "$PCI was not restored to nvidia (driver=$AFTER_DRV)"
 
 # 6. The original driver must still work on the GPU afterwards.
+healthy "after the restore"
 OUT=$(timeout 600 "$HELLO/native-hello" "$HELLO/native_hello.sm70.cubin" "$PCI" 317866785 2>&1) \
     || fail "native-hello failed after restoring the GPU: $OUT"
 say "after restore: $OUT"
 printf '%s' "$OUT" | grep -q '"verified_words": *64' || fail "post-restore run did not verify 64 words"
+healthy "after the second baseline"
 say "PASS: first open ran and the GPU is back on the original driver. Log: $LOG"

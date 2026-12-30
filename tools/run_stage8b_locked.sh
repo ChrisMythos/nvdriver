@@ -22,6 +22,13 @@ $1
 END
 }
 
+# binding ACTION [OPTION ...] is gpu_binding.py for the GPU of this run, under the lock that it holds.
+binding() {
+    action=$1
+    shift
+    root python3 tools/gpu_binding.py "$action" "$BDF" --lock-held "$@" >/dev/null
+}
+
 BDF="${BDF:-0000:b3:00.0}"
 OUT_DIR="${OUT_DIR:-target/stage8b}"
 TAG="${1:-latest}"
@@ -44,7 +51,7 @@ echo "=== HEALTH CHECK ==="
 echo "tainted=$(cat /proc/sys/kernel/tainted)"
 # Refuses after a kernel oops, with a blocked NVIDIA task and when it cannot tell. An unclean unload or a retained PCI claim
 # of an earlier run would keep the GPU from going back to stock nvidia.
-root python3 tools/gpu_binding.py check "$BDF" --lock-held >/dev/null
+binding check
 echo "HEALTHY"
 
 echo "=== PRE-RUN STOCK BASELINE ==="
@@ -64,15 +71,15 @@ TOKEN=$(cat /proc/sys/kernel/random/uuid)  # in the mark, so that nobody takes t
 # Refuses an nvidia_rs that somebody else loaded meanwhile and a mark without this token, and takes the mark away right
 # before the bind.
 give_back() {
-    root python3 tools/gpu_binding.py restore "$BDF" --lock-held --after-teardown "$TOKEN" >/dev/null
+    binding restore --after-teardown "$TOKEN"
 }
 # From here on Ctrl-C and the like wait until the GPU is back with stock nvidia or the run has failed.
 STOP=
 trap 'STOP=130' INT
 trap 'STOP=143' TERM
 trap 'STOP=129' HUP
-root sh -c 'set -C; printf "%s\n" "$2" > "$1"' sh "$MARK" "$TOKEN"  # fails when the file exists, so the mark is from this run
-root python3 tools/gpu_binding.py release "$BDF" --lock-held >/dev/null || { root rm "$MARK"; exit 1; }
+binding mark --token "$TOKEN"  # fails when there is a mark, so this one is from this run
+binding release || { binding unmark --token "$TOKEN"; exit 1; }
 if [ -n "$STOP" ]; then
     give_back
     exit "$STOP"
@@ -196,12 +203,16 @@ if ! to_end awk -v gpu="$BDF" '
 fi
 
 echo "=== REBIND STOCK NVIDIA & POST-RUN BASELINE ==="
+still_healthy() {
+    echo "tainted=$(cat /proc/sys/kernel/tainted)"
+    if ! root python3 tools/gpu_binding.py health >/dev/null; then
+        echo "WARNING: this host is not healthy after the $1. Stop all GPU work."
+        exit 3
+    fi
+    echo "HEALTHY"
+}
 give_back
+still_healthy restore  # the baseline opens the GPU again
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
-echo "tainted=$(cat /proc/sys/kernel/tainted)"
-if ! root python3 tools/gpu_binding.py health >/dev/null; then
-    echo "WARNING: this host is not healthy after the restore. Stop all GPU work."
-    exit 3
-fi
-echo "HEALTHY"
+still_healthy baseline
 exit "${STOP:-$HELLO_RC}"

@@ -2,7 +2,7 @@
 # Safe Stage 8B hardware runner for native-hello on Tesla V100 0000:b3:00.0 via nvidia_rs.
 # Enforces AGENTS.md machine-safety gates:
 #   1. Refuses to start after a kernel oops, with a D-state nvidia/nv_open_q task, or when it cannot tell
-#      (gpu_binding.py), and looks again at the end.
+#      (gpu_binding.py), and looks again before and after the post-run baseline.
 #   2. Runs pre-run stock CUDA baseline (timeout 20s).
 #   3. Releases 0000:b3:00.0, loads nvidia_rs.ko (pci_target=0000:b3:00.0 runtime_engines=1),
 #      binds 0000:b3:00.0, and executes native-hello in a private mount namespace.

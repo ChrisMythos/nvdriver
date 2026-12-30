@@ -97,9 +97,9 @@ class FailedRelease(unittest.TestCase):
     # Far more than the 4000 characters of a step's output that the report keeps.
     MANY = "in use: " + ", ".join(f"{pid}, /opt/worker/bin/python3" for pid in range(1000, 1300))
 
-    def run_with(self, output):
+    def run_with(self, output, **options):
         """The report and the actions of gpu_binding.py when its release fails with `output`."""
-        report = RUNNER.FirstOpenVerdict().exercise(failed_release=output)
+        report = RUNNER.FirstOpenVerdict().exercise(failed_release=output, **options)
         self.assertFalse(report["passed"])
         return report, [step["command"][2] for step in report["steps"]]
 
@@ -118,6 +118,9 @@ class FailedRelease(unittest.TestCase):
                 report, actions = self.run_with(json.dumps({"released": {}, "error": reason}))
                 self.assertEqual(actions, ["release", "restore"])
                 self.assertEqual(report["error"], "release failed")
+                # The unbind itself failed: nothing to restore, and exercise() checks that no mark stays.
+                report, actions = self.run_with(json.dumps({"released": {}, "error": reason}), unbind_failed=True)
+                self.assertEqual((actions, report["error"], report["driver_final"]), (["release"], "release failed", "nvidia"))
 
     def assert_left_to_the_operator(self, report):
         self.assertIn("NOT RESTORED", report["error"])
