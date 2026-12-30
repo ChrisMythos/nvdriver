@@ -203,37 +203,37 @@ unclaimed() {
     return "$CLAIMED"
 }
 
-unbind_gpu() {
-    sysfs_write "$BDF" "$DRV/unbind"
-    rc=$?
-    unclaimed nvidia_rs || return
-    return $rc
+# settle RC [nvidia_rs]: comes right after each unbind and each rmmod, with its status. A claim outweighs that status.
+settle() {
+    rc=$1
+    shift
+    unclaimed "$@" || return
+    return "$rc"
 }
 
-unload() {
-    if unload_modules; then
-        unclaimed
-    else
-        rc=$?
-        unclaimed nvidia_rs || return
-        return $rc
-    fi
+unbind_gpu() {
+    sysfs_write "$BDF" "$DRV/unbind"
+    settle $? nvidia_rs
 }
 
 # An opened GPU pins nvidia_rs (DMA ownership) until it is unbound, so the caller unbinds first.
 # nvidia_rs imports from nvidia_rs_dma_retention, which cannot go before it and stays loaded for the next insmod.
-unload_modules() {
+unload() {
     if ! mods=$(awk '$1 ~ /^nvidia_rs_/ && $1 != "nvidia_rs_dma_retention" { print $1 }' "$MODULES"); then
         echo "cannot read the loaded modules from $MODULES"
         return 1
     fi
     for m in $mods; do
-        "$RMMOD" "$m" || return
+        "$RMMOD" "$m"
+        settle $? nvidia_rs || return
     done
-    "$RMMOD" nvidia_rs && return
-    rc=$?
-    echo "nvidia_rs still pinned after the unbind: $(pin_state)"
-    return $rc
+    if "$RMMOD" nvidia_rs; then
+        settle 0
+    else
+        rc=$?
+        echo "nvidia_rs still pinned after the unbind: $(pin_state)"
+        settle $rc nvidia_rs
+    fi
 }
 
 sysfs_write() {
