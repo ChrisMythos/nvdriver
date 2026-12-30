@@ -9284,6 +9284,17 @@ fn a_parked_look_leaves_an_incomplete_message_to_the_synchronous_wait() {
 /// if its pages arrive, the RPC advances past it and gets its reply behind it; if they never arrive, the 1 s wait
 /// stops the transport.
 #[cfg(test)]
+fn assert_sync_rpc_stops_on_incomplete_580_head(gsp: &mut Ga10xGsp) {
+    let at = now_ns();
+    assert_eq!(
+        gsp.rpc(function::GSP_RM_CONTROL, &[0; 8], &mut [0; 8]),
+        Err(ENODEV)
+    );
+    assert!(now_ns() - at >= 1_000_000_000 && !gsp.running);
+    assert_eq!(gsp.rpc_timeouts(), 0);
+}
+
+#[cfg(test)]
 #[test]
 fn the_next_rpc_ends_a_message_an_expired_collection_left() {
     // SAFETY: a switch of the single-threaded test adapter
@@ -9320,10 +9331,7 @@ fn the_next_rpc_ends_a_message_an_expired_collection_left() {
         assert_eq!((gsp.shm_rd32(gsp.queues.msgq_read_ptr()), gsp.test_parked()), (0, (false, true, 0)));
         assert_eq!((gsp.drain_events(), gsp.shm_rd32(gsp.queues.msgq_read_ptr())), (0, 0));
         gsp.rpc_seq = 1;
-        let at = now_ns();
-        assert_eq!(gsp.rpc(control, &[0; 8], &mut [0; 8]), Err(ENODEV));
-        assert!(now_ns() - at >= 1_000_000_000 && !gsp.running);
-        assert_eq!(gsp.rpc_timeouts, 0);
+        assert_sync_rpc_stops_on_incomplete_580_head(gsp);
         gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 2).unwrap();
     });
     // SAFETY: as above
@@ -11286,13 +11294,19 @@ mod tests {
     /// owed deadlines.
     #[test]
     fn owed_ctrl_580_incomplete_head_rejects_resubmit_until_settled() {
-        use super::{fw, now_ns, with_test_rm_replies, EBUSY, ENODEV, ETIMEDOUT, GSP_PAGE};
+        use super::{fw, with_test_rm_replies, EBUSY, ENODEV, ETIMEDOUT, GSP_PAGE};
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
         let _regs = TestRegsGuard::enable();
         let control = fw::function::GSP_RM_CONTROL;
         let ok0 = test_rm_ctrl_reply_hdr(0);
         let ok1 = test_rm_ctrl_reply_hdr(0x2b);
         let two_page_payload = [1u8; GSP_PAGE as usize];
+
+        let start_before_replies = |gsp: &mut super::Ga10xGsp| -> (u64, u32) {
+            gsp.test_replies_written(0);
+            let t0 = start_test_owed_ctrl(gsp);
+            (t0, gsp.test_cmdq_writes())
+        };
 
         let expire_and_reject_resubmit = |gsp: &mut super::Ga10xGsp, t0: u64, cmd_wptr: u32| {
             assert_eq!(gsp.timeout_owed_ctrl(t0), Err(ETIMEDOUT));
@@ -11304,23 +11318,21 @@ mod tests {
                 Err((EBUSY, false))
             );
             assert_eq!(gsp.rpc_seq, 1);
-            assert_eq!(gsp.shm_rd32(gsp.queues.cmdq_write_ptr()), cmd_wptr);
+            assert_eq!(gsp.test_cmdq_writes(), cmd_wptr);
             assert!(gsp.test_owed_empty());
         };
 
         // 1) Transient 2-page head: expires cleanly (0 firmware timeouts), blocks a second owed
         // submission with EBUSY without pushing, then completes cleanly when remaining pages arrive.
         with_test_rm_replies(&[(control, &two_page_payload), (control, &ok1)], |gsp| {
-            gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 0).unwrap();
-            let t0 = start_test_owed_ctrl(gsp);
-            let cmd_wptr = gsp.shm_rd32(gsp.queues.cmdq_write_ptr());
-            gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 1).unwrap();
+            let (t0, cmd_wptr) = start_before_replies(gsp);
+            gsp.test_replies_written(1);
             assert_eq!(gsp.poll_owed_ctrl(t0), None);
             assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 0);
             expire_and_reject_resubmit(gsp, t0, cmd_wptr);
 
             // Remaining page of record 0 + record 1 arrive: sync fallback drains record 0 and gets seq=1.
-            gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 3).unwrap();
+            gsp.test_replies_written(3);
             let mut reply = [0u8; RM_CONTROL_HEADER_BYTES];
             assert_eq!(
                 gsp.rpc(control, &[0; 8], &mut reply),
@@ -11334,17 +11346,12 @@ mod tests {
         // 2) Permanently incomplete 5-page head: second owed call gets EBUSY -> sync fallback waits
         // 1 s and stops the transport (`running = false`, `ENODEV`), preventing further owed waits.
         with_test_rm_replies(&[(control, &ok0), (control, &ok1)], |gsp| {
-            gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 0).unwrap();
-            let t0 = start_test_owed_ctrl(gsp);
-            let cmd_wptr = gsp.shm_rd32(gsp.queues.cmdq_write_ptr());
+            let (t0, cmd_wptr) = start_before_replies(gsp);
             gsp.shm_wr32(gsp.queues.msgq_entry(0) + 40, 5).unwrap();
-            gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 2).unwrap();
+            gsp.test_replies_written(2);
             expire_and_reject_resubmit(gsp, t0, cmd_wptr);
 
-            let at = now_ns();
-            assert_eq!(gsp.rpc(control, &[0; 8], &mut [0; 8]), Err(ENODEV));
-            assert!(now_ns() - at >= 1_000_000_000 && !gsp.running);
-            assert_eq!(gsp.rpc_timeouts(), 0);
+            super::assert_sync_rpc_stops_on_incomplete_580_head(gsp);
             assert_eq!(
                 gsp.start_owed_rm_control(1, 2, 0x2080_0a9a, &[1; 8]),
                 Err((ENODEV, false))
