@@ -5,9 +5,9 @@ This is replacement-driver hardware execution. It releases the GPU from the
 original driver, loads nvidia_rs for that one function with the read-only
 register inventory enabled, opens its device node once, unloads the module and
 rebinds the GPU to the original driver. The restore step always runs, with four
-exceptions. If a step timed out after the release, the first open itself did or gave no
-answer, or the host is not healthy after the load, the GPU stays without the original
-driver in this boot. The same holds if nvidia_rs could not be
+exceptions. If a step timed out after the release, or the first open itself did or gave
+no answer, the GPU stays without the original driver in this boot. If the host is not
+healthy after the release or the load, nothing is torn down either. The same holds if nvidia_rs could not be
 taken off the GPU and unloaded, or a PCI claim is retained: the GPU may still do DMA for
 it. If the release was refused before it changed anything, or failed with the GPU still on
 the original driver, the GPU stays as it was, with its driver_override. If the release
@@ -93,6 +93,7 @@ TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"
 PROBE_TIMEOUT = 30
 OPEN_TIMEOUT = 60  # seconds for the first open, which brings the GPU up, and its close
 KILL_TIMEOUT = 10
+MAX_ERRNO = 4095  # of Linux, include/linux/err.h
 # Prints 0 or the errno.
 OPEN_ONCE = """import os, sys
 try:
@@ -179,8 +180,7 @@ def open_once():
     global opener, stopped
     with gpu_binding.no_interrupt():  # else Ctrl-C starts the teardown while the open goes on
         stopped = "it is not known how the first open ended"
-        opener = subprocess.Popen([sys.executable, "-c", OPEN_ONCE, str(node)], stdout=subprocess.PIPE, text=True,
-                                  close_fds=False)
+        opener = subprocess.Popen([sys.executable, "-c", OPEN_ONCE, str(node)], stdout=subprocess.PIPE, close_fds=False)
         try:
             output, _ = opener.communicate(timeout=OPEN_TIMEOUT)
         except subprocess.TimeoutExpired:
@@ -189,7 +189,7 @@ def open_once():
             with contextlib.suppress(subprocess.TimeoutExpired):
                 opener.communicate(timeout=KILL_TIMEOUT)
             raise
-        if opener.returncode != 0 or not re.fullmatch(r"[0-9]+\n", output):
+        if opener.returncode != 0 or not re.fullmatch(rb"(0|[1-9][0-9]*)\n", output) or int(output) > MAX_ERRNO:
             raise RuntimeError(f"the first open ended with status {opener.returncode} and said {output!r}")
         stopped = "a step timed out" if int(output) == errno.ETIMEDOUT else None
         return int(output)
@@ -243,6 +243,14 @@ def teardown(owned):
     return None
 
 
+def need_health(after):
+    """Raise after `after`, and leave everything as it is, when the host is not healthy (AGENTS.md)."""
+    global hands_off
+    if problem := gpu_binding.kernel_health()[1]:
+        hands_off = f"{problem} after {after}"
+        raise RuntimeError(f"{hands_off}. Stop all GPU work")
+
+
 def add_failure(text):
     global failure
     failure = f"{failure}; {text}" if failure else text
@@ -250,10 +258,15 @@ def add_failure(text):
 
 def clean_up():
     """Give the GPU back after a clean teardown, or say why not."""
-    global failure
+    global failure, hands_off
     unresolved = None
     if released:
-        if opener is not None and opener.poll() is None:  # no teardown while it uses the GPU
+        # Only the oops, which stays: a thread of nvidia_rs can be in D for a moment now, and that is no reason to keep it.
+        if opener is not None and (gpu_binding.kernel_health()[0] or 0) & gpu_binding.TAINT_DIE_BIT:
+            hands_off = "the kernel has oopsed since the load"
+        if hands_off:
+            unresolved = f"{hands_off}, so nothing was torn down (loaded by this run: {', '.join(loaded) or 'nothing'})"
+        elif opener is not None and opener.poll() is None:  # no teardown while it uses the GPU
             unresolved = f"process {opener.pid} is still in the first open, so nvidia_rs stays loaded"
         else:
             unresolved = teardown(loaded) or stopped
@@ -263,8 +276,12 @@ def clean_up():
             except subprocess.TimeoutExpired as error:  # the report and an earlier failure must not be lost
                 step = {"command": list(error.cmd), "exit_code": None, "error": str(error)}
             report["steps"].append(step)
-            if step["exit_code"] != 0 and failure is None:
-                failure = "restore failed"
+            if step["exit_code"] != 0:
+                failure = failure or "restore failed"
+                # Here as well, because a stop signal that waits ends this tool before its report.
+                why = step.get("error") or step.get("report", {}).get("error") or step.get("stderr") or f"exit status {step['exit_code']}"
+                print(f"RESTORE FAILED: {why}\n{bdf} is bound to {driver()} now, and {mark} is "
+                      f"{'still there' if os.path.lexists(mark) else 'gone'}", file=sys.stderr)
     else:
         try:
             gpu_binding.take_mark(bdf, token)  # nvidia_rs was not loaded
@@ -342,12 +359,12 @@ failure = None
 loaded = []
 released = None  # not known yet
 stopped = None  # why the original driver must not get the GPU back even after a clean teardown (stop signals of AGENTS.md)
+hands_off = None  # why nothing may touch the GPU any more, not even a teardown
 opener = None
-# SIGTERM and SIGHUP end this tool like Ctrl-C, with the cleanup below, until it is over.
-stops = gpu_binding.stops_like_ctrl_c()
-stops.__enter__()
+stops = contextlib.ExitStack()
 # The GPU counts as dirty from here until the restore after a clean teardown, so that a run which is killed leaves the mark.
 gpu_binding.set_mark(bdf, token)
+stops.enter_context(gpu_binding.stops_like_ctrl_c())  # SIGTERM and SIGHUP lead to the cleanup below too, like Ctrl-C
 try:
     step = binding("release")
     report["steps"].append(step)
@@ -361,6 +378,7 @@ try:
         released = tried and driver() != "nvidia"  # else the unbind failed, and there is nothing to restore
         raise RuntimeError("release failed" if tried else
                            f"release refused, nothing was changed: {step['report'].get('error')}")
+    need_health("the release")
     parameters = [f"pci_target={bdf}", "hardware_inventory=1",
                   f"bringup={arguments.bringup}",
                   *(["runtime_engines=0"] if "runtime_engines" not in extra else []),
@@ -401,9 +419,7 @@ try:
     else:
         stopped = "a step timed out"
         raise RuntimeError(f"{node} did not appear")
-    if problem := gpu_binding.kernel_health()[1]:  # the load can have ended in an oops
-        stopped = "this host is not healthy"
-        raise RuntimeError(f"{problem}. Stop all GPU work")
+    need_health("the load")
     open_errno = open_once()
     if open_errno == 0:
         report["first_open"] = "succeeded"
@@ -419,7 +435,7 @@ try:
 except Exception as error:  # the restore below must still run
     failure = str(error)
 finally:
-    with gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
+    with stops, gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
         clean_up()
 try:
     dmesg_status, dmesg_error, lines = kernel_log()

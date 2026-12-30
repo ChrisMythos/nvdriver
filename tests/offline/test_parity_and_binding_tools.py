@@ -1202,6 +1202,11 @@ esac
             with self.subTest(bdf=bdf):
                 proc, calls = self.run_script(self.NOTE, bdf=bdf)
                 self.assertEqual((proc.returncode, calls, self.mark), (2, [f"python3 tools/gpu_binding.py check {bdf} --lock-held"], False))
+        for bdf in ("0000:B3:00.0\n", "0000:b3:00.0\n\n", "\n0000:b3:00.0", "0000:b3:00.0\n0000:b3:00.0"):
+            with self.subTest(bdf=bdf):
+                proc, calls = self.run_script(self.NOTE, bdf=bdf)
+                self.assertEqual((proc.returncode, calls, self.mark), (1, [], False), proc.stdout + proc.stderr)
+                self.assertIn("ABORT: BDF has more than one line", proc.stdout)
 
     def test_baseline_that_timed_out_ends_the_run(self) -> None:
         proc, calls = self.run_script(self.NOTE, at_baseline="exit 124")

@@ -30,7 +30,12 @@ binding() {
 }
 
 # In lower case like sysfs and gpu_binding.py, which refuses anything else than a whole address before the run starts.
-BDF=$(printf '%s\n' "${BDF:-0000:b3:00.0}" | tr A-F a-f)
+BDF="${BDF:-0000:b3:00.0}"
+case "$BDF" in
+    *"
+"*) echo "ABORT: BDF has more than one line"; exit 1 ;;  # $() would drop a line feed at the end
+esac
+BDF=$(printf '%s\n' "$BDF" | tr ABCDEF abcdef)
 OUT_DIR="${OUT_DIR:-target/stage8b}"
 TAG="${1:-latest}"
 SEED="${SEED:-317866785}"
