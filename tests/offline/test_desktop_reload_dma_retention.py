@@ -201,6 +201,44 @@ class ReloadHelperTests(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(shutil.which("as") and shutil.which("readelf"), "requires GNU as and readelf")
+    def test_helper_that_the_kept_core_does_not_fit_is_refused_while_the_installed_bridge_needs_that_core(self):
+        # A publication before this one put core B in, failed at its bridge and could not put core A back: it is kept.
+        def core(helper_op, interface):
+            return assemble(consumer(helper_op, crcs=[(helper_op, 0x1)]) + provider(("nv_rs_modeset_op", interface)))
+
+        def bridge(interface):
+            return assemble(consumer("nv_rs_modeset_op", crcs=[("nv_rs_modeset_op", interface)]))
+
+        def helper(crc_of_a):
+            return assemble(provider(("nvdriver_pci_a", crc_of_a), ("nvdriver_pci_b", 0x1)))
+
+        keep = ".nvidia_rs.ko.old"
+        a, b = core("nvdriver_pci_a", 0xA), core("nvdriver_pci_b", 0xB)
+        apart = {"nvidia_rs.ko": b, f"{BRIDGE_NAME}.ko": bridge(0xA), keep: a, f"{HELPER}.ko": helper(0x1)}
+        real = {"hooks": KERNEL.replace(PAIR_PASSES, ""), "core": b, "bridge": bridge(0xB)}
+        for case, installed, new, refused in (
+                ("needed", apart, helper(0x2), True),
+                ("needed, unreadable", {**apart, keep: b"?"}, helper(0x2), True),
+                ("needed, no core", {name: text for name, text in apart.items() if name != "nvidia_rs.ko"}, helper(0x2), True),
+                ("needed, and fits", apart, helper(0x1) + b"\0", False),
+                ("outdated", {**apart, "nvidia_rs.ko": core("nvdriver_pci_b", 0xA)}, helper(0x2), False),
+                ("goes with neither", {**apart, keep: core("nvdriver_pci_a", 0xC)}, helper(0x2), False)):
+            with self.subTest(case=case):
+                result, ops, _ = self.reload(installed=installed, helper=new, **real)
+                if refused:
+                    self.assertEqual((result.returncode, ops, self.installed), (1, [], installed), result.stderr)
+                    self.assertIn(f"{keep}, which the installed bridge needs, and", result.stderr)
+                    self.assertIn("tools/install_desktop_boot.sh", result.stderr)
+                else:
+                    self.assertEqual((result.returncode, self.installed), (0, {
+                        "nvidia_rs.ko": b, f"{BRIDGE_NAME}.ko": bridge(0xB), f"{HELPER}.ko": new}), result.stderr)
+        # The core that was kept is there when the publication fails again.
+        new = helper(0x1) + b"\0"
+        result, _, _ = self.reload(installed=apart, helper=new, no_rename=f"{self.MOD_DIR}/{BRIDGE_NAME}.ko", **real)
+        self.assertEqual((result.returncode, self.installed), (
+            1, {"nvidia_rs.ko": a, f"{BRIDGE_NAME}.ko": bridge(0xA), f"{HELPER}.ko": new}), result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

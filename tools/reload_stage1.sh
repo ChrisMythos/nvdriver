@@ -439,16 +439,46 @@ fi
 # repository build when present, else the installed one): the copies this reload installs and loads must load
 # together, or a new bridge beside an older core would be installed, and refused at the load after the teardown.
 nv_rs_check_module_pair "${BRIDGE_KO}" "${RS_KO}" "the modeset bridge and nvidia_rs.ko this reload installs" || exit 1
+# Whether CORE goes with the installed files: BRIDGE and the installed Stage 2 nvidia_rs_modeset.ko (its checked copy),
+# which that entry loads on it together with nvidia_rs_drm.ko, which imports from both.
+core_goes_with_modules() { # core_goes_with_modules BRIDGE CORE: the exit status is that of nv_rs_core_goes_with
+    nv_rs_core_goes_with "$1" "$2" || return $?
+    if [ -n "${STAGE2_MODESET_KO}" ]; then
+        nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2" || return $?
+        if [ -n "${STAGE2_DRM_KO}" ]; then
+            nv_rs_core_goes_with "${STAGE2_DRM_KO}" "$2" "${STAGE2_MODESET_KO}" || return $?
+        fi
+    fi
+}
+# Whether a failed publication before this run left the installed core apart from the installed bridge, and the kept core
+# (nv_rs_publish_pair) is the one that goes with it. A kept core that cannot be checked counts as that one.
+kept_core_is_needed() {
+    local bridge="${MOD_DIR}/nvidia_rs_modeset_bridge.ko" goes=0
+    [ -e "${KEPT_RS_KO}" ] || return 1
+    ! core_goes_with_modules "${bridge}" "${MOD_DIR}/nvidia_rs.ko" || return 1
+    core_goes_with_modules "${bridge}" "${KEPT_RS_KO}" || goes=$?
+    [ "${goes}" -ne 1 ]
+}
 if [ -n "${HELPER_KO}" ]; then
     nv_rs_check_module_pair "${RS_KO}" "${HELPER_KO}" \
         "the nvidia_rs.ko and nvidia_rs_dma_retention.ko this reload installs" || exit 1
     # The helper is installed before the core and the bridge. When their publication fails or is cut off, the installed
-    # core stays with the new helper, so it has to load against that one too.
-    if [ -f "${MOD_DIR}/nvidia_rs.ko" ] && ! cmp -s -- "${HELPER_KO}" "${MOD_DIR}/nvidia_rs_dma_retention.ko" &&
-        ! nv_rs_check_module_pair "${MOD_DIR}/nvidia_rs.ko" "${HELPER_KO}" \
-            "the installed nvidia_rs.ko and the nvidia_rs_dma_retention.ko this reload installs"; then
-        echo "       install the whole set with tools/install_desktop_boot.sh, then run the reload again" >&2
-        exit 1
+    # core stays with the new helper, or the kept core is put back beside it, so these have to load against it too.
+    if ! cmp -s -- "${HELPER_KO}" "${MOD_DIR}/nvidia_rs_dma_retention.ko"; then
+        HELPER_FITS=1
+        if [ -f "${MOD_DIR}/nvidia_rs.ko" ]; then
+            nv_rs_check_module_pair "${MOD_DIR}/nvidia_rs.ko" "${HELPER_KO}" \
+                "the installed nvidia_rs.ko and the nvidia_rs_dma_retention.ko this reload installs" || HELPER_FITS=0
+        fi
+        if kept_core_is_needed; then
+            nv_rs_check_module_pair "${KEPT_RS_KO}" "${HELPER_KO}" \
+                "${KEPT_RS_KO}, which the installed bridge needs, and the nvidia_rs_dma_retention.ko this reload installs" ||
+                HELPER_FITS=0
+        fi
+        if [ "${HELPER_FITS}" -eq 0 ]; then
+            echo "       install the whole set with tools/install_desktop_boot.sh, then run the reload again" >&2
+            exit 1
+        fi
     fi
 fi
 # The loaded helper is replaced once the old core is gone. It stays while it holds a retained PCI claim (a GPU whose DMA
@@ -576,22 +606,12 @@ nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"
 install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
-# A core goes with the installed files when the installed bridge loads against it and the installed Stage 2
-# nvidia_rs_modeset.ko (its checked copy) too, which that entry loads on it: a putting back never restores a core
-# either would refuse, and reports the pair apart instead.
+# A putting back never restores a core that one of the installed modules would refuse, and reports the pair apart
+# instead. The helper is in place by then.
 core_goes_with_installed() { # core_goes_with_installed BRIDGE CORE: PAIRS for nv_rs_publish_pair
-    nv_rs_core_goes_with "$1" "$2" || return $?
-    # the helper is in place already
+    core_goes_with_modules "$1" "$2" || return $?
     if [ -n "${HELPER_KO}" ]; then
         nv_rs_core_goes_with "$2" "${HELPER_KO}" || return $?
-    fi
-    # the Stage 2 entry also loads the installed nvidia_rs_modeset.ko and nvidia_rs_drm.ko on the core, and DRM
-    # imports from both
-    if [ -n "${STAGE2_MODESET_KO}" ]; then
-        nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2" || return $?
-        if [ -n "${STAGE2_DRM_KO}" ]; then
-            nv_rs_core_goes_with "${STAGE2_DRM_KO}" "$2" "${STAGE2_MODESET_KO}" || return $?
-        fi
     fi
 }
 if [ -n "${HELPER_KO}" ]; then

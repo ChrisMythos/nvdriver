@@ -235,6 +235,9 @@ class PublishPairTests(unittest.TestCase):
         self.assertIn("0644 core_goes_with_installed", call[:call.index("PUBLISHED=$?")])
         check = source[source.index("core_goes_with_installed() {"):]
         check = check[:check.index("\n}\n")]
+        self.assertIn('core_goes_with_modules "$1" "$2" || return $?', check)
+        modules = source[source.index("core_goes_with_modules() {"):]
+        check += modules[:modules.index("\n}\n")]
         self.assertIn('nv_rs_core_goes_with "$1" "$2"', check)
         self.assertIn('nv_rs_core_goes_with "$2" "${HELPER_KO}"', check)
         self.assertIn('nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2"', check)
