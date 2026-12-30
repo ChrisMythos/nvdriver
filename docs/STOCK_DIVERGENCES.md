@@ -2609,11 +2609,11 @@ Existing entries keep their original numbers.
   `0x00202..0x00204`), and retrying every non-ACK result on `0x00600` with a >= 40-try floor, with five
   deliberate divergences:
   1. **Error propagation and attribute rollback:** failed `0x00600` writes, failed eDP `MAIN_LINK_CTRL(POWERUP)`,
-     failed `MAIN_LINK_CTRL(POWERDOWN)` (when `0x00600` was not written on DP 1.0 or eDP with panel power on),
-     and failed wake retrains / DSC plan mismatches (including repeated DPMS ON while `hw_detach_pending` awaits
-     a full modeset) return `-EIO` so `nv_rs_modeset_set_dpy_attribute` rolls the DPMS attribute back to its
-     previous value; when D3 `0x00600` fails, `MAIN_LINK_CTRL(POWERDOWN)` is skipped so the link stays consistent
-     with the rolled-back ON attribute.
+     failed `MAIN_LINK_CTRL(POWERDOWN)` (when `0x00600` was not written and `GET_EDP_DATA` did not confirm the
+     panel was already off), and failed wake retrains / DSC plan mismatches (including repeated DPMS ON while
+     `hw_detach_pending` awaits a full modeset) return `-EIO` so `nv_rs_modeset_set_dpy_attribute` rolls the
+     DPMS attribute back to its previous value; when D3 `0x00600` fails, `MAIN_LINK_CTRL(POWERDOWN)` is skipped
+     so the link stays consistent with the rolled-back ON attribute.
   2. **Shared-SOR guard:** `kms_dp_sor_shared_with_other_dpy_locked` skips `MAIN_LINK_CTRL(POWERDOWN)` when
      another active head shares the same SOR (nvdriver does not implement MST `isMultistream()` groups yet).
   3. **Full `u16` wake timeout & single-layer retry ceiling:** `kms_dp_write_power_state_locked` keeps the full
@@ -2625,6 +2625,17 @@ Existing entries keep their original numbers.
      and relies on `dp_link_down_mask` and `kms_dp_link_is_lost_locked()` to decide whether to retrain.
   5. **Adaptive-Sync post-wake re-enable omitted:** nvdriver does not program VRR or DPCD `0x107` yet, so
      `nvDPLibSetAdaptiveSync` is not called after D0 wake.
+  6. **Active-head retrain path after `SD-2334` (`#2334`):** because `SD-2334` now turns off any running head
+     before modeset link training, DPMS ON (`kms_dp_set_power_state_gsp` -> `kms_train_dp_link_locked`) is the
+     remaining path that retrains an active head in place under SOR flush mode (matching stock
+     `dp_deviceimpl.cpp:1361` / `assessLink()`). It matches stock's live-head flush-mode protection
+     (`dp_connectorimpl.cpp:4611-4613, 6001-6008`, `dp_evoadapter.cpp:1020-1021`, `dp_evoadapter2x.cpp:624-627`):
+     never training a live head when flush mode is refused, and sending `FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION`
+     (DP 1.x bit 11 / DP 2.x bit 19) before leaving flush mode on a failed retrain across UHBR, DSC, and
+     uncompressed SST. Note: `#2334` observed GSP-RM returning `0xffff` on live-head `DP_CTRL` on an RTX 2080
+     (TU104) without a prior `MAIN_LINK_CTRL(POWERDOWN)`; if GSP-RM also returns `0xffff` on DPMS ON on Turing,
+     fake link training still runs before leaving flush mode and DPMS ON returns `-EIO` with attribute rollback
+     (and `hw_detach_pending` for DSC heads) rather than leaving flush mode with an unprogrammed active head.
 
   Additionally, when post-detach or device-close DSC cleanup (`kms_dp_teardown_dsc_gsp`) temporarily wakes a
   DPMS-OFF sink to clear DPCD `0x00160`/`0x00120`, `kms_dp_restore_sleep_locked()` restores DPCD `0x00600` D3
@@ -2634,8 +2645,10 @@ Existing entries keep their original numbers.
   sleep-restore failures, `kms_dp_teardown_dsc_gsp()` records any failed D3 or eDP `POWERDOWN` restore in
   `dsc_teardown_sleep_mask` and returns `false` so subsequent cleanup retries finish sleep restoration without
   repeating DPCD `0x00160`/`0x00120`; on head disable, that causes the disable path to return `-EBUSY` (DRM
-  retries up to 3 times and logs a failed disable if still failing; the next modeset clears
-  `dsc_teardown_sleep_mask` and recovers cleanly without affecting active display output).
+  retries up to 3 times and logs a failed disable if still failing; a subsequent cleanup retry, disconnect probe,
+  or non-DSC/UHBR modeset clears `dsc_teardown_sleep_mask` directly, while a subsequent DSC modeset clears
+  `dp_link_down_mask` so any retained `dsc_teardown_sleep_mask` bit retires as a no-op on the next teardown
+  without putting the awake sink to sleep).
 - **Why:** returning `-EIO` prevents userspace from believing DPMS succeeded when the sink stayed off or DSC
   retraining failed (and keeps attribute state aligned with hardware); tracking failed post-detach sleep restores
   in `dsc_teardown_sleep_mask` avoids silently leaving a DPMS-OFF sink awake in D0 after DSC cleanup; the
@@ -2653,8 +2666,9 @@ Existing entries keep their original numbers.
   DPMS cycle once VRR is implemented.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_write_power_state_locked`,
   `kms_dp_wake_if_down_locked`, `kms_dp_restore_sleep_locked`, `kms_dp_teardown_dsc_locked_ex`,
-  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_set_power_state_gsp`,
-  `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),
+  `kms_dp_sor_shared_with_other_dpy_locked`, `kms_dp_head_is_live`, `kms_dp2x_run_stages_gsp`,
+  `kms_train_dp2x_uhbr_gsp`, `kms_dp_fake_train_locked`, `kms_train_dp_link_locked`,
+  `kms_dp_set_power_state_gsp`, `kms_dp_prepare_modeset_power_locked`, comment `stock divergence SD-4854`),
   `kernel-open/nvidia-modeset/dp_sink_caps.h`.
 - **Status:** open.
 

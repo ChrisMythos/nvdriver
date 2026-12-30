@@ -108,8 +108,13 @@ typedef int64_t s64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+static bool mock_kzalloc_fail = false;
+static inline void *mock_kzalloc(size_t sz, int flags) {
+    (void)flags;
+    return mock_kzalloc_fail ? NULL : calloc(1, sz);
+}
 #define GFP_KERNEL 0
-#define kzalloc(sz, flags) ((void)(flags), calloc(1, (sz)))
+#define kzalloc(sz, flags) mock_kzalloc((sz), (flags))
 #define kfree(p) free(p)
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define is_power_of_2(x) ((x) != 0U && ((x) & ((x) - 1U)) == 0U)
@@ -356,6 +361,17 @@ static u32 mock_dp_ctrl_trained_bw = 0U;
 static u32 mock_dp_ctrl_trained_lanes = 0U;
 static u32 mock_dp_ctrl_last_bw = 0U;
 static u32 mock_dp_ctrl_last_lanes = 0U;
+static bool mock_flush_enter_fail = false;
+static u32 mock_dp2x_rc = 0U;
+static u32 mock_hdmi_obs_gen = 0U;
+static u32 mock_hdmi_begin_calls = 0U;
+static u32 mock_hdmi_note_calls = 0U;
+static u32 mock_hdmi_note_last_dpy = 0U;
+static u32 mock_hdmi_note_last_len = 0U;
+static u32 mock_hdmi_note_last_req = 0U;
+static u32 mock_hdmi_note_last_gen = 0U;
+static u8  mock_hdmi_note_last_byte8 = 0U;
+static bool mock_hdmi_note_last_had_buf = false;
 static u32 mock_dsc_plan_calls = 0U;
 static u32 mock_dsc_plan_last_bpc = 0U;
 static bool mock_dsc_plan_fail = false;
@@ -430,6 +446,18 @@ static void reset_mock(struct nv_rs_kms_device *dev) {
     mock_dp_ctrl_trained_lanes = 0U;
     mock_dp_ctrl_last_bw = 0U;
     mock_dp_ctrl_last_lanes = 0U;
+    mock_flush_enter_fail = false;
+    mock_dp2x_rc = 0U;
+    mock_kzalloc_fail = false;
+    mock_hdmi_obs_gen = 0U;
+    mock_hdmi_begin_calls = 0U;
+    mock_hdmi_note_calls = 0U;
+    mock_hdmi_note_last_dpy = 0U;
+    mock_hdmi_note_last_len = 0U;
+    mock_hdmi_note_last_req = 0U;
+    mock_hdmi_note_last_gen = 0U;
+    mock_hdmi_note_last_byte8 = 0U;
+    mock_hdmi_note_last_had_buf = false;
     mock_dsc_plan_calls = 0U;
     mock_dsc_plan_last_bpc = 0U;
     mock_dsc_plan_fail = false;
@@ -530,12 +558,26 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *d, u32 dpy, u32
     *out = mock_rx_uhbr_mask;
     return 0;
 }
-static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-                                    u32 sor, u32 head, u32 max_lanes,
-                                    u64 req_mbps, u32 uhbr_mask) {
-    (void)dev; (void)dpy_id; (void)sor; (void)head;
-    (void)max_lanes; (void)req_mbps; (void)uhbr_mask;
-    return false;
+static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *dev, u32 dpy_id, u32 req_len) {
+    (void)req_len;
+    assert(dev != NULL && dpy_id != 0U && (dpy_id & (dpy_id - 1U)) == 0U);
+    assert(dev->dp_aux_lock[__ffs(dpy_id)].held == 1);
+    if (mock_hdmi_obs_gen == 0U)
+        return 0U;
+    mock_hdmi_begin_calls++;
+    return mock_hdmi_obs_gen;
+}
+static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                      const u8 *edid_buf, u32 edid_len, u32 req_len, u32 gen) {
+    assert(dev != NULL && dpy_id != 0U && (dpy_id & (dpy_id - 1U)) == 0U);
+    assert(dev->dp_aux_lock[__ffs(dpy_id)].held == 1);
+    mock_hdmi_note_calls++;
+    mock_hdmi_note_last_dpy = dpy_id;
+    mock_hdmi_note_last_len = edid_len;
+    mock_hdmi_note_last_req = req_len;
+    mock_hdmi_note_last_gen = gen;
+    mock_hdmi_note_last_had_buf = (edid_buf != NULL);
+    mock_hdmi_note_last_byte8 = (edid_buf && edid_len > 8U) ? edid_buf[8] : 0U;
 }
 
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size) {
@@ -620,18 +662,39 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         return 0U;
     }
     if (cmd == NV5070_CMD_SET_SOR_FLUSH_MODE) {
+        u32 sor = 0U, head_mask = 0U;
+        u8 enable = p[0x08];
+        memcpy(&sor, p + 0x04, 4);
+        memcpy(&head_mask, p + 0x0c, 4);
+        record_ev(cmd, head_mask, sor, 0U, enable, p[0x09]);
+        if (enable && mock_flush_enter_fail)
+            return 0x1fU;
+        return 0U;
+    }
+    if (cmd == NV0073_CMD_DP2X_LINK_TRAINING_CTRL) {
+        u32 dpy = 0U, ctrl_cmd = 0U, data_in = 0U;
+        assert(h_object == NV_KMS_H_DISP_COMMON && size == 24U);
+        memcpy(&dpy, p + 0x04, 4);
+        memcpy(&ctrl_cmd, p + 0x08, 4);
+        memcpy(&data_in, p + 0x0c, 4);
+        record_ev(cmd, dpy, ctrl_cmd, 0U, 0U, data_in);
+        if (mock_dp2x_rc != 0U &&
+            (ctrl_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U)
+            return mock_dp2x_rc;
         return 0U;
     }
     if (cmd == NV0073_CMD_DP_CTRL) {
-        u32 dpy = 0U, data_in = 0U, data_out = 0U;
+        u32 dpy = 0U, ctrl_cmd = 0U, data_in = 0U, data_out = 0U;
         assert(h_object == NV_KMS_H_DISP_COMMON && size == 28U);
         memcpy(&dpy, p + 0x04, 4);
+        memcpy(&ctrl_cmd, p + 0x08, 4);
         memcpy(&data_in, p + 0x0c, 4);
         mock_dp_ctrl_calls++;
         mock_dp_ctrl_last_lanes = data_in & 0x1fU;
         mock_dp_ctrl_last_bw = (data_in >> 8) & 0xffU;
-        record_ev(cmd, dpy, 0U, 0U, 0U, data_in);
-        if (mock_dp_ctrl_rc != 0U)
+        record_ev(cmd, dpy, ctrl_cmd, 0U, 0U, data_in);
+        if (mock_dp_ctrl_rc != 0U &&
+            (ctrl_cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U)
             return mock_dp_ctrl_rc;
         u32 bw = mock_dp_ctrl_trained_bw ? mock_dp_ctrl_trained_bw : mock_dp_ctrl_last_bw;
         u32 ln = mock_dp_ctrl_trained_lanes ? mock_dp_ctrl_trained_lanes : mock_dp_ctrl_last_lanes;
@@ -1212,7 +1275,8 @@ int main(void) {
     assert(evs[ev_n - 1U].cmd == NV0073_CMD_DP_MAIN_LINK_CTRL &&
            evs[ev_n - 1U].arg == NV0073_DP_MAIN_LINK_CTRL_POWERDOWN);
 
-    /*    5d. eDP OFF with panel already off OR failed GET_EDP_DATA skips 0x00600, still sends POWERDOWN. */
+    /*    5d. eDP OFF with confirmed-off panel suppresses POWERDOWN failure, whereas a
+     *        failed GET_EDP_DATA query + failed POWERDOWN must propagate -EIO and roll back. */
     ev_n = 0U;
     mock_dpcd_600_wr_attempts = 0U;
     mock_edp_data = 0U;
@@ -1221,8 +1285,20 @@ int main(void) {
     assert(evs[ev_n - 1U].cmd == NV0073_CMD_DP_MAIN_LINK_CTRL &&
            evs[ev_n - 1U].arg == NV0073_DP_MAIN_LINK_CTRL_POWERDOWN);
 
-    ev_n = 0U;
+    mock_dpms_attr = 0;
+    mock_main_link_powerdown_rc = 0x1fU;
+    assert(send_dpms(&mf, EDP, 3) == 0);
+    assert(mock_dpms_attr == 3);
+
+    dev.dp_link_down_mask &= ~EDP;
+    mock_dpms_attr = 0;
     mock_edp_data_rc = 0x1fU;
+    assert(send_dpms(&mf, EDP, 3) == -EIO);
+    assert(mock_dpcd_600_wr_attempts == 0U);
+    assert(mock_dpms_attr == 0 && (dev.dp_link_down_mask & EDP) == 0U);
+
+    mock_main_link_powerdown_rc = 0U;
+    ev_n = 0U;
     assert(send_dpms(&mf, EDP, 3) == 0);
     assert(mock_dpcd_600_wr_attempts == 0U);
 
@@ -1380,9 +1456,11 @@ int main(void) {
     assert(mock_dp_ctrl_calls == 3U);
 
     /*    7d. Externally sleeping sink (dp_link_down_mask == 0, 0x00600 == D3): D0 write
-     *        succeeds, first retrain fails -> -EIO with dp_link_down_mask latched so the
-     *        next ON request STILL retrains even though 0x00600 now reads D0 and lane
-     *        status looks healthy. */
+     *        succeeds, first retrain fails -> sends FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION
+     *        at max link config BEFORE leaving SOR flush mode, returns -EIO with
+     *        dp_link_down_mask latched so the next ON request STILL retrains even though
+     *        0x00600 now reads D0 and lane status looks healthy. */
+    ev_n = 0U;
     mock_dp_ctrl_calls = 0U;
     mock_lane_status[0] = 0x77U;
     mock_lane_status[1] = 0x77U;
@@ -1393,9 +1471,57 @@ int main(void) {
     mock_dp_ctrl_rc = 0x1fU;
     assert(send_dpms(&mf, DP, 0) == -EIO);
     assert(mock_dpcd_600 == NV_DPCD_SET_POWER_VAL_D0_NORMAL);
-    assert(mock_dp_ctrl_calls >= 1U);
+    assert(mock_dp_ctrl_calls >= 2U);
     assert((dev.dp_link_down_mask & DP) != 0U);
     assert(mock_dpms_attr == 3);
+    {
+        u32 idx_fe = 999U, idx_real = 999U, idx_fake = 999U, idx_fx = 999U;
+        for (u32 i = 0U; i < ev_n; i++) {
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 1U && idx_fe == 999U)
+                idx_fe = i;
+            if (evs[i].cmd == NV0073_CMD_DP_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U)
+                idx_real = i;
+            if (evs[i].cmd == NV0073_CMD_DP_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U) {
+                idx_fake = i;
+                assert(((evs[i].arg >> 8) & 0xffU) == 0x1eU && (evs[i].arg & 0x1fU) == 4U);
+            }
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U)
+                idx_fx = i;
+        }
+        assert(idx_fe < idx_real && idx_real < idx_fake && idx_fake < idx_fx && idx_fx < 999U);
+    }
+    /*    Detached head (hw_active == false) failed training must NOT send fake LT: */
+    {
+        dev.heads[0].hw_active = false;
+        ev_n = 0U;
+        mutex_lock(&dev.commit_lock);
+        mutex_lock(kms_dp_aux_mutex(&dev, DP));
+        assert(!kms_train_dp_link_locked(&dev, DP, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                         &dev.heads[0].hw_mode, 148500000ULL, false, false,
+                                         &dev.heads[0].pending_dsc_plan));
+        mutex_unlock(kms_dp_aux_mutex(&dev, DP));
+        mutex_unlock(&dev.commit_lock);
+        for (u32 i = 0U; i < ev_n; i++)
+            assert(!(evs[i].cmd == NV0073_CMD_DP_CTRL &&
+                     (evs[i].aux_cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U));
+        dev.heads[0].hw_active = true;
+    }
+    /*    7e. Uncompressed SST active head with !dp_manual_enabled must NOT train when flush
+     *        mode entry is refused (dp_connectorimpl.cpp:6001): */
+    {
+        dev.dp_manual_enabled = false;
+        ev_n = 0U;
+        mock_dp_ctrl_calls = 0U;
+        mock_dp_ctrl_rc = 0U;
+        mock_flush_enter_fail = true;
+        assert(send_dpms(&mf, DP, 0) == -EIO);
+        assert(mock_dp_ctrl_calls == 0U);
+        for (u32 i = 0U; i < ev_n; i++)
+            assert(!(evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U));
+        mock_flush_enter_fail = false;
+    }
     {
         u32 prev_calls = mock_dp_ctrl_calls;
         mock_dp_ctrl_rc = 0U;
@@ -1404,6 +1530,100 @@ int main(void) {
     }
     assert((dev.dp_link_down_mask & DP) == 0U);
     assert(mock_dpms_attr == 0);
+    assert_all_locks_released(&dev, &mf);
+
+    /*    7f. Active DSC head failed DPMS wake: sends DP 1.x fake LT (without ENABLE_FEC_TRUE)
+     *        BEFORE exiting SOR flush mode and marks hw_detach_pending = true. */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    seed_sink(&dev, DP);
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dpy_id = DP;
+    dev.heads[0].hw_sor = 0U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_dsc_enabled = true;
+    dev.heads[0].hw_10bpc = true;
+    dev.heads[0].hw_mode.hdisplay = 3840U;
+    dev.heads[0].hw_mode.htotal = 4000U;
+    dev.heads[0].hw_mode.vdisplay = 2160U;
+    dev.heads[0].hw_mode.pixel_clock_khz = 1188000U;
+    dev.dp_link_down_mask |= DP;
+    mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+    mock_dpms_attr = 3;
+    mock_dp_ctrl_rc = 0x1fU;
+    ev_n = 0U;
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    assert(dev.heads[0].hw_detach_pending == true);
+    {
+        u32 idx_fe = 999U, idx_dsc = 999U, idx_fake = 999U, idx_fx = 999U;
+        for (u32 i = 0U; i < ev_n; i++) {
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 1U && idx_fe == 999U)
+                idx_fe = i;
+            if (evs[i].cmd == NV0073_CMD_DP_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
+                (evs[i].aux_cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U)
+                idx_dsc = i;
+            if (evs[i].cmd == NV0073_CMD_DP_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U) {
+                idx_fake = i;
+                assert((evs[i].aux_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) == 0U);
+            }
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U)
+                idx_fx = i;
+        }
+        assert(idx_fe < idx_dsc && idx_dsc < idx_fake && idx_fake < idx_fx && idx_fx < 999U);
+    }
+    assert_all_locks_released(&dev, &mf);
+
+    /*    7g. Active UHBR (DP 2.x) head failed DPMS wake: sends 4-stage DP2X fake LT
+     *        (NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION at max UHBR20 rate)
+     *        BEFORE exiting SOR flush mode. */
+    reset_device(&dev, &mf, DP, DP2, EDP);
+    reset_mock(&dev);
+    mock_gpu_dp_vers = 0x4U;
+    mock_gpu_uhbr_mask = 0x5U; /* UHBR10 + UHBR20 */
+    mock_rx_uhbr_ok = true;
+    mock_rx_uhbr_mask = 0x5U;
+    seed_sink(&dev, DP);
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dpy_id = DP;
+    dev.heads[0].hw_sor = 0U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_dsc_enabled = false;
+    dev.heads[0].hw_10bpc = true;
+    dev.heads[0].hw_mode.hdisplay = 3840U;
+    dev.heads[0].hw_mode.htotal = 4000U;
+    dev.heads[0].hw_mode.vdisplay = 2160U;
+    dev.heads[0].hw_mode.pixel_clock_khz = 1100000U; /* 33 Gbps -> UHBR10 & UHBR20 eligible */
+    dev.dp_link_down_mask |= DP;
+    mock_dpcd_600 = NV_DPCD_SET_POWER_VAL_D3_PWRDWN;
+    mock_dpms_attr = 3;
+    mock_dp2x_rc = 0x1fU;
+    ev_n = 0U;
+    assert(send_dpms(&mf, DP, 0) == -EIO);
+    {
+        u32 idx_fe = 999U, idx_real = 999U, idx_fake_first = 999U, idx_fake_last = 0U, idx_fx = 999U;
+        u32 fake_stages = 0U;
+        for (u32 i = 0U; i < ev_n; i++) {
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 1U && idx_fe == 999U)
+                idx_fe = i;
+            if (evs[i].cmd == NV0073_CMD_DP2X_LINK_TRAINING_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) == 0U)
+                idx_real = i;
+            if (evs[i].cmd == NV0073_CMD_DP2X_LINK_TRAINING_CTRL &&
+                (evs[i].aux_cmd & NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION) != 0U) {
+                if (idx_fake_first == 999U)
+                    idx_fake_first = i;
+                idx_fake_last = i;
+                fake_stages++;
+                assert(evs[i].arg == ((0x0cU << 4) | 4U)); /* max UHBR20 x4 */
+            }
+            if (evs[i].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && evs[i].aux_val == 0U)
+                idx_fx = i;
+        }
+        assert(fake_stages == 4U);
+        assert(idx_fe < idx_real && idx_real < idx_fake_first && idx_fake_last < idx_fx && idx_fx < 999U);
+    }
     assert_all_locks_released(&dev, &mf);
 
     /* 8. M2 (MEDIUM): Probe/hotplug failure during DPMS D3 preserves live sink caps;
@@ -1976,6 +2196,48 @@ int main(void) {
     assert(ev_n == 0U);
     assert_all_locks_released(&dev, &mf);
 
+    /* 12. N1: kms_get_edid() routes HDMI EDID observation through kms_fetch_edid_rm_locked()
+     *     on both success and -ENODATA, never bumps HDMI generation on -ENOMEM, and DP
+     *     internal callers (note_hdmi == false) leave HDMI observation untouched. */
+    {
+        u8 edid_out[NV_RS_KMS_EDID_MAX_BYTES];
+        u32 edid_len = 0U;
+
+        reset_device(&dev, &mf, DP, DP2, EDP);
+        reset_mock(&dev);
+        mock_hdmi_obs_gen = 42U;
+        mock_edid[8] = 0x5AU;
+
+        /* 12a. Success: begin -> GET_EDID_V2 -> note(buf, 128, req, gen). */
+        assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == 0);
+        assert(edid_len == 128U && edid_out[8] == 0x5AU);
+        assert(mock_hdmi_begin_calls == 1U && mock_hdmi_note_calls == 1U);
+        assert(mock_hdmi_note_last_dpy == HDMI && mock_hdmi_note_last_had_buf);
+        assert(mock_hdmi_note_last_len == 128U && mock_hdmi_note_last_req == sizeof(edid_out));
+        assert(mock_hdmi_note_last_gen == 42U && mock_hdmi_note_last_byte8 == 0x5AU);
+
+        /* 12b. RM failure (-ENODATA): begin -> GET_EDID_V2 fail -> note(NULL, 0, req, gen). */
+        mock_edid_ok = false;
+        assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == -ENODATA);
+        assert(mock_hdmi_begin_calls == 2U && mock_hdmi_note_calls == 2U);
+        assert(mock_hdmi_note_last_dpy == HDMI && !mock_hdmi_note_last_had_buf);
+        assert(mock_hdmi_note_last_len == 0U && mock_hdmi_note_last_gen == 42U);
+
+        /* 12c. OOM (-ENOMEM): returns BEFORE begin/note so HDMI generation never advances. */
+        mock_edid_ok = true;
+        mock_kzalloc_fail = true;
+        assert(kms_get_edid(&dev, HDMI, edid_out, sizeof(edid_out), &edid_len) == -ENOMEM);
+        assert(mock_hdmi_begin_calls == 2U && mock_hdmi_note_calls == 2U);
+        mock_kzalloc_fail = false;
+
+        /* 12d. DP WAR fetch passes note_hdmi=false: zero HDMI observation calls. */
+        mutex_lock(kms_dp_aux_mutex(&dev, DP));
+        (void)kms_dp_fetch_edid_war_locked(&dev, DP);
+        mutex_unlock(kms_dp_aux_mutex(&dev, DP));
+        assert(mock_hdmi_begin_calls == 2U && mock_hdmi_note_calls == 2U);
+        assert_all_locks_released(&dev, &mf);
+    }
+
     return 0;
 }
 """
@@ -1988,6 +2250,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             source,
             (
                 "#define NV0073_DP_CMD_",
+                "#define NV0073_DP2X_CMD_",
                 "#define NV0073_DP_ERR_",
                 "#define NV0073_DP_GET_CAPS_SIZE_",
                 "#define NV0073_DP_AUXCH_CMD_",
@@ -2008,12 +2271,13 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static void kms_hotplug_irq_trampoline("),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             "static void kms_dp_sink_record_edid_war(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid, u32 len);",
-            "static inline u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *dev, u32 dpy_id, u32 req_len) { (void)dev; (void)dpy_id; (void)req_len; return 0U; }",
-            "static inline void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id, const u8 *edid_buf, u32 edid_len, u32 req_len, u32 gen) { (void)dev; (void)dpy_id; (void)edid_buf; (void)edid_len; (void)req_len; (void)gen; }",
             extract_function(source, "static int kms_fetch_edid_rm_locked("),
             extract_function(source, "static int kms_get_edid("),
             extract_function(source, "static bool kms_wait_core_idle_gsp("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
+            extract_function(source, "static inline bool kms_dp_head_is_live("),
+            extract_function(source, "static bool kms_dp2x_run_stages_gsp("),
+            extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static int kms_dp_sink_index("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
@@ -2065,6 +2329,7 @@ class ModesetDpDpmsTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
+            extract_function(source, "static void kms_dp_fake_train_locked("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static void kms_dp_prepare_modeset_power_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),

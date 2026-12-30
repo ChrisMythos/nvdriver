@@ -531,8 +531,12 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_DP_CMD_ENABLE_FEC_TRUE         (1U << 15)
 #define NV0073_DP_CMD_DISABLE_DOWNSPREAD      (1U << 2)
 #define NV0073_DP_CMD_USE_DOWNSPREAD_FORCE    (1U << 8)
+/* ctrl0073dp.h:486-489 (12:11) & :2938-2941 (20:19): fake LT programs enough
+ * SOR hardware to prevent an EVO hang when leaving flush mode on an active head. */
+#define NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION   (1U << 11)
 #define NV0073_DP_CMD_TRAIN_PHY_REPEATER      (1U << 13)
 #define NV0073_DP_CMD_FALLBACK_CONFIG         (1U << 14)
+#define NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION (1U << 19)
 #define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)
 #define NV0073_DP_AUXCH_CMD_NATIVE_WRITE      0x08U
 #define NV0073_DP_AUXCH_CMD_NATIVE_READ       0x09U
@@ -6894,13 +6898,51 @@ static bool kms_dp2x_uhbr_has_rate(u32 uhbr_mask, u32 lanes, u64 req_mbps)
 	return false;
 }
 
+static inline bool kms_dp_head_is_live(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return dev && head < NV_RS_KMS_MAX_HEADS && dev->heads[head].hw_active;
+}
+
+static bool kms_dp2x_run_stages_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				    u32 data, u32 extra_cmd)
+{
+	static const u32 stages[4] = {
+		0x00000003U, /* SETTING_TRUE | SET_PRE_LT  (1 << 1) */
+		0x00000005U, /* SETTING_TRUE | SET_CHNL_EQ (2 << 1) */
+		0x00000007U, /* SETTING_TRUE | SET_CDS     (3 << 1) */
+		0x00000009U, /* SETTING_TRUE | SET_POST_LT (4 << 1) */
+	};
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(stages); i++) {
+		u8 params[24];
+		u32 cmd = stages[i] | extra_cmd;
+		u32 st, err = 0;
+
+		memset(params, 0, sizeof(params));
+		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+		memcpy(params + 0x08, &cmd, sizeof(cmd));
+		memcpy(params + 0x0c, &data, sizeof(data));
+		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+				    NV0073_CMD_DP2X_LINK_TRAINING_CTRL,
+				    params, sizeof(params));
+		memcpy(&err, params + 0x14, sizeof(err));
+		if (st != 0 || err != 0)
+			return false;
+	}
+	return true;
+}
+
 /* Issues 4-stage NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL (0x00731383, 24 bytes) for
  * Blackwell RTX 50 DP 2.1 UHBR10 / UHBR13.5 / UHBR20 (128b/132b channel coding).
  * Tries each GPU-supported UHBR rate that carries req_mbps on `lanes` in ascending
  * order so a sink lacking an intermediate rate (e.g. UHBR13.5) cleanly falls through
  * to a higher mutually supported rate (e.g. UHBR20). Checks both RM control status
- * and the reply `err` field (+0x14) after every stage. Returns true only when SOR
- * flush entry, all four training stages for a candidate rate, and SOR flush exit succeed. */
+ * and the reply `err` field (+0x14) after every stage. On a failed retrain while
+ * `head` is live, sends stock fake link training (DONOT_TOGGLE_TRANSMISSION) at the
+ * highest supported UHBR rate before leaving flush mode (dp_connectorimpl.cpp:4611,
+ * dp_evoadapter2x.cpp:624-627). Returns true only when SOR flush entry, all four
+ * training stages for a candidate rate, and SOR flush exit succeed. */
 static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 sor, u32 head, u32 lanes, u64 req_mbps,
 				    u32 uhbr_mask)
@@ -6914,26 +6956,21 @@ static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		{ 0x2U, 0x0bU, 52220ULL }, /* UHBR13.5 (~52220 Mbps usable, 4 lanes) */
 		{ 0x4U, 0x0cU, 77370ULL }, /* UHBR20.0 (~77370 Mbps usable, 4 lanes) */
 	};
-	static const u32 stages[4] = {
-		0x00000003U, /* SETTING_TRUE | SET_PRE_LT  (1 << 1) */
-		0x00000005U, /* SETTING_TRUE | SET_CHNL_EQ (2 << 1) */
-		0x00000007U, /* SETTING_TRUE | SET_CDS     (3 << 1) */
-		0x00000009U, /* SETTING_TRUE | SET_POST_LT (4 << 1) */
-	};
 	bool has_candidate = false;
 	bool trained = false;
 	bool flush_ok;
-	u32 c, i;
+	u32 max_fake_data = 0U;
+	u32 c;
 
 	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
 	if (lanes != 1U && lanes != 2U && lanes != 4U)
 		return false;
 
 	for (c = 0; c < ARRAY_SIZE(uhbr_rates); c++) {
-		if ((uhbr_mask & uhbr_rates[c].mask_bit) &&
-		    req_mbps <= (uhbr_rates[c].max_mbps * lanes) / 4ULL) {
-			has_candidate = true;
-			break;
+		if ((uhbr_mask & uhbr_rates[c].mask_bit) != 0U) {
+			max_fake_data = ((uhbr_rates[c].bw_code & 0xfU) << 4) | (lanes & 0xfU);
+			if (req_mbps <= (uhbr_rates[c].max_mbps * lanes) / 4ULL)
+				has_candidate = true;
 		}
 	}
 	if (!has_candidate)
@@ -6944,36 +6981,21 @@ static bool kms_train_dp2x_uhbr_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	for (c = 0; c < ARRAY_SIZE(uhbr_rates); c++) {
 		u32 data;
-		bool stage_ok = true;
 
 		if (!(uhbr_mask & uhbr_rates[c].mask_bit) ||
 		    req_mbps > (uhbr_rates[c].max_mbps * lanes) / 4ULL)
 			continue;
 
 		data = ((uhbr_rates[c].bw_code & 0xfU) << 4) | (lanes & 0xfU);
-		for (i = 0; i < ARRAY_SIZE(stages); i++) {
-			u8 params[24];
-			u32 cmd = stages[i];
-			u32 st, err = 0;
-
-			memset(params, 0, sizeof(params));
-			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-			memcpy(params + 0x08, &cmd, sizeof(cmd));
-			memcpy(params + 0x0c, &data, sizeof(data));
-			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-					    NV0073_CMD_DP2X_LINK_TRAINING_CTRL,
-					    params, sizeof(params));
-			memcpy(&err, params + 0x14, sizeof(err));
-			if (st != 0 || err != 0) {
-				stage_ok = false;
-				break;
-			}
-		}
-		if (stage_ok) {
+		if (kms_dp2x_run_stages_gsp(dev, dpy_id, data, 0U)) {
 			trained = true;
 			break;
 		}
 	}
+
+	if (!trained && kms_dp_head_is_live(dev, head) && max_fake_data != 0U)
+		(void)kms_dp2x_run_stages_gsp(dev, dpy_id, max_fake_data,
+					      NV0073_DP2X_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION);
 
 	flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
 	return trained && flush_ok;
@@ -8212,6 +8234,23 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return st;
 }
 
+/* Stock dp_connectorimpl.cpp:4611-4613 & dp_evoadapter.cpp:1020-1021: before
+ * exiting flush mode on a live head after failed link training, send fake link
+ * training (DONOT_TOGGLE_TRANSMISSION) at max link config so RM programs enough
+ * SOR hardware to prevent an EVO hang (ctrl0073dp.h:308-312). */
+static void kms_dp_fake_train_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 bw, u32 lanes,
+				     const struct nv_rs_kms_dp_sink *sink,
+				     const u8 *caps, u32 caps_len)
+{
+	u32 fake_data = 0U, fake_err = 0U;
+	u32 fake_cmd = 0x00000083U |
+		       NV0073_DP_CMD_FAKE_LINK_TRAINING_DONOT_TOGGLE_TRANSMISSION;
+
+	(void)kms_dp_ctrl_train(dev, dpy_id, fake_cmd, bw, lanes, sink,
+				caps, caps_len, &fake_data, &fake_err);
+}
+
 static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				     u32 sor, u32 head, u32 sor_proto,
 				     const struct nv_rs_kms_mode_timings *mode,
@@ -8234,6 +8273,7 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 link_bw;
 	u32 st;
 	bool flush_entered, flush_ok = true, attached = true;
+	bool head_live = kms_dp_head_is_live(dev, head);
 	bool legacy_fallback, uncomp_exceeded;
 
 	if (out_plan)
@@ -8454,6 +8494,9 @@ static bool kms_train_dp_link_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (lt_ok) {
 			kms_dp_mark_dsc_cleanup(dev, 0U, dpy_id, 0U);
 			fec_ok = kms_dp_configure_fec_gsp(dev, dpy_id, true);
+		} else if (head_live) {
+			kms_dp_fake_train_locked(dev, dpy_id, eff_max_bw, eff_max_lanes,
+						 &sink, caps_ok ? caps : NULL, caps_len);
 		}
 
 		/* Stock dp_connectorimpl.cpp:6762 -> 4510 -> 4524: exit SOR flush mode after
@@ -8583,12 +8626,18 @@ rm_sst:
 			attached = false;
 #endif
 		flush_entered = attached && kms_set_sor_flush_mode_gsp(dev, sor, head, true);
-		if (dev->dp_manual_enabled && attached && !flush_entered)
+		/* Stock dp_connectorimpl.cpp:6001: never train a live head if flush mode
+		 * could not be entered (nor under manual DP mode). */
+		if ((dev->dp_manual_enabled || head_live) && attached && !flush_entered)
 			return kms_fail(false, "dpy 0x%x: SOR %u flush mode not entered", dpy_id, sor);
 
 		st = kms_dp_ctrl_train(dev, dpy_id, cmd, link_bw, eff_max_lanes, &sink,
 				       caps_ok ? caps : NULL, caps_len,
 				       &trained_data, &dp_err);
+
+		if (st != 0U && flush_entered && head_live)
+			kms_dp_fake_train_locked(dev, dpy_id, eff_max_bw, eff_max_lanes,
+						 &sink, caps_ok ? caps : NULL, caps_len);
 
 		if (flush_entered)
 			flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
@@ -8736,7 +8785,8 @@ static bool kms_dp_head_active_on_dpy(const struct nv_rs_kms_head_state *hs, u32
 static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)
 {
 	struct nv_rs_kms_dp_sink sink;
-	bool is_edp, can_dpcd_power, has_active_head = false, has_pending_detach_head = false;
+	bool is_edp, can_dpcd_power, edp_data_ok = false;
+	bool has_active_head = false, has_pending_detach_head = false;
 	bool panel_power_on = true, bypass_dpcd_off = false, dpcd_was_d0 = true;
 	u32 h;
 	int rc = 0;
@@ -8777,7 +8827,7 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 	can_dpcd_power = kms_dp_supports_power_state(sink.state, sink.dpcd_rev);
 
 	if (is_edp)
-		(void)kms_dp_get_edp_data_gsp(dev, dpy_id, &panel_power_on, &dpcd_was_d0);
+		edp_data_ok = kms_dp_get_edp_data_gsp(dev, dpy_id, &panel_power_on, &dpcd_was_d0);
 	else if (can_dpcd_power)
 		dpcd_was_d0 = kms_dp_read_power_state_d0_locked(dev, dpy_id);
 	else
@@ -8823,9 +8873,11 @@ static int kms_dp_set_power_state_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, 
 			} else {
 				pr_warn("nvidia_rs_modeset: DP_MAIN_LINK_CTRL dpy 0x%x powerdown: st=0x%x\n",
 					dpy_id, st);
-				if (!wrote_dpcd && (!can_dpcd_power || (is_edp && panel_power_on))) {
+				if (!wrote_dpcd &&
+				    (!can_dpcd_power || (is_edp && (!edp_data_ok || panel_power_on)))) {
 					/* stock divergence SD-4854: propagate MAIN_LINK_CTRL(POWERDOWN)
-					 * failure as -EIO when 0x00600 was not written. */
+					 * failure as -EIO when 0x00600 was not written and GET_EDP_DATA
+					 * did not confirm the panel was already off. */
 					rc = -EIO;
 				}
 			}

@@ -115,6 +115,9 @@ struct nv_rs_kms_device {
     u32 dp_link_down_mask;
     int dp_unplug_seq[32];
     u64 dsc_teardown_gen;
+    struct {
+        bool hw_active;
+    } heads[NV_RS_KMS_MAX_HEADS];
 };
 
 static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -2390,6 +2393,7 @@ class ModesetDpDscTests(unittest.TestCase):
             if line.startswith((
                 "#define NV0073_CMD_DP",
                 "#define NV0073_DP_",
+                "#define NV0073_DP2X_CMD_",
                 "#define NV_ERR_BUSY_RETRY",
                 "#define NV_ERR_TIMEOUT",
                 "#define NV_DPCD_REV",
@@ -2415,6 +2419,8 @@ class ModesetDpDscTests(unittest.TestCase):
             kms_fail_macro(source),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
+            extract_function(source, "static inline bool kms_dp_head_is_live("),
+            extract_function(source, "static bool kms_dp2x_run_stages_gsp("),
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static void kms_dp_log_connect_state("),
@@ -2455,6 +2461,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
+            extract_function(source, "static void kms_dp_fake_train_locked("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static bool kms_dp_load_asleep_live_sink("),
             extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
@@ -5414,6 +5421,7 @@ int main(void) {{
                 "#define NV_KMS_H_DISP_COMMON ",
                 "#define NV0073_CMD_DP",
                 "#define NV0073_DP_",
+                "#define NV0073_DP2X_CMD_",
                 "#define NV_ERR_BUSY_RETRY",
                 "#define NV_ERR_TIMEOUT",
                 "#define NV_DPCD_REV",
@@ -7266,6 +7274,7 @@ int main(void) {{
         auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head_locked(")
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
+        win_commit_bytes_def = extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -7549,7 +7558,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;
-{extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")}
+{win_commit_bytes_def}
 {extract_function(source, "static bool kms_hw_window_usable(")}
 {extract_function(source, "static void kms_hw_push_window_off(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}
