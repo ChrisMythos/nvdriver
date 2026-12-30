@@ -69,7 +69,7 @@ copy_if_changed "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$OUT/gpu_bridge.h"
 copy_if_changed "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$OUT/system_memory_bridge.h"
 copy_if_changed "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/gpu_close_fault.c"
 # RM API control node: the production adapter, driven from guest userspace.
-for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h nv_rs_vm_flags.h nv_rs_wq.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h procfs_params.h; do
+for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h nv_rs_pci_id.h nv_rs_vm_flags.h nv_rs_wq.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h procfs_params.h; do
     copy_if_changed "$ROOT/kernel-open/nvidia/$name" "$OUT/$name"
 done
 # Tracepoints (rmapi_node.c reports through them) and their shared emitter header.
@@ -108,18 +108,22 @@ export RUSTC_BOOTSTRAP
 # Content-hashed receipts skip unchanged guest Rust compiles while staying safe
 # under git checkout (backwards mtimes), flag/toolchain changes, and fixture trees
 # without src/ (tests/vm/test_guest_module_build.py).
-RUSTC_VER=$("$RUSTC" -vV 2>/dev/null || true)
+RUSTC_VER=$("$RUSTC" -vV 2>/dev/null) || RUSTC_VER=
 # The archive tools follow AR and NM, as they do in src/nvidia/Makefile. GNU nm cannot list
 # the Rust LTO members of the backing archive when the LLVM plugin it loads is older than
 # rustc's LLVM; NM=llvm-nm (for example the one in rustup's llvm-tools component) can.
 AR=${AR:-ar}
 NM=${NM:-nm}
 BINUTILS_VER=""
+BINUTILS_READY=1
 for _tool in "$AR" "$NM" ld objcopy; do
     _tpath=$(command -v "$_tool" 2>/dev/null || true)
     # The whole output: llvm tools print the same banner line for every release and the
     # version below it.
-    _tver=$("$_tool" --version 2>&1 || true)
+    if [ -z "$_tpath" ] || ! _tver=$("$_tool" --version 2>&1) || [ -z "$_tver" ]; then
+        BINUTILS_READY=0
+        break
+    fi
     BINUTILS_VER="${BINUTILS_VER}${_tool}=${_tpath}|${_tver}
 "
 done
@@ -213,7 +217,7 @@ fi
 
 BACKING_RECEIPT="$OUT/.rust_backing.receipt"
 backing_pre=""
-if [ "$HASH_READY" = 1 ] && [ -f "$OUT/libnv_rs_abi.rlib" ] && [ -f "$OUT/libnv_rs_core.rlib" ]; then
+if [ "$HASH_READY" = 1 ] && [ "$BINUTILS_READY" = 1 ] && [ -f "$OUT/libnv_rs_abi.rlib" ] && [ -f "$OUT/libnv_rs_core.rlib" ]; then
     backing_pre=$(hash_files backing_inputs)
 fi
 if ! receipt_matches "$OUT/rust_backing.o_binary" "$BACKING_RECEIPT" "$backing_pre"; then
@@ -229,7 +233,7 @@ if ! receipt_matches "$OUT/rust_backing.o_binary" "$BACKING_RECEIPT" "$backing_p
     if [ -f "$OUT/rust_backing.o_binary.tmp.$$" ]; then
         mv -f "$OUT/rust_backing.o_binary.tmp.$$" "$OUT/rust_backing.o_binary"
     fi
-    if [ "$HASH_READY" = 1 ] && [ -f "$OUT/libnv_rs_abi.rlib" ] && [ -f "$OUT/libnv_rs_core.rlib" ]; then
+    if [ -n "$backing_pre" ]; then
         write_receipt "$OUT/rust_backing.o_binary" "$BACKING_RECEIPT" "$backing_pre" "$(hash_files backing_inputs)"
     fi
 fi
