@@ -6,11 +6,19 @@ import unittest
 from pathlib import Path
 
 if __package__:
-    from ._nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
+    from ._nvkms_test_stubs import (
+        ZERO_EDID_SYNC_LIMITS_STUB,
+        extract_c_block,
+        extract_client_and_color_defines,
+    )
     from .cc_helper import cc_cmd, run_probe
     from .test_drm_wayland_syncobj import extract_function
 else:
-    from _nvkms_test_stubs import ZERO_EDID_SYNC_LIMITS_STUB
+    from _nvkms_test_stubs import (
+        ZERO_EDID_SYNC_LIMITS_STUB,
+        extract_c_block,
+        extract_client_and_color_defines,
+    )
     from cc_helper import cc_cmd, run_probe
     from test_drm_wayland_syncobj import extract_function
 
@@ -216,12 +224,7 @@ class OutputColorTests(unittest.TestCase):
         source = (DRIVER / "nvidia_rs_modeset.c").read_text()
         abi = (DRIVER / "nv_rs_kms_abi.h").read_text()
 
-        def block(text, start):
-            at = text.index(start)
-            return text[at:text.index("\n};", at) + 3]
-
-        defines = "\n".join(line for line in source.splitlines()
-                            if line.startswith(("#define NV_RS_KMS_CLIENT_", "#define NV_RS_KMS_OUTPUT_COLOR_AT")))
+        defines = extract_client_and_color_defines(source)
         functions = "\n".join(extract_function(source, start) for start in (
             "static u32 nv_rs_kms_client_disp(",
             "static int nv_rs_modeset_dpy_index_locked(",
@@ -235,9 +238,11 @@ class OutputColorTests(unittest.TestCase):
             "static long nv_rs_modeset_validate_mode_index(",
             "static long nv_rs_modeset_validate_mode(",
         ))
-        parts = (MOCK, block(abi, "enum nv_rs_kms_connector_type {"), block(abi, "struct nv_rs_kms_connector_info {"),
-                 block(abi, "struct nv_rs_kms_mode_timings {"), block(source, "struct nv_rs_nvkms_mode_timing {"),
-                 block(source, "struct nv_rs_modeset_validate_ctx {"),
+        parts = (MOCK, extract_c_block(abi, "enum nv_rs_kms_connector_type {"),
+                 extract_c_block(abi, "struct nv_rs_kms_connector_info {"),
+                 extract_c_block(abi, "struct nv_rs_kms_mode_timings {"),
+                 extract_c_block(source, "struct nv_rs_nvkms_mode_timing {"),
+                 extract_c_block(source, "struct nv_rs_modeset_validate_ctx {"),
                  defines, FIXTURE, functions, CASES)
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"

@@ -15,6 +15,7 @@ DRIVER = ROOT / "kernel-open/nvidia-modeset"
 
 import sys
 sys.path.insert(0, str(ROOT / "tests/vm"))
+from _nvkms_test_stubs import extract_c_block, extract_client_and_color_defines
 from cc_helper import cc_cmd, run_probe
 from test_drm_wayland_syncobj import extract_function
 
@@ -141,12 +142,14 @@ struct nv_rs_modeset_file {
 #define ca_use_rgb8(dev, dpy, type) false
 #define kms_dp_sink_load(dev, dpy, out) ((out)->state = (int)(dpy))
 
+/* Host-fixture exception (AGENTS.md §4): this offline C-only probe cannot link the Rust
+ * nv_rs_core crate, so it mirrors validate_mode_timing() in src/nvidia/src/nvkms/modes.rs:250-279. */
 static int nv_rs_nvkms_mode_validate(const struct nv_rs_nvkms_mode_timing *mt,
                                      u32 max_w, u32 max_h, u32 max_pclk)
 {
     if (!mt || mt->hdisplay == 0U || mt->vdisplay == 0U ||
         mt->hsync_start <= mt->hdisplay || mt->hsync_end <= mt->hsync_start ||
-        mt->htotal <= mt->hsync_end ||
+        mt->htotal <= mt->hsync_end || mt->htotal > 0x7fffU || mt->vtotal > 0x7fffU ||
         mt->vsync_start < mt->vdisplay ||
         (mt->vsync_start == mt->vdisplay && (mt->flags & 0x10U) == 0U) ||
         mt->vsync_end <= mt->vsync_start || mt->vtotal <= mt->vsync_end ||
@@ -1015,6 +1018,25 @@ int main(void)
             assert(strstr(info615, "Requested output color is unsupported") != NULL);
             file.abi = NV_RS_KMS_CLIENT_580;
         }
+
+        /* Over-limit htotal/vtotal (> 0x7fff, modes.rs:265-267) on cmd 8 -> valid=0, modeUsage zeroed. */
+        {
+            const u16 bad_totals[2][2] = { { 32768U, 1125U }, { 2200U, 32768U } };
+
+            for (u32 k = 0U; k < 2U; k++) {
+                memset(vbuf, 0, sizeof(vbuf));
+                memset(vbuf + 0x120U, 0xa5, 0x160U);
+                wr32(vbuf + 0U, 1U); wr32(vbuf + 4U, 1U); wr32(vbuf + 8U, 4U);
+                seed_valid_mode_timings(vbuf + 0xc0U, 148500000ULL, 60000U,
+                                        1920U, 2008U, 2052U, bad_totals[k][0],
+                                        1080U, 1084U, 1089U, bad_totals[k][1],
+                                        0U, 0U, 1U, 0U, 1U, 0U, 0U);
+                assert(nv_rs_modeset_validate_mode(&file, &vp) == 0);
+                assert(vbuf[0x120U] == 0U);
+                for (u32 j = 0U; j < 192U; j++)
+                    assert(vbuf[0x120U + 160U + j] == 0U);
+            }
+        }
     }
 
     assert(!allocated && !mock_kms.refs && !file.lock && !nv_rs_kms_lock);
@@ -1028,14 +1050,7 @@ class ValidateModeReplyTests(unittest.TestCase):
         source = (DRIVER / "nvidia_rs_modeset.c").read_text()
         abi = (DRIVER / "nv_rs_kms_abi.h").read_text()
 
-        def block(text, start):
-            at = text.index(start)
-            return text[at:text.index("\n};", at) + 3]
-
-        defines = "\n".join(
-            line for line in source.splitlines()
-            if line.startswith(("#define NV_RS_KMS_CLIENT_", "#define NV_RS_KMS_OUTPUT_COLOR_AT"))
-        )
+        defines = extract_client_and_color_defines(source)
         functions = "\n".join(extract_function(source, start) for start in (
             "static u32 nv_rs_kms_client_disp(",
             "static int nv_rs_modeset_dpy_index_locked(",
@@ -1053,11 +1068,11 @@ class ValidateModeReplyTests(unittest.TestCase):
         ))
         parts = (
             MOCK,
-            block(abi, "enum nv_rs_kms_connector_type {"),
-            block(abi, "struct nv_rs_kms_connector_info {"),
-            block(abi, "struct nv_rs_kms_mode_timings {"),
-            block(source, "struct nv_rs_nvkms_mode_timing {"),
-            block(source, "struct nv_rs_modeset_validate_ctx {"),
+            extract_c_block(abi, "enum nv_rs_kms_connector_type {"),
+            extract_c_block(abi, "struct nv_rs_kms_connector_info {"),
+            extract_c_block(abi, "struct nv_rs_kms_mode_timings {"),
+            extract_c_block(source, "struct nv_rs_nvkms_mode_timing {"),
+            extract_c_block(source, "struct nv_rs_modeset_validate_ctx {"),
             defines,
             FIXTURE,
             functions,
