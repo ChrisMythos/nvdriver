@@ -1496,6 +1496,8 @@ def dir_digest(rel: str, repo: Optional[Path] = None) -> str:
 
 LIVE_RUST_MODULE = "kernel-open/nvidia_rs.ko"  # git-ignored; a guest script (gb202_reload.sh) may insmod it from /repo
 LIVE_RUST_HELPER = f"kernel-open/{RUST_HELPER_KO}"
+# Each live module and the field of the report's `rust_module` that holds the digest of its staged copy.
+RUST_MODULE_DIGESTS = {LIVE_RUST_MODULE: "sha256", LIVE_RUST_HELPER: "helper_sha256"}
 
 def _lexists(p: Path) -> bool:
     """False only for a path that is not there; any other lookup error (EACCES, EIO) propagates as unknown,
@@ -1510,7 +1512,7 @@ def _lexists(p: Path) -> bool:
 def ignored_inputs(repo: Optional[Path] = None) -> Dict[str, Optional[str]]:
     r = repo or ROOT
     digests = {rel: dir_digest(rel, repo) for rel in IGNORED_INPUT_DIRS}
-    for rel in (LIVE_RUST_MODULE, LIVE_RUST_HELPER):
+    for rel in RUST_MODULE_DIGESTS:
         mod = r / rel
         try:
             digests[rel] = file_sha256(str(mod)) if _lexists(mod) else "absent"
@@ -2794,6 +2796,7 @@ else
     mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS"
     dmesg | tail -n 40
     poweroff -f
+    exit 1  # should poweroff return: without init the guest panics (panic=-1) and QEMU ends, no workload runs
 fi
 
 # Expose standalone /dev/nvidia* character device nodes + /proc/driver/nvidia/params + /sys/module/nvidia*/initstate
@@ -2828,11 +2831,12 @@ echo live > /tmp/sys_module/nvidia/initstate
 echo live > /tmp/sys_module/nvidia_uvm/initstate
 mount --bind /tmp/sys_module /sys/module
 """
-        unload_block = """
+        unload_block = f"""
 for bdf in $GPU_BDF_LIST; do
     echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
 done
-if rmmod nvidia_rs; then
+# The helper refuses to go while it holds a retained PCI claim: that is no clean unload.
+if rmmod nvidia_rs && rmmod {Path(RUST_HELPER_KO).stem}; then
     mark "NV_RS_VFIO_RMMOD_OK"
 else
     mark "NV_RS_VFIO_RMMOD_FAIL"
@@ -4056,7 +4060,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                  f"{'; unreadable: ' + ', '.join(names) if names else ''}); "
                  "such a run could not pass, so nothing was locked or unbound")
 
-    for rel, key in ((LIVE_RUST_MODULE, "sha256"), (LIVE_RUST_HELPER, "helper_sha256")) if rust_module else ():
+    for rel, key in RUST_MODULE_DIGESTS.items() if rust_module else ():
         live_ko = base["config"]["ignored_inputs"].get(rel)
         if live_ko != rust_module[key]:  # rebuilt between staging and the digest: the guest would load another module
             ap.error(f"the staged {Path(rel).name} ({rust_module[key]}) is not the live {rel} ({live_ko}); "
@@ -4106,6 +4110,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         summaries = parse_suite_summaries(out, rejected=rejected_suites)
         clean_unload = check_clean_unload(out, args.driver)
         rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
+        insmod_failed = "NV_RS_VFIO_INSMOD_FAIL" in out
         booted = "NV_RS_VFIO_BOOT_OK" in out
         # The checkout is a live read-only export: an edit while the guest ran is not the experiment recorded.
         tree_after = tree_identity()
@@ -4124,7 +4129,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         except RuntimeError as exc:
             host_oops = True
             host_oops_error = str(exc)
-        passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
+        passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and not insmod_failed and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
         result: Dict[str, Any] = {
@@ -4134,6 +4139,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "timed_out": timed_out,
             "qemu_rc": rc,
             "guest_run_rc": run_rc,
+            "insmod_failed": insmod_failed,
             "rmmod_ok": rmmod_ok,
             "clean_unload": clean_unload,
             "suite_result": summaries[-1] if summaries else None,

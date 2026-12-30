@@ -3408,6 +3408,7 @@ class MainEndToEndTests(unittest.TestCase):
         for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",
                      "print('NV_RS_VFIO_RUN_END rc=1'); print('NV_RS_VFIO_RMMOD_OK')",
                      "print('NV_RS_VFIO_RUN_END rc=0')",  # no rmmod
+                     "print('NV_RS_VFIO_INSMOD_FAIL x'); print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')",
                      "print('NV_RS_VFIO_RMMOD_OK')"):  # the guest never reported its run's end
             rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + tail)
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
@@ -5098,6 +5099,34 @@ class RunDirectoryDesignTests(unittest.TestCase):
         init = render_init(self, "rust")
         self.assertRegex(init, r"(?m)^if insmod /kmods/nvidia_rs_dma_retention\.ko && insmod /kmods/nvidia_rs\.ko pci_target=")
         self.assertNotIn("insmod /repo/kernel-open", init)
+
+    def _run_init_block(self, command: str, fails: str = "") -> list[str]:
+        """What the `if <command> ...` block of the rust init runs when `command` fails for the module `fails`."""
+        block = re.search(rf"(?ms)^if {command} .*?^fi$", render_init(self, "rust"))
+        self.assertIsNotNone(block)
+        stubs = (f'{command}() {{ echo "{command} $(basename "$1" .ko)"; [ "$(basename "$1" .ko)" != "{fails}" ]; }}\n'
+                 'mark() { echo "$1"; }\ndmesg() { :; }\npoweroff() { echo poweroff; }\nGPU_BDFS=gpu\n')
+        # poweroff returns here: only a block that ends the script itself keeps "workload" from running.
+        r = subprocess.run(["sh", "-c", f"{stubs}{block[0]}\necho workload"], capture_output=True, text=True,
+                           timeout=30, check=False)
+        self.assertEqual(r.stderr, "")
+        return r.stdout.splitlines()
+
+    def test_a_failed_module_load_ends_the_guest_before_the_workload(self) -> None:
+        core, helper = "nvidia_rs", Path(vfio.RUST_HELPER_KO).stem
+        both = [f"insmod {helper}", f"insmod {core}"]
+        self.assertEqual(self._run_init_block("insmod"), [*both, "NV_RS_VFIO_INSMOD_OK gpu", "workload"])
+        for fails, tried in ((helper, both[:1]), (core, both)):
+            with self.subTest(fails=fails):
+                self.assertEqual(self._run_init_block("insmod", fails), [*tried, "NV_RS_VFIO_INSMOD_FAIL gpu", "poweroff"])
+
+    def test_unload_is_ok_only_when_the_core_and_then_the_helper_are_gone(self) -> None:
+        core, helper = "nvidia_rs", Path(vfio.RUST_HELPER_KO).stem
+        both = [f"rmmod {core}", f"rmmod {helper}"]
+        self.assertEqual(self._run_init_block("rmmod"), [*both, "NV_RS_VFIO_RMMOD_OK", "workload"])
+        for fails, tried in ((core, both[:1]), (helper, both)):
+            with self.subTest(fails=fails):
+                self.assertEqual(self._run_init_block("rmmod", fails), [*tried, "NV_RS_VFIO_RMMOD_FAIL", "workload"])
 
     def test_relative_out_dir_is_resolved_against_the_callers_directory(self) -> None:
         with tempfile.TemporaryDirectory() as td:

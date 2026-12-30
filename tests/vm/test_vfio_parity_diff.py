@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import shlex
@@ -367,10 +368,12 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_live_mode_refuses_missing_rust_ko_before_stock_arm(self) -> None:
         rvg = vdiff._rvg()
-        for missing in (rvg.LIVE_RUST_MODULE, rvg.LIVE_RUST_HELPER):
-            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td:
+        for missing, linked in itertools.product(rvg.RUST_MODULE_DIGESTS, (False, True)):
+            with self.subTest(missing=missing, linked=linked), tempfile.TemporaryDirectory() as td:
                 repo = self._fake_repo_with_rust_ko(td)
-                (repo / missing).unlink()
+                ko = (repo / missing).rename(repo / "real.ko")
+                if linked:  # staging for the rust arm refuses a link, also one to a regular file
+                    (repo / missing).symlink_to(ko)
                 out = Path(td) / "o"
                 err = io.StringIO()
                 with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
@@ -2430,6 +2433,20 @@ class LastRoundTests(unittest.TestCase):
         rust_rep["rust_module"]["sha256"] = "b" * 64
         diffs_ok = vdiff.config_problems(stock_rep, rust_rep)
         self.assertFalse(any(d.get("field") == "rust_module.sha256" for d in diffs_ok), diffs_ok)
+
+        # The helper module: both digests or, in reports of an older runner, neither.
+        helper, sha, none = vdiff._rvg().LIVE_RUST_HELPER, "e" * 64, object()
+        for staged, live, ok in ((none, none, True), (sha, sha, True), (sha, "f" * 64, False), (sha, none, False),
+                                 (none, sha, False), (None, None, False), (None, none, False), (none, None, False),
+                                 ("absent", "absent", False), (sha.upper(), sha.upper(), False)):
+            with self.subTest(staged=staged, live=live):
+                inputs = {**cfg["ignored_inputs"], **({} if live is none else {helper: live})}
+                for rep in (stock_rep, rust_rep):
+                    rep["config"] = {**cfg, "ignored_inputs": inputs}
+                rust_rep["rust_module"] = {"sha256": "b" * 64, **({} if staged is none else {"helper_sha256": staged})}
+                fields = [d.get("field") for d in vdiff.config_problems(stock_rep, rust_rep)]
+                self.assertEqual("rust_module.helper_sha256" in fields, not ok, fields)
+                self.assertNotIn("rust_module.sha256", fields)
 
 
 if __name__ == "__main__":
