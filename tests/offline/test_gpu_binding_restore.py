@@ -490,6 +490,9 @@ class RestoreTargetTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired) as stopped:
             gpu_binding.run_bounded(["sleep", "60"], timeout=0.1)
         self.assertEqual(stopped.exception.process.poll(), -signal.SIGKILL)
+        with self.assertRaises(subprocess.TimeoutExpired) as stopped:  # and what it wrote until then is no text
+            gpu_binding.run_bounded(["sh", "-c", "printf '\\377'; exec sleep 60"], timeout=0.5, text=True)
+        self.assertEqual(stopped.exception.process.poll(), -signal.SIGKILL)
         # SIGKILL does not end it, or something fails there.
         for error, kill, wait in ((subprocess.TimeoutExpired(["x"], 30), None, subprocess.TimeoutExpired(["x"], 10)),
                                   (KeyboardInterrupt(), None, subprocess.TimeoutExpired(["x"], 10)),
