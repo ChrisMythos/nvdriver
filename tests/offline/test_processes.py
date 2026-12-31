@@ -4,6 +4,7 @@ import errno
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -119,7 +120,7 @@ class StandInTests(unittest.TestCase):
         # The last one runs first: after the group is over, nothing can leave it any more. Each one runs whatever the others do.
         self.addCleanup(processes.end_by_pid_file, self.root / "setsid.pid", self.root)
         self.addCleanup(processes.end_by_pid_file, self.root / "stuck", self.root)
-        self.addCleanup(processes.end_group, run)
+        self.addCleanup(processes.end_group, run, strict=True)
         return run
 
     # One method for each case: each one has a directory of its own, and its cleanup is over before the next case.
@@ -197,9 +198,9 @@ class StandInTests(unittest.TestCase):
             def runTest(self):
                 self.start(0)
 
-        def fails(run):
+        def fails(run, **options):
             order.append("group")
-            real(run)
+            real(run, **options)
             raise OSError("no such group")
         with (mock.patch.object(processes, "end_group", fails),
               mock.patch.object(processes, "end_by_pid_file", lambda path, _root: order.append(path.name))):
@@ -229,12 +230,12 @@ class GroupTests(unittest.TestCase):
             reap(run)
             with self.subTest(known=run.returncode is not None), mock.patch.object(os, "killpg") as kill:
                 self.assertRaises(AssertionError, processes.signal_group, run, signal.SIGTERM)
-                processes.end_group(run)
+                processes.end_group(run, strict=True)
                 kill.assert_not_called()
 
     def test_strict_group_end_raises_what_signalling_fails_with(self):
         run = processes.start_group(["/bin/sleep", "100"])
-        self.addCleanup(processes.end_group, run)
+        self.addCleanup(processes.end_group, run, strict=True)
         failure = PermissionError(errno.EPERM, "Operation not permitted")
         with mock.patch.object(os, "killpg", side_effect=failure), self.assertRaises(PermissionError) as raised:
             processes.end_group(run, strict=True)
@@ -247,7 +248,7 @@ class GroupTests(unittest.TestCase):
             processes.wait_unreaped(run, 10)
             self.assertTrue(processes.is_pid_running(int(pid_file.read_text())))
         finally:
-            processes.end_group(run)
+            processes.end_group(run, strict=sys.exc_info()[0] is None)  # the first error counts
         return run.returncode
 
     def test_group_outlives_its_leader_until_it_is_ended(self):

@@ -797,10 +797,10 @@ class RestoreTargetTests(unittest.TestCase):
             process.kill()
             process.communicate()
 
-        def in_rmmod(_root, _kwargs):
+        def in_rmmod(_root, options):
             with mock.patch.object(subprocess.Popen, "kill"), mock.patch.object(gpu_binding, "KILL_TIMEOUT", 0.1):
                 try:
-                    run_bounded(["sleep", "60"], timeout=0.1)
+                    run_bounded(["sleep", "60"], timeout=0.1, close_fds=options.get("close_fds", False))
                 except subprocess.TimeoutExpired as error:
                     self.addCleanup(end, error.process)  # also when run_restore() raises
                     raise

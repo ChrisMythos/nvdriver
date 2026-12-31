@@ -612,7 +612,8 @@ class TestDevLoopScripts(unittest.TestCase):
                             was_over = True
                     finally:
                         try:
-                            processes.end_group(run)  # also a command that is not there yet
+                            # also a command that is not there yet; the first error counts
+                            processes.end_group(run, strict=sys.exc_info()[0] is None)
                         finally:
                             if stuck and not was_over:  # it can have a session of its own, but only after root/stuck
                                 with contextlib.suppress(AssertionError):
@@ -1616,9 +1617,9 @@ class TestReloadFixtureCleanup(unittest.TestCase):
     def test_failed_group_cleanup_does_not_keep_the_detached_command(self):
         failure, pids, real = OSError("no such group"), [], processes.end_group
 
-        def fails(run):
+        def fails(run, **options):
             pids.append(int((Path(run.args[3]).parents[1] / "stuck").read_text()))
-            real(run)
+            real(run, **options)
             raise failure
         with (mock.patch.object(processes, "end_group", fails), mock.patch.object(processes, "wait_unreaped", side_effect=AssertionError("stopped early")),
               self.assertRaises(OSError) as raised):

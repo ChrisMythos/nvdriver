@@ -1037,7 +1037,10 @@ sys.exit(mode == "fails")
                 tool = self.start_wrapper(wrapper, root, f"grep SigIgn /proc/self/status > {shlex.quote(td)}/ran", code)
                 text, _ = tool.communicate(timeout=30)
                 self.assertEqual(tool.returncode, 0, text)
-                self.assertEqual(int((root / "ran").read_text().split()[1], 16), 1 << signal.SIGHUP - 1)  # and nothing else
+                ignored = int((root / "ran").read_text().split()[1], 16)
+                # Only those that this test, Python or the tool changes: the others are as this process has them.
+                changed = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGPIPE, signal.SIGXFSZ)
+                self.assertEqual([stop for stop in changed if ignored & 1 << stop - 1], [signal.SIGHUP])
 
     def test_no_run_while_the_exit_status_of_a_child_is_lost(self) -> None:
         for wrapper, mode in itertools.product(self.WRAPPERS, ("good", "fails", "killed")):
@@ -1093,13 +1096,14 @@ sys.exit(mode == "fails")
                 os.close(lock)
             gpu_binding.refuse_child()
 
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_command_keeps_the_second_lock_or_does_not_run(self) -> None:
         for link in (False, True):
             with self.subTest(link=link), tempfile.TemporaryDirectory() as td:
                 lock, ran = Path(td, "lock"), Path(td, "ran")
                 if link:
                     Path(td, "lock.child").symlink_to("nowhere")
-                look = f"grep SigIgn /proc/self/status > {shlex.quote(str(ran))}; flock -n {shlex.quote(str(lock))}.child true || exit 7"
+                look = f"grep SigIgn /proc/self/status > {shlex.quote(str(ran))}; flock -n -E 7 {shlex.quote(str(lock))}.child true"
                 done = subprocess.run([sys.executable, str(ROOT / "tools/with_child_lock.py"), str(lock), "sh", "-c", look], check=False,
                                       capture_output=True, text=True, timeout=60)
                 self.assertEqual((done.returncode, ran.exists()), (1, False) if link else (7, True), done.stderr)
