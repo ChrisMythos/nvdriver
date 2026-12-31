@@ -694,6 +694,81 @@ class DualGpuParityTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertTrue(done.exists())
 
+    # For a process of its own: SIGKILL ends nothing, and each limit is short.
+    UNKILLABLE = ("import pathlib, subprocess, gpu_binding\nsubprocess.Popen.kill = lambda process: None\n"
+                  "gpu_binding.KILL_TIMEOUT, bounded = 0.2, gpu_binding.run_bounded\n"
+                  "gpu_binding.run_bounded = lambda command, timeout, **options: bounded(command, 0.2, **options)\n")
+
+    @staticmethod
+    def leave_stuck(root: Path, name: str) -> None:
+        """A command NAME that is not over before end_stuck()."""
+        (root / name).write_text(f"#!/bin/sh\necho $$ > '{root}/stuck.new'; mv '{root}/stuck.new' '{root}/stuck'; exec sleep 100\n")
+        (root / name).chmod(0o755)
+
+    @staticmethod
+    def end_stuck(root: Path) -> None:
+        os.kill(int((root / "stuck").read_text()), signal.SIGKILL)  # fails when it is over already
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_command_that_outlives_gpu_binding_keeps_the_lock_behind_sudo(self) -> None:
+        bdf = "0000:01:00.0"
+        for tool in ("dual_gpu_parity", "with_host_lock"):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as td:
+                root, lock = Path(td), Path(td, "lock")
+                self.fake_sudo(td)
+                self.leave_stuck(root, "nvidia-smi")
+                for path in ("devices", "drivers/nvidia", "drivers/nvidia_rs"):
+                    (root / path).mkdir(parents=True)
+                (root / "devices" / bdf).mkdir()
+                (root / "devices" / bdf / "vendor").write_text("0x10de\n")
+                (root / "devices" / bdf / "class").write_text("0x030200\n")
+                (root / "devices" / bdf / "driver").symlink_to(root / "drivers/nvidia")
+                (root / "binding.py").write_text(
+                    f"import os, sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n{self.UNKILLABLE}"
+                    "root = pathlib.Path(sys.argv.pop(1))\ngpu_binding.HOST_LOCK = root / 'lock'\n"
+                    "gpu_binding.DEVICES, gpu_binding.ORIGINAL = root / 'devices', root / 'drivers/nvidia'\n"
+                    "gpu_binding.REPLACEMENT = root / 'module/nvidia_rs'\nos.geteuid = lambda: 0\n"
+                    "gpu_binding.kernel_health = lambda: (0, None)\nraise SystemExit(gpu_binding.main())\n")
+                command = f"sudo {shlex.join([sys.executable, str(root / 'binding.py'), td, 'release', bdf, '--lock-held'])}"
+                start = f"import sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport dual_gpu_parity\ndual_gpu_parity.HOST_LOCK = {str(lock)!r}\n"
+                if tool == "dual_gpu_parity":
+                    start += (f"dual_gpu_parity.KILL_TIMEOUT = 0.5\nwith dual_gpu_parity.host_lock() as lock:\n    assert dual_gpu_parity.has_lock(lock)\n"
+                              f"    done = dual_gpu_parity.sh_to_end({command!r}, check=False)\nprint(done.stderr)\nsys.exit(done.returncode)\n")
+                else:
+                    start += f"import runpy\nsys.argv = ['with_host_lock.py', 'sh', '-c', {command + '; exit $?'!r}]\nrunpy.run_module('with_host_lock', run_name='__main__')\n"
+                with open(root / "said", "w") as said:  # not a pipe: the holder goes on and has it, too
+                    done = subprocess.run([sys.executable, "-c", start], env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"},
+                                          stdout=said, stderr=said, check=False, timeout=60)
+                text = (root / "said").read_text()
+                self.assertEqual(done.returncode, 1, text)
+                self.assertRegex(text, "nvidia-smi.* timed out")
+                self.assertEqual("stays locked until the last command of this run is over" in text, tool == "dual_gpu_parity")
+                time.sleep(0.3)
+                self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"], check=False, timeout=60).returncode, 1)
+                self.end_stuck(root)
+                self.assertEqual(subprocess.run(["flock", "-w", "20", str(lock), "true"], check=False, timeout=60).returncode, 0)
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_ps_that_hangs_ends_the_parity_run_and_not_its_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.fake_sudo(td)
+            self.leave_stuck(root, "ps")
+            (root / "source.c").touch()
+            (root / "suite").write_text(f"#!/bin/sh\ntouch '{root}/ran'\n")
+            (root / "suite").chmod(0o755)
+            done = subprocess.run([sys.executable, "-c", f"import sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n{self.UNKILLABLE}"
+                                   "import dual_gpu_parity as tool\nroot = pathlib.Path(sys.argv.pop(1))\ntool.HOST_LOCK, tool.OUT_DIR = root / 'lock', root\n"
+                                   "tool.SUITE_SRC, tool.SUITE_BIN = root / 'source.c', root / 'suite'\nsys.exit(tool.main())\n", td],
+                                  env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, check=False, timeout=60)
+            free = subprocess.run(["flock", "-n", str(root / "lock"), "true"], check=False, timeout=60).returncode == 0
+            self.end_stuck(root)
+            self.assertEqual((done.returncode, free), (1, True), done.stderr)
+            self.assertIn("ABORT: this host is not healthy!", done.stdout)
+            self.assertNotIn("stays locked", done.stderr)
+            self.assertFalse((root / "ran").exists())
+
     @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_second_run_on_the_host_stops_before_any_command(self) -> None:
         with tempfile.TemporaryDirectory() as td:

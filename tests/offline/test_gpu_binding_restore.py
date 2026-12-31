@@ -506,6 +506,8 @@ class RestoreTargetTests(unittest.TestCase):
                 start.return_value.communicate.side_effect = lambda timeout: (_ for _ in ()).throw(
                     subprocess.TimeoutExpired(["x"], timeout))
                 look()
+            # Only a command that uses the GPU or a module keeps the lock.
+            self.assertIs(start.call_args.kwargs["close_fds"], look is gpu_binding.blocked_nvidia_task)
             self.assertEqual([call.kwargs["timeout"] for call in start.return_value.communicate.call_args_list], [limit, 10])
             start.return_value.wait.assert_not_called()
 

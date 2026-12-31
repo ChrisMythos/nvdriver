@@ -30,7 +30,7 @@ class FirstOpenVerdict(unittest.TestCase):
                  failed_release=None, helper_there=False, refused=None, claim=None,
                  missing=None, dirty=False, override='(null)', rival=False, at_unbind=None, ends=SystemExit, times_out=None, no_node=False, open_hangs=None,
                  foreign_mark=False, unbind_failed=False, health=((0, None),), answer=None, stop=None, link_error=None, mark_error=None,
-                 step_stuck=False):
+                 step_stuck=False, report_errors=()):
         # `refused` is an insmod or rmmod of a module that fails, or the unbind, `times_out` one that is ended after its time. `claim` says since when the helper
         # module holds a retained PCI claim: 'before' the run or from the 'unbind' on. `rival`: another tool loads
         # nvidia_rs 'before' the run, or for this GPU first, 'late' so that only the driver of the GPU shows it, or
@@ -45,12 +45,13 @@ class FirstOpenVerdict(unittest.TestCase):
         # at the health and so on, and that signal.
         # `link_error`, `mark_error`: what a look at the driver of the GPU raises, and a look at the mark after the restore.
         # `step_stuck`: SIGKILL does not end a step that timed out, or cannot be sent when it is 'kill'.
+        # `report_errors`: what each write of the report raises, or None, and after a "," in a pair when it raises: 'write' or 'replace'.
         # `unbind_failed`: the release that failed after its first write left the GPU with the original driver.
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
         core, helper = 'nvidia_rs', 'nvidia_rs_dma_retention'
         state = {'driver': 'nvidia', 'modules': [helper] * helper_there + [core] * (rival == 'before'), 'claim': claim == 'before',
-                 'logs': 0, 'calls': [], 'report': None}
+                 'logs': 0, 'calls': [], 'report': None, 'new': None, 'writes': 0}
         mark = gpu_binding.dirty_sentinel('0000:ee:00.0')
         trace = self.trace = []
         self.marks, looks = {mark} if dirty else set(), list(health)
@@ -108,9 +109,23 @@ class FirstOpenVerdict(unittest.TestCase):
             if path == Path('/dev/kmsg'):
                 state['marker'] = text.strip()
                 return len(text)
-            self.assertEqual(path, ROOT / 'reports/hardware-first-open-fixture.json')
-            state['report'] = json.loads(text)
+            self.assertEqual(path, ROOT / 'reports/.hardware-first-open-fixture.json.new')
+            state['writes'] += 1
+            fail_report('write')
+            state['new'] = json.loads(text)
             return len(text)
+        def fail_report(step):
+            error, when = (*report_errors, *[(None, '')] * 2)[state['writes'] - 1]
+            if when == step:
+                state['new'] = None
+                raise error
+        def replace(new, path):
+            self.assertEqual((new, path), (ROOT / 'reports/.hardware-first-open-fixture.json.new', ROOT / 'reports/hardware-first-open-fixture.json'))
+            fail_report('replace')
+            state['report'], state['new'] = state['new'], None
+        def unlink(path):
+            self.assertEqual(path, ROOT / 'reports/.hardware-first-open-fixture.json.new')
+            state['unlinked'] = True
         def run(command, **kwargs):
             command = list(command)
             state['calls'].append(command)
@@ -268,12 +283,12 @@ class FirstOpenVerdict(unittest.TestCase):
                 ('pathlib.Path.exists', exists), ('os.readlink', fake_readlink),
                 ('gpu_binding.set_mark', set_mark),
                 ('gpu_binding.kernel_health', kernel_health),
-                ('gpu_binding.take_mark', take_mark), ('pathlib.Path.unlink', lambda *a, **k: self.fail('unexpected unlink')),
+                ('gpu_binding.take_mark', take_mark), ('pathlib.Path.unlink', unlink), ('os.replace', replace),
                 ('gpu_binding.lock_host', lambda: setattr(self, 'locked', True)),
                 ('dma_retention.state', lambda *_: 'retained' if state['claim'] and helper in state['modules'] else 'free'),
             ):
                 stack.enter_context(patch(target, replacement))
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stdout = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             for stopping in gpu_binding.STOP_SIGNALS:  # whatever goes wrong
                 stack.callback(signal.signal, stopping, signal.getsignal(stopping))
             stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -281,11 +296,14 @@ class FirstOpenVerdict(unittest.TestCase):
             with self.assertRaises(ends) as result:
                 runpy.run_path(str(SCRIPT), run_name='__main__')
             self.assertEqual([signal.getsignal(stopping) for stopping in gpu_binding.STOP_SIGNALS], handlers)
-        self.stderr = stderr.getvalue()
+        self.stderr, self.stdout, self.report = stderr.getvalue(), stdout.getvalue(), state['report']
+        self.assertEqual((state['new'], state.get('unlinked', False)), (None, bool(report_errors)))
         self.steps = [step for step in trace if step.startswith(('unbind', 'insmod ', 'rmmod '))]
         self.restored = [str(ROOT / 'tools/gpu_binding.py'), 'restore'] in [call[1:3] for call in state['calls']]
         self.assertLessEqual(self.marks, {mark})
         self.modules, self.driver = state['modules'], state['driver']
+        if report_errors:
+            return result.exception
         if claim == 'before' or rival == 'before' or dirty or override != '(null)' or ends not in (SystemExit, KeyboardInterrupt):
             self.assertIsNone(state['report'])
             return result.exception
@@ -311,6 +329,27 @@ class FirstOpenVerdict(unittest.TestCase):
         report = self.exercise(runtime=True)
         self.assertTrue(report['passed'])
         self.assertEqual(report['helper_file_sha256'], hashlib.sha256(b'fixture module').hexdigest())
+
+    def test_a_report_that_cannot_be_written_fails_the_run_and_keeps_the_earlier_one(self):
+        self.usual_stops()
+        full = OSError(errno.ENOSPC, 'No space left on device')
+        for when in ('write', 'replace'):
+            with self.subTest(when=when):
+                # The first one: the evaluation still runs, and its report says so.
+                ended = self.exercise(runtime=True, report_errors=((full, when),))
+                self.assertEqual((ended.code, self.report['passed'], self.restored), (1, False, True))
+                self.assertIn('module_loaded_final', self.report)
+                for said in (self.report['error'], self.stderr):
+                    self.assertIn('No space left on device', said)
+                # Only the second one.
+                ended = self.exercise(runtime=True, report_errors=((None, ''), (full, when)))
+                self.assertEqual((ended.code, self.report['error']), (1, 'the run ended before its evaluation'))
+                self.assertIn('No space left on device', self.stdout)
+                # Both, and a Ctrl-C in the second one.
+                self.assertEqual(self.exercise(runtime=True, report_errors=((full, when), (full, when))).code, 1)
+                self.assertIsNone(self.report)
+                self.exercise(runtime=True, report_errors=((None, ''), (KeyboardInterrupt(), when)), ends=KeyboardInterrupt)
+                self.assertEqual((self.report['passed'], self.report['error']), (False, 'the run ended before its evaluation'))
 
     def test_a_helper_module_that_was_there_stays(self):
         report = self.exercise(runtime=True, helper_there=True)

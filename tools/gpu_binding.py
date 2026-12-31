@@ -198,6 +198,17 @@ def refuse_rival(bdf, driver, token):
     refuse_override(bdf)
 
 
+def lock_children():
+    """For --lock-held: a shared lock that this process and its children keep until they are over.
+
+    sudo closes the descriptor of HOST_LOCK, so a command that outlives this process would not keep that one. The holder
+    of host_lock() in dual_gpu_parity.py gives HOST_LOCK back only when nobody has this lock."""
+    lock = os.open(f"{HOST_LOCK}.child", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    os.set_inheritable(lock, True)
+    return lock
+
+
 def lock_host(restore=()):
     """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
 
@@ -264,12 +275,13 @@ def stops_like_ctrl_c():
             signal.signal(stop, signal.SIG_DFL)
 
 
-def run_bounded(command, timeout, **options):
+def run_bounded(command, timeout, close_fds=False, **options):
     """subprocess.run() with the output captured, that returns or raises in a limited time.
 
     SIGKILL does not end a call that the kernel works on. So the process can still be there after an exception, which has
-    it as `process`. It inherits the lock of the host and outlives the tool as long as it works on the GPU or a module."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=False, **options)
+    it as `process`. It inherits the lock of the host and outlives the tool as long as it works on the GPU or a module.
+    `close_fds` is for a command that does neither."""
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, close_fds=close_fds, **options)
     try:
         output, errors = process.communicate(timeout=timeout)
     except BaseException as error:
@@ -282,7 +294,7 @@ def run_bounded(command, timeout, **options):
 
 
 def blocked_nvidia_task():
-    result = run_bounded(["ps", "-eLo", "stat=,comm="], timeout=15, stderr=subprocess.PIPE, text=True)
+    result = run_bounded(["ps", "-eLo", "stat=,comm="], timeout=15, close_fds=True, stderr=subprocess.PIPE, text=True)
     tasks = result.stdout.splitlines()
     if result.returncode != 0 or not tasks:
         raise OSError(f"ps lists no tasks: {result.stderr.strip() or f'exit status {result.returncode}'}")
@@ -612,7 +624,9 @@ def main(argv=None):
         failure = None
         lock = None
         try:
-            if not arguments.lock_held:
+            if arguments.lock_held:
+                lock = lock_children()
+            else:
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action in ("check", "restore", "cycle") else ():
                 refuse_dirty(name, bool(arguments.after_teardown))

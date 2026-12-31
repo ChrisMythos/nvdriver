@@ -3,7 +3,8 @@
 
 For a shell script that has to hold the lock of dual_gpu_parity.py and gpu_binding.py for its whole run. This process
 becomes the command. The lock goes back when the command and each child that keeps its open files are over; sudo
-closes them, so a command under sudo needs a shell around it. A busy lock is a refusal, nothing is run then.
+closes them, so a command under sudo needs a shell around it. A child that outlives gpu_binding.py --lock-held keeps the
+lock too. A busy lock is a refusal, nothing is run then.
 """
 import os
 import sys

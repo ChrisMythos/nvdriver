@@ -273,7 +273,15 @@ def add_failure(text):
 
 
 def write_report(content):
-    out.write_text(json.dumps(content, indent=2) + "\n")
+    """In one step, so that a write that fails or breaks off leaves the report from before."""
+    new = out.with_name(f".{out.name}.new")
+    try:
+        new.write_text(json.dumps(content, indent=2) + "\n")
+        os.replace(new, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            new.unlink()
+        raise
 
 
 def clean_up():
@@ -297,7 +305,7 @@ def clean_up():
             report["steps"].append(step)
             if step["exit_code"] != 0:
                 failure = failure or "restore failed"
-                # Here as well, because a stop signal that waits ends this tool before its report.
+                # Here as well: a stop signal that waits ends this tool before it prints its result.
                 why = step.get("error") or step.get("report", {}).get("error") or step.get("stderr") or f"exit status {step['exit_code']}"
                 print(f"RESTORE FAILED: {why}\n{bdf} is bound to {driver()} now, and {mark} is {mark_state()}", file=sys.stderr)
     elif released is False and not stopped:
@@ -454,7 +462,11 @@ finally:
     with stops, gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
         clean_up()
         # Before a stop signal that waits, or an error in the evaluation, can end this tool. The evaluation writes it again.
-        write_report({**report, "driver_final": driver(), "error": failure or "the run ended before its evaluation"})
+        try:
+            write_report({**report, "driver_final": driver(), "error": failure or "the run ended before its evaluation"})
+        except OSError as error:
+            add_failure(f"cannot write {out}: {error}")
+            print(failure, file=sys.stderr)
 try:
     dmesg_status, dmesg_error, lines = kernel_log()
 except subprocess.TimeoutExpired as error:
@@ -1396,7 +1408,11 @@ if graphics_failure:
         graphics_failure + ". Interrupt and exception enables of PGRAPH may still be set; "
         "the caller restored PMC enable. Run the baseline before anything else.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
-write_report(report)
+try:
+    write_report(report)
+except OSError as error:  # an earlier report stays
+    report["passed"] = False
+    report["error"] = (f"{report['error']}; " if report["error"] else "") + f"cannot write {out}: {error}"
 print(json.dumps({key: report[key] for key in (
     "passed", "error", "first_open", "driver_after_load", "driver_final",
     "module_loaded_final") if key in report}, indent=2))

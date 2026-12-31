@@ -34,12 +34,12 @@ from typing import NamedTuple
 
 if __package__:
     from . import dma_retention
-    from .gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
-                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from .gpu_binding import (HOST_LOCK, KILL_TIMEOUT, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel,
+                              kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 else:
     import dma_retention
-    from gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
-                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from gpu_binding import (HOST_LOCK, KILL_TIMEOUT, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel,
+                             kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -74,13 +74,26 @@ LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs
              "or sudo or flock failed!")
 
 
-def host_lock() -> subprocess.Popen:
-    """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed.
+class LockHolder(subprocess.Popen):
+    def __exit__(self, *_):
+        """Give the lock back, but do not wait for a command that is stuck: the holder keeps the lock for it."""
+        self.stdin.close()
+        self.stdout.close()
+        try:
+            self.wait(timeout=KILL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            print(f"NOTE: {HOST_LOCK} stays locked until the last command of this run is over", file=sys.stderr)
 
-    The file is only for root, so that no other user can hold it. Ctrl-C must not end the lock before the teardown.
+
+def host_lock() -> LockHolder:
+    """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed and no command
+    that outlived gpu_binding.py is left (lock_children() there).
+
+    The files are only for root, so that no other user can hold them. Ctrl-C must not end the lock before the teardown.
     Each command of sh_to_end() inherits our end of that stdin: killing this tool does not free the lock meanwhile."""
-    holder = subprocess.Popen(
-        ["sudo", "sh", "-c", 'trap "" INT TERM HUP; umask 077; exec flock -n "$0" sh -c "echo locked; cat"', str(HOST_LOCK)],
+    holder = LockHolder(
+        ["sudo", "sh", "-c", """trap "" INT TERM HUP; umask 077
+exec flock -n "$0" sh -c 'echo locked; cat; flock "$0.child" true' "$0\"""", str(HOST_LOCK)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     os.set_inheritable(holder.stdin.fileno(), True)
     return holder

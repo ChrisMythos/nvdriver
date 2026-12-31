@@ -1,7 +1,9 @@
 import ast
 from contextlib import redirect_stdout
 from io import StringIO
+import contextlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -35,7 +37,7 @@ class FirstOpenReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "reports").mkdir()
-            ns = dict(subprocess=subprocess, PROBE_TIMEOUT=30, re=re, json=json,
+            ns = dict(subprocess=subprocess, PROBE_TIMEOUT=30, re=re, json=json, os=os, contextlib=contextlib,
                       ROOT=root, out=root / "reports/hardware-first-open-fake.json", failure="earlier failure", report={"steps": steps},
                       bdf="0000:01:00.0", arguments=SimpleNamespace(bringup=0, label="fake", bringup_bar1=False),
                       driver=lambda: "nvidia", Path=lambda _: root / "not-loaded")
