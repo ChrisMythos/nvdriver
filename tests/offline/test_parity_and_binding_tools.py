@@ -881,7 +881,7 @@ class GpuBindingTests(unittest.TestCase):
                   mock.patch.object(gpu_binding, "TAINTED", Path(td, "tainted")),
                   # Not one look at the modules of this host.
                   mock.patch.object(gpu_binding, "REPLACEMENT", None),
-                  mock.patch.object(gpu_binding.subprocess, "run", side_effect=lambda *_a, ps=ps, **_k: mock.Mock(side_effect=[ps])()) as run,
+                  mock.patch.object(gpu_binding, "run_bounded", side_effect=lambda *_a, ps=ps, **_k: mock.Mock(side_effect=[ps])()) as run,
                   contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error):
                 if tainted is not None:
                     gpu_binding.TAINTED.write_bytes(tainted.encode())

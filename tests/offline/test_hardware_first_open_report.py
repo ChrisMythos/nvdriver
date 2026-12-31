@@ -17,8 +17,9 @@ class FirstOpenReportTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[2] / "tools/run_hardware_first_open.py"
         text = source.read_text()
         tree = ast.parse(text)
-        probe = next(node for node in tree.body
-                     if isinstance(node, ast.FunctionDef) and node.name == "kernel_log")
+        functions = [node for node in tree.body
+                     if isinstance(node, ast.FunctionDef) and node.name in ("kernel_log", "write_report")]
+        self.assertEqual(len(functions), 2)
         # Python 3.10 unparses the tuple target with parentheses.
         assignment = ast.parse("dmesg_status, dmesg_error, lines = kernel_log()").body[0]
         matches = []
@@ -28,14 +29,14 @@ class FirstOpenReportTests(unittest.TestCase):
                 matches.append(i)
         self.assertEqual(len(matches), 1, "expected one final kernel_log() assignment")
         finish = matches[0]
-        code = compile(ast.Module(body=[probe, *tree.body[finish:]], type_ignores=[]), str(source), "exec")
+        code = compile(ast.Module(body=[*functions, *tree.body[finish:]], type_ignores=[]), str(source), "exec")
         timeout = subprocess.TimeoutExpired(["dmesg"], 30)
         steps = [{"command": ["restore"], "exit_code": 0}]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "reports").mkdir()
             ns = dict(subprocess=subprocess, PROBE_TIMEOUT=30, re=re, json=json,
-                      ROOT=root, failure="earlier failure", report={"steps": steps},
+                      ROOT=root, out=root / "reports/hardware-first-open-fake.json", failure="earlier failure", report={"steps": steps},
                       bdf="0000:01:00.0", arguments=SimpleNamespace(bringup=0, label="fake", bringup_bar1=False),
                       driver=lambda: "nvidia", Path=lambda _: root / "not-loaded")
             with patch.object(subprocess, "run", side_effect=timeout) as run, \

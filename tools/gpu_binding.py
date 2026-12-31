@@ -274,15 +274,15 @@ def run_bounded(command, timeout, **options):
         output, errors = process.communicate(timeout=timeout)
     except BaseException as error:
         error.process = process
-        process.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):  # neither may replace what ended the wait
+            process.kill()
             process.communicate(timeout=KILL_TIMEOUT)
         raise
     return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
 
 def blocked_nvidia_task():
-    result = subprocess.run(["ps", "-eLo", "stat=,comm="], check=False, capture_output=True, text=True, timeout=15)
+    result = run_bounded(["ps", "-eLo", "stat=,comm="], timeout=15, stderr=subprocess.PIPE, text=True)
     tasks = result.stdout.splitlines()
     if result.returncode != 0 or not tasks:
         raise OSError(f"ps lists no tasks: {result.stderr.strip() or f'exit status {result.returncode}'}")
@@ -322,7 +322,7 @@ def refuse_unhealthy():
 
 
 def smi(*query):
-    result = subprocess.run(["nvidia-smi", *query], check=False, capture_output=True, text=True, timeout=120)
+    result = run_bounded(["nvidia-smi", *query], timeout=120, stderr=subprocess.PIPE, text=True)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
@@ -528,8 +528,7 @@ def restore(bdf, report, after_teardown=None):
                 steps.append("unbound from nvidia_rs")
                 refuse_unhealthy()
             with no_interrupt():  # Else rmmod could go on after this process and its lock.
-                result = subprocess.run(["rmmod", "nvidia_rs"], check=False, capture_output=True, text=True, timeout=120,
-                                        close_fds=False)
+                result = run_bounded(["rmmod", "nvidia_rs"], timeout=120, stderr=subprocess.PIPE, text=True)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
                 # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.

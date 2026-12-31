@@ -53,7 +53,7 @@ class RestoreTargetTests(unittest.TestCase):
         lock_busy: seconds until another tool gives the lock of the host back. self.waited are the seconds that
         main() slept, self.lock_free tells if the lock is free afterwards, self.stderr is what main() said there.
         taken_by: the driver that the other tool binds to the target before it gives the lock back.
-        in_rmmod: called with the directory of the marks and the arguments of subprocess.run().
+        in_rmmod: called with the directory of the marks and the arguments of run_bounded().
         helper: reference count of nvidia_rs_dma_retention when only nvidia_rs, if loaded, uses it. core_arrives:
         another tool loads nvidia_rs between two reads of that module.
         override: the driver_override of the target, afterwards in self.override. stock_arrives: somebody binds the target
@@ -195,7 +195,8 @@ class RestoreTargetTests(unittest.TestCase):
                   mock.patch.object(gpu_binding, "kernel_health", lambda: (0, reasons(at_health and at_health()))),
                   mock.patch.object(gpu_binding, "smi_row", side_effect=each(rows)) as smi_row,
                   mock.patch.object(gpu_binding, "functions", look),
-                  mock.patch.object(gpu_binding.subprocess, "run", side_effect=unload) as rmmod,
+                  mock.patch.object(gpu_binding, "run_bounded", side_effect=unload) as rmmod,
+                  mock.patch.object(gpu_binding.subprocess, "run", side_effect=AssertionError("waits without a limit")),
                   mock.patch.object(gpu_binding, "write", side_effect=bind) as write,
                   contextlib.redirect_stderr(io.StringIO()) as err,
                   contextlib.redirect_stdout(io.StringIO()) as out):
@@ -480,17 +481,32 @@ class RestoreTargetTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired) as stopped:
             gpu_binding.run_bounded(["sleep", "60"], timeout=0.1)
         self.assertEqual(stopped.exception.process.poll(), -signal.SIGKILL)
-        for error in (subprocess.TimeoutExpired(["x"], 30), KeyboardInterrupt()):  # and SIGKILL does not end it
-            waits = [error, subprocess.TimeoutExpired(["x"], 10)]
-            with (self.subTest(error=error), mock.patch.object(gpu_binding.subprocess, "Popen") as start,
+        # SIGKILL does not end it, or something fails there.
+        for error, kill, wait in ((subprocess.TimeoutExpired(["x"], 30), None, subprocess.TimeoutExpired(["x"], 10)),
+                                  (KeyboardInterrupt(), None, subprocess.TimeoutExpired(["x"], 10)),
+                                  (subprocess.TimeoutExpired(["x"], 30), PermissionError(1, "kill"), None),
+                                  (subprocess.TimeoutExpired(["x"], 30), None, OSError(5, "read"))):
+            with (self.subTest(error=error, kill=kill, wait=wait), mock.patch.object(gpu_binding.subprocess, "Popen") as start,
                   self.assertRaises(type(error)) as stopped):
-                start.return_value.communicate.side_effect = waits
+                start.return_value.communicate.side_effect = [error, wait]
+                start.return_value.kill.side_effect = kill
                 gpu_binding.run_bounded(["x"], timeout=30)
             self.assertIs(stopped.exception, error)
             self.assertIs(error.process, start.return_value)
             self.assertIs(start.call_args.kwargs["close_fds"], False)  # it keeps the lock
             start.return_value.kill.assert_called_once_with()
-            self.assertEqual([call.kwargs["timeout"] for call in start.return_value.communicate.call_args_list], [30, 10])
+            self.assertEqual([call.kwargs["timeout"] for call in start.return_value.communicate.call_args_list],
+                             [30] if kill else [30, 10])
+            start.return_value.wait.assert_not_called()
+
+    def test_no_look_at_the_host_or_the_gpu_waits_without_a_limit(self):
+        for look, limit in ((gpu_binding.blocked_nvidia_task, 15), (gpu_binding.smi, 120)):
+            with (self.subTest(look=look.__name__), mock.patch.object(gpu_binding.subprocess, "Popen") as start,
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                start.return_value.communicate.side_effect = lambda timeout: (_ for _ in ()).throw(
+                    subprocess.TimeoutExpired(["x"], timeout))
+                look()
+            self.assertEqual([call.kwargs["timeout"] for call in start.return_value.communicate.call_args_list], [limit, 10])
             start.return_value.wait.assert_not_called()
 
     def test_mark_is_set_once_and_only_its_run_takes_it_away(self):
@@ -768,13 +784,22 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual((over, self.lock_free), ([True], True))
 
     def test_rmmod_that_outlives_the_tool_keeps_the_lock(self):
-        def in_rmmod(_root, kwargs):
-            child = subprocess.Popen(["sleep", "60"], close_fds=kwargs.get("close_fds", True))
-            self.addCleanup(child.wait)
-            self.addCleanup(child.kill)
+        run_bounded, left = gpu_binding.run_bounded, []
 
-        self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)
-        self.assertFalse(self.lock_free)
+        def in_rmmod(_root, _kwargs):
+            with mock.patch.object(subprocess.Popen, "kill"), mock.patch.object(gpu_binding, "KILL_TIMEOUT", 0.1):
+                try:
+                    run_bounded(["sleep", "60"], timeout=0.1)
+                except subprocess.TimeoutExpired as error:
+                    left.append(error.process)
+                    raise
+
+        code, report, _, binds = self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)
+        for process in left:
+            process.kill()
+            process.communicate()
+        self.assertEqual((code, binds, self.lock_free), (1, 0, False))
+        self.assertIn("timed out", report["error"])
 
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),

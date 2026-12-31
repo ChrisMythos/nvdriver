@@ -272,6 +272,10 @@ def add_failure(text):
     failure = f"{failure}; {text}" if failure else text
 
 
+def write_report(content):
+    out.write_text(json.dumps(content, indent=2) + "\n")
+
+
 def clean_up():
     """Give the GPU back after a clean teardown, or say why not."""
     global failure
@@ -336,6 +340,7 @@ report = {
     "steps": [], "passed": False,
 }
 report["module_parameters"] = extra
+out = ROOT / "reports" / f"hardware-first-open-{arguments.label}.json"
 # Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
 gpu_binding.lock_host()
 gpu_binding.refuse_dirty(bdf)
@@ -448,6 +453,8 @@ except Exception as error:  # the restore below must still run
 finally:
     with stops, gpu_binding.no_interrupt():  # a stop signal waits until the GPU is back or the operator knows why it is not
         clean_up()
+        # Before a stop signal that waits, or an error in the evaluation, can end this tool. The evaluation writes it again.
+        write_report({**report, "driver_final": driver(), "error": failure or "the run ended before its evaluation"})
 try:
     dmesg_status, dmesg_error, lines = kernel_log()
 except subprocess.TimeoutExpired as error:
@@ -1389,8 +1396,7 @@ if graphics_failure:
         graphics_failure + ". Interrupt and exception enables of PGRAPH may still be set; "
         "the caller restored PMC enable. Run the baseline before anything else.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
-out = ROOT / "reports" / f"hardware-first-open-{arguments.label}.json"
-out.write_text(json.dumps(report, indent=2) + "\n")
+write_report(report)
 print(json.dumps({key: report[key] for key in (
     "passed", "error", "first_open", "driver_after_load", "driver_final",
     "module_loaded_final") if key in report}, indent=2))
