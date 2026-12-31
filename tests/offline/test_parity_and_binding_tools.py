@@ -736,10 +736,10 @@ class DualGpuParityTests(unittest.TestCase):
                               f"    done = dual_gpu_parity.sh_to_end({command!r}, check=False)\nprint(done.stderr)\nsys.exit(done.returncode)\n")
                 else:
                     start += f"import runpy\nsys.argv = ['with_host_lock.py', 'sh', '-c', {command + '; exit $?'!r}]\nrunpy.run_module('with_host_lock', run_name='__main__')\n"
-                with open(root / "said", "w") as said:  # not a pipe: the holder goes on and has it, too
-                    done = subprocess.run([sys.executable, "-c", start], env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"},
-                                          stdout=said, stderr=said, check=False, timeout=60)
-                text = (root / "said").read_text()
+                # Whoever reads the output is not kept waiting either.
+                done = subprocess.run([sys.executable, "-c", start], env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"},
+                                      capture_output=True, text=True, check=False, timeout=60)
+                text = done.stdout + done.stderr
                 self.assertEqual(done.returncode, 1, text)
                 self.assertRegex(text, "nvidia-smi.* timed out")
                 self.assertEqual("stays locked until the last command of this run is over" in text, tool == "dual_gpu_parity")
@@ -747,6 +747,64 @@ class DualGpuParityTests(unittest.TestCase):
                 self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"], check=False, timeout=60).returncode, 1)
                 self.end_stuck(root)
                 self.assertEqual(subprocess.run(["flock", "-w", "20", str(lock), "true"], check=False, timeout=60).returncode, 0)
+
+    def test_holder_gives_the_lock_back_only_when_it_is_certain(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+            root = Path(td)
+            # The real holder. While the file `broken` is there, its last lock (or its read) fails, whoever has it.
+            code = ("import errno, fcntl, os, pathlib, runpy, sys, syslog\nroot = pathlib.Path(sys.argv.pop(1))\n"
+                    "syslog.syslog = lambda _level, text: (root / 'log').open('a').write(text + '\\n')\n"
+                    "def fails(real, name):\n    def call(*arguments):\n"
+                    "        result = real(*arguments) if name == 'read' else None  # it waits there already\n"
+                    "        if (root / 'broken').exists() and (root / 'broken').read_text() == name:\n"
+                    "            raise OSError(errno.ENOLCK, 'No locks available')\n        return result if name == 'read' else real(*arguments)\n    return call\n"
+                    "fcntl.flock, os.read = fails(fcntl.flock, 'flock'), fails(os.read, 'read')\n"
+                    "sys.path.insert(0, os.path.dirname(sys.argv[1]))\nsys.argv.pop(0)\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+            def busy():
+                with self.assertRaisesRegex(SystemExit, "already running"):
+                    gpu_binding.lock_host()
+
+            for broken, survivor in (("flock", True), ("flock", False), ("read", True), (None, True), (None, False)):
+                with self.subTest(broken=broken, survivor=survivor):
+                    (root / "log").write_text("")
+                    holder = subprocess.Popen([sys.executable, "-c", code, td, str(ROOT / "tools/hold_host_lock.py"), str(root / "lock")],
+                                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                    self.addCleanup(holder.kill)
+                    self.assertEqual(holder.stdout.readline(), "locked\n")
+                    if broken:
+                        (root / "broken").write_text(broken)
+                    child = gpu_binding.lock_child(fcntl.LOCK_SH) if survivor else None
+                    holder.stdin.close()
+                    if broken or survivor:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            holder.wait(1.2)
+                        busy()
+                        # Once, and not on the stderr of the run.
+                        self.assertRegex((root / "log").read_text(), rf"\A{re.escape(str(root / 'lock'))} stays locked: "
+                                         + (".*No locks available" if broken else "a command of the last run is still there") + r"\n\Z")
+                    (root / "broken").unlink(missing_ok=True)
+                    if survivor:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            holder.wait(0.7)
+                        busy()
+                        os.close(child)
+                    self.assertEqual(holder.wait(30), 0)
+                    holder.stdout.close()
+                    os.close(gpu_binding.lock_host())
+            # Also when the holder was killed: then the next tool looks.
+            child = gpu_binding.lock_child(fcntl.LOCK_SH)
+            busy()
+            os.close(child)
+            os.close(gpu_binding.lock_host())
+
+    def test_second_lock_that_fails_leaves_no_open_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+            for module, name in ((gpu_binding.fcntl, "flock"), (gpu_binding.os, "set_inheritable")):
+                before = os.listdir("/proc/self/fd")
+                with self.subTest(name=name), mock.patch.object(module, name, side_effect=OSError(errno.ENOLCK, name)), self.assertRaises(OSError):
+                    gpu_binding.lock_child(fcntl.LOCK_SH)
+                self.assertEqual(os.listdir("/proc/self/fd"), before)
 
     @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_ps_that_hangs_ends_the_parity_run_and_not_its_lock(self) -> None:
@@ -786,6 +844,9 @@ class DualGpuParityTests(unittest.TestCase):
                     with self.assertRaises(subprocess.TimeoutExpired):
                         first.wait(0.5)
                     status, commands, files, output = self.run_pair([], self.V100_NOTE, host_lock=real)
+                    with contextlib.redirect_stderr(io.StringIO()) as error, real() as second:
+                        self.assertFalse(dual_gpu_parity.has_lock(second))
+                    self.assertIn(f"or a command of such a run ({lock}); nothing was changed", error.getvalue())  # what the holder said
                 self.assertEqual((status, commands, files), (1, [], {}))
                 self.assertIn("another tool that loads nvidia_rs or gives a GPU back is running", output)
                 for _ in range(2):  # The first of these gives the lock back.
@@ -1161,7 +1222,7 @@ class RunStage8bTests(unittest.TestCase):
 for fd in /proc/$$/fd/*; do  # like sudo it closes descriptors
     fd=${{fd##*/}}; [ "$fd" -le 2 ] || [ "$fd" = 255 ] || eval "exec $fd>&-"
 done
-if [ "$1 $2 $5" = "sh -c " ]; then exec sh -c "$3" '{root}/lock'; fi  # host_lock() of dual_gpu_parity.py
+if [ "${{2##*/}}" = hold_host_lock.py ]; then exec python3 "$2" '{root}/lock'; fi  # host_lock() of dual_gpu_parity.py
 script=$(cat '{root}/pid') mark='{mark}' tainted='{root}/proc/sys/kernel/tainted'
 {group}
 look() {{ sleep 0.3; if flock -n '{root}/lock' true; then echo free; else echo busy; fi > '{root}/looked'; }}

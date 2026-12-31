@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -71,7 +72,7 @@ PROFILES = {
 
 
 LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs or gives a GPU back is running, "
-             "or sudo or flock failed!")
+             "or sudo or python3 failed!")
 
 
 class LockHolder(subprocess.Popen):
@@ -86,22 +87,27 @@ class LockHolder(subprocess.Popen):
 
 
 def host_lock() -> LockHolder:
-    """Start a root process that says "locked" once it has HOST_LOCK, and holds it until its stdin is closed and no command
-    that outlived gpu_binding.py is left (lock_children() there).
+    """Start hold_host_lock.py, which says "locked" once it has HOST_LOCK, and holds it until its stdin is closed and no
+    command that outlived gpu_binding.py is left.
 
     The files are only for root, so that no other user can hold them. Ctrl-C must not end the lock before the teardown.
     Each command of sh_to_end() inherits our end of that stdin: killing this tool does not free the lock meanwhile."""
-    holder = LockHolder(
-        ["sudo", "sh", "-c", """trap "" INT TERM HUP; umask 077
-exec flock -n "$0" sh -c 'echo locked; cat; flock "$0.child" true' "$0\"""", str(HOST_LOCK)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    # Not our stderr: it can go on after us, and whoever reads our output would wait for its end.
+    said = tempfile.TemporaryFile("w+")
+    holder = LockHolder(["sudo", "python3", str(ROOT / "tools/hold_host_lock.py"), str(HOST_LOCK)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=said, text=True)
+    holder.said = said
     os.set_inheritable(holder.stdin.fileno(), True)
     return holder
 
 
-def has_lock(holder: subprocess.Popen) -> bool:
-    """Wait for the answer of host_lock()."""
-    return holder.stdout.readline() == "locked\n"
+def has_lock(holder: LockHolder) -> bool:
+    """Wait for the answer of host_lock(). When it is no, show why."""
+    if holder.stdout.readline() == "locked\n":
+        return True
+    holder.said.seek(0)
+    print(holder.said.read().strip(), file=sys.stderr)
+    return False
 
 
 def pci_device_id(bdf: str) -> str | None:

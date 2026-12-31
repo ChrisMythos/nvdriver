@@ -198,14 +198,19 @@ def refuse_rival(bdf, driver, token):
     refuse_override(bdf)
 
 
-def lock_children():
-    """For --lock-held: a shared lock that this process and its children keep until they are over.
+def lock_child(mode):
+    """The second lock of this host, or BlockingIOError.
 
-    sudo closes the descriptor of HOST_LOCK, so a command that outlives this process would not keep that one. The holder
-    of host_lock() in dual_gpu_parity.py gives HOST_LOCK back only when nobody has this lock."""
+    With --lock-held this process has it shared, and so do its children until they are over: sudo closes the descriptor
+    of HOST_LOCK, so a command that outlives this process would not keep that one. hold_host_lock.py gives HOST_LOCK
+    back only when it gets this lock exclusively."""
     lock = os.open(f"{HOST_LOCK}.child", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    os.set_inheritable(lock, True)
+    try:
+        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        os.set_inheritable(lock, True)
+    except BaseException:
+        os.close(lock)
+        raise
     return lock
 
 
@@ -217,12 +222,13 @@ def lock_host(restore=()):
     before = functions() if restore else {}
     lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     busy = ("dual_gpu_parity.py, run_hardware_first_open.py, run_stage8b.sh, run_live_control.py, dev_reload.sh "
-            f"or gpu_binding.py is already running ({HOST_LOCK})")
+            f"or gpu_binding.py is already running, or a command of such a run ({HOST_LOCK})")
     give_up = None
     try:
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.close(lock_child(fcntl.LOCK_EX))  # busy when a run was killed with its hold_host_lock.py, but not its command
                 # Another tool can finish between the first snapshot and our first flock.
                 now = functions() if restore else {}
                 taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore
@@ -625,7 +631,7 @@ def main(argv=None):
         lock = None
         try:
             if arguments.lock_held:
-                lock = lock_children()
+                lock = lock_child(fcntl.LOCK_SH)
             else:
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action in ("check", "restore", "cycle") else ():

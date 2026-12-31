@@ -119,7 +119,8 @@ if [ -w "$LOCK_DIR" ]; then
         echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
         exit 1
     }
-    if ! flock -n 9; then
+    # The second file is lock_child() of gpu_binding.py: a run was killed, but one of its commands is still there.
+    if ! flock -n 9 || { [ -e "$LOCK_FILE.child" ] && ! flock -n "$LOCK_FILE.child" true; }; then
         echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
         exit 2
     fi
@@ -148,7 +149,7 @@ else
             if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
             chmod 0600 "$1" 2>/dev/null || :
             exec 9<"$1" || { printf "open\n"; exit 1; }
-            if ! flock -n 9; then printf "busy\n"; exit 2; fi
+            if ! flock -n 9 || { [ -e "$1.child" ] && ! flock -n "$1.child" true; }; then printf "busy\n"; exit 2; fi
             exec 7<"$2" || { printf "hold\n"; exit 1; }
             printf "ok\n"
             cat <&7 >/dev/null 2>&1

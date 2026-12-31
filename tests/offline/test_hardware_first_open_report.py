@@ -20,8 +20,8 @@ class FirstOpenReportTests(unittest.TestCase):
         text = source.read_text()
         tree = ast.parse(text)
         functions = [node for node in tree.body
-                     if isinstance(node, ast.FunctionDef) and node.name in ("kernel_log", "write_report")]
-        self.assertEqual(len(functions), 2)
+                     if isinstance(node, ast.FunctionDef) and node.name in ("kernel_log", "write_report", "fail_report")]
+        self.assertEqual(len(functions), 3)
         # Python 3.10 unparses the tuple target with parentheses.
         assignment = ast.parse("dmesg_status, dmesg_error, lines = kernel_log()").body[0]
         matches = []
@@ -37,7 +37,7 @@ class FirstOpenReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "reports").mkdir()
-            ns = dict(subprocess=subprocess, PROBE_TIMEOUT=30, re=re, json=json, os=os, contextlib=contextlib,
+            ns = dict(subprocess=subprocess, PROBE_TIMEOUT=30, re=re, json=json, os=os, contextlib=contextlib, tempfile=tempfile,
                       ROOT=root, out=root / "reports/hardware-first-open-fake.json", failure="earlier failure", report={"steps": steps},
                       bdf="0000:01:00.0", arguments=SimpleNamespace(bringup=0, label="fake", bringup_bar1=False),
                       driver=lambda: "nvidia", Path=lambda _: root / "not-loaded")
@@ -45,6 +45,26 @@ class FirstOpenReportTests(unittest.TestCase):
                     redirect_stdout(StringIO()), self.assertRaises(SystemExit):
                 exec(code, ns)
             report = json.loads((root / "reports/hardware-first-open-fake.json").read_text())
+            # Not only for root, and with nothing left beside it.
+            self.assertEqual((root / "reports/hardware-first-open-fake.json").stat().st_mode & 0o777, 0o644)
+            self.assertEqual(len(list((root / "reports").iterdir())), 1)
+            # Whatever has the name of the new file already is not ours, also a link.
+            out, victim = ns["out"], root / "victim"
+            victim.write_text("victim")
+            (out.parent / f".{out.name}.taken").symlink_to(victim)
+            (out.parent / f".{out.name}.other").write_text("other")
+            before = out.read_text()
+            for content, names in (({"new": 1}, ["taken", "other", "free"]), ({"no JSON": object()}, ["taken", "free"])):
+                with patch.object(tempfile, "_get_candidate_names", return_value=iter(names)):
+                    if "new" in content:
+                        ns["write_report"](content)
+                        self.assertEqual(json.loads(out.read_text()), content)
+                        out.write_text(before)
+                    else:
+                        self.assertRaises(TypeError, ns["write_report"], content)
+                        self.assertEqual(out.read_text(), before)
+                self.assertEqual((victim.read_text(), (out.parent / f".{out.name}.other").read_text()), ("victim", "other"))
+                self.assertEqual({path.name for path in out.parent.iterdir()}, {out.name, f".{out.name}.taken", f".{out.name}.other"})
         self.assertEqual(report["error"], "earlier failure")
         self.assertEqual(report["steps"], steps)
         self.assertIn("timed out", report["kernel_log_error"])

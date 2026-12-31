@@ -7,6 +7,7 @@ import errno
 import fcntl
 import hashlib
 import importlib.util
+import itertools
 import os
 from pathlib import Path
 import re
@@ -516,9 +517,11 @@ class TestDevLoopScripts(unittest.TestCase):
                     lock_path.touch()
                     if lock_readonly_dir:
                         lock_path.chmod(0o644)
-                    if hold_lock:
-                        lock_fd = os.open(lock_path, os.O_RDONLY)
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if hold_lock:  # "child": the lock of a command that outlived its run
+                        child = lock_path.with_name(lock_path.name + ".child")
+                        child.touch()  # alone it says nothing
+                        lock_fd = os.open(child if hold_lock == "child" else lock_path, os.O_RDONLY)
+                        fcntl.flock(lock_fd, (fcntl.LOCK_SH if hold_lock == "child" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                     if lock_readonly_dir:
                         (root / "run").chmod(0o555)
                 proc = subprocess.run(
@@ -1063,19 +1066,14 @@ class TestDevLoopScripts(unittest.TestCase):
         # helper, tightens permissions to 0600, releases on exit, and still refuses contention.
         proc, _ = self.exercise_reload(lock_readonly_dir=True, check_lock_mode=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        proc, calls = self.exercise_reload(lock_readonly_dir=True, hold_lock=True, persisted=True)
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("another dev_reload.sh is already running", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
-            self.assertNotIn(action, proc.stdout + proc.stderr)
-        self.assertEqual(calls, "")
-
-        proc, calls = self.exercise_reload(hold_lock=True, persisted=True)
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("another dev_reload.sh is already running", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
-            self.assertNotIn(action, proc.stdout + proc.stderr)
-        self.assertEqual(calls, "")
+        for readonly, held in itertools.product((True, False), (True, "child")):
+            with self.subTest(readonly=readonly, held=held):
+                proc, calls = self.exercise_reload(lock_readonly_dir=readonly, hold_lock=held, persisted=True)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("another dev_reload.sh is already running", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
+                self.assertEqual(calls, "")
 
         for target in ("nonexistent-target", "EXISTING_FILE"):
             with self.subTest(symlink_target=target):

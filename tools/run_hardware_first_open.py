@@ -31,6 +31,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -274,14 +275,22 @@ def add_failure(text):
 
 def write_report(content):
     """In one step, so that a write that fails or breaks off leaves the report from before."""
-    new = out.with_name(f".{out.name}.new")
+    handle, new = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.")  # a new file, whatever is there
     try:
-        new.write_text(json.dumps(content, indent=2) + "\n")
+        with open(handle, "w") as file:
+            os.fchmod(handle, 0o644)  # mkstemp() makes it only for root
+            file.write(json.dumps(content, indent=2) + "\n")
         os.replace(new, out)
     except BaseException:
         with contextlib.suppress(OSError):
-            new.unlink()
+            os.unlink(new)
         raise
+
+
+def fail_report(text):
+    """What the evaluation found: the run failed, and `text` is one more reason."""
+    report["passed"] = False
+    report["error"] = f"{report['error']}; {text}" if report["error"] else text
 
 
 def clean_up():
@@ -1301,10 +1310,9 @@ report["passed"] = (failure is None and report["driver_final"] == "nvidia"
                     and not report["module_loaded_final"] and len(inventory) > 0
                     and arch_failure is None)
 if arch_failure:
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + arch_failure
+    fail_report(arch_failure)
 if pre_gsp_failures:
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         "MAXWELL/PASCAL START: " + "; ".join(pre_gsp_failures))
 # Level 8 must never end with a protected region left set, or with a load that was not
 # followed by a decodable unload result: either one fails the run whatever else passed.
@@ -1313,15 +1321,13 @@ loaded = bool(acr) and ("load_status" in acr or any(
 if (report["regions_cleared_after_unload"] is False
         or "unload_failed_or_regions_still_set" in acr
         or (loaded and report["regions_cleared_after_unload"] is not True)):
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         "LEVEL 8: PROTECTED REGIONS NOT CONFIRMED CLEARED AFTER THE UNLOAD "
         "(regions_cleared_after_unload is not true). Do not start another level; see "
         "acr-load-implementation-notes.md sections 8.2 and 8.6.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
 if pmu_failure:
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         pmu_failure + ". The ACR unload followed; regions_cleared_after_unload says whether "
         "the protected regions read as cleared. Run the baseline before anything else.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
@@ -1344,8 +1350,7 @@ if arguments.bringup >= 8:
             pmu, bringup_verdict.PMU_COMPLETED)
     for message in bringup_verdict.failures(
             arguments.bringup, acr, pmu, report["regions_cleared_after_unload"]):
-        report["passed"] = False
-        report["error"] = (f"{report['error']}; " if report["error"] else "") + message
+        fail_report(message)
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
 # The BAR1 option (src/nvidia/kernel/bar1_bringup.rs, notes 4231xxxx).
 BAR1_NOTES = {
@@ -1393,26 +1398,22 @@ if bar1 or arguments.bringup_bar1:
         for name, expected in BAR1_EXPECTED.items() if bar1.get(name) != expected}
     report["bar1_option"] = bar1
     for message in bringup_verdict.bar1_failures(arguments.bringup_bar1, bar1):
-        report["passed"] = False
-        report["error"] = (f"{report['error']}; " if report["error"] else "") + message
+        fail_report(message)
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
 # The PMC enable word or the bus interrupt mask was not written back (note 4d4300fe).
 if any(note.split()[0] == "4d4300fe" for note in report["bringup_notes"]):
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         "PMC ENABLE OR THE BUS INTERRUPT MASK WAS NOT RESTORED (note 4d4300fe)")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
 if graphics_failure:
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + (
+    fail_report(
         graphics_failure + ". Interrupt and exception enables of PGRAPH may still be set; "
         "the caller restored PMC enable. Run the baseline before anything else.")
     print("=" * 78 + "\n" + report["error"] + "\n" + "=" * 78, file=sys.stderr)
 try:
     write_report(report)
 except OSError as error:  # an earlier report stays
-    report["passed"] = False
-    report["error"] = (f"{report['error']}; " if report["error"] else "") + f"cannot write {out}: {error}"
+    fail_report(f"cannot write {out}: {error}")
 print(json.dumps({key: report[key] for key in (
     "passed", "error", "first_open", "driver_after_load", "driver_final",
     "module_loaded_final") if key in report}, indent=2))
