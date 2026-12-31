@@ -41,11 +41,11 @@ from typing import IO, Callable, Iterator, NamedTuple
 if __package__:
     from . import dma_retention
     from .gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
-                              dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
+                              dirty_sentinel, kernel_health, lock_run, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
 else:
     import dma_retention
     from gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
-                             dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
+                             dirty_sentinel, kernel_health, lock_run, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -398,12 +398,13 @@ def main() -> int:
             print(LOCK_BUSY)
             return 1
         try:
-            return run_parity(args, profile, stock_bdf, rust_bdf)
+            return run_parity(args, profile, stock_bdf, rust_bdf, lock_run(lock))
         finally:
             os.close(lock)
 
 
-def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str) -> int:
+def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str, run: str) -> int:
+    """`run`: the token of the lock of this host, for each gpu_binding.py that runs under it."""
     cubin = profile.cubin
     sentinel = dirty_sentinel(rust_bdf)
     # The report of the default pair is tracked in Git, another pair must not replace it.
@@ -464,13 +465,13 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
     # The GPU counts as dirty from here until the kernel log confirms a clean unload. So a run that raises or
     # is killed on the way leaves the mark, also when insmod fails: that can happen after the probe.
     token = uuid.uuid4()  # unmark and the restore refuse the mark of any other run
-    mark, unmark = (f"sudo python3 {ROOT}/tools/gpu_binding.py {action} {rust_bdf} --lock-held --token {token}"
+    mark, unmark = (f"sudo python3 {ROOT}/tools/gpu_binding.py {action} {rust_bdf} --lock-held {run} --token {token}"
                     for action in ("mark", "unmark"))
     try:
         if sentinel not in already_dirty:
             sh_to_end(mark)  # fails when there is a mark
         if Path(f"/sys/bus/pci/devices/{rust_bdf}/driver").exists():
-            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf} --lock-held")
+            sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py release {rust_bdf} --lock-held {run}")
     except BaseException:
         if not already_dirty:  # nvidia_rs was not loaded
             sh_to_end(unmark, check=False)
@@ -534,7 +535,7 @@ def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_
                 print(f"UNSAFE TO REBIND STOCK NVIDIA: the suite timed out on nvidia_rs (rc={rust_proc.returncode}). Stop all GPU work!")
             print(f"Marked {sentinel}; reboot before rebinding stock nvidia. See {dmesg_out}")
             return 2
-        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held --after-teardown {token}")
+        sh_to_end(f"sudo python3 {ROOT}/tools/gpu_binding.py restore {rust_bdf} --lock-held {run} --after-teardown {token}")
         healthy_before_baseline = check_health()[1]
         post_base_out = "skipped (this host is not healthy)"
         if healthy_before_baseline:

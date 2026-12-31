@@ -181,7 +181,7 @@ class FirstOpenVerdict(unittest.TestCase):
                     state['claim'] = state['claim'] or claim == 'unbind'
             elif command[:2] == [expected_python, str(ROOT / 'tools/gpu_binding.py')]:
                 self.assertIn(command[2], ('release', 'restore'))
-                self.assertEqual(command[4:], ['--lock-held', *(['--after-teardown', *tokens] if command[2] == 'restore' else [])])
+                self.assertEqual(command[4:], ['--lock-held', 'RUN', *(['--after-teardown', *tokens] if command[2] == 'restore' else [])])
                 self.assertEqual((self.locked, self.marks), (True, {mark}))
                 self.assertGreater(kwargs['timeout'], gpu_binding.LOCK_WAIT + 120)  # a restore can wait, then rmmod
                 rc = int(bool(restore_error) and command[2] == 'restore')
@@ -291,7 +291,7 @@ class FirstOpenVerdict(unittest.TestCase):
                 ('gpu_binding.kernel_health', kernel_health),
                 ('gpu_binding.take_mark', take_mark), ('pathlib.Path.unlink', lambda *a, **k: self.fail('unexpected unlink')),
                 ('tempfile.mkstemp', mkstemp), ('os.fchmod', fchmod), ('os.replace', replace), ('os.unlink', unlink),
-                ('gpu_binding.lock_host', lambda: setattr(self, 'locked', True)),
+                ('gpu_binding.lock_host', lambda: setattr(self, 'locked', True)), ('gpu_binding.lock_run', lambda _lock: 'RUN'),
                 ('dma_retention.state', lambda *_: 'retained' if state['claim'] and helper in state['modules'] else 'free'),
             ):
                 stack.enter_context(patch(target, replacement))

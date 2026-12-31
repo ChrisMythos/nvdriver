@@ -3,7 +3,7 @@
 # Do not start it by hand. What it does, and its exit statuses, are explained there.
 set -u
 
-[ "${1:-}" = --lock-held ] || { echo "refusing: start tools/dev_reload.sh, which takes the lock of the host" >&2; exit 2; }
+[ "${1:-}" = --lock-held ] && [ -n "${NV_RS_LOCK_RUN:-}" ] || { echo "refusing: start tools/dev_reload.sh, which takes the lock of the host" >&2; exit 2; }
 shift
 
 . tools/dev_reload_device.sh
@@ -12,8 +12,10 @@ LOCK_FILE=/run/nv-rs-dev-reload.lock
 # For each command that changes a module or the binding of a GPU. It keeps the second lock itself, so no other run
 # starts before it is over, also when nothing of this script is left. to_end is for the moment until it has that lock.
 change() {
-    to_end sudo python3 tools/with_child_lock.py "$LOCK_FILE" "$@"
+    to_end sudo python3 tools/with_child_lock.py "$LOCK_FILE" "$NV_RS_LOCK_RUN" "$@"
 }
+# Whoever starts this by hand has no token of a run that holds the lock. Refused before the first step.
+change true || { echo "refusing: this run does not have $LOCK_FILE, or sudo failed; start tools/dev_reload.sh" >&2; exit 2; }
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac

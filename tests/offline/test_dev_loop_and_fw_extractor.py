@@ -242,13 +242,14 @@ class TestDevLoopScripts(unittest.TestCase):
                         check_lock_mode=False, other_gpu=None, stuck=None, stop=None, late=0, lead=(), inherited=None, gone=False,
                         selected_bound=False, late_gpu=None, helper="loaded",
                         helper_srcversion="HELPER", old_helper=None, late_srcversion=None,
-                        failing_read=""):
+                        failing_read="", direct=None):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
         stuck is a command that does not end. stop is a signal to the whole process group while it runs. After SIGTERM and
         SIGHUP the command goes on because it ignores them, after SIGKILL because sudo gave it a session of its own.
         late are the seconds before the stuck command is there. lead are arguments before the module.
         inherited: the script has an open lock file with the exclusive lock from its parent, a "file", a "link" to one, or a "directory".
         gone: the device vanishes while the script waits for the lock.
+        direct: somebody starts dev_reload_locked.sh by hand, with this as the token of a run.
 
         helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
         gets one when the core goes), "stuck" (rmmod fails without a claim), "unknown" (its count cannot be read),
@@ -398,7 +399,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 "sudo": 'echo "$*" >> "$TEST_ROOT/sudo-ran"\n'
                 'case "$2" in */with_child_lock.py)\n'
                 '  for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done\n'
-                '  tool=$2 lock=$3; shift 3; exec python3 "$tool" "$lock" "$0" "$@" ;;\n'
+                '  tool=$2 lock=$3 run=$4; shift 4; exec python3 "$tool" "$lock" "$run" "$0" "$@" ;;\n'
                 'esac\n'
                 'printf "sudo:%s\\n" "$*" >&2\n'
                 'lock="$TEST_ROOT/run/nv-rs-dev-reload.lock"\n'
@@ -571,6 +572,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             if late_srcversion is not None:
                 env["TEST_LATE_SRCVERSION"] = late_srcversion
+            if direct is not None:
+                script, lead, env["NV_RS_LOCK_RUN"] = tools / "dev_reload_locked.sh", ("--lock-held",), direct
             inherited_fd = None
             try:
                 if inherited:
@@ -1203,11 +1206,20 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, -stop if stop == signal.SIGKILL else 128 + stop, proc.stderr)
 
     def test_dev_reload_locked_is_not_started_by_hand(self):
-        for args in ([], ["driver.ko"]):
+        for args in ([], ["driver.ko"], ["--lock-held", "driver.ko"]):
             proc = subprocess.run(["/bin/sh", str(REPO / "tools/dev_reload_locked.sh"), *args], check=False, capture_output=True, text=True,
                                   cwd="/", env={"PATH": "/nonexistent"}, timeout=HANG_TIMEOUT)
             self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc.stderr)
             self.assertIn("refusing: start tools/dev_reload.sh", proc.stderr)
+
+    def test_dev_reload_locked_wants_the_token_of_the_run(self):
+        for held in (True, False):  # by another run, or by nobody
+            for token in ("00112233-4455-6677-8899-aabbccddeeff", "x"):
+                with self.subTest(held=held, token=token):
+                    proc, calls = self.exercise_reload(direct=token, hold_lock=held, selected_bound=True, persisted=True)
+                    self.assertEqual((proc.returncode, proc.stdout, calls), (2, "", ""), proc.stderr)
+                    self.assertIn("nothing was changed", proc.stderr)
+                    self.assertNotIn("sudo:", proc.stderr)  # not even "true" ran
 
     def test_dev_reload_takes_no_word_for_the_lock(self):
         for options in ({}, *({"hold_lock": held} for held in (True, "shared", "child")), {"inherited": "file"}, {"inherited": "file", "hold_lock": "child"},

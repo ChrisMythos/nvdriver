@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -60,14 +61,14 @@ class DualGpuParityTests(unittest.TestCase):
                   mock.patch.object(dual_gpu_parity, "sh") as build,
                   mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, False)) as health,
                   contextlib.redirect_stdout(io.StringIO())):
-                dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust")
+                dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust", "RUN")
                 build.assert_not_called()
                 health.assert_called_once_with()
                 health.reset_mock()
                 os.utime(header, (2000, 2000))
                 build.side_effect = subprocess.CalledProcessError(1, "cc")
                 with self.assertRaises(subprocess.CalledProcessError):
-                    dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust")
+                    dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust", "RUN")
                 build.assert_called_once()
                 health.assert_not_called()
 
@@ -89,7 +90,7 @@ class DualGpuParityTests(unittest.TestCase):
                   mock.patch.object(dual_gpu_parity, "sh", sh),
                   contextlib.redirect_stdout(io.StringIO()),
                   self.assertRaises(Compiled)):
-                dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust")
+                dual_gpu_parity.run_parity(args, mock.Mock(), "stock", "rust", "RUN")
 
     def setUp(self) -> None:
         for stop in gpu_binding.STOP_SIGNALS:  # main() changes them
@@ -184,8 +185,10 @@ class DualGpuParityTests(unittest.TestCase):
 
     @staticmethod
     def free_lock():
-        """Stands in for host_lock(): no sudo, and nothing else holds it."""
-        return os.open(os.devnull, os.O_RDONLY)
+        """Stands in for host_lock(): no sudo, and nothing else holds it. The token of the run is RUN."""
+        lock = os.memfd_create("lock")
+        os.write(lock, b"RUN")
+        return lock
 
     def run_pair(self, argv, unload_lines="", device_ids=None, marks=(), bound=(), fail=None, host_lock=None,
                  teardown_errors=(), old_marks=None, loaded=None, missing=None, helper_there=False, claim=False, real_teardown=False,
@@ -219,7 +222,7 @@ class DualGpuParityTests(unittest.TestCase):
                 fail[1]()
             out = ""
             status = 0
-            if marking := re.search(r"gpu_binding.py (mark|unmark) (\S+) --lock-held --token (\S+)$", cmd):
+            if marking := re.search(r"gpu_binding.py (mark|unmark) (\S+) --lock-held \S+ --token (\S+)$", cmd):
                 action, bdf, token = marking.groups()  # the real functions, on the files of this fixture
                 if foreign_mark and action == "mark":
                     gpu_binding.dirty_sentinel(bdf).write_text("another run\n")
@@ -229,7 +232,7 @@ class DualGpuParityTests(unittest.TestCase):
                     if _kwargs.get("check", True):
                         raise subprocess.CalledProcessError(1, cmd) from None
             elif "gpu_binding.py restore" in cmd:
-                gpu_binding.take_mark(*re.search(r" restore (\S+) --lock-held --after-teardown (\S+)$", cmd).groups())
+                gpu_binding.take_mark(*re.search(r" restore (\S+) --lock-held \S+ --after-teardown (\S+)$", cmd).groups())
             elif cmd == "sudo dmesg":
                 out = next(logs)
             elif "rmapi_namespace_launcher" in cmd:
@@ -325,7 +328,7 @@ class DualGpuParityTests(unittest.TestCase):
         return status, commands, files, output.getvalue()
 
     MARK = "nv-rs-dirty-0000:b3:00.0"
-    SET_MARK = "sudo python3 ROOT/tools/gpu_binding.py mark 0000:b3:00.0 --lock-held --token TOKEN"
+    SET_MARK = "sudo python3 ROOT/tools/gpu_binding.py mark 0000:b3:00.0 --lock-held RUN --token TOKEN"
     TEARDOWN = "teardown 0000:b3:00.0 nvidia_rs_dma_retention nvidia_rs"
     V100_NOTE = "[   2.0] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000"
     P100_PAIR = ["--gpu", "p100", "--stock-bdf", "0000:41:00.0", "--rust-bdf", "0000:42:00.0"]
@@ -347,7 +350,7 @@ class DualGpuParityTests(unittest.TestCase):
             f"--bdf 0=0000:b3:00.0 --strace-out OUT/dual-gpu-parity.strace -- SUITE {cubin} 0000:b3:00.0",
             self.TEARDOWN,
             "sudo dmesg",
-            "sudo python3 ROOT/tools/gpu_binding.py restore 0000:b3:00.0 --lock-held --after-teardown TOKEN",
+            "sudo python3 ROOT/tools/gpu_binding.py restore 0000:b3:00.0 --lock-held RUN --after-teardown TOKEN",
             f"timeout 20 ROOT/target/hardware-hello/native-hello {cubin} 0000:b3:00.0 317866785",
         ])
         # No kill and no timeout for whatever changes or uses the GPU of nvidia_rs.
@@ -361,7 +364,7 @@ class DualGpuParityTests(unittest.TestCase):
         _, commands, _, _ = self.run_pair(["--no-rebind"], self.V100_NOTE, bound=("0000:1a:00.0", "0000:b3:00.0"))
         # The mark comes first: if it cannot be set, the GPU still has its driver.
         self.assertEqual(commands[2:4], [self.SET_MARK,
-                                         "sudo python3 ROOT/tools/gpu_binding.py release 0000:b3:00.0 --lock-held"])
+                                         "sudo python3 ROOT/tools/gpu_binding.py release 0000:b3:00.0 --lock-held RUN"])
         self.assertEqual(self.to_end[:2], commands[2:4])
         self.assertFalse([c for c in commands if "driver_override" in c or "/bind" in c])
 
@@ -707,10 +710,11 @@ class DualGpuParityTests(unittest.TestCase):
     WRAPPERS = ("dual_gpu_parity", "with_host_lock")
 
     def start_wrapper(self, wrapper: str, root: Path, command: str, code: str = "") -> subprocess.Popen:
-        """Run the shell command under the lock root/lock, with the sudo in `root`."""
+        """Run the shell command under the lock root/lock, with the sudo in `root`. NV_RS_LOCK_RUN is the token of that run."""
         code += "import os\nroot = Path(sys.argv[1])\ndual_gpu_parity.HOST_LOCK = root / 'lock'\n"
         if wrapper == "dual_gpu_parity":  # like its main()
-            code += ("with dual_gpu_parity.stops_like_ctrl_c():\n    if dual_gpu_parity.host_lock() is None:\n        sys.exit(dual_gpu_parity.LOCK_BUSY)\n"
+            code += ("with dual_gpu_parity.stops_like_ctrl_c():\n    lock = dual_gpu_parity.host_lock()\n    if lock is None:\n"
+                     "        sys.exit(dual_gpu_parity.LOCK_BUSY)\n    os.environ['NV_RS_LOCK_RUN'] = dual_gpu_parity.lock_run(lock)\n"
                      "    done = dual_gpu_parity.sh_to_end(sys.argv[2], check=False)\nprint(done.stderr)\nsys.exit(done.returncode)\n")
         else:
             code += "import runpy\nsys.argv = ['', 'sh', '-c', f'{sys.argv[2]}; exit $?']\nrunpy.run_module('with_host_lock', run_name='__main__')\n"
@@ -746,7 +750,7 @@ class DualGpuParityTests(unittest.TestCase):
                     "gpu_binding.DEVICES, gpu_binding.ORIGINAL = root / 'devices', root / 'drivers/nvidia'\n"
                     f"gpu_binding.REPLACEMENT = root / 'module/nvidia_rs'\n{FAKE_ROOT}"
                     "gpu_binding.kernel_health = lambda: (0, None)\nraise SystemExit(gpu_binding.main())\n")
-                command = f"sudo {shlex.join([sys.executable, str(root / 'binding.py'), td, 'release', bdf, '--lock-held'])}"
+                command = f"sudo {shlex.join([sys.executable, str(root / 'binding.py'), td, 'release', bdf, '--lock-held'])} \"$NV_RS_LOCK_RUN\""
                 run = self.start_wrapper(tool, root, command)
                 try:
                     text, _ = run.communicate(timeout=60)  # whoever reads the output is not kept waiting either
@@ -1052,8 +1056,115 @@ sys.exit(mode == "fails")
                 self.assertEqual((tool.returncode, sorted(path.name for path in root.iterdir())), (1, ["mode", "sudo"]), text)
                 self.assertIn("SIGCHLD is ignored", text)
 
+    def hold(self, run: str) -> int:
+        """Have gpu_binding.HOST_LOCK for the rest of the test, as the run with this token."""
+        lock = os.open(gpu_binding.HOST_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(lock, run.encode())
+        return lock
+
+    def test_command_of_a_run_that_is_over_does_not_start(self) -> None:
+        # sudo closed the lock already and is slow, and the run is killed meanwhile.
+        slow = "#!/bin/sh\nfor fd in 3 4 5 6 7 8 9; do eval \"exec $fd>&-\"; done\n[ \"${2##*/}\" != with_child_lock.py ] || {\n"
+        slow += "    echo $$ > \"$TEST_ROOT/new\" && mv \"$TEST_ROOT/new\" \"$TEST_ROOT/sudo.pid\"\n"
+        slow += "    until [ -e \"$TEST_ROOT/go\" ]; do sleep 0.02; done\n}\nexec \"$@\"\n"
+        for tool, then in itertools.product(self.WRAPPERS, ("goes on", "is killed", "is killed, next run", "is killed, next run is over")):
+            with self.subTest(tool=tool, then=then), tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+                root, lock, sudo = Path(td), None, None
+                (root / "sudo").write_text(slow)
+                (root / "sudo").chmod(0o755)
+                command = shlex.join(["sudo", sys.executable, str(ROOT / "tools/with_child_lock.py"), str(root / "lock")])
+                run = self.start_wrapper(tool, root, f"{command} \"$NV_RS_LOCK_RUN\" touch {shlex.quote(td)}/ran 2> {shlex.quote(td)}/said")
+                try:
+                    self.wait_for(root / "sudo.pid", run)
+                    pid = int((root / "sudo.pid").read_text())
+                    sudo = os.pidfd_open(pid)
+                    self.assertFalse(processes.lock_is_free(gpu_binding))
+                    if then != "goes on":
+                        # The run with the shell around sudo, which has the lock too. Only sudo goes on.
+                        shell = int(Path(f"/proc/{pid}/stat").read_text().split()[3])
+                        run.kill()
+                        if shell != run.pid:
+                            os.kill(shell, signal.SIGKILL)
+                        processes.wait_until(lambda: processes.lock_is_free(gpu_binding))
+                    if "next run" in then:
+                        lock = gpu_binding.lock_host()
+                        if then.endswith("is over"):
+                            os.close(lock)
+                            lock = None
+                    (root / "go").touch()
+                    self.assertTrue(processes.is_over(sudo, 30))
+                    text = (root / "said").read_text()
+                    self.assertEqual((root / "ran").exists(), then == "goes on", text)
+                    if then != "goes on":
+                        self.assertIn("does not have", text)
+                finally:
+                    for file in (lock, sudo):
+                        if file is not None:
+                            os.close(file)
+                    self.end_run(run, root, "sudo.pid")
+
+    def test_next_run_and_late_command_never_miss_each_other(self) -> None:
+        for when in ("new_run", "refuse_child"):  # the command comes right before the next run writes its token, or after its look
+            with self.subTest(when=when), tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+                first = gpu_binding.lock_host()
+                run = gpu_binding.lock_run(first)
+                os.close(first)
+                real, late = getattr(gpu_binding, when), []
+
+                def step(*arguments, real=real, run=run, late=late, when=when):
+                    if when == "refuse_child":
+                        real(*arguments)
+                        self.assertRaisesRegex(SystemExit, "does not have", gpu_binding.lock_child, run)
+                    else:
+                        late.append(gpu_binding.lock_child(run))
+                        real(*arguments)
+
+                with mock.patch.object(gpu_binding, when, step):
+                    if when == "refuse_child":
+                        os.close(gpu_binding.lock_host())
+                    else:
+                        self.assertRaisesRegex(SystemExit, "already running", gpu_binding.lock_host)
+                for lock in late:
+                    os.close(lock)
+
+    def test_command_has_the_second_lock_before_it_looks_at_the_first(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+            run, real = str(uuid.uuid4()), gpu_binding.refuse_other_run
+            self.hold(run)
+
+            def look(token):
+                self.assertRaises(BlockingIOError, gpu_binding.refuse_child)
+                real(token)
+            with mock.patch.object(gpu_binding, "refuse_other_run", side_effect=look) as looked:
+                os.close(gpu_binding.lock_child(run))
+            looked.assert_called_once_with(run)
+
+    def test_only_the_token_in_the_held_lock_counts(self) -> None:
+        run = str(uuid.uuid4())
+        for held, content, wanted in ((True, run, run), (False, run, run), (True, str(uuid.uuid4()), run), (True, "", run), (True, "", ""),
+                                      (True, "x", "x"), (True, run + "x", run), (None, "", run)):
+            with (self.subTest(held=held, content=content, wanted=wanted), tempfile.TemporaryDirectory() as td,
+                  mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock"))):
+                if held is not None:  # else there is no such file
+                    lock = self.hold(content)
+                    if not held:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                before = os.listdir("/proc/self/fd")
+                if held and content == wanted == run:
+                    os.close(gpu_binding.lock_child(wanted))
+                else:
+                    self.assertRaisesRegex(SystemExit, "nothing was changed", gpu_binding.lock_child, wanted)
+                gpu_binding.refuse_child()  # it left nothing behind
+                self.assertEqual((os.listdir("/proc/self/fd"), Path(td, "lock").exists()), (before, held is not None))
+
     def test_lock_file_is_a_plain_file_of_this_user_or_a_refusal(self) -> None:
-        for name, take in (("lock", lambda: os.close(gpu_binding.lock_host())), ("lock.child", lambda: os.close(gpu_binding.lock_child())),
+        def share():
+            os.close(gpu_binding.lock_child(run))
+
+        run = str(uuid.uuid4())
+        for name, take in (("lock", lambda: os.close(gpu_binding.lock_host())), ("lock.child", share),
                            ("lock.child", gpu_binding.refuse_child), ("lock.child", lambda: os.close(gpu_binding.lock_host()))):
             for what in ("missing", "open to all", "link", "dangling", "loop", "fifo", "directory", "of another user", "unreadable"):
                 with self.subTest(name=name, what=what), tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
@@ -1069,6 +1180,8 @@ sys.exit(mode == "fails")
                         os.mkfifo(path)
                     elif what == "directory":
                         path.mkdir()
+                    if take == share:  # only for a run that has the first lock
+                        self.hold(run)
                     real_open = os.open
 
                     def fails(opened, *arguments, path=path, what=what):
@@ -1090,7 +1203,8 @@ sys.exit(mode == "fails")
 
     def test_steps_of_one_run_share_the_second_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
-            stuck, unmark = gpu_binding.lock_child(), gpu_binding.lock_child()  # after a release that timed out
+            run = gpu_binding.lock_run(gpu_binding.lock_host())
+            stuck, unmark = gpu_binding.lock_child(run), gpu_binding.lock_child(run)  # after a release that timed out
             for lock in (stuck, unmark):
                 self.assertRaises(BlockingIOError, gpu_binding.refuse_child)
                 os.close(lock)
@@ -1103,8 +1217,11 @@ sys.exit(mode == "fails")
                 lock, ran = Path(td, "lock"), Path(td, "ran")
                 if link:
                     Path(td, "lock.child").symlink_to("nowhere")
+                run = str(uuid.uuid4())
+                with mock.patch.object(gpu_binding, "HOST_LOCK", lock):
+                    self.hold(run)
                 look = f"grep SigIgn /proc/self/status > {shlex.quote(str(ran))}; flock -n -E 7 {shlex.quote(str(lock))}.child true"
-                done = subprocess.run([sys.executable, str(ROOT / "tools/with_child_lock.py"), str(lock), "sh", "-c", look], check=False,
+                done = subprocess.run([sys.executable, str(ROOT / "tools/with_child_lock.py"), str(lock), run, "sh", "-c", look], check=False,
                                       capture_output=True, text=True, timeout=60)
                 self.assertEqual((done.returncode, ran.exists()), (1, False) if link else (7, True), done.stderr)
                 if not link:
@@ -1112,10 +1229,12 @@ sys.exit(mode == "fails")
 
     def test_second_lock_that_fails_leaves_no_open_file(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+            run = str(uuid.uuid4())
+            self.hold(run)
             for module, name in ((gpu_binding.fcntl, "flock"), (gpu_binding.os, "set_inheritable")):
                 before = os.listdir("/proc/self/fd")
                 with self.subTest(name=name), mock.patch.object(module, name, side_effect=OSError(errno.ENOLCK, name)), self.assertRaises(OSError):
-                    gpu_binding.lock_child()
+                    gpu_binding.lock_child(run)
                 self.assertEqual(os.listdir("/proc/self/fd"), before)
 
     @unittest.skipUnless(shutil.which("flock"), "needs flock")
@@ -1152,6 +1271,7 @@ sys.exit(mode == "fails")
                   mock.patch.object(dual_gpu_parity, "HOST_LOCK", lock)):
                 first = real()
                 self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(fcntl.fcntl(first, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)  # only root writes the token
                 before = os.listdir("/proc/self/fd")
                 status, commands, files, output = self.run_pair([], self.V100_NOTE, host_lock=real)
                 self.assertIsNone(real())
@@ -1452,11 +1572,11 @@ class RunStage8bTests(unittest.TestCase):
     PROBED = f"[   20.1] nvidia_rs {BDF}: Rust PCI/DMA preparation complete; runtime engines armed for first open"
     REMOVED = "[   20.8] nvidia_rs: open-trace: remove-enter\n[   20.9] nvidia_rs: open-trace: remove-exit"
     LAST = "python3 tools/kernel_log.py --last"
-    CHECK = f"python3 tools/gpu_binding.py check {BDF} --lock-held"
+    CHECK = f"python3 tools/gpu_binding.py check {BDF} --lock-held RUN"
     TOKEN = "00112233-4455-6677-8899-aabbccddeeff"
-    RESTORE = f"python3 tools/gpu_binding.py restore {BDF} --lock-held --after-teardown {TOKEN}"
+    RESTORE = f"python3 tools/gpu_binding.py restore {BDF} --lock-held RUN --after-teardown {TOKEN}"
     HEALTH = "python3 tools/gpu_binding.py health"
-    SET_MARK = f"python3 tools/gpu_binding.py mark {BDF} --lock-held --token {TOKEN}"
+    SET_MARK = f"python3 tools/gpu_binding.py mark {BDF} --lock-held RUN --token {TOKEN}"
     TAKE_MARK = SET_MARK.replace(" mark ", " unmark ")
     CORE, HELPER = "nvidia_rs", "nvidia_rs_dma_retention"
     LOADS, UNLOADS = [f"insmod {HELPER}", f"insmod {CORE}"], [f"rmmod {CORE}", f"rmmod {HELPER}"]
@@ -1541,7 +1661,7 @@ script=$(cat '{root}/pid') mark='{mark}' tainted='{root}/proc/sys/kernel/tainted
 {group}
 look() {{ sleep 0.3; if flock -n '{root}/lock' true; then echo free; else echo busy; fi > '{root}/looked'; }}
 if flock -n '{root}/lock' true; then echo "$* without the lock" >> '{root}/calls'; exit 9; fi
-echo "$*" >> '{root}/calls'
+echo "${{*/"$NV_RS_LOCK_RUN"/RUN}}" >> '{root}/calls'  # its token is another one each time
 name=${{2##*/}}
 [ "$1 ${{name%.ko}}" != '{refused}' ] || {{
     if [ '{rival}' = trap ]; then mkdir '{module}' '{gpu}'; fi
@@ -1556,11 +1676,11 @@ case "$1 $name" in
     mkdir '{module}' '{helper}/holders/nvidia_rs'; echo 1 > '{helper}/refcnt' ;;
 "timeout -k") {at_workload or ':'} ;;
 "python3 gpu_binding.py")
-    [ "$3" = health ] || [ "$5" = --lock-held ] || exit 9
+    [ "$3" = health ] || [ "$5 $6" = "--lock-held $(cat '{root}/lock')" ] || exit 9
     case "$3" in
     check|health|mark|unmark) shift 2; exec python3 '{root}/check.py' "$@" ;;
     release) {at_release or ':'}; [ "$3" = '{refused}' ] || rm '{device}/driver' ;;
-    restore) {{ [ "$6" = --after-teardown ] && [ "$7" = "$(cat '{mark}')" ]; }} || exit 9; {at_restore or ':'}; rm '{mark}' ;;
+    restore) {{ [ "$7" = --after-teardown ] && [ "$8" = "$(cat '{mark}')" ]; }} || exit 9; {at_restore or ':'}; rm '{mark}' ;;
     esac
     [ "$3" != '{refused}' ] || exit 1 ;;
 "tee bind") mkdir '{gpu}' ;;
@@ -1651,7 +1771,7 @@ esac
         for bdf in ("b3:00.0", "0000:b3:00.0 ", "0000:b3:00.8", "../b3"):
             with self.subTest(bdf=bdf):
                 proc, calls = self.run_script(self.NOTE, bdf=bdf)
-                self.assertEqual((proc.returncode, calls, self.mark), (2, [f"python3 tools/gpu_binding.py check {bdf} --lock-held"], False))
+                self.assertEqual((proc.returncode, calls, self.mark), (2, [f"python3 tools/gpu_binding.py check {bdf} --lock-held RUN"], False))
         for bdf in ("0000:B3:00.0\n", "0000:b3:00.0\n\n", "\n0000:b3:00.0", "0000:b3:00.0\n0000:b3:00.0"):
             with self.subTest(bdf=bdf):
                 proc, calls = self.run_script(self.NOTE, bdf=bdf)
@@ -1752,7 +1872,7 @@ esac
         proc, calls = self.run_script(self.NOTE, refused="release")
         # The stub refuses by action, so nothing was released and nothing was loaded.
         self.assertEqual((proc.returncode, self.mark), (1, False), proc.stderr)
-        release = f"python3 tools/gpu_binding.py release {self.BDF} --lock-held"
+        release = f"python3 tools/gpu_binding.py release {self.BDF} --lock-held RUN"
         self.assertEqual(calls[-3:], [self.SET_MARK, release, self.TAKE_MARK])
         # Somebody else changed it meanwhile.
         proc, calls = self.run_script(self.NOTE, refused="release", at_release='echo another run >> "$mark"')
@@ -1901,9 +2021,10 @@ esac
                 self.assertEqual(calls.count(self.RESTORE), 1)
 
     def test_run_itself_does_not_start_without_the_lock(self) -> None:
-        proc = subprocess.run(["sh", str(ROOT / "tools/run_stage8b_locked.sh"), "tag"], check=False, capture_output=True, text=True,
-                              timeout=60, cwd="/")
-        self.assertEqual((proc.returncode, proc.stdout), (1, "ABORT: start tools/run_stage8b.sh, which takes the lock of the host\n"))
+        for lead in ([], ["--lock-held"]):  # the second one without the token of a run
+            proc = subprocess.run(["sh", str(ROOT / "tools/run_stage8b_locked.sh"), *lead, "tag"], check=False, capture_output=True, text=True,
+                                  timeout=60, cwd="/", env={"PATH": os.defpath})
+            self.assertEqual((proc.returncode, proc.stdout), (1, "ABORT: start tools/run_stage8b.sh, which takes the lock of the host\n"))
 
     def test_nvidia_rs_of_another_tool_and_its_gpu_stay(self) -> None:
         for options, want, status in (({"rival": "first"}, self.LOADS, 1), ({"rival": "late"}, self.LOADS, 1),

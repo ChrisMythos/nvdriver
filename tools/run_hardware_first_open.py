@@ -175,7 +175,7 @@ def run(*command, json_report=False, timeout=300):
 
 
 def binding(action):
-    return run(sys.executable, str(BINDING), action, bdf, "--lock-held",
+    return run(sys.executable, str(BINDING), action, bdf, "--lock-held", lock_run,
                *(["--after-teardown", token] if action == "restore" else []), json_report=True, timeout=900)
 
 
@@ -359,7 +359,7 @@ report = {
 report["module_parameters"] = extra
 out = ROOT / "reports" / f"hardware-first-open-{arguments.label}.json"
 # Until this process is over, so that nobody loads a module or gives the GPU back between the release and the restore.
-gpu_binding.lock_host()
+lock_run = gpu_binding.lock_run(gpu_binding.lock_host())
 gpu_binding.refuse_dirty(bdf)
 gpu_binding.refuse_replacement()
 gpu_binding.refuse_claim()

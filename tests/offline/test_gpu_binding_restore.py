@@ -34,6 +34,7 @@ else:
 
 TOKEN, OTHER = "00112233-4455-6677-8899-aabbccddeeff", "ffeeddcc-bbaa-4988-8766-554433221100"
 OWN_MARK = f"{TOKEN}\n"
+RUN = "01234567-89ab-cdef-0123-456789abcdef"  # the token in HOST_LOCK, while another tool or the run of this one has it
 
 
 class RestoreTargetTests(unittest.TestCase):
@@ -166,7 +167,8 @@ class RestoreTargetTests(unittest.TestCase):
 
             other_tool = open(root / "lock", "a")
             self.addCleanup(other_tool.close)
-            if lock_busy:
+            print(RUN, end="", file=other_tool, flush=True)
+            if lock_busy or RUN in options:
                 fcntl.flock(other_tool, fcntl.LOCK_EX)
             self.waited = 0
 
@@ -378,8 +380,17 @@ class RestoreTargetTests(unittest.TestCase):
                 self.assertIn("is already running", report["error"])
                 self.assertEqual(report["bindings_final"][self.target], "nvidia")
         # dual_gpu_parity.py restores the GPU while it holds the lock itself.
-        self.assertEqual(self.run_restore("nvidia_rs", None, lock_busy=1, options=["--lock-held"])[0], 0)
+        self.assertEqual(self.run_restore("nvidia_rs", None, lock_busy=1, options=["--lock-held", RUN])[0], 0)
         self.assertEqual(self.waited, 0)
+        for busy in (0, 1):  # that run is over, and another one has the lock now or nobody
+            with self.subTest(busy=busy):
+                code, report, unloads, binds = self.run_restore("nvidia_rs", None, lock_busy=busy, options=["--lock-held", OTHER])
+                self.assertEqual((code, unloads, binds, self.unbinds), (1, 0, 0, 0))
+                self.assertIn("does not have", report["error"])
+        for options in (["--lock-held"], ["--lock-held", ""], ["--lock-held", "x"]):
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as wrong:
+                gpu_binding.main(["release", self.target, *options])
+            self.assertEqual(wrong.exception.code, 2)
 
     def test_restore_waits_for_the_lock_and_gives_up_after_ten_minutes(self):
         for bdfs in ([self.target], [self.peer, self.target]):
@@ -457,7 +468,7 @@ class RestoreTargetTests(unittest.TestCase):
                 if state != "free":
                     self.assertIn(f"the state of nvidia_rs_dma_retention is {state}", report["error"])
 
-    after_teardown = ("--lock-held", "--after-teardown", TOKEN)
+    after_teardown = ("--lock-held", RUN, "--after-teardown", TOKEN)
 
     def test_only_the_mark_of_the_same_run_is_taken_away(self):
         for mark in ("", "\n", TOKEN, f"{OWN_MARK}\n", f" {OWN_MARK}", f"{TOKEN}\r\n", f"{TOKEN}\r", f"{TOKEN[:-1]}\n", f"{TOKEN}2\n",
@@ -595,7 +606,7 @@ class RestoreTargetTests(unittest.TestCase):
                         self.assertIn(error.strerror, report["error"])
 
     def test_mark_and_unmark_by_command(self):
-        mark = ("--lock-held", "--token", TOKEN)
+        mark = ("--lock-held", RUN, "--token", TOKEN)
         for action, dirty, text, status, left in (("mark", None, "", 0, OWN_MARK.encode()), ("mark", self.target, "x", 1, b"x"),
                                                   ("unmark", self.target, OWN_MARK, 0, None), ("unmark", self.target, "x", 1, b"x"),
                                                   ("unmark", None, "", 1, None)):
@@ -603,8 +614,8 @@ class RestoreTargetTests(unittest.TestCase):
                 code, _, _, _ = self.run_restore("nvidia", None, module_loaded=False, action=action, dirty=dirty, mark=text, options=mark,
                                                  unhealthy="the kernel has oopsed")  # touches no GPU
                 self.assertEqual((code, self.marked, self.writes, self.smi), (status, left, 0, 0))
-        for argv in (["mark", self.target, *mark[1:]], ["mark", self.target, "--lock-held"], ["mark", self.target, self.peer, *mark],
-                     ["mark", *mark], ["restore", self.target, *mark], ["unmark", self.target, "--lock-held", "--token", "x"]):
+        for argv in (["mark", self.target, *mark[2:]], ["mark", self.target, "--lock-held", RUN], ["mark", self.target, self.peer, *mark],
+                     ["mark", *mark], ["restore", self.target, *mark], ["unmark", self.target, "--lock-held", RUN, "--token", "x"]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
                 gpu_binding.main(argv)
             self.assertEqual(stop.exception.code, 2)
@@ -705,7 +716,7 @@ class RestoreTargetTests(unittest.TestCase):
     def test_restore_by_hand_still_clears_a_driver_override(self):
         for arrives in (False, True):  # and still accepts a GPU that got its driver back meanwhile
             code, _, unloads, binds = self.run_restore(None, None, module_loaded=False, override="vfio-pci",
-                                                       stock_arrives=arrives, options=["--lock-held"])
+                                                       stock_arrives=arrives, options=["--lock-held", RUN])
             self.assertEqual((code, unloads, binds, self.override), (0, 0, int(not arrives), ""))
 
     def test_restore_after_a_teardown_takes_the_mark_and_nothing_of_somebody_else(self):
@@ -739,8 +750,8 @@ class RestoreTargetTests(unittest.TestCase):
                     if override != "nvidia_rs":
                         self.assertIn(said, report["error"])
                     self.assertEqual(report["bindings_final"][self.target], "nvidia" if "stock_arrives" in kwargs else driver)
-        for argv in (["restore", self.target, "--after-teardown", TOKEN], ["restore", self.target, "--lock-held", "--after-teardown"],
-                     ["restore", self.target, "--lock-held", "--after-teardown", ""], ["cycle", self.target, *options],
+        for argv in (["restore", self.target, "--after-teardown", TOKEN], ["restore", self.target, "--lock-held", RUN, "--after-teardown"],
+                     ["restore", self.target, "--lock-held", RUN, "--after-teardown", ""], ["cycle", self.target, *options],
                      ["restore", self.target, self.peer, *options]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
                 gpu_binding.main(argv)
