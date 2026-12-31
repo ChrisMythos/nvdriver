@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import array
 import contextlib
 import errno
 import fcntl
@@ -15,6 +16,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import fake_root
 import stop_signals
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -727,6 +730,7 @@ class DualGpuParityTests(unittest.TestCase):
                     "root = pathlib.Path(sys.argv.pop(1))\ngpu_binding.HOST_LOCK = root / 'lock'\n"
                     "gpu_binding.DEVICES, gpu_binding.ORIGINAL = root / 'devices', root / 'drivers/nvidia'\n"
                     "gpu_binding.REPLACEMENT = root / 'module/nvidia_rs'\nos.geteuid = lambda: 0\n"
+                    f"sys.path.insert(0, {str(ROOT / 'tests/offline')!r})\nimport fake_root\nos.fstat = fake_root.fstat\n"
                     "gpu_binding.kernel_health = lambda: (0, None)\nraise SystemExit(gpu_binding.main())\n")
                 command = f"sudo {shlex.join([sys.executable, str(root / 'binding.py'), td, 'release', bdf, '--lock-held'])}"
                 start = f"import sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport dual_gpu_parity\ndual_gpu_parity.HOST_LOCK = {str(lock)!r}\n"
@@ -745,14 +749,155 @@ class DualGpuParityTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "or a command of such a run"):
                         gpu_binding.lock_host()
                     probe = [sys.executable, str(ROOT / "tools/take_host_lock.py"), "--probe", str(lock)]
-                    self.assertEqual(subprocess.run(probe, check=False, timeout=60).returncode, 2)
+                    self.assertEqual(subprocess.run(probe, check=False, timeout=60, capture_output=True).returncode, 1)  # not locked
+                    with open(lock) as ours:
+                        fcntl.flock(ours, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.assertEqual(subprocess.run(probe, check=False, timeout=60).returncode, 2)
                     self.end_stuck(root)
                     for _ in range(1000):
                         with contextlib.suppress(SystemExit):
-                            os.close(gpu_binding.lock_host())
+                            ours = gpu_binding.lock_host()
                             break
                         time.sleep(0.01)
                     self.assertEqual(subprocess.run(probe, check=False, timeout=60).returncode, 0)
+                    os.close(ours)
+
+    def test_only_a_missing_second_lock_file_is_no_lock(self) -> None:
+        for name in ("open", "fstat", "fchmod"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
+                child = gpu_binding.child_lock()
+                if name != "open":
+                    child.touch()
+                before = os.listdir("/proc/self/fd")
+                with mock.patch.object(gpu_binding.os, name, side_effect=FileNotFoundError(errno.ENOENT, name)):
+                    if name == "open":
+                        gpu_binding.refuse_child()
+                    else:
+                        self.assertRaises(FileNotFoundError, gpu_binding.refuse_child)
+                gpu_binding.refuse_child()
+                self.assertEqual((child.exists(), os.listdir("/proc/self/fd")), (name != "open", before))
+
+    # sudo in all ways to fail, by the text in the file `mode`.
+    BAD_SUDO = """#!{python}
+import array, os, pathlib, signal, socket, sys, time
+sys.path.insert(0, {tools!r})
+import gpu_binding
+mode = pathlib.Path({mode!r}).read_text()
+print("said by sudo", file=sys.stderr, flush=True)
+gpu_binding.HOST_LOCK = pathlib.Path(sys.argv[-1])
+pathlib.Path({mode!r} + ".pid").write_text(str(os.getpid()))
+if mode == "hangs before":
+    time.sleep(100)
+files = [gpu_binding.lock_host()]
+tool = socket.socket(fileno=0)
+if mode in ("two files", "three files"):
+    files += [os.open("/dev/null", os.O_RDONLY) for _ in range(1 + (mode == "three files"))]
+if mode == "nothing with it":
+    tool.send(b"L")
+elif mode == "two records":
+    tool.sendmsg([b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", files))])
+    tool.send(b"L")
+else:
+    tool.sendmsg([{{"wrong text": b"x", "more text": b"LL"}}.get(mode, b"L")], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", files))])
+if mode == "hangs after":
+    time.sleep(100)
+if mode == "socket stays open":
+    if os.fork() == 0:
+        os.close(files[0])
+        os.closerange(1, 3)
+        time.sleep(5)
+if mode == "killed":
+    os.kill(os.getpid(), signal.SIGKILL)
+sys.exit(mode == "fails")
+"""
+
+    def bad_sudo(self, root: Path, mode: str) -> None:
+        (root / "mode").write_text(mode)
+        (root / "sudo").write_text(self.BAD_SUDO.format(python=sys.executable, tools=str(ROOT / "tools"), mode=str(root / "mode")))
+        (root / "sudo").chmod(0o755)
+
+    def assert_sudo_is_over(self, root: Path) -> None:
+        self.assertFalse(Path("/proc", (root / "mode.pid").read_text()).exists())
+        with mock.patch.object(gpu_binding, "HOST_LOCK", root / "lock"):
+            os.close(gpu_binding.lock_host())
+
+    def test_lock_that_is_not_passed_on_as_it_has_to_be_is_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (mock.patch.dict(os.environ, PATH=f"{td}:{os.environ['PATH']}"),
+                  mock.patch.multiple(dual_gpu_parity, HOST_LOCK=root / "lock", SUDO_TIMEOUT=1.5, KILL_TIMEOUT=1.5)):
+                for mode in ("good", "two files", "three files", "nothing with it", "wrong text", "more text", "two records", "fails", "killed",
+                             "hangs before", "hangs after", "socket stays open"):
+                    with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as error:
+                        self.bad_sudo(root, mode)
+                        before, receive, came = os.listdir("/proc/self/fd"), dual_gpu_parity.receive_lock, []
+
+                        def look(sock, receive=receive, came=came):
+                            answer = receive(sock)
+                            came += [os.get_inheritable(file) for file in answer[1]]
+                            return answer
+                        with mock.patch.object(dual_gpu_parity, "receive_lock", look):
+                            lock = dual_gpu_parity.host_lock()
+                        self.assertEqual(came, [False] * (mode not in ("nothing with it", "hangs before")))  # not before all is checked
+                        if mode == "good":
+                            self.assertTrue(os.get_inheritable(lock))
+                            os.close(lock)
+                        else:
+                            self.assertIsNone(lock)
+                            self.assertIn("said by sudo", error.getvalue())
+                        self.assertEqual(os.listdir("/proc/self/fd"), before)
+                        self.assert_sudo_is_over(root)
+                # What fails here goes on after the cleanup, whatever that says.
+                for module, name, error in ((dual_gpu_parity.select, "select", OSError(errno.EIO, "I/O error")),
+                                            (dual_gpu_parity.select, "select", KeyboardInterrupt()),
+                                            (dual_gpu_parity, "receive_lock", OSError(errno.EIO, "I/O error")),
+                                            (dual_gpu_parity.os, "set_inheritable", OSError(errno.EIO, "I/O error"))):
+                    with self.subTest(name=name, error=error):
+                        self.bad_sudo(root, "good" if name == "set_inheritable" else "hangs after")
+                        before = os.listdir("/proc/self/fd")
+                        with mock.patch.object(module, name, side_effect=error), self.assertRaises(type(error)) as raised:
+                            dual_gpu_parity.host_lock()
+                        self.assertIs(raised.exception, error)
+                        self.assertEqual(os.listdir("/proc/self/fd"), before)
+                        if (root / "mode.pid").exists():
+                            self.assert_sudo_is_over(root)
+
+    def test_all_files_that_came_are_returned_but_only_one_is_right(self) -> None:
+        rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+        one, two = ((*rights, array.array("i", files).tobytes()) for files in ((7,), (7, 8)))
+        for data, records, flags, want in ((b"L", [one], 0, (True, [7])), (b"L", [one], socket.MSG_CTRUNC, (False, [7])),
+                                           (b"L", [one], socket.MSG_TRUNC, (False, [7])), (b"L", [two], 0, (False, [7, 8])),
+                                           (b"L", [one, one], 0, (False, [7, 7])), (b"", [], 0, (False, [])), (b"", [one], 0, (False, [7]))):
+            with self.subTest(data=data, records=records, flags=flags):
+                sock = mock.Mock()
+                sock.recvmsg.return_value = (data, records, flags, None)
+                self.assertEqual(dual_gpu_parity.receive_lock(sock), want)
+
+    def test_stop_while_sudo_hangs_ends_it_and_the_output(self) -> None:
+        # A real sudo belongs to root, so this user cannot kill it.
+        no_kill = ("def kill(_process):\n    raise PermissionError(1, 'Operation not permitted')\n"
+                   "dual_gpu_parity.subprocess.Popen.kill = kill\n")
+        for mode, stop, code in (*itertools.product(("hangs before", "hangs after"), gpu_binding.STOP_SIGNALS, ("",)),
+                                 ("hangs before", signal.SIGINT, no_kill), ("hangs after", signal.SIGINT, no_kill)):
+            with self.subTest(mode=mode, stop=stop.name, code=code), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self.bad_sudo(root, mode)
+                tool = self.start_tool(f"{code}dual_gpu_parity.HOST_LOCK = Path(sys.argv[1], 'lock')\nwith dual_gpu_parity.stops_like_ctrl_c():\n"
+                                       "    dual_gpu_parity.host_lock()\nprint('went on')\n", td, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"})
+                self.wait_for(root / "mode.pid", tool)
+                if mode == "hangs after":
+                    self.wait_for(root / "lock", tool)
+                time.sleep(0.3)
+                tool.send_signal(stop)  # only to the tool
+                out, error = tool.communicate(timeout=30)
+                self.assertEqual(error.splitlines()[-1], "KeyboardInterrupt")
+                self.assertNotIn("went on", out)
+                if code:
+                    os.kill(int((root / "mode.pid").read_text()), signal.SIGKILL)  # fails when it is over already
+                    while Path("/proc", (root / "mode.pid").read_text()).exists():
+                        time.sleep(0.01)
+                self.assert_sudo_is_over(root)
 
     def test_lock_file_is_a_plain_file_of_this_user_or_a_refusal(self) -> None:
         for name, take in (("lock", lambda: os.close(gpu_binding.lock_host())), ("lock.child", lambda: os.close(gpu_binding.lock_child())),
@@ -778,8 +923,8 @@ class DualGpuParityTests(unittest.TestCase):
                             raise OSError(errno.EIO, "I/O error")
                         return real_open(opened, *arguments)
 
-                    before, user = os.listdir("/proc/self/fd"), os.getuid() + (what == "of another user")
-                    with mock.patch.object(gpu_binding.os, "open", fails), mock.patch.object(gpu_binding.os, "getuid", return_value=user):
+                    before, user = os.listdir("/proc/self/fd"), os.geteuid() + (what == "of another user")
+                    with mock.patch.object(gpu_binding.os, "open", fails), mock.patch.object(gpu_binding.os, "geteuid", return_value=user):
                         if what in ("missing", "open to all"):
                             take()
                             if path.exists():
@@ -844,9 +989,6 @@ class DualGpuParityTests(unittest.TestCase):
                 self.assertIn("another tool that loads nvidia_rs or gives a GPU back is running", output)
                 self.assertEqual(os.listdir("/proc/self/fd"), before)
                 os.close(first)
-                # A lock that cannot be passed on is given back.
-                with mock.patch.object(dual_gpu_parity.os, "set_inheritable", side_effect=OSError(errno.EIO, "I/O error")), self.assertRaises(OSError):
-                    real()
                 for _ in range(2):  # The first of these gives the lock back.
                     self.assertEqual(self.run_pair([], self.V100_NOTE, host_lock=real)[0], 0)
                 for sudo in ("exit 1", "exit 0", "echo locked; echo locked >&0"):  # no lock, whatever it says
@@ -1213,7 +1355,7 @@ class RunStage8bTests(unittest.TestCase):
             (root / "check.py").write_text(
                 f"import os, sys\nfrom pathlib import Path\nsys.path.insert(0, {str(ROOT / 'tools')!r})\nimport gpu_binding\n"
                 + "".join(f"gpu_binding.{name} = Path({str(path)!r})\n" for name, path in paths.items())
-                + "os.geteuid = lambda: 0\nraise SystemExit(gpu_binding.main(sys.argv[1:]))\n")
+                + f"sys.path.insert(0, {str(ROOT / 'tests/offline')!r})\nimport fake_root\nos.fstat = fake_root.fstat\nos.geteuid = lambda: 0\nraise SystemExit(gpu_binding.main(sys.argv[1:]))\n")
             # The real kernel_log.py, on that log.
             (root / "kernel_log.py").write_text(
                 f"import sys\nsys.path.insert(0, {str(ROOT / 'tests/offline')!r})\nimport test_parity_and_binding_tools as tests\n"
@@ -1291,7 +1433,7 @@ esac
                 run = mock.Mock(side_effect=AssertionError("restore runs a command"))
                 with (mock.patch.multiple(gpu_binding, **paths), mock.patch.object(gpu_binding, "write") as write,
                       mock.patch.object(gpu_binding, "subprocess", mock.Mock(run=run, Popen=run, TimeoutExpired=TimeoutError)),
-                      mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
+                      mock.patch.object(gpu_binding.os, "geteuid", return_value=0), mock.patch.object(gpu_binding.os, "fstat", fake_root.fstat),
                       mock.patch.object(gpu_binding, "kernel_health", return_value=(0, None)),
                       mock.patch.object(gpu_binding, "smi_row", return_value={}),
                       mock.patch.object(gpu_binding.time, "sleep"),

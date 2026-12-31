@@ -63,6 +63,7 @@ TIMED_OUT = (124, 137)
 # The same as exceptions. TimeoutError is an OSError with ETIMEDOUT.
 TIMEOUTS = (subprocess.TimeoutExpired, TimeoutError)
 KILL_TIMEOUT = 10  # seconds that a process gets to end after SIGKILL
+LOCK_MARKER = b"L"  # what take_host_lock.py sends with the lock
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -199,12 +200,17 @@ def refuse_rival(bdf, driver, token):
     refuse_override(bdf)
 
 
-def open_lock(path, create=os.O_CREAT):
-    """A lock file: a plain file of this user that nobody else can open, or an error."""
-    lock = os.open(path, os.O_RDONLY | create | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)  # not blocked by a FIFO
+def open_lock(path, create=True):
+    """A lock file: a plain file of this user that nobody else can open, or an error. Without `create`, None when it is missing."""
+    try:
+        lock = os.open(path, os.O_RDONLY | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)  # not blocked by a FIFO
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
     try:
         found = os.fstat(lock)
-        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid():
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
             raise OSError(errno.EPERM, "not a plain file of this user", str(path))
         os.fchmod(lock, 0o600)
     except BaseException:
@@ -232,9 +238,8 @@ def lock_child():
 
 def refuse_child():
     """Under HOST_LOCK: BlockingIOError while a command that outlived its run is still there."""
-    try:
-        lock = open_lock(child_lock(), create=0)
-    except FileNotFoundError:
+    lock = open_lock(child_lock(), create=False)
+    if lock is None:
         return
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools/vm"))
 
 import dma_retention
+import fake_root
 import gpu_binding
 import probe_fb_stats
 import run_vfio_guest
@@ -190,7 +191,7 @@ class RestoreTargetTests(unittest.TestCase):
             with (mock.patch.multiple(gpu_binding, DEVICES=devices, ORIGINAL=stock, HOST_LOCK=root / "lock",
                                       REPLACEMENT=module, RUN_DIR=root, OLD_MARK_DIR=root,
                                       time=SimpleNamespace(sleep=sleep, monotonic=lambda: self.waited)),
-                  mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
+                  mock.patch.object(gpu_binding.os, "geteuid", return_value=0), mock.patch.object(gpu_binding.os, "fstat", fake_root.fstat),
                   mock.patch.object(Path, "read_text", read),
                   mock.patch.object(gpu_binding, "kernel_health", lambda: (0, reasons(at_health and at_health()))),
                   mock.patch.object(gpu_binding, "smi_row", side_effect=each(rows)) as smi_row,

@@ -212,7 +212,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         drm_rebuilt_srcversion=None, drm_params=None,
                         dkms_modules=None, mutate_on_rmmod=None,
                         mutate_between_stage=False, vermagic_map=None,
-                        elf_modules=None, hide_tools=(),
+                        elf_modules=None, hide_tools=(), lock_fault="",
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
                         selected_bound=False, late_gpu=None, helper="loaded",
@@ -369,7 +369,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'case "$1" in\n'
                 'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
                 'sh) shift; exec /bin/sh "$@" ;;\n'
-                'python3) exec "$@" ;;\n'
+                'python3) [ -z "$TEST_LOCK_FAULT" ] || { shift; exec python3 "$TEST_ROOT/fault.py" "$@"; }; exec "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
                 'h="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
@@ -489,7 +489,12 @@ class TestDevLoopScripts(unittest.TestCase):
                 test_path = f"{bin_dir}:{sysbin}"
             else:
                 test_path = f"{bin_dir}:{os.defpath}"
-            env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
+            (root / "fault.py").write_text(  # like a primary lock file of somebody else, or one that stays open to all
+                "import errno, os, runpy, sys\nsys.argv.pop(0)\nsys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[0])))\n"
+                "def fails(*_):\n    raise PermissionError(errno.EPERM, 'Operation not permitted')\n"
+                "if os.environ['TEST_LOCK_FAULT'] == 'owner':\n    os.geteuid = lambda user=os.geteuid(): user + 1\n"
+                "else:\n    os.fchmod = fails\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+            env = dict(os.environ, PATH=test_path, TEST_ROOT=td, TEST_LOCK_FAULT=lock_fault,
                        TMPDIR=str(tmp_dir),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
@@ -1087,6 +1092,14 @@ class TestDevLoopScripts(unittest.TestCase):
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
                 self.assertEqual(calls, "")
+
+        for readonly, fault in itertools.product((True, False), ("owner", "mode")):
+            with self.subTest(readonly=readonly, fault=fault):
+                proc, calls = self.exercise_reload(lock_readonly_dir=readonly, lock_fault=fault, persisted=True)
+                self.assertEqual((proc.returncode, calls), (1, ""), proc.stderr)
+                self.assertIn("cannot tell whether", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
 
         for target in ("nonexistent-target", "EXISTING_FILE"):
             with self.subTest(symlink_target=target):

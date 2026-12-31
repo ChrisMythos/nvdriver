@@ -114,7 +114,6 @@ if [ -w "$LOCK_DIR" ]; then
         echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
         exit 1
     fi
-    chmod 0600 "$LOCK_FILE" 2>/dev/null || :
     exec 9<"$LOCK_FILE" || {
         echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
         exit 1
@@ -146,7 +145,6 @@ else
                 (set -C; : > "$1") 2>/dev/null || [ -e "$1" ] || { printf "create\n"; exit 1; }
             fi
             if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
-            chmod 0600 "$1" 2>/dev/null || :
             exec 9<"$1" || { printf "open\n"; exit 1; }
             if ! flock -n 9; then printf "busy\n"; exit 2; fi
             exec 7<"$2" || { printf "hold\n"; exit 1; }
@@ -188,14 +186,18 @@ other_gpus() {
 # Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
 OTHERS=$(other_gpus)
 [ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-# Under the lock too: a command that outlived its run can still use a GPU (child_lock() of gpu_binding.py).
-command -v python3 >/dev/null 2>&1 || { echo "refusing: python3 is needed to look for a command of an earlier run" >&2; exit 1; }
+# Under the lock too: its file has to be one of root that nobody else can open, and a command that outlived its run can
+# still use a GPU (open_lock() and child_lock() of gpu_binding.py).
+command -v python3 >/dev/null 2>&1 || {
+    echo "refusing: python3 is needed to check the lock, staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
+    exit 1
+}
 probe_rc=0
 sudo python3 tools/take_host_lock.py --probe "$LOCK_FILE" || probe_rc=$?
 case "$probe_rc" in
 0) ;;
 2) echo "refusing: a command of an earlier run of the GPU tools is still there ($LOCK_FILE.child)" >&2; exit 2 ;;
-*) echo "refusing: cannot tell whether a command of an earlier run is still there ($LOCK_FILE.child)" >&2; exit 1 ;;
+*) echo "refusing: cannot tell whether $LOCK_FILE is safe and no command of an earlier run is still there" >&2; exit 1 ;;
 esac
 
 bridge_ko() {
@@ -312,10 +314,6 @@ verify_staged_set() {
             fi
         fi
     done
-    command -v python3 >/dev/null 2>&1 || {
-        echo "refusing: python3 is needed to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
-        exit 1
-    }
     [ -f tools/check_module_pair.py ] || {
         echo "refusing: missing tools/check_module_pair.py to check staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
         exit 1

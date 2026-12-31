@@ -22,12 +22,16 @@ Enforces all AGENTS.md safety rules:
 from __future__ import annotations
 
 import argparse
+import array
+import contextlib
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -35,12 +39,12 @@ from typing import NamedTuple
 
 if __package__:
     from . import dma_retention
-    from .gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
-                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from .gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
+                              dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 else:
     import dma_retention
-    from gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
-                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
+                             dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -75,25 +79,54 @@ LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs
              "or sudo or python3 failed!")
 
 
+SUDO_TIMEOUT = 600  # seconds for take_host_lock.py: sudo can ask for a password first
+
+
+def receive_lock(sock: socket.socket) -> tuple[bool, list[int]]:
+    """Whether the message of take_host_lock.py is what it has to be, and all open files that came with it."""
+    data, records, flags, _ = sock.recvmsg(len(LOCK_MARKER) + 1, socket.CMSG_LEN(4), socket.MSG_CMSG_CLOEXEC)  # room for one
+    files = array.array("i")
+    for level, kind, content in records:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            files.frombytes(content[:len(content) - len(content) % files.itemsize])
+    cut = flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)
+    return data == LOCK_MARKER and not cut and len(records) == len(files) == 1, list(files)
+
+
 def host_lock() -> int | None:
     """Take HOST_LOCK and return its open file, or None after the reason was printed.
 
     The file is only for root, so that no other user can hold it. take_host_lock.py opens and locks it and passes it on.
     This process has the lock then, and so has each command of sh_to_end(): killing this tool does not free it meanwhile."""
+    helper, files = None, []
     ours, theirs = socket.socketpair()
-    with ours:
-        with theirs:
-            helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)], stdin=theirs)
-        _, locks, _, _ = socket.recv_fds(ours, 16, 1)  # nothing when the helper ends without the lock
-    try:
-        helper.wait()
-        for lock in locks:
-            os.set_inheritable(lock, True)
-    except BaseException:
-        for lock in locks:
-            os.close(lock)
-        raise
-    return locks[0] if locks else None
+    # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
+    with ours, theirs, tempfile.TemporaryFile("w+") as said:
+        try:
+            helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)],
+                                      stdin=theirs, stdout=said, stderr=said)
+            theirs.close()
+            if not select.select([ours], [], [], SUDO_TIMEOUT)[0]:
+                raise TimeoutError(f"no answer after {SUDO_TIMEOUT} s")
+            with no_interrupt():  # until `files` has all that came
+                complete, files = receive_lock(ours)
+            ours.settimeout(KILL_TIMEOUT)
+            if helper.wait(timeout=KILL_TIMEOUT) == 0 and complete and not ours.recv(1):  # and that was all
+                os.set_inheritable(files[0], True)
+                return files.pop()
+        except TIMEOUTS as error:
+            print(error, file=sys.stderr)
+        finally:
+            for file in files:
+                os.close(file)
+            ours.close()  # take_host_lock.py cannot pass the lock on any more, and ends
+            if helper is not None and helper.poll() is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    helper.kill()
+                    helper.wait(timeout=KILL_TIMEOUT)
+        said.seek(0)
+        print(said.read().strip(), file=sys.stderr)
+    return None
 
 
 def pci_device_id(bdf: str) -> str | None:
