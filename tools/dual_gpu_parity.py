@@ -25,9 +25,9 @@ import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -35,12 +35,12 @@ from typing import NamedTuple
 
 if __package__:
     from . import dma_retention
-    from .gpu_binding import (HOST_LOCK, KILL_TIMEOUT, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel,
-                              kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from .gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
+                              no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 else:
     import dma_retention
-    from gpu_binding import (HOST_LOCK, KILL_TIMEOUT, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel,
-                             kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+    from gpu_binding import (HOST_LOCK, TAINT_DIE_BIT, TIMED_OUT, dirty_marks, dirty_sentinel, kernel_health,
+                             no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -75,39 +75,25 @@ LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs
              "or sudo or python3 failed!")
 
 
-class LockHolder(subprocess.Popen):
-    def __exit__(self, *_):
-        """Give the lock back, but do not wait for a command that is stuck: the holder keeps the lock for it."""
-        self.stdin.close()
-        self.stdout.close()
-        try:
-            self.wait(timeout=KILL_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            print(f"NOTE: {HOST_LOCK} stays locked until the last command of this run is over", file=sys.stderr)
+def host_lock() -> int | None:
+    """Take HOST_LOCK and return its open file, or None after the reason was printed.
 
-
-def host_lock() -> LockHolder:
-    """Start hold_host_lock.py, which says "locked" once it has HOST_LOCK, and holds it until its stdin is closed and no
-    command that outlived gpu_binding.py is left.
-
-    The files are only for root, so that no other user can hold them. Ctrl-C must not end the lock before the teardown.
-    Each command of sh_to_end() inherits our end of that stdin: killing this tool does not free the lock meanwhile."""
-    # Not our stderr: it can go on after us, and whoever reads our output would wait for its end.
-    said = tempfile.TemporaryFile("w+")
-    holder = LockHolder(["sudo", "python3", str(ROOT / "tools/hold_host_lock.py"), str(HOST_LOCK)],
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=said, text=True)
-    holder.said = said
-    os.set_inheritable(holder.stdin.fileno(), True)
-    return holder
-
-
-def has_lock(holder: LockHolder) -> bool:
-    """Wait for the answer of host_lock(). When it is no, show why."""
-    if holder.stdout.readline() == "locked\n":
-        return True
-    holder.said.seek(0)
-    print(holder.said.read().strip(), file=sys.stderr)
-    return False
+    The file is only for root, so that no other user can hold it. take_host_lock.py opens and locks it and passes it on.
+    This process has the lock then, and so has each command of sh_to_end(): killing this tool does not free it meanwhile."""
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)], stdin=theirs)
+        _, locks, _, _ = socket.recv_fds(ours, 16, 1)  # nothing when the helper ends without the lock
+    try:
+        helper.wait()
+        for lock in locks:
+            os.set_inheritable(lock, True)
+    except BaseException:
+        for lock in locks:
+            os.close(lock)
+        raise
+    return locks[0] if locks else None
 
 
 def pci_device_id(bdf: str) -> str | None:
@@ -310,11 +296,15 @@ def main() -> int:
         if stock_id != rust_id:
             print(f"ABORT: {stock_bdf} ({stock_id}) and {rust_bdf} ({rust_id}) are not two GPUs of the same model!")
             return 1
-    with stops_like_ctrl_c(), host_lock() as lock:
-        if not has_lock(lock):
+    with stops_like_ctrl_c():
+        lock = host_lock()
+        if lock is None:
             print(LOCK_BUSY)
             return 1
-        return run_parity(args, profile, stock_bdf, rust_bdf)
+        try:
+            return run_parity(args, profile, stock_bdf, rust_bdf)
+        finally:
+            os.close(lock)
 
 
 def run_parity(args: argparse.Namespace, profile: Profile, stock_bdf: str, rust_bdf: str) -> int:

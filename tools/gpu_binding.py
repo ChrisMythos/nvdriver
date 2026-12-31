@@ -26,6 +26,7 @@ with sudo.
 """
 import argparse
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -198,20 +199,47 @@ def refuse_rival(bdf, driver, token):
     refuse_override(bdf)
 
 
-def lock_child(mode):
-    """The second lock of this host, or BlockingIOError.
-
-    With --lock-held this process has it shared, and so do its children until they are over: sudo closes the descriptor
-    of HOST_LOCK, so a command that outlives this process would not keep that one. hold_host_lock.py gives HOST_LOCK
-    back only when it gets this lock exclusively."""
-    lock = os.open(f"{HOST_LOCK}.child", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def open_lock(path, create=os.O_CREAT):
+    """A lock file: a plain file of this user that nobody else can open, or an error."""
+    lock = os.open(path, os.O_RDONLY | create | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)  # not blocked by a FIFO
     try:
-        fcntl.flock(lock, mode | fcntl.LOCK_NB)
+        found = os.fstat(lock)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid():
+            raise OSError(errno.EPERM, "not a plain file of this user", str(path))
+        os.fchmod(lock, 0o600)
+    except BaseException:
+        os.close(lock)
+        raise
+    return lock
+
+
+def child_lock():
+    """The second lock of this host. sudo closes the descriptor of HOST_LOCK, so a command that outlives a run would not
+    keep that one. With --lock-held, this process and its children share the second one until they are over."""
+    return Path(f"{HOST_LOCK}.child")
+
+
+def lock_child():
+    lock = open_lock(child_lock())
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         os.set_inheritable(lock, True)
     except BaseException:
         os.close(lock)
         raise
     return lock
+
+
+def refuse_child():
+    """Under HOST_LOCK: BlockingIOError while a command that outlived its run is still there."""
+    try:
+        lock = open_lock(child_lock(), create=0)
+    except FileNotFoundError:
+        return
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(lock)
 
 
 def lock_host(restore=()):
@@ -220,7 +248,7 @@ def lock_host(restore=()):
     `restore`, the GPUs to restore, waits for the lock: they can be without a driver, and the tool that
     released them does not try again. A GPU that got a driver during the wait belongs to somebody else now."""
     before = functions() if restore else {}
-    lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    lock = open_lock(HOST_LOCK)
     busy = ("dual_gpu_parity.py, run_hardware_first_open.py, run_stage8b.sh, run_live_control.py, dev_reload.sh "
             f"or gpu_binding.py is already running, or a command of such a run ({HOST_LOCK})")
     give_up = None
@@ -228,7 +256,7 @@ def lock_host(restore=()):
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                os.close(lock_child(fcntl.LOCK_EX))  # busy when a run was killed with its hold_host_lock.py, but not its command
+                refuse_child()
                 # Another tool can finish between the first snapshot and our first flock.
                 now = functions() if restore else {}
                 taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore
@@ -631,7 +659,7 @@ def main(argv=None):
         lock = None
         try:
             if arguments.lock_held:
-                lock = lock_child(fcntl.LOCK_SH)
+                lock = lock_child()
             else:
                 lock = lock_host(arguments.bdf if arguments.action == "restore" else ())
             for name in arguments.bdf if arguments.action in ("check", "restore", "cycle") else ():

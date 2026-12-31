@@ -231,7 +231,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
-            for tool in ("check_module_pair.py", "dma_retention.py"):
+            for tool in ("check_module_pair.py", "dma_retention.py", "take_host_lock.py"):
                 (tools / tool).symlink_to(REPO / "tools" / tool)
             bin_dir = root / "bin"
             bin_dir.mkdir()
@@ -369,6 +369,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'case "$1" in\n'
                 'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
                 'sh) shift; exec /bin/sh "$@" ;;\n'
+                'python3) exec "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
                 'h="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
@@ -517,11 +518,19 @@ class TestDevLoopScripts(unittest.TestCase):
                     lock_path.touch()
                     if lock_readonly_dir:
                         lock_path.chmod(0o644)
-                    if hold_lock:  # "child": the lock of a command that outlived its run
+                    if hold_lock:  # "child": the lock of a command that outlived its run. The others are what else is there
                         child = lock_path.with_name(lock_path.name + ".child")
-                        child.touch()  # alone it says nothing
-                        lock_fd = os.open(child if hold_lock == "child" else lock_path, os.O_RDONLY)
-                        fcntl.flock(lock_fd, (fcntl.LOCK_SH if hold_lock == "child" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                        if hold_lock == "link":
+                            child.symlink_to(root / "driver.ko")
+                        elif hold_lock == "dangling":
+                            child.symlink_to("nonexistent-target")
+                        elif hold_lock == "fifo":
+                            os.mkfifo(child)
+                        else:
+                            child.touch()  # alone it says nothing
+                            if hold_lock != "free":
+                                lock_fd = os.open(child if hold_lock == "child" else lock_path, os.O_RDONLY)
+                                fcntl.flock(lock_fd, (fcntl.LOCK_SH if hold_lock == "child" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                     if lock_readonly_dir:
                         (root / "run").chmod(0o555)
                 proc = subprocess.run(
@@ -1066,11 +1075,15 @@ class TestDevLoopScripts(unittest.TestCase):
         # helper, tightens permissions to 0600, releases on exit, and still refuses contention.
         proc, _ = self.exercise_reload(lock_readonly_dir=True, check_lock_mode=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for readonly, held in itertools.product((True, False), (True, "child")):
+        for readonly, (held, status, said) in itertools.product((True, False), (
+                (True, 2, "another dev_reload.sh is already running"), ("child", 2, "an earlier run of the GPU tools is still there"),
+                ("free", 0, ""), *((other, 1, "cannot tell whether") for other in ("link", "dangling", "fifo")))):
             with self.subTest(readonly=readonly, held=held):
-                proc, calls = self.exercise_reload(lock_readonly_dir=readonly, hold_lock=held, persisted=True)
-                self.assertEqual(proc.returncode, 2, proc.stderr)
-                self.assertIn("another dev_reload.sh is already running", proc.stderr)
+                proc, calls = self.exercise_reload(lock_readonly_dir=readonly, hold_lock=held, persisted=status != 0)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertIn(said, proc.stderr)
+                if status == 0:
+                    continue
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
                 self.assertEqual(calls, "")

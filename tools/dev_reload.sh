@@ -119,8 +119,7 @@ if [ -w "$LOCK_DIR" ]; then
         echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
         exit 1
     }
-    # The second file is lock_child() of gpu_binding.py: a run was killed, but one of its commands is still there.
-    if ! flock -n 9 || { [ -e "$LOCK_FILE.child" ] && ! flock -n "$LOCK_FILE.child" true; }; then
+    if ! flock -n 9; then
         echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
         exit 2
     fi
@@ -149,7 +148,7 @@ else
             if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
             chmod 0600 "$1" 2>/dev/null || :
             exec 9<"$1" || { printf "open\n"; exit 1; }
-            if ! flock -n 9 || { [ -e "$1.child" ] && ! flock -n "$1.child" true; }; then printf "busy\n"; exit 2; fi
+            if ! flock -n 9; then printf "busy\n"; exit 2; fi
             exec 7<"$2" || { printf "hold\n"; exit 1; }
             printf "ok\n"
             cat <&7 >/dev/null 2>&1
@@ -189,6 +188,15 @@ other_gpus() {
 # Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
 OTHERS=$(other_gpus)
 [ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+# Under the lock too: a command that outlived its run can still use a GPU (child_lock() of gpu_binding.py).
+command -v python3 >/dev/null 2>&1 || { echo "refusing: python3 is needed to look for a command of an earlier run" >&2; exit 1; }
+probe_rc=0
+sudo python3 tools/take_host_lock.py --probe "$LOCK_FILE" || probe_rc=$?
+case "$probe_rc" in
+0) ;;
+2) echo "refusing: a command of an earlier run of the GPU tools is still there ($LOCK_FILE.child)" >&2; exit 2 ;;
+*) echo "refusing: cannot tell whether a command of an earlier run is still there ($LOCK_FILE.child)" >&2; exit 1 ;;
+esac
 
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds
