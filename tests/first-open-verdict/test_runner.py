@@ -115,14 +115,13 @@ class FirstOpenVerdict(unittest.TestCase):
             if when == step:
                 raise error
         def mkstemp(dir, prefix):
-            self.assertEqual((dir, prefix), (ROOT / 'reports', '.hardware-first-open-fixture.json.'))
+            self.assertEqual((dir, prefix), (ROOT / 'reports', '.first-open-'))
             state['writes'] += 1
             fail_report('create')
             handle, name = os.memfd_create('report'), f"{dir}/{prefix}{state['writes']}"
             state['new'][name] = open(os.dup(handle), 'rb')
             return handle, name
-        def fchmod(_handle, mode):
-            self.assertEqual(mode, 0o644)
+        def fchmod(_handle, _mode):
             fail_report('write')
         def replace(new, path):
             self.assertEqual(path, ROOT / 'reports/hardware-first-open-fixture.json')

@@ -1,6 +1,7 @@
 """For tests that wait for processes which are not their own children. A zombie is over, too."""
 import contextlib
 import errno
+import fcntl
 import os
 import select
 import signal
@@ -154,8 +155,18 @@ def end_group(run: subprocess.Popen, *, strict: bool = False) -> None:
     run.wait(10)
 
 
+def is_unlocked(path: Path) -> bool:
+    """Whether nobody has a lock on the file. It writes nothing, unlike a run that takes HOST_LOCK."""
+    with open(path, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+
 def lock_is_free(gpu_binding) -> bool:
-    """Whether another tool gets gpu_binding.HOST_LOCK now."""
+    """Whether another tool gets gpu_binding.HOST_LOCK now. That tool is a run, so the lock has another token then."""
     with contextlib.suppress(SystemExit):
         os.close(gpu_binding.lock_host())
         return True

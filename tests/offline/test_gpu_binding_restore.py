@@ -27,9 +27,10 @@ import probe_fb_stats
 import run_vfio_guest
 
 if __package__:
-    from . import fake_root
+    from . import fake_root, processes
 else:
     import fake_root
+    import processes
 
 
 TOKEN, OTHER = "00112233-4455-6677-8899-aabbccddeeff", "ffeeddcc-bbaa-4988-8766-554433221100"
@@ -157,14 +158,6 @@ class RestoreTargetTests(unittest.TestCase):
                     (retention / "refcnt").write_text(f"{helper - 1}\n")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            def lock_is_free():
-                with open(root / "lock", "a") as lock:
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        return False
-                    return True
-
             other_tool = open(root / "lock", "a")
             self.addCleanup(other_tool.close)
             print(RUN, end="", file=other_tool, flush=True)
@@ -210,7 +203,7 @@ class RestoreTargetTests(unittest.TestCase):
                 try:
                     code = gpu_binding.main([action, *bdfs, *options])
                 finally:
-                    self.lock_free, self.stderr = lock_is_free(), err.getvalue()
+                    self.lock_free, self.stderr = processes.is_unlocked(root / "lock"), err.getvalue()
             self.smi, self.override = smi_row.call_count, override_file.read_text().removesuffix("\n") if override is not None else None
             marked = root / f"nv-rs-dirty-{self.target}"
             self.writes, self.marked = write.call_count, marked.read_bytes() if marked.exists() else None

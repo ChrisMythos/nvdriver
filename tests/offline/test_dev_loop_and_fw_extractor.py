@@ -603,7 +603,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 # Into files, because a stuck command keeps the output open.
                 with open(root / "stdout", "w+") as out, open(root / "stderr", "w+") as err:
                     run = processes.start_group([sys.executable, stop_signals.__file__, "sh", str(script), *lead, "driver.ko", *extra_args],
-                                                env=env, stdout=out, stderr=err, pass_fds=[] if inherited_fd is None else [inherited_fd])
+                                                env=env, stdout=out, stderr=err, pass_fds=[] if inherited_fd is None else [inherited_fd],
+                                                cwd=None if direct is None else root)  # dev_reload.sh finds it by itself
                     was_over = False
                     try:
                         if stop:

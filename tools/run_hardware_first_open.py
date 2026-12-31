@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -274,12 +275,22 @@ def add_failure(text):
 
 
 def write_report(content):
-    """In one step, so that a write that fails or breaks off leaves the report from before."""
-    handle, new = tempfile.mkstemp(dir=out.parent, prefix=f".{out.name}.")  # a new file, whatever is there
+    """In one step, so that a write that fails or breaks off leaves the report from before. The new one belongs to the same
+    user as that one, who can have it from an earlier run, and is open to the same users."""
+    handle, new = tempfile.mkstemp(dir=out.parent, prefix=".first-open-")  # a new file, whatever is there; a label can be long
     try:
         with open(handle, "w") as file:
-            os.fchmod(handle, 0o644)  # mkstemp() makes it only for root
             file.write(json.dumps(content, indent=2) + "\n")
+            umask = os.umask(0o077)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+            with contextlib.suppress(FileNotFoundError):
+                old = os.lstat(out)
+                if stat.S_ISREG(old.st_mode):
+                    mode = old.st_mode & 0o777
+                    with contextlib.suppress(OSError):  # the report counts more than its owner
+                        os.fchown(handle, old.st_uid, old.st_gid)
+            os.fchmod(handle, mode)  # mkstemp() makes it only for root
         os.replace(new, out)
     except BaseException:
         with contextlib.suppress(OSError):

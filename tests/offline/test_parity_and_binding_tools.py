@@ -1065,10 +1065,19 @@ sys.exit(mode == "fails")
         return lock
 
     def test_command_of_a_run_that_is_over_does_not_start(self) -> None:
-        # sudo closed the lock already and is slow, and the run is killed meanwhile.
-        slow = "#!/bin/sh\nfor fd in 3 4 5 6 7 8 9; do eval \"exec $fd>&-\"; done\n[ \"${2##*/}\" != with_child_lock.py ] || {\n"
-        slow += "    echo $$ > \"$TEST_ROOT/new\" && mv \"$TEST_ROOT/new\" \"$TEST_ROOT/sudo.pid\"\n"
-        slow += "    until [ -e \"$TEST_ROOT/go\" ]; do sleep 0.02; done\n}\nexec \"$@\"\n"
+        # sudo closed the lock already and is slow, and the run is killed meanwhile. It is not in the group of the run.
+        slow = """#!/bin/sh
+for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done
+if [ "${2##*/}" = with_child_lock.py ]; then
+    [ "$TEST_APART" = 1 ] || { export TEST_APART=1; exec setsid "$0" "$@"; }
+    echo $$ > "$TEST_ROOT/new" && mv "$TEST_ROOT/new" "$TEST_ROOT/sudo.pid" || exit 1
+    tries=0
+    until [ -e "$TEST_ROOT/go" ]; do
+        [ "$((tries += 1))" -le 3000 ] && sleep 0.02 || exit 1
+    done
+fi
+exec "$@"
+"""
         for tool, then in itertools.product(self.WRAPPERS, ("goes on", "is killed", "is killed, next run", "is killed, next run is over")):
             with self.subTest(tool=tool, then=then), tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
                 root, lock, sudo = Path(td), None, None
@@ -1078,21 +1087,19 @@ sys.exit(mode == "fails")
                 run = self.start_wrapper(tool, root, f"{command} \"$NV_RS_LOCK_RUN\" touch {shlex.quote(td)}/ran 2> {shlex.quote(td)}/said")
                 try:
                     self.wait_for(root / "sudo.pid", run)
-                    pid = int((root / "sudo.pid").read_text())
-                    sudo = os.pidfd_open(pid)
-                    self.assertFalse(processes.lock_is_free(gpu_binding))
+                    sudo = os.pidfd_open(int((root / "sudo.pid").read_text()))
+                    self.assertFalse(processes.is_unlocked(root / "lock"))
+                    token = (root / "lock").read_bytes()
                     if then != "goes on":
-                        # The run with the shell around sudo, which has the lock too. Only sudo goes on.
-                        shell = int(Path(f"/proc/{pid}/stat").read_text().split()[3])
-                        run.kill()
-                        if shell != run.pid:
-                            os.kill(shell, signal.SIGKILL)
-                        processes.wait_until(lambda: processes.lock_is_free(gpu_binding))
+                        processes.signal_group(run, signal.SIGKILL)  # with the shell around sudo, which has the lock too
+                        processes.wait_until(lambda: processes.is_unlocked(root / "lock"))
                     if "next run" in then:
                         lock = gpu_binding.lock_host()
                         if then.endswith("is over"):
                             os.close(lock)
                             lock = None
+                    # Without a next run it is still the token of the command, only the lock is not held.
+                    self.assertEqual((root / "lock").read_bytes() == token, "next run" not in then)
                     (root / "go").touch()
                     self.assertTrue(processes.is_over(sudo, 30))
                     text = (root / "said").read_text()
@@ -1103,7 +1110,10 @@ sys.exit(mode == "fails")
                     for file in (lock, sudo):
                         if file is not None:
                             os.close(file)
-                    self.end_run(run, root, "sudo.pid")
+                    try:
+                        processes.end_group(run)  # also a sudo that is not apart yet
+                    finally:
+                        self.end_run(run, root, "sudo.pid")
 
     def test_next_run_and_late_command_never_miss_each_other(self) -> None:
         for when in ("new_run", "refuse_child"):  # the command comes right before the next run writes its token, or after its look
@@ -1111,14 +1121,14 @@ sys.exit(mode == "fails")
                 first = gpu_binding.lock_host()
                 run = gpu_binding.lock_run(first)
                 os.close(first)
-                real, late = getattr(gpu_binding, when), []
+                real = getattr(gpu_binding, when)
 
-                def step(*arguments, real=real, run=run, late=late, when=when):
+                def step(*arguments, real=real, run=run, when=when):
                     if when == "refuse_child":
                         real(*arguments)
                         self.assertRaisesRegex(SystemExit, "does not have", gpu_binding.lock_child, run)
                     else:
-                        late.append(gpu_binding.lock_child(run))
+                        self.addCleanup(os.close, gpu_binding.lock_child(run))
                         real(*arguments)
 
                 with mock.patch.object(gpu_binding, when, step):
@@ -1126,8 +1136,6 @@ sys.exit(mode == "fails")
                         os.close(gpu_binding.lock_host())
                     else:
                         self.assertRaisesRegex(SystemExit, "already running", gpu_binding.lock_host)
-                for lock in late:
-                    os.close(lock)
 
     def test_command_has_the_second_lock_before_it_looks_at_the_first(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
@@ -1203,12 +1211,14 @@ sys.exit(mode == "fails")
 
     def test_steps_of_one_run_share_the_second_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.object(gpu_binding, "HOST_LOCK", Path(td, "lock")):
-            run = gpu_binding.lock_run(gpu_binding.lock_host())
-            stuck, unmark = gpu_binding.lock_child(run), gpu_binding.lock_child(run)  # after a release that timed out
-            for lock in (stuck, unmark):
-                self.assertRaises(BlockingIOError, gpu_binding.refuse_child)
-                os.close(lock)
-            gpu_binding.refuse_child()
+            run = str(uuid.uuid4())
+            self.hold(run)
+            # after a release that timed out
+            with os.fdopen(gpu_binding.lock_child(run)) as stuck, os.fdopen(gpu_binding.lock_child(run)) as unmark:
+                for lock in (stuck, unmark):
+                    self.assertRaises(BlockingIOError, gpu_binding.refuse_child)
+                    lock.close()
+                gpu_binding.refuse_child()
 
     @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_command_keeps_the_second_lock_or_does_not_run(self) -> None:
