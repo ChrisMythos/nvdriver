@@ -25,7 +25,7 @@
 # is checked against both before teardown, and a loaded helper whose file is gone makes the script refuse.
 # A kernel without CONFIG_MODULE_SRCVERSION_ALL does not say which helper is loaded: the script then only goes on
 # while no claim is held, and stops after the unload if the teardown left one.
-# It takes the lock of the GPU tools itself, so do not give it --lock-held. A command that is left behind keeps the lock.
+# It takes the lock of the GPU tools itself. A command that is left behind keeps other runs away until it is over.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -38,6 +38,14 @@ esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
 # Two runs must not race teardown, rollback or module loads, nor meet another tool that uses the GPU. So the rest runs
 # under the lock of dual_gpu_parity.py and gpu_binding.py. This script has it open itself, for its whole run.
+LOCK_FILE=/run/nv-rs-dev-reload.lock
+# Whether that is so. The kernel tells for each open file of this shell which lock that one has.
+holds_lock() {
+    for fd in /proc/$$/fd/*; do
+        [ "$fd" -ef "$LOCK_FILE" ] && grep -q '^lock:.*FLOCK.*WRITE' "/proc/$$/fdinfo/${fd##*/}" && return 0
+    done
+    return 1
+}
 if [ "${1:-}" != --lock-held ]; then
     command -v python3 >/dev/null 2>&1 || {
         echo "refusing: python3 is needed for the lock, staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
@@ -45,7 +53,14 @@ if [ "${1:-}" != --lock-held ]; then
     }
     exec python3 tools/with_host_lock.py sh tools/dev_reload.sh --lock-held "$@"
 fi
+holds_lock || { echo "refusing: --lock-held is only for this script itself, and it does not have the lock $LOCK_FILE" >&2; exit 2; }
 shift
+. tools/to_end.sh
+# For each command that changes a module or the binding of a GPU. It keeps the second lock itself, so no other run
+# starts before it is over, also when nothing of this script is left. to_end is for the moment until it has that lock.
+change() {
+    to_end sudo python3 tools/with_child_lock.py "$LOCK_FILE" "$@"
+}
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -316,7 +331,7 @@ restore_removed_bridges() {
         if [ -z "$f" ]; then
             echo "$r was unloaded and no module file matches the loaded build; load it again by hand" >&2
         else
-            sudo insmod "$f" || echo "failed to restore $r from $f; load it again by hand" >&2
+            change insmod "$f" || echo "failed to restore $r from $f; load it again by hand" >&2
         fi
     done
     # Each bridge is back or was named above.
@@ -434,7 +449,7 @@ holders() {
 
 rmmod_wait() {
     mod="$1"
-    (sudo rmmod "$mod"; exit $?) &  # sudo does not keep the lock, the shell around it does
+    change rmmod "$mod" &
     RMMOD=$!
     i=0
     while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -591,7 +606,7 @@ if [ -e /sys/module/nvidia_rs ]; then
                     echo "nvidia_rs_drm was unloaded and no module file matches the loaded build; load it again by hand" >&2
                 else
                     # shellcheck disable=SC2086
-                    sudo insmod "$DRM_OLD_SNAP" $DRM_ARGS || echo "failed to restore nvidia_rs_drm from $DRM_OLD_SNAP after nvidia_rs_modeset rmmod failure" >&2
+                    change insmod "$DRM_OLD_SNAP" $DRM_ARGS || echo "failed to restore nvidia_rs_drm from $DRM_OLD_SNAP after nvidia_rs_modeset rmmod failure" >&2
                 fi
             fi
             restore_removed_bridges
@@ -603,7 +618,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     stop_if_shared "unbind, rmmod or insmod"
     d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
     if [ -e "$d" ]; then
-        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; exit $? ) &
+        echo "${d##*/}" | change tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -649,10 +664,10 @@ else
     if [ -e /sys/module/nvidia_rs_dma_retention ]; then
         rmmod_wait nvidia_rs_dma_retention || exit 1
     fi
-    sudo insmod "$HELPER_SNAP" || { echo "insmod $HELPER_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    change insmod "$HELPER_SNAP" || { echo "insmod $HELPER_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
     HELPER_INSERTED=1
 fi
-sudo insmod "$KO_SNAP" "$@" || {
+change insmod "$KO_SNAP" "$@" || {
     echo "insmod failed"
     sudo journalctl -k --no-pager --since "$STAMP" | tail -30
     if [ "$HELPER_INSERTED" -eq 1 ] && [ ! -e /sys/module/nvidia_rs ]; then
@@ -668,7 +683,7 @@ RESTORE_PERSIST_ON_EXIT=1
 # then report the failure.
 BRIDGE_FAILED=
 for b in $BRIDGES; do
-    sudo insmod "$STAGE_DIR/new/$b.ko" || {
+    change insmod "$STAGE_DIR/new/$b.ko" || {
         echo "insmod $(bridge_ko "$b") failed"
         sudo journalctl -k --no-pager --since "$STAMP" | tail -30
         BRIDGE_FAILED="$BRIDGE_FAILED $b"
@@ -677,11 +692,11 @@ done
 REMOVED_BRIDGES=$BRIDGE_FAILED
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$MODESET_SNAP" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    change insmod "$MODESET_SNAP" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
-    sudo insmod "$DRM_SNAP" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    change insmod "$DRM_SNAP" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 fi
 UDEV_FAILED=0
 if ! sudo udevadm settle; then

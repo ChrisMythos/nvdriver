@@ -332,6 +332,13 @@ def run_bounded(command, timeout, close_fds=False, **options):
     return subprocess.CompletedProcess(command, process.returncode, output, errors)
 
 
+def become(command):
+    """Replace this process by the command. It keeps the inheritable open files."""
+    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):  # by Python, and an exec keeps that
+        signal.signal(ignored, signal.SIG_DFL)
+    os.execvp(command[0], command)
+
+
 def blocked_nvidia_task():
     result = run_bounded(["ps", "-eLo", "stat=,comm="], timeout=15, close_fds=True, stderr=subprocess.PIPE, text=True)
     tasks = result.stdout.splitlines()

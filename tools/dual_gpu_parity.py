@@ -36,7 +36,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import IO, Callable, NamedTuple
+from typing import IO, Callable, Iterator, NamedTuple
 
 if __package__:
     from . import dma_retention
@@ -82,17 +82,33 @@ LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs
 
 SUDO_TIMEOUT = 600  # seconds for take_host_lock.py: sudo can ask for a password first
 FD_SIZE = struct.calcsize("i")  # of an open file in a message
+NO_FILE = -1
+
+
+def files_in(records: list[tuple[int, int, bytes]]) -> Iterator[int]:
+    """Each open file that came with a message."""
+    for level, kind, content in records:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            for start in range(0, len(content) - FD_SIZE + 1, FD_SIZE):
+                yield int.from_bytes(content[start:start + FD_SIZE], sys.byteorder)
 
 
 def receive_lock(sock: socket.socket, files: list[int]) -> bool:
-    """Put all open files that came with the message of take_host_lock.py into `files`. Is it what it has to be?"""
-    data, records, flags, _ = sock.recvmsg(len(LOCK_MARKER) + 1, socket.CMSG_LEN(FD_SIZE), socket.MSG_CMSG_CLOEXEC)  # room for one
-    rights = [content for level, kind, content in records if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)]
-    for content in rights:  # each one at once, so that the caller can close it whatever fails next
-        for start in range(0, len(content) - FD_SIZE + 1, FD_SIZE):
-            files.append(int.from_bytes(content[start:start + FD_SIZE], sys.byteorder))
+    """Put all open files that came with the message of take_host_lock.py into `files`. Is it what it has to be?
+
+    files[0] is there already, because there is room for one only. Whoever has the list closes what is in it."""
+    data, records, flags, _ = sock.recvmsg(len(LOCK_MARKER) + 1, socket.CMSG_LEN(FD_SIZE), socket.MSG_CMSG_CLOEXEC)
+    try:
+        for place, file in enumerate(files_in(records)):
+            files[place:place + 1] = [file]
+    except BaseException:
+        for file in files_in(records):
+            if file not in files:
+                quietly(os.close, file)
+        raise
     cut = flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)
-    return data == LOCK_MARKER and not cut and len(records) == 1 and [len(content) for content in rights] == [FD_SIZE]
+    return (data == LOCK_MARKER and not cut and len(records) == 1 and records[0][:2] == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+            and len(records[0][2]) == FD_SIZE)
 
 
 def quietly(step: Callable, *arguments, **options) -> None:
@@ -106,13 +122,12 @@ def show(said: IO[bytes]) -> None:
     print(said.read().decode(errors="replace").strip(), file=sys.stderr)
 
 
-def fetch_lock(files: list[int], mask: set[signal.Signals]) -> bool:
+def fetch_lock(files: list[int], mask: set[signal.Signals], said: IO[bytes]) -> bool:
     """Let take_host_lock.py put the open lock file into `files`. True when it did that and nothing else.
 
-    For a no_interrupt() block. A stop signal ends the wait for sudo and is left waiting. `mask` is for sudo."""
-    helper, ends, complete = None, (), False
-    # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
-    said = tempfile.TemporaryFile()
+    For a no_interrupt() block. A stop signal ends the wait for sudo and is left waiting. `mask` is for sudo, and what it
+    says goes into `said`."""
+    helper, ends = None, ()
     try:
         ends = ours, theirs = socket.socketpair()
         helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)], stdin=theirs, stdout=said,
@@ -126,19 +141,16 @@ def fetch_lock(files: list[int], mask: set[signal.Signals]) -> bool:
                 raise TimeoutError(f"no answer after {SUDO_TIMEOUT} s")
         right = receive_lock(ours, files)
         ours.settimeout(KILL_TIMEOUT)
-        complete = helper.wait(timeout=KILL_TIMEOUT) == 0 and right and not ours.recv(1)  # and that was all
+        return helper.wait(timeout=KILL_TIMEOUT) == 0 and right and not ours.recv(1)  # and that was all
     except TIMEOUTS as error:
-        print(error, file=sys.stderr)
+        quietly(print, error, file=sys.stderr)
+        return False
     finally:
         for end in ends:  # take_host_lock.py cannot pass the lock on any more, and ends
             quietly(end.close)
         if helper is not None:  # nothing happens to one that is over
             quietly(helper.kill)  # not allowed for a real sudo, which can end by itself now
             quietly(helper.wait, timeout=KILL_TIMEOUT)
-        if not complete:
-            quietly(show, said)
-        quietly(said.close)
-    return complete
 
 
 def host_lock() -> int | None:
@@ -148,19 +160,30 @@ def host_lock() -> int | None:
     This process has the lock then, and so has each command of sh_to_end(): killing this tool does not free it meanwhile.
     A stop signal has its effect after the cleanup here, whatever the caller does with it."""
     if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
-        print("SIGCHLD is ignored here, so a command that fails would look like one that worked", file=sys.stderr)
+        quietly(print, "SIGCHLD is ignored here, so a command that fails would look like one that worked", file=sys.stderr)
         return None
-    files = []
+    lock = None
     try:
         with no_interrupt() as mask:
-            complete = fetch_lock(files, mask)
-        if complete:
-            os.set_inheritable(files[0], True)
-            return files.pop()
-    finally:
-        for file in files:
-            quietly(os.close, file)
-    return None
+            files = [NO_FILE]
+            # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
+            said = tempfile.TemporaryFile()
+            try:
+                if fetch_lock(files, mask, said) and not waiting_stops():
+                    os.set_inheritable(files[0], True)
+                    lock, files[0] = files[0], NO_FILE
+            finally:
+                for file in files:
+                    if file != NO_FILE:
+                        quietly(os.close, file)
+                if lock is None:
+                    quietly(show, said)
+                quietly(said.close)
+        return lock
+    except BaseException:  # a stop signal that came after the last look
+        if lock is not None:
+            quietly(os.close, lock)
+        raise
 
 
 def pci_device_id(bdf: str) -> str | None:

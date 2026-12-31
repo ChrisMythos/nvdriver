@@ -1,5 +1,8 @@
 """For tests that wait for processes which are not their own children. A zombie is over, too."""
+import contextlib
 import os
+import select
+import signal
 import time
 from pathlib import Path
 
@@ -39,3 +42,42 @@ def wait_pid_gone(pid: int, timeout: float = 3.0) -> bool:
             return True
         time.sleep(0.02)
     return not is_pid_running(pid)
+
+
+def wait_until(check, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"not so within {timeout} s")
+        time.sleep(0.01)
+
+
+def end_by_pid_file(path: Path, root: Path) -> bool:
+    """SIGKILL the process that wrote its PID into `path`, and wait for its end. False when it was over already.
+
+    Only one that has the temporary directory `root` of the test in its environment: the PID can be that of another
+    process by now. What is looked at and what gets the signal is the same one, by its pidfd."""
+    try:
+        process = os.pidfd_open(int(path.read_text()))
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    try:
+        try:
+            if os.fsencode(root) not in Path(f"/proc/{int(path.read_text())}/environ").read_bytes():
+                return False
+            signal.pidfd_send_signal(process, signal.SIGKILL)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            return False
+        if not select.select([process], [], [], 10)[0]:
+            raise AssertionError(f"the process of {path} does not end")
+        return True
+    finally:
+        os.close(process)
+
+
+def lock_is_free(gpu_binding) -> bool:
+    """Whether another tool gets gpu_binding.HOST_LOCK now."""
+    with contextlib.suppress(SystemExit):
+        os.close(gpu_binding.lock_host())
+        return True
+    return False

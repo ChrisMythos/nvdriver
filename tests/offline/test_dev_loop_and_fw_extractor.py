@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import contextlib
 import errno
 import fcntl
 import hashlib
 import importlib.util
+import itertools
 import os
 from pathlib import Path
 import re
@@ -18,12 +18,18 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 import zlib
 
+import processes
+import stop_signals
+
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+
+import gpu_binding  # noqa: E402
+
 HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 RELOAD_HOST_PATHS = re.compile(r"/(?:dev|sys|proc|run)/")
@@ -189,16 +195,24 @@ class TestDevLoopScripts(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for {cmd}, got {proc.returncode}")
 
     def test_dev_reload_rejects_malformed_and_missing_bdf(self):
-        for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
-            env = os.environ.copy()
-            env["NV_RS_DEV_RELOAD_BDF"] = bad_bdf
-            proc = subprocess.run(
-                ["sh", str(REPO / "tools/dev_reload.sh")],
-                check=False, env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
+        # Whatever is in this host: no real device, no real sudo.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for path in ("sys/bus/pci/devices", "tools", "bin"):
+                (root / path).mkdir(parents=True)
+            for tool in ("with_host_lock.py", "to_end.sh"):
+                (root / "tools" / tool).symlink_to(REPO / "tools" / tool)
+            script = root / "tools/dev_reload.sh"
+            script.write_text(sandboxed_paths((REPO / "tools/dev_reload.sh").read_text(), root, RELOAD_HOST_PATHS))
+            (root / "bin/sudo").write_text(f"#!/bin/sh\necho \"$*\" >> '{root}/sudo-ran'\nexit 97\n")
+            (root / "bin/sudo").chmod(0o755)
+            for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
+                with self.subTest(bdf=bad_bdf):
+                    proc = subprocess.run(["sh", str(script)], check=False, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                                          env={**os.environ, "NV_RS_DEV_RELOAD_BDF": bad_bdf, "PATH": f"{root}/bin:{os.defpath}"})
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("refusing: ", proc.stderr)
+                    self.assertFalse((root / "sudo-ran").exists())
 
     def exercise_reload(self, aliases="nvidia-uvm", snapshot_status=0, unbind_status=0,
                         display_failure=None, persisted=False, bind_status=0, health_status=0,
@@ -216,12 +230,14 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(), lock_fault="",
                         hold_lock=False, lock_symlink=None,
-                        check_lock_mode=False, other_gpu=None, stuck=None,
+                        check_lock_mode=False, other_gpu=None, stuck=None, stop=None, lead=(),
                         selected_bound=False, late_gpu=None, helper="loaded",
                         helper_srcversion="HELPER", old_helper=None, late_srcversion=None,
                         failing_read=""):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
-        stuck is a command that sudo does not finish, and that nobody waits for.
+        stuck is a command that does not end. stop is a signal to the whole process group while it runs. After SIGTERM and
+        SIGHUP the command goes on because it ignores them, after SIGKILL because sudo gave it a session of its own.
+        lead are arguments before the module.
 
         helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
         gets one when the core goes), "stuck" (rmmod fails without a claim), "unknown" (its count cannot be read),
@@ -234,7 +250,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
-            for tool in ("check_module_pair.py", "dma_retention.py", "with_host_lock.py"):
+            for tool in ("check_module_pair.py", "dma_retention.py", "with_host_lock.py", "with_child_lock.py", "to_end.sh"):
                 (tools / tool).symlink_to(REPO / "tools" / tool)
             bin_dir = root / "bin"
             bin_dir.mkdir()
@@ -343,7 +359,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            source = sandboxed_paths(source, root, RELOAD_HOST_PATHS)
+            source = sandboxed_paths(source, root, RELOAD_HOST_PATHS).replace(f"{root}/proc/$$/", "/proc/$$/")
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -360,23 +376,29 @@ class TestDevLoopScripts(unittest.TestCase):
                 source = source.replace("SAVED_ALIASES=\n",
                     'rmmod_wait() { echo "fixture-rmmod:$1" >&2\n'
                     '  if [ "$1" = "$TEST_DISPLAY_FAIL_MOD" ]; then return "$TEST_DISPLAY_RC"; fi\n'
-                    '  sudo rmmod "$1" || return 1\n'
+                    '  change rmmod "$1" || return 1\n'
                     '  [ -e "' + str(root) + '/sys/module/$1" ] && return 1\n'
                     '  return 0; }\n'
                     'SAVED_ALIASES=\n', 1)
             script = tools / "dev_reload.sh"
             script.write_text(source)
             commands = {
-                "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
+                # Like the real one it closes descriptors. What with_child_lock.py runs comes back here, under its lock.
+                "sudo": 'case "$2" in */with_child_lock.py)\n'
+                '  for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done\n'
+                '  tool=$2 lock=$3; shift 3; exec python3 "$tool" "$lock" "$0" "$@" ;;\n'
+                'esac\n'
+                'printf "sudo:%s\\n" "$*" >&2\n'
                 'lock="$TEST_ROOT/run/nv-rs-dev-reload.lock"\n'
+                'case "$1" in tee|insmod|rmmod) ! flock -n "$lock.child" true || echo "$*" >> "$TEST_ROOT/unlocked" ;; esac\n'
                 'case "$2" in\n'
                 '*/take_host_lock.py) [ -n "$TEST_LOCK_FAULT" ] || exec python3 "$2" "$lock"\n'
                 '  exec python3 "$TEST_ROOT/fault.py" "$2" "$lock" ;;\n'
                 '*) ! flock -n "$lock" true || echo "$*" >> "$TEST_ROOT/unlocked" ;;\n'
                 'esac\n'
                 'case "$*" in "$TEST_STUCK"*)\n'
-                '  for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done  # like sudo\n'
-                '  echo $$ > "$TEST_ROOT/stuck"; exec /bin/sleep 100 ;;\n'
+                '  apart=; [ "$TEST_STOP" != 9 ] || apart=setsid\n'
+                '  exec $apart sh -c \'echo $$ > "$TEST_ROOT/stuck.new"; mv "$TEST_ROOT/stuck.new" "$TEST_ROOT/stuck"; exec /bin/sleep 100\' ;;\n'
                 'esac\n'
                 'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
                 'case "$1" in\n'
@@ -451,7 +473,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
-                "sleep": '[ "$TEST_STUCK" != never ] || exec /bin/sleep "$@"\n',
+                "sleep": 'case "$TEST_STUCK:$TEST_STOP" in never:*|*:[1-9]*) exec /bin/sleep "$@" ;; esac\n',
                 # Read srcversion/vermagic embedded in fake .ko files (survives staging copies)
                 # and serve installed/DKMS candidates for modinfo -n.
                 "modinfo": 'if [ "$1" = -n ]; then\n'
@@ -526,7 +548,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)), TEST_HELPER=helper,
                        TEST_FAILING_READ=failing_read,
                        TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
-                       TEST_STUCK=stuck or "never",
+                       TEST_STUCK=stuck or "never", TEST_STOP=str(int(stop or 0)),
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             if late_srcversion is not None:
@@ -549,17 +571,24 @@ class TestDevLoopScripts(unittest.TestCase):
                             fcntl.flock(lock_fd, (fcntl.LOCK_EX if hold_lock is True else fcntl.LOCK_SH) | fcntl.LOCK_NB)
                 # Into files, because a stuck command keeps the output open.
                 with open(root / "stdout", "w+") as out, open(root / "stderr", "w+") as err:
-                    proc = subprocess.run(["sh", str(script), "driver.ko", *extra_args], check=False, env=env, stdout=out, stderr=err,
-                                          timeout=HANG_TIMEOUT)
-                proc.stdout, proc.stderr = (root / "stdout").read_text(), (root / "stderr").read_text()
+                    run = subprocess.Popen(["sh", str(script), *lead, "driver.ko", *extra_args], env=env, stdout=out, stderr=err,
+                                           start_new_session=True, preexec_fn=stop_signals.by_default)
+                    try:
+                        if stop:
+                            processes.wait_until((root / "stuck").exists, HANG_TIMEOUT)
+                            os.killpg(run.pid, stop)
+                        run.wait(HANG_TIMEOUT)
+                    finally:
+                        if run.poll() is None:
+                            os.killpg(run.pid, signal.SIGKILL)
+                            run.wait(10)
+                proc = subprocess.CompletedProcess(run.args, run.returncode, (root / "stdout").read_text(), (root / "stderr").read_text())
                 if stuck:
-                    self.assert_locked_until_over(lock_path, root / "stuck")
+                    self.assert_locked_until_over(lock_path, root / "stuck", root)
             finally:
                 if lock_fd is not None:
                     os.close(lock_fd)
-                if (root / "stuck").exists():
-                    with contextlib.suppress(ProcessLookupError):
-                        os.kill(int((root / "stuck").read_text()), signal.SIGKILL)
+                processes.end_by_pid_file(root / "stuck", root)
             self.assertFalse((root / "unlocked").exists(), "sudo ran a command without the lock")
             if check_lock_mode:
                 self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
@@ -571,22 +600,17 @@ class TestDevLoopScripts(unittest.TestCase):
                 finally:
                     os.close(check_fd)
             # The per-run staging directory must always be cleaned up on exit.
-            self.assertEqual(list(tmp_dir.iterdir()), [],
-                             f"temp dir leaked: {list(tmp_dir.iterdir())}")
+            if stop != signal.SIGKILL:
+                self.assertEqual(list(tmp_dir.iterdir()), [],
+                                 f"temp dir leaked: {list(tmp_dir.iterdir())}")
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
 
-    def assert_locked_until_over(self, lock_path, pid_file):
-        with open(lock_path) as lock:
-            self.assertRaises(BlockingIOError, fcntl.flock, lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            give_up = time.monotonic() + 10
-            while True:
-                try:
-                    return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    self.assertLess(time.monotonic(), give_up)
-                    time.sleep(0.01)
+    def assert_locked_until_over(self, lock_path, pid_file, root):
+        with mock.patch.object(gpu_binding, "HOST_LOCK", lock_path):
+            self.assertFalse(processes.lock_is_free(gpu_binding))
+            self.assertTrue(processes.end_by_pid_file(pid_file, root))
+            processes.wait_until(lambda: processes.lock_is_free(gpu_binding))
 
     def core_insmod_args(self, proc):
         """The arguments of the insmod of the core; the helper module goes in before it."""
@@ -1133,6 +1157,21 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn(said, proc.stdout)
                 self.assertNotIn("sudo:insmod", proc.stderr)
+        for stuck, stop in itertools.product(("tee /", "rmmod nvidia_rs", "insmod"), (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL)):
+            # The foreground insmod holds a stop back until it is over, so only SIGKILL ends the script before.
+            if stuck == "insmod" and stop != signal.SIGKILL:
+                continue
+            with self.subTest(stuck=stuck, stop=stop.name):
+                proc, _ = self.exercise_reload(selected_bound=stuck == "tee /", stuck=stuck, stop=stop)
+                self.assertEqual(proc.returncode, -stop if stop == signal.SIGKILL else 128 + stop, proc.stderr)
+
+    def test_dev_reload_takes_no_word_for_the_lock(self):
+        for held in (False, True, "shared", "child"):
+            with self.subTest(held=held):
+                proc, calls = self.exercise_reload(hold_lock=held, lead=("--lock-held",), selected_bound=True, persisted=True)
+                self.assertEqual((proc.returncode, proc.stdout, calls), (2, "", ""), proc.stderr)
+                self.assertIn("refusing: --lock-held", proc.stderr)
+                self.assertNotIn("sudo:", proc.stderr)
 
     def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
         # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
