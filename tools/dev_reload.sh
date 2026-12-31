@@ -25,7 +25,7 @@
 # is checked against both before teardown, and a loaded helper whose file is gone makes the script refuse.
 # A kernel without CONFIG_MODULE_SRCVERSION_ALL does not say which helper is loaded: the script then only goes on
 # while no claim is held, and stops after the unload if the teardown left one.
-# flock is required: without it two concurrent reloads could not be serialized.
+# It takes the lock of the GPU tools itself, so do not give it --lock-held. A command that is left behind keeps the lock.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -36,6 +36,16 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
+# Two runs must not race teardown, rollback or module loads, nor meet another tool that uses the GPU. So the rest runs
+# under the lock of dual_gpu_parity.py and gpu_binding.py. This script has it open itself, for its whole run.
+if [ "${1:-}" != --lock-held ]; then
+    command -v python3 >/dev/null 2>&1 || {
+        echo "refusing: python3 is needed for the lock, staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
+        exit 1
+    }
+    exec python3 tools/with_host_lock.py sh tools/dev_reload.sh --lock-held "$@"
+fi
+shift
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -50,13 +60,6 @@ for f in "$KO" "$HELPER_KO"; do
     [ -f "$f" ] || { echo "missing $f (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 done
 
-# Serialize concurrent reloads so two runs cannot race teardown, rollback, or module loads.
-# Keep the lock file mode 0600 (root-owned under /run) so unrelated local users cannot open
-# and flock it to block authorized reloads.
-LOCK_HELPER_DIR=
-LOCK_HELPER_PID=
-LOCK_HELPER_READY=0
-LOCK_HOLD_OPEN=0
 STAGE_DIR=
 REPORT_REMOVED_BRIDGES_ON_EXIT=0
 RESTORE_PERSIST_ON_EXIT=0
@@ -74,107 +77,12 @@ on_exit() {
         restore_persistence || { [ "$exit_rc" -ne 0 ] || exit_rc=1; }
     fi
     [ -z "$STAGE_DIR" ] || rm -rf "$STAGE_DIR"
-    if [ "$LOCK_HOLD_OPEN" -ne 0 ]; then
-        exec 8>&-
-        LOCK_HOLD_OPEN=0
-    fi
-    if [ -n "$LOCK_HELPER_PID" ]; then
-        if [ "$LOCK_HELPER_READY" -eq 0 ]; then
-            kill "$LOCK_HELPER_PID" 2>/dev/null || :
-        fi
-        wait "$LOCK_HELPER_PID" 2>/dev/null || :
-    fi
-    [ -z "$LOCK_HELPER_DIR" ] || rm -rf "$LOCK_HELPER_DIR"
     exit "$exit_rc"
 }
 trap on_exit 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-# tools/dual_gpu_parity.py locks the same file.
-LOCK_FILE=/run/nv-rs-dev-reload.lock
-command -v flock >/dev/null 2>&1 || {
-    echo "refusing: flock is needed to serialize reloads; no reload attempted" >&2
-    exit 1
-}
-if [ -L "$LOCK_FILE" ]; then
-    echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
-    exit 1
-fi
-LOCK_DIR=$(dirname "$LOCK_FILE")
-if [ -w "$LOCK_DIR" ]; then
-    if [ ! -e "$LOCK_FILE" ]; then
-        (umask 077; set -C; : > "$LOCK_FILE") 2>/dev/null || [ -e "$LOCK_FILE" ] || {
-            echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
-            exit 1
-        }
-    fi
-    if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
-        echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
-        exit 1
-    fi
-    exec 9<"$LOCK_FILE" || {
-        echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
-        exit 1
-    }
-    if ! flock -n 9; then
-        echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
-        exit 2
-    fi
-else
-    # Non-writable lock directory (e.g. /run as a non-root sudoer): keep the lock file
-    # root-owned 0600 and hold flock in a sudo helper synchronized over private FIFOs so
-    # the lock releases automatically when this script exits.
-    LOCK_HELPER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-dev-reload-lock.XXXXXX") || {
-        echo "cannot create lock helper directory; no reload attempted" >&2
-        exit 1
-    }
-    mkfifo -m 0600 "$LOCK_HELPER_DIR/ready" "$LOCK_HELPER_DIR/hold" || {
-        echo "cannot prepare lock helper pipes; no reload attempted" >&2
-        exit 1
-    }
-    exec 8<>"$LOCK_HELPER_DIR/hold"
-    LOCK_HOLD_OPEN=1
-    (
-        exec 8<&-
-        exec sudo sh -c '
-            umask 077
-            if [ -L "$1" ]; then printf "symlink\n"; exit 1; fi
-            if [ ! -e "$1" ]; then
-                (set -C; : > "$1") 2>/dev/null || [ -e "$1" ] || { printf "create\n"; exit 1; }
-            fi
-            if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
-            exec 9<"$1" || { printf "open\n"; exit 1; }
-            if ! flock -n 9; then printf "busy\n"; exit 2; fi
-            exec 7<"$2" || { printf "hold\n"; exit 1; }
-            printf "ok\n"
-            cat <&7 >/dev/null 2>&1
-        ' _ "$LOCK_FILE" "$LOCK_HELPER_DIR/hold"
-    ) > "$LOCK_HELPER_DIR/ready" &
-    LOCK_HELPER_PID=$!
-    IFS= read -r lock_status < "$LOCK_HELPER_DIR/ready" || lock_status=
-    LOCK_HELPER_READY=1
-    case "$lock_status" in
-    ok) ;;
-    busy)
-        echo "refusing: another dev_reload.sh is already running, or dual_gpu_parity.py ($LOCK_FILE)" >&2
-        exit 2
-        ;;
-    symlink)
-        echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
-        exit 1
-        ;;
-    notreg)
-        echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
-        exit 1
-        ;;
-    *)
-        echo "cannot acquire reload lock $LOCK_FILE; no reload attempted" >&2
-        exit 1
-        ;;
-    esac
-fi
 
 # The GPUs on nvidia_rs apart from the selected one, in every PCI domain.
 other_gpus() {
@@ -186,19 +94,6 @@ other_gpus() {
 # Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
 OTHERS=$(other_gpus)
 [ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
-# Under the lock too: its file has to be one of root that nobody else can open, and a command that outlived its run can
-# still use a GPU (open_lock() and child_lock() of gpu_binding.py).
-command -v python3 >/dev/null 2>&1 || {
-    echo "refusing: python3 is needed to check the lock, staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2
-    exit 1
-}
-probe_rc=0
-sudo python3 tools/take_host_lock.py --probe "$LOCK_FILE" || probe_rc=$?
-case "$probe_rc" in
-0) ;;
-2) echo "refusing: a command of an earlier run of the GPU tools is still there ($LOCK_FILE.child)" >&2; exit 2 ;;
-*) echo "refusing: cannot tell whether $LOCK_FILE is safe and no command of an earlier run is still there" >&2; exit 1 ;;
-esac
 
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds
@@ -539,7 +434,7 @@ holders() {
 
 rmmod_wait() {
     mod="$1"
-    sudo rmmod "$mod" 8>&- 9<&- &
+    (sudo rmmod "$mod"; exit $?) &  # sudo does not keep the lock, the shell around it does
     RMMOD=$!
     i=0
     while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
@@ -708,7 +603,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     stop_if_shared "unbind, rmmod or insmod"
     d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
     if [ -e "$d" ]; then
-        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
+        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; exit $? ) &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done

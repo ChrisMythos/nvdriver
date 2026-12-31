@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import errno
 import fcntl
 import hashlib
 import importlib.util
-import itertools
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zlib
@@ -214,11 +216,12 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(), lock_fault="",
                         hold_lock=False, lock_symlink=None,
-                        lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
+                        check_lock_mode=False, other_gpu=None, stuck=None,
                         selected_bound=False, late_gpu=None, helper="loaded",
                         helper_srcversion="HELPER", old_helper=None, late_srcversion=None,
                         failing_read=""):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
+        stuck is a command that sudo does not finish, and that nobody waits for.
 
         helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
         gets one when the core goes), "stuck" (rmmod fails without a claim), "unknown" (its count cannot be read),
@@ -231,7 +234,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
-            for tool in ("check_module_pair.py", "dma_retention.py", "take_host_lock.py"):
+            for tool in ("check_module_pair.py", "dma_retention.py", "with_host_lock.py"):
                 (tools / tool).symlink_to(REPO / "tools" / tool)
             bin_dir = root / "bin"
             bin_dir.mkdir()
@@ -365,11 +368,19 @@ class TestDevLoopScripts(unittest.TestCase):
             script.write_text(source)
             commands = {
                 "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
+                'lock="$TEST_ROOT/run/nv-rs-dev-reload.lock"\n'
+                'case "$2" in\n'
+                '*/take_host_lock.py) [ -n "$TEST_LOCK_FAULT" ] || exec python3 "$2" "$lock"\n'
+                '  exec python3 "$TEST_ROOT/fault.py" "$2" "$lock" ;;\n'
+                '*) ! flock -n "$lock" true || echo "$*" >> "$TEST_ROOT/unlocked" ;;\n'
+                'esac\n'
+                'case "$*" in "$TEST_STUCK"*)\n'
+                '  for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done  # like sudo\n'
+                '  echo $$ > "$TEST_ROOT/stuck"; exec /bin/sleep 100 ;;\n'
+                'esac\n'
                 'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
                 'case "$1" in\n'
                 'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
-                'sh) shift; exec /bin/sh "$@" ;;\n'
-                'python3) [ -z "$TEST_LOCK_FAULT" ] || { shift; exec python3 "$TEST_ROOT/fault.py" "$@"; }; exec "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
                 'h="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
@@ -440,6 +451,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
+                "sleep": '[ "$TEST_STUCK" != never ] || exec /bin/sleep "$@"\n',
                 # Read srcversion/vermagic embedded in fake .ko files (survives staging copies)
                 # and serve installed/DKMS candidates for modinfo -n.
                 "modinfo": 'if [ "$1" = -n ]; then\n'
@@ -477,7 +489,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 sysbin.mkdir()
                 hidden = set(hide_tools)
                 for util in (
-                    "sh", "basename", "dirname", "date", "flock", "mktemp", "mkfifo",
+                    "sh", "basename", "dirname", "date", "flock", "mktemp",
                     "cp", "rm", "mkdir", "cmp", "head", "od", "tr", "cat", "grep", "sed",
                     "sleep", "touch", "tail", "tee", "python3", "readelf",
                 ):
@@ -514,41 +526,41 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)), TEST_HELPER=helper,
                        TEST_FAILING_READ=failing_read,
                        TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
+                       TEST_STUCK=stuck or "never",
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             if late_srcversion is not None:
                 env["TEST_LATE_SRCVERSION"] = late_srcversion
             try:
-                if lock_symlink is None and (hold_lock or lock_readonly_dir):
+                if hold_lock:  # "child": the lock of a command that outlived its run. The others are what else is there
                     lock_path.touch()
-                    if lock_readonly_dir:
-                        lock_path.chmod(0o644)
-                    if hold_lock:  # "child": the lock of a command that outlived its run. The others are what else is there
-                        child = lock_path.with_name(lock_path.name + ".child")
-                        if hold_lock == "link":
-                            child.symlink_to(root / "driver.ko")
-                        elif hold_lock == "dangling":
-                            child.symlink_to("nonexistent-target")
-                        elif hold_lock == "fifo":
-                            os.mkfifo(child)
-                        else:
-                            child.touch()  # alone it says nothing
-                            if hold_lock != "free":
-                                lock_fd = os.open(child if hold_lock == "child" else lock_path, os.O_RDONLY)
-                                fcntl.flock(lock_fd, (fcntl.LOCK_SH if hold_lock == "child" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-                    if lock_readonly_dir:
-                        (root / "run").chmod(0o555)
-                proc = subprocess.run(
-                    ["sh", str(script), "driver.ko", *extra_args],
-                    check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
-                )
+                    lock_path.chmod(0o644)
+                    child = lock_path.with_name(lock_path.name + ".child")
+                    if hold_lock == "link":
+                        child.symlink_to(root / "driver.ko")
+                    elif hold_lock == "dangling":
+                        child.symlink_to("nonexistent-target")
+                    elif hold_lock == "fifo":
+                        os.mkfifo(child)
+                    else:
+                        child.touch()  # alone it says nothing
+                        if hold_lock != "free":
+                            lock_fd = os.open(child if hold_lock == "child" else lock_path, os.O_RDONLY)
+                            fcntl.flock(lock_fd, (fcntl.LOCK_EX if hold_lock is True else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                # Into files, because a stuck command keeps the output open.
+                with open(root / "stdout", "w+") as out, open(root / "stderr", "w+") as err:
+                    proc = subprocess.run(["sh", str(script), "driver.ko", *extra_args], check=False, env=env, stdout=out, stderr=err,
+                                          timeout=HANG_TIMEOUT)
+                proc.stdout, proc.stderr = (root / "stdout").read_text(), (root / "stderr").read_text()
+                if stuck:
+                    self.assert_locked_until_over(lock_path, root / "stuck")
             finally:
-                try:
-                    if lock_readonly_dir:
-                        (root / "run").chmod(0o755)
-                finally:
-                    if lock_fd is not None:
-                        os.close(lock_fd)
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                if (root / "stuck").exists():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(int((root / "stuck").read_text()), signal.SIGKILL)
+            self.assertFalse((root / "unlocked").exists(), "sudo ran a command without the lock")
             if check_lock_mode:
                 self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
                                  f"reload lock must be mode 0600, got {oct(lock_path.stat().st_mode)}")
@@ -558,11 +570,23 @@ class TestDevLoopScripts(unittest.TestCase):
                     fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     os.close(check_fd)
-            # Per-run staging and lock-helper temp directories must always be cleaned up on exit.
+            # The per-run staging directory must always be cleaned up on exit.
             self.assertEqual(list(tmp_dir.iterdir()), [],
                              f"temp dir leaked: {list(tmp_dir.iterdir())}")
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
+
+    def assert_locked_until_over(self, lock_path, pid_file):
+        with open(lock_path) as lock:
+            self.assertRaises(BlockingIOError, fcntl.flock, lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            give_up = time.monotonic() + 10
+            while True:
+                try:
+                    return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), give_up)
+                    time.sleep(0.01)
 
     def core_insmod_args(self, proc):
         """The arguments of the insmod of the core; the helper module goes in before it."""
@@ -947,10 +971,8 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
         # Missing ABI/ELF validator prerequisites must fail closed before teardown (readelf on
-        # and python3 with and without display modules). A missing flock must refuse too, because the
-        # reload could not be serialized.
+        # and python3 with and without display modules).
         for missing, opts in (
-            ("flock", {}),
             ("readelf", {}),
             ("readelf", {"display_status": 0}),
             ("python3", {}),
@@ -1076,15 +1098,11 @@ class TestDevLoopScripts(unittest.TestCase):
         proc, _ = self.exercise_reload(check_lock_mode=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        # Non-writable lock directory (modeling /run for a non-root sudoer) uses the sudo
-        # helper, tightens permissions to 0600, releases on exit, and still refuses contention.
-        proc, _ = self.exercise_reload(lock_readonly_dir=True, check_lock_mode=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        for readonly, (held, status, said) in itertools.product((True, False), (
-                (True, 2, "another dev_reload.sh is already running"), ("child", 2, "an earlier run of the GPU tools is still there"),
-                ("free", 0, ""), *((other, 1, "cannot tell whether") for other in ("link", "dangling", "fifo")))):
-            with self.subTest(readonly=readonly, held=held):
-                proc, calls = self.exercise_reload(lock_readonly_dir=readonly, hold_lock=held, persisted=status != 0)
+        # An old file gets mode 0600. A lock of somebody else is a refusal, also a shared one.
+        for held, status, said in (("free", 0, ""), *((other, 1, "or a command of such a run") for other in (True, "shared", "child")),
+                                   *((other, 1, "cannot take") for other in ("link", "dangling", "fifo"))):
+            with self.subTest(held=held):
+                proc, calls = self.exercise_reload(hold_lock=held, persisted=status != 0, check_lock_mode=status == 0)
                 self.assertEqual(proc.returncode, status, proc.stderr)
                 self.assertIn(said, proc.stderr)
                 if status == 0:
@@ -1093,11 +1111,11 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
                 self.assertEqual(calls, "")
 
-        for readonly, fault in itertools.product((True, False), ("owner", "mode")):
-            with self.subTest(readonly=readonly, fault=fault):
-                proc, calls = self.exercise_reload(lock_readonly_dir=readonly, lock_fault=fault, persisted=True)
+        for fault in ("owner", "mode"):
+            with self.subTest(fault=fault):
+                proc, calls = self.exercise_reload(lock_fault=fault, persisted=True)
                 self.assertEqual((proc.returncode, calls), (1, ""), proc.stderr)
-                self.assertIn("cannot tell whether", proc.stderr)
+                self.assertIn("cannot take", proc.stderr)
                 for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
 
@@ -1105,17 +1123,23 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(symlink_target=target):
                 proc, calls = self.exercise_reload(lock_symlink=target)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertIn("is a symlink", proc.stderr)
+                self.assertIn("cannot take", proc.stderr)
                 self.assertEqual(calls, "")
+
+    def test_dev_reload_leaves_the_lock_to_a_command_that_does_not_return(self):
+        for stuck, said in (("tee /", "unbind of 0000:01:00.0 has not returned"), ("rmmod nvidia_rs", "rmmod nvidia_rs has not returned")):
+            with self.subTest(stuck=stuck):
+                proc, _ = self.exercise_reload(selected_bound=stuck == "tee /", stuck=stuck)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(said, proc.stdout)
+                self.assertNotIn("sudo:insmod", proc.stderr)
 
     def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
         # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
-        for options, said in (({"hold_lock": True}, "another dev_reload.sh is already running"),
-                              ({}, "nvidia_rs is also bound to 0000:02:00.0"),
-                              ({"lock_readonly_dir": True}, "nvidia_rs is also bound to 0000:02:00.0")):
+        for options, status, said in (({"hold_lock": True}, 1, "or a command of such a run"), ({}, 2, "nvidia_rs is also bound to 0000:02:00.0")):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(other_gpu="0000:02:00.0", persisted=True, **options)
-                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.returncode, status, proc.stderr)
                 self.assertIn(said, proc.stdout + proc.stderr)
                 for action in ("unbind", "sudo:rmmod", "sudo:insmod"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
@@ -1493,17 +1517,16 @@ class TestDevLoopScripts(unittest.TestCase):
 class TestReloadFixtureCleanup(unittest.TestCase):
     # Keep the process-wide flock mock out of the concurrent TestDevLoopScripts suite.
     def test_failed_flock_closes_the_fixture_descriptor(self):
-        for readonly in (False, True):
-            failure = OSError("fixture lock failed")
-            with self.subTest(readonly=readonly), mock.patch.object(fcntl, "flock", side_effect=failure) as acquire:
-                with self.assertRaises(OSError) as raised:
-                    TestDevLoopScripts().exercise_reload(hold_lock=True, lock_readonly_dir=readonly)
-                self.assertIs(raised.exception, failure)
-                fd, flags = acquire.call_args.args
-                self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with self.assertRaises(OSError) as closed:
-                    os.fstat(fd)
-                self.assertEqual(closed.exception.errno, errno.EBADF)
+        failure = OSError("fixture lock failed")
+        with mock.patch.object(fcntl, "flock", side_effect=failure) as acquire:
+            with self.assertRaises(OSError) as raised:
+                TestDevLoopScripts().exercise_reload(hold_lock=True)
+            self.assertIs(raised.exception, failure)
+            fd, flags = acquire.call_args.args
+            self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(OSError) as closed:
+                os.fstat(fd)
+            self.assertEqual(closed.exception.errno, errno.EBADF)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):

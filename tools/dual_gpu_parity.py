@@ -22,29 +22,30 @@ Enforces all AGENTS.md safety rules:
 from __future__ import annotations
 
 import argparse
-import array
 import contextlib
 import json
 import os
 import re
 import select
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import NamedTuple
+from typing import IO, Callable, NamedTuple
 
 if __package__:
     from . import dma_retention
     from .gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
-                              dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+                              dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
 else:
     import dma_retention
     from gpu_binding import (HOST_LOCK, KILL_TIMEOUT, LOCK_MARKER, TAINT_DIE_BIT, TIMED_OUT, TIMEOUTS, dirty_marks,
-                             dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c)
+                             dirty_sentinel, kernel_health, no_interrupt, normalize_bdf, refuse_override, stops_like_ctrl_c, waiting_stops)
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
@@ -80,52 +81,85 @@ LOCK_BUSY = (f"ABORT: cannot lock {HOST_LOCK}: another tool that loads nvidia_rs
 
 
 SUDO_TIMEOUT = 600  # seconds for take_host_lock.py: sudo can ask for a password first
+FD_SIZE = struct.calcsize("i")  # of an open file in a message
 
 
-def receive_lock(sock: socket.socket) -> tuple[bool, list[int]]:
-    """Whether the message of take_host_lock.py is what it has to be, and all open files that came with it."""
-    data, records, flags, _ = sock.recvmsg(len(LOCK_MARKER) + 1, socket.CMSG_LEN(4), socket.MSG_CMSG_CLOEXEC)  # room for one
-    files = array.array("i")
-    for level, kind, content in records:
-        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
-            files.frombytes(content[:len(content) - len(content) % files.itemsize])
+def receive_lock(sock: socket.socket, files: list[int]) -> bool:
+    """Put all open files that came with the message of take_host_lock.py into `files`. Is it what it has to be?"""
+    data, records, flags, _ = sock.recvmsg(len(LOCK_MARKER) + 1, socket.CMSG_LEN(FD_SIZE), socket.MSG_CMSG_CLOEXEC)  # room for one
+    rights = [content for level, kind, content in records if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)]
+    for content in rights:  # each one at once, so that the caller can close it whatever fails next
+        for start in range(0, len(content) - FD_SIZE + 1, FD_SIZE):
+            files.append(int.from_bytes(content[start:start + FD_SIZE], sys.byteorder))
     cut = flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC)
-    return data == LOCK_MARKER and not cut and len(records) == len(files) == 1, list(files)
+    return data == LOCK_MARKER and not cut and len(records) == 1 and [len(content) for content in rights] == [FD_SIZE]
+
+
+def quietly(step: Callable, *arguments, **options) -> None:
+    """One step of a cleanup: its failure neither stops the next step nor replaces the exception that led here."""
+    with contextlib.suppress(Exception):
+        step(*arguments, **options)
+
+
+def show(said: IO[bytes]) -> None:
+    said.seek(0)
+    print(said.read().decode(errors="replace").strip(), file=sys.stderr)
+
+
+def fetch_lock(files: list[int], mask: set[signal.Signals]) -> bool:
+    """Let take_host_lock.py put the open lock file into `files`. True when it did that and nothing else.
+
+    For a no_interrupt() block. A stop signal ends the wait for sudo and is left waiting. `mask` is for sudo."""
+    helper, ends, complete = None, (), False
+    # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
+    said = tempfile.TemporaryFile()
+    try:
+        ends = ours, theirs = socket.socketpair()
+        helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)], stdin=theirs, stdout=said,
+                                  stderr=said, preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
+        theirs.close()
+        give_up = time.monotonic() + SUDO_TIMEOUT
+        while not select.select([ours], [], [], 0.1)[0]:
+            if waiting_stops():
+                return False
+            if time.monotonic() >= give_up:
+                raise TimeoutError(f"no answer after {SUDO_TIMEOUT} s")
+        right = receive_lock(ours, files)
+        ours.settimeout(KILL_TIMEOUT)
+        complete = helper.wait(timeout=KILL_TIMEOUT) == 0 and right and not ours.recv(1)  # and that was all
+    except TIMEOUTS as error:
+        print(error, file=sys.stderr)
+    finally:
+        for end in ends:  # take_host_lock.py cannot pass the lock on any more, and ends
+            quietly(end.close)
+        if helper is not None:  # nothing happens to one that is over
+            quietly(helper.kill)  # not allowed for a real sudo, which can end by itself now
+            quietly(helper.wait, timeout=KILL_TIMEOUT)
+        if not complete:
+            quietly(show, said)
+        quietly(said.close)
+    return complete
 
 
 def host_lock() -> int | None:
     """Take HOST_LOCK and return its open file, or None after the reason was printed.
 
     The file is only for root, so that no other user can hold it. take_host_lock.py opens and locks it and passes it on.
-    This process has the lock then, and so has each command of sh_to_end(): killing this tool does not free it meanwhile."""
-    helper, files = None, []
-    ours, theirs = socket.socketpair()
-    # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
-    with ours, theirs, tempfile.TemporaryFile("w+") as said:
-        try:
-            helper = subprocess.Popen(["sudo", "python3", str(ROOT / "tools/take_host_lock.py"), str(HOST_LOCK)],
-                                      stdin=theirs, stdout=said, stderr=said)
-            theirs.close()
-            if not select.select([ours], [], [], SUDO_TIMEOUT)[0]:
-                raise TimeoutError(f"no answer after {SUDO_TIMEOUT} s")
-            with no_interrupt():  # until `files` has all that came
-                complete, files = receive_lock(ours)
-            ours.settimeout(KILL_TIMEOUT)
-            if helper.wait(timeout=KILL_TIMEOUT) == 0 and complete and not ours.recv(1):  # and that was all
-                os.set_inheritable(files[0], True)
-                return files.pop()
-        except TIMEOUTS as error:
-            print(error, file=sys.stderr)
-        finally:
-            for file in files:
-                os.close(file)
-            ours.close()  # take_host_lock.py cannot pass the lock on any more, and ends
-            if helper is not None and helper.poll() is None:
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    helper.kill()
-                    helper.wait(timeout=KILL_TIMEOUT)
-        said.seek(0)
-        print(said.read().strip(), file=sys.stderr)
+    This process has the lock then, and so has each command of sh_to_end(): killing this tool does not free it meanwhile.
+    A stop signal has its effect after the cleanup here, whatever the caller does with it."""
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        print("SIGCHLD is ignored here, so a command that fails would look like one that worked", file=sys.stderr)
+        return None
+    files = []
+    try:
+        with no_interrupt() as mask:
+            complete = fetch_lock(files, mask)
+        if complete:
+            os.set_inheritable(files[0], True)
+            return files.pop()
+    finally:
+        for file in files:
+            quietly(os.close, file)
     return None
 
 

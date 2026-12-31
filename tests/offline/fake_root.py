@@ -8,3 +8,8 @@ def fstat(handle):
     found = _fstat(handle)
     owner = os.geteuid() if found.st_uid == os.getuid() else found.st_uid
     return os.stat_result((*found[:4], owner, *found[5:]))
+
+
+def install():
+    """For a whole process."""
+    os.fstat, os.geteuid = fstat, lambda: 0

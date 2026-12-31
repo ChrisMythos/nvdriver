@@ -288,10 +288,10 @@ def lock_host(restore=()):
 
 @contextlib.contextmanager
 def no_interrupt():
-    """Ctrl-C, SIGTERM and SIGHUP wait until the block is over."""
+    """Ctrl-C, SIGTERM and SIGHUP wait until the block is over. It gets the signal mask from before."""
     before = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
-        yield
+        yield before
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, before)  # One that waited arrives here.
 
