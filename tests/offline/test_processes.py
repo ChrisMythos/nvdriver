@@ -119,30 +119,73 @@ class StandInTests(unittest.TestCase):
         self.addCleanup(processes.end_group, run)
         return run
 
-    def test_it_is_known_before_it_is_apart(self):
-        for apart in (0, 1):
-            with self.subTest(apart=apart):
-                run = self.start(apart)
-                processes.wait_until((self.root / "stuck.ready").exists)
-                pid = int((self.root / "stuck").read_text())
-                self.assertEqual(os.getsid(pid) == pid, bool(apart))
-                self.assertTrue(processes.end_by_pid_file(self.root / "stuck", self.root))
-                self.assertEqual(run.wait(10), 128 + signal.SIGKILL)
-                (self.root / "stuck.ready").unlink()
+    # One method for each case: each one has a directory of its own, and its cleanup is over before the next case.
+    def check_known(self, apart):
+        run = self.start(apart)
+        processes.wait_until((self.root / "stuck.ready").exists)
+        pid = int((self.root / "stuck").read_text())
+        self.assertEqual(os.getsid(pid) == pid, bool(apart))
+        self.assertTrue(processes.end_by_pid_file(self.root / "stuck", self.root))
+        self.assertEqual(run.wait(10), 128 + signal.SIGKILL)
 
-    def test_without_its_own_pid_on_record_it_does_not_stay(self):
+    def test_it_is_known_in_the_session_of_the_test(self):
+        self.check_known(0)
+
+    def test_it_is_known_before_it_is_apart(self):
+        self.check_known(1)
+
+    def wait_for_end(self, run):
+        return run.wait(10)
+
+    def check_refusal(self, mv, left):
+        """With this mv, `left` is in root/stuck, None for no file. That is not the PID of the stand-in."""
         # The record of this setsid is for the cleanup: it does not need the file that is missing here.
         self.replace("setsid", 'echo $$ > "$TEST_ROOT/setsid.pid"; exec /usr/bin/setsid "$@"')
-        for body, left in (("exit 1", None), ('/bin/rm "$1"; exit 1', None), ('/bin/rm "$1"; exit 0', None), ('/bin/rm "$1"; echo 1 > "$2"', "1\n")):
-            with self.subTest(body=body):
-                self.replace("mv", body)
-                run = self.start(1)
-                self.assertEqual(run.wait(10), 1)
-                record = self.root / "stuck"
-                self.assertEqual(record.read_text() if record.exists() else None, left)
-                self.assertFalse((self.root / "setsid.pid").exists())
-                self.assertFalse((self.root / "stuck.ready").exists())
-                record.unlink(missing_ok=True)
+        self.replace("mv", mv)
+        self.assertEqual(self.wait_for_end(self.start(1)), 1)
+        record = self.root / "stuck"
+        self.assertEqual(record.read_text() if record.exists() else None, left)
+        self.assertFalse((self.root / "setsid.pid").exists())
+        self.assertFalse((self.root / "stuck.ready").exists())
+        record.unlink(missing_ok=True)
+
+    def test_mv_that_fails_ends_it(self):
+        self.check_refusal("exit 1", None)
+
+    def test_mv_that_fails_and_loses_the_file_ends_it(self):
+        self.check_refusal('/bin/rm "$1"; exit 1', None)
+
+    def test_mv_that_loses_the_file_ends_it(self):
+        self.check_refusal('/bin/rm "$1"; exit 0', None)
+
+    def test_mv_that_leaves_another_pid_ends_it(self):
+        self.check_refusal('/bin/rm "$1"; echo 1 > "$2"', "1\n")
+
+    def test_each_case_that_fails_ends_what_it_left(self):
+        pids, end = [], processes.end_by_pid_file
+
+        class Unguarded(StandInTests):
+            def setUp(self):
+                super().setUp()
+                script = self.root / "stand-in"
+                lines = script.read_text().splitlines(keepends=True)
+                script.write_text("".join(line for line in lines if "read -r noted" not in line))
+
+            def wait_for_end(self, _run):
+                processes.wait_until((self.root / "stuck.ready").exists)
+                self.fail("it goes on")
+
+        def noted(path, root):
+            if path.name == "setsid.pid":
+                pids.append(int(path.read_text()))
+                self.assertTrue(processes.is_pid_running(pids[-1]))
+            return end(path, root)
+        cases = unittest.TestSuite(Unguarded(name) for name in ("test_mv_that_loses_the_file_ends_it", "test_mv_that_leaves_another_pid_ends_it"))
+        with mock.patch.object(processes, "end_by_pid_file", noted):
+            result = cases.run(unittest.TestResult())
+        # The cleanup of the PID 1 in root/stuck can fail before that, as a denied look at a process of root.
+        self.assertEqual((len(result.failures), len(set(pids))), (2, 2), result.errors)
+        self.assertEqual([processes.is_pid_running(pid) for pid in pids], [False, False])
 
     def test_cleanup_ends_the_group_first_and_then_what_left_it(self):
         order, real = [], processes.end_group
