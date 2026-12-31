@@ -62,6 +62,7 @@ def write_stand_in(path: Path, root: Path) -> None:
     path.write_text(f"""#!/bin/sh
 if [ "$1" != apart ]; then
     echo $$ > '{root}/stuck.new' && mv '{root}/stuck.new' '{root}/stuck' || exit 1
+    read -r noted < '{root}/stuck' && [ "$noted" = $$ ] || exit 1
     [ "$TEST_APART" != 1 ] || exec setsid "$0" apart
 fi
 : > '{root}/stuck.ready' && exec /bin/sleep 100
@@ -122,8 +123,14 @@ def wait_unreaped(run: subprocess.Popen, timeout: float) -> None:
         os.close(process)
 
 
+def start_group(command: list[str], **options) -> subprocess.Popen:
+    """Start the command as the leader of a session of its own, for signal_group() and end_group()."""
+    _process_group.require_default_sigchld("start_group")
+    return subprocess.Popen(command, start_new_session=True, **options)
+
+
 def signal_group(run: subprocess.Popen, signum: int) -> None:
-    """For a `run` with a session of its own. Only while it is not reaped, else its number can be that of another group."""
+    """For a `run` of start_group(). Only while it is not reaped, else its number can be that of another group."""
     if not _process_group._owns_group(run, None):
         raise AssertionError(f"{run.args} is not there any more")
     os.killpg(run.pid, signum)

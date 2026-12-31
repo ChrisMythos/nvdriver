@@ -42,6 +42,13 @@ def sandboxed_paths(source: str, root: Path, paths: re.Pattern[str]) -> str:
     return paths.sub(lambda m: f"{root}{m.group(0)}", source)
 
 
+def install_reload(root: Path) -> Path:
+    """tools/dev_reload.sh and the scripts of its own that it needs, with the host paths moved under the fixture root."""
+    for name in ("dev_reload.sh", "dev_reload_device.sh", "dev_reload_locked.sh"):
+        (root / "tools" / name).write_text(sandboxed_paths((REPO / "tools" / name).read_text(), root, RELOAD_HOST_PATHS))
+    return root / "tools/dev_reload.sh"
+
+
 def sandboxed_bind_script(root: Path) -> str:
     """tools/bind_dev_nodes.sh with its fixed host paths moved under the fixture root.
 
@@ -202,9 +209,7 @@ class TestDevLoopScripts(unittest.TestCase):
             for path in ("sys/bus/pci/devices", "tools", "bin"):
                 (root / path).mkdir(parents=True)
             (root / "tools/with_host_lock.py").symlink_to(REPO / "tools/with_host_lock.py")
-            script = root / "tools/dev_reload.sh"
-            for name in ("dev_reload.sh", "dev_reload_device.sh"):
-                (root / "tools" / name).write_text(sandboxed_paths((REPO / "tools" / name).read_text(), root, RELOAD_HOST_PATHS))
+            script = install_reload(root)
             (root / "bin/sudo").write_text(f"#!/bin/sh\necho \"$*\" >> '{root}/sudo-ran'\nexit 97\n")
             (root / "bin/sudo").chmod(0o755)
             for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
@@ -361,10 +366,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  touch "$TEST_ROOT/pre_seen"\n'
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
-            script = tools / "dev_reload.sh"
-            for name in ("dev_reload.sh", "dev_reload_device.sh"):
-                (tools / name).write_text(sandboxed_paths((REPO / "tools" / name).read_text(), root, RELOAD_HOST_PATHS))
-            source = sandboxed_paths((REPO / "tools/dev_reload_locked.sh").read_text(), root, RELOAD_HOST_PATHS)
+            script = install_reload(root)
+            source = (tools / "dev_reload_locked.sh").read_text()
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -566,8 +569,6 @@ class TestDevLoopScripts(unittest.TestCase):
             if late_srcversion is not None:
                 env["TEST_LATE_SRCVERSION"] = late_srcversion
             inherited_fd = None
-            if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
-                raise RuntimeError("with SIGCHLD ignored the kernel reaps the script, and nothing keeps its process group")
             try:
                 if inherited:
                     if inherited == "link":
@@ -595,9 +596,8 @@ class TestDevLoopScripts(unittest.TestCase):
                             fcntl.flock(lock_fd, (fcntl.LOCK_EX if hold_lock is True else fcntl.LOCK_SH) | fcntl.LOCK_NB)
                 # Into files, because a stuck command keeps the output open.
                 with open(root / "stdout", "w+") as out, open(root / "stderr", "w+") as err:
-                    run = subprocess.Popen([sys.executable, stop_signals.__file__, "sh", str(script), *lead, "driver.ko", *extra_args],
-                                           env=env, stdout=out, stderr=err, start_new_session=True,
-                                           pass_fds=[] if inherited_fd is None else [inherited_fd])
+                    run = processes.start_group([sys.executable, stop_signals.__file__, "sh", str(script), *lead, "driver.ko", *extra_args],
+                                                env=env, stdout=out, stderr=err, pass_fds=[] if inherited_fd is None else [inherited_fd])
                     was_over = False
                     try:
                         if stop:
@@ -1603,7 +1603,7 @@ class TestDevLoopScripts(unittest.TestCase):
 
 class TestReloadFixtureCleanup(unittest.TestCase):
     # Keep these process-wide mocks out of the concurrent TestDevLoopScripts suite.
-    def test_ignored_sigchld_starts_nothing(self):
+    def test_other_disposition_of_sigchld_starts_nothing(self):
         with (mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), mock.patch.object(subprocess, "Popen") as start,
               mock.patch.object(os, "killpg") as kill, self.assertRaisesRegex(RuntimeError, "SIGCHLD")):
             TestDevLoopScripts().exercise_reload()

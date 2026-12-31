@@ -111,10 +111,12 @@ class StandInTests(unittest.TestCase):
 
     def start(self, apart):
         # Behind a shell, as in the tests that use it: a leader of a group would get another PID from setsid.
-        run = subprocess.Popen(["/bin/sh", "-c", f"'{self.root}/stand-in'; exit $?"], start_new_session=True,
-                               env={"TEST_ROOT": str(self.root), "TEST_APART": str(apart), "PATH": f"{self.root}/bin:{os.defpath}"})
-        self.addCleanup(processes.end_group, run)
+        run = processes.start_group(["/bin/sh", "-c", f"'{self.root}/stand-in'; exit $?"],
+                                    env={"TEST_ROOT": str(self.root), "TEST_APART": str(apart), "PATH": f"{self.root}/bin:{os.defpath}"})
+        # The last one runs first: after the group is over, nothing can leave it any more. Each one runs whatever the others do.
+        self.addCleanup(processes.end_by_pid_file, self.root / "setsid.pid", self.root)
         self.addCleanup(processes.end_by_pid_file, self.root / "stuck", self.root)
+        self.addCleanup(processes.end_group, run)
         return run
 
     def test_it_is_known_before_it_is_apart(self):
@@ -128,12 +130,35 @@ class StandInTests(unittest.TestCase):
                 self.assertEqual(run.wait(10), 128 + signal.SIGKILL)
                 (self.root / "stuck.ready").unlink()
 
-    def test_without_a_pid_file_it_does_not_stay(self):
-        for name, body in (("mv", "exit 1"), ("mv", "exec /bin/rm -r '{0}'/stuck.new '{0}'/missing")):
+    def test_without_its_own_pid_on_record_it_does_not_stay(self):
+        # The record of this setsid is for the cleanup: it does not need the file that is missing here.
+        self.replace("setsid", 'echo $$ > "$TEST_ROOT/setsid.pid"; exec /usr/bin/setsid "$@"')
+        for body, left in (("exit 1", None), ('/bin/rm "$1"; exit 1', None), ('/bin/rm "$1"; exit 0', None), ('/bin/rm "$1"; echo 1 > "$2"', "1\n")):
             with self.subTest(body=body):
-                self.replace(name, body.format(self.root))
-                self.assertEqual(self.start(1).wait(10), 1)
+                self.replace("mv", body)
+                run = self.start(1)
+                self.assertEqual(run.wait(10), 1)
+                record = self.root / "stuck"
+                self.assertEqual(record.read_text() if record.exists() else None, left)
+                self.assertFalse((self.root / "setsid.pid").exists())
                 self.assertFalse((self.root / "stuck.ready").exists())
+                record.unlink(missing_ok=True)
+
+    def test_cleanup_ends_the_group_first_and_then_what_left_it(self):
+        order, real = [], processes.end_group
+
+        class Case(StandInTests):
+            def runTest(self):
+                self.start(0)
+
+        def fails(run):
+            order.append("group")
+            real(run)
+            raise OSError("no such group")
+        with (mock.patch.object(processes, "end_group", fails),
+              mock.patch.object(processes, "end_by_pid_file", lambda path, _root: order.append(path.name))):
+            result = Case().run()
+        self.assertEqual((order, len(result.errors)), (["group", "stuck", "setsid.pid"], 1))
 
     def test_one_that_stalls_after_it_is_apart_can_be_ended(self):
         self.replace("setsid", "exec /usr/bin/setsid /bin/sh -c ': > \"$TEST_ROOT/stalled\"; exec /bin/sleep 100'")
@@ -145,23 +170,49 @@ class StandInTests(unittest.TestCase):
 
 
 class GroupTests(unittest.TestCase):
+    def test_other_disposition_of_sigchld_starts_nothing(self):
+        for disposition in (signal.SIG_IGN, lambda *_: None):
+            with (self.subTest(disposition=disposition), mock.patch.object(signal, "getsignal", return_value=disposition),
+                  mock.patch.object(subprocess, "Popen") as start, self.assertRaisesRegex(RuntimeError, "requires the default SIGCHLD")):
+                processes.start_group(["/bin/true"])
+            start.assert_not_called()
+
     def test_group_that_is_not_ours_any_more_gets_no_signal(self):
         for reap in (lambda run: run.wait(10), lambda run: os.waitpid(run.pid, 0)):  # by its object, and by somebody else
-            run = subprocess.Popen(["/bin/true"], start_new_session=True)
+            run = processes.start_group(["/bin/true"])
             reap(run)
             with self.subTest(known=run.returncode is not None), mock.patch.object(os, "killpg") as kill:
                 self.assertRaises(AssertionError, processes.signal_group, run, signal.SIGTERM)
                 processes.end_group(run)
                 kill.assert_not_called()
 
+    def command_without_its_leader(self, pid_file):
+        """Start a command whose leader ends before it, look at it, and end it. Returns the exit status of the leader."""
+        run = processes.start_group(["/bin/sh", "-c", '/bin/sleep 100 & echo $! > "$0.new"; mv "$0.new" "$0"', str(pid_file)])
+        try:
+            processes.wait_unreaped(run, 10)
+            self.assertTrue(processes.is_pid_running(int(pid_file.read_text())))
+        finally:
+            processes.end_group(run)
+        return run.returncode
+
     def test_group_outlives_its_leader_until_it_is_ended(self):
         with tempfile.TemporaryDirectory() as td:
-            run = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 100 & echo $! > pid"], cwd=td, start_new_session=True)
-            processes.wait_unreaped(run, 10)
-            pid = int(Path(td, "pid").read_text())
-            self.assertTrue(processes.is_pid_running(pid))
-            processes.end_group(run)
-            self.assertEqual((run.returncode, processes.wait_pid_gone(pid)), (0, True))
+            pid_file = Path(td, "pid")
+            self.assertEqual(self.command_without_its_leader(pid_file), 0)
+            self.assertTrue(processes.wait_pid_gone(int(pid_file.read_text())))
+
+    def test_failure_of_the_first_wait_leaves_no_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            pid_file, failure = Path(td, "pid"), OSError(errno.EMFILE, "Too many open files")
+
+            def fails(_run, _timeout):
+                processes.wait_until(pid_file.exists)  # else there is no command yet
+                raise failure
+            with mock.patch.object(processes, "wait_unreaped", fails), self.assertRaises(OSError) as raised:
+                self.command_without_its_leader(pid_file)
+            self.assertIs(raised.exception, failure)
+            self.assertTrue(processes.wait_pid_gone(int(pid_file.read_text())))
 
 
 if __name__ == "__main__":
