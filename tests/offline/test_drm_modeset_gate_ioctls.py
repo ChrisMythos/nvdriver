@@ -33,6 +33,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(Path(__file__).resolve().parent)]
 from check_drm_ioctl_abi import extract_rs_drm_uapi_section
 from test_drm_master_lifecycle import DRM_SOURCE, cc_cmd, extract_function, run_probe
+from test_modeset_dp_dpms import extract_defines
+
+SURFACE_VALID_H = ROOT / "kernel-open/nvidia-modeset/nv_rs_surface_valid.h"
 
 FUNCTIONS = (
     "static inline struct nv_rs_drm_device *to_nv_drm_dev(",
@@ -161,6 +164,11 @@ struct nv_rs_kms_memory {
     bool bar1_suspended;
     struct mutex bar1_lock;
     u8 compressible;
+    u8 block_linear;
+    u8 has_surface_params;
+    u32 surface_layout;
+    u32 log2_gobs_per_block_y;
+    u32 pitch_in_blocks;
 };
 struct nv_rs_kms_semsurf { int dummy; };
 struct nv_rs_kms_gpu_caps {
@@ -644,7 +652,9 @@ class DrmModesetGateIoctlsTest(unittest.TestCase):
     def test_modeset_zero_ioctl_gates_match_stock_580(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
         driver = "\n".join(extract_function(source, name) for name in FUNCTIONS)
-        code = STUBS + extract_rs_drm_uapi_section(source) + HARNESS.replace("@DRIVER@", driver)
+        layouts = extract_defines(SURFACE_VALID_H.read_text(encoding="utf-8"), ("#define NV_RS_SURFACE_LAYOUT_",))
+        uapi = extract_rs_drm_uapi_section(source)
+        code = STUBS + layouts + "\n" + uapi + HARNESS.replace("@DRIVER@", driver)
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "drm_modeset_gate_ioctls"
             Path(tmp, "test.c").write_text(code, encoding="utf-8")
