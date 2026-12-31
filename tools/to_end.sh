@@ -1,4 +1,4 @@
-# For the scripts that run under tools/with_host_lock.py: dev_reload.sh and run_stage8b_locked.sh read this file.
+# For the scripts that run under tools/with_host_lock.py: dev_reload_locked.sh and run_stage8b_locked.sh read this file.
 
 # Runs a command or function that a signal must not end, also one to the whole process group. "exit" makes the subshell
 # stay until the command is over: sudo closes the descriptor that holds the lock, the subshell keeps it open, also when

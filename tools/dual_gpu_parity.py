@@ -153,6 +153,14 @@ def fetch_lock(files: list[int], mask: set[signal.Signals], said: IO[bytes]) -> 
             quietly(helper.wait, timeout=KILL_TIMEOUT)
 
 
+def give_up_lock(files: list[int], said: IO[bytes]) -> None:
+    """Close all files that came, and show what sudo said."""
+    for file in files:
+        if file != NO_FILE:
+            quietly(os.close, file)
+    quietly(show, said)
+
+
 def host_lock() -> int | None:
     """Take HOST_LOCK and return its open file, or None after the reason was printed.
 
@@ -162,28 +170,26 @@ def host_lock() -> int | None:
     if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
         quietly(print, "SIGCHLD is ignored here, so a command that fails would look like one that worked", file=sys.stderr)
         return None
-    lock = None
+    lock, files = None, [NO_FILE]
+    # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
+    said = tempfile.TemporaryFile()
     try:
         with no_interrupt() as mask:
-            files = [NO_FILE]
-            # Not our output: a sudo that hangs can go on after us, and whoever reads our output would wait for its end.
-            said = tempfile.TemporaryFile()
             try:
-                if fetch_lock(files, mask, said) and not waiting_stops():
+                if fetch_lock(files, mask, said):
                     os.set_inheritable(files[0], True)
-                    lock, files[0] = files[0], NO_FILE
+                    if not waiting_stops():  # the last look: one that comes later ends this process, or the except below
+                        lock = files[0]
             finally:
-                for file in files:
-                    if file != NO_FILE:
-                        quietly(os.close, file)
                 if lock is None:
-                    quietly(show, said)
-                quietly(said.close)
+                    give_up_lock(files, said)
         return lock
-    except BaseException:  # a stop signal that came after the last look
+    except BaseException:
         if lock is not None:
-            quietly(os.close, lock)
+            give_up_lock(files, said)
         raise
+    finally:
+        quietly(said.close)
 
 
 def pci_device_id(bdf: str) -> str | None:

@@ -1,8 +1,10 @@
 """For tests that wait for processes which are not their own children. A zombie is over, too."""
 import contextlib
+import errno
 import os
 import select
 import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -52,25 +54,61 @@ def wait_until(check, timeout: float = 10.0) -> None:
         time.sleep(0.01)
 
 
+def write_stand_in(path: Path, root: Path) -> None:
+    """A command that goes on for longer than a test, with its PID in root/stuck."""
+    path.write_text(f"#!/bin/sh\necho $$ > '{root}/stuck.new'; mv '{root}/stuck.new' '{root}/stuck'; exec /bin/sleep 100\n")
+    path.chmod(0o755)
+
+
+def is_over(process: int, timeout: float = 0) -> bool:
+    """Whether the process of this pidfd ends within the time. It is not reaped by that."""
+    return bool(select.select([process], [], [], timeout)[0])
+
+
 def end_by_pid_file(path: Path, root: Path) -> bool:
     """SIGKILL the process that wrote its PID into `path`, and wait for its end. False when it was over already.
 
-    Only one that has the temporary directory `root` of the test in its environment: the PID can be that of another
-    process by now. What is looked at and what gets the signal is the same one, by its pidfd."""
+    Only one that has the entry TEST_ROOT=`root` in its environment: the PID can be that of another process by now. What
+    is looked at and what gets the signal is the same one, by its pidfd. `path` is gone then, so nothing looks again."""
     try:
-        process = os.pidfd_open(int(path.read_text()))
-    except (FileNotFoundError, ProcessLookupError):
+        pid = int(path.read_text())
+    except FileNotFoundError:
         return False
+    if pid <= 0:
+        raise ValueError(f"{path} has no PID, but {pid}")
+    ended = False
     try:
+        process = os.pidfd_open(pid)
+    except OSError as error:
+        if error.errno not in (errno.ESRCH, errno.EINVAL):  # EINVAL: only a session or group has that number still
+            raise
+    else:
         try:
-            if os.fsencode(root) not in Path(f"/proc/{int(path.read_text())}/environ").read_bytes():
-                return False
-            signal.pidfd_send_signal(process, signal.SIGKILL)
-        except (FileNotFoundError, PermissionError, ProcessLookupError):
-            return False
-        if not select.select([process], [], [], 10)[0]:
-            raise AssertionError(f"the process of {path} does not end")
-        return True
+            environ, give_up = Path(f"/proc/{pid}/environ"), time.monotonic() + 1
+            while not (entries := environ.read_bytes()) and time.monotonic() < give_up and not is_over(process, 0.01):
+                pass  # it is empty for a moment during an exec
+            if os.fsencode(f"TEST_ROOT={root}") in entries.split(b"\0"):
+                signal.pidfd_send_signal(process, signal.SIGKILL)
+                if not is_over(process, 10):
+                    raise AssertionError(f"the process of {path} does not end")
+                ended = True
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except PermissionError:  # so for a zombie, and for a process of somebody else
+            if not is_over(process):
+                raise
+        finally:
+            os.close(process)
+    path.unlink()
+    return ended
+
+
+def wait_unreaped(run: subprocess.Popen, timeout: float) -> None:
+    """Wait for the end of `run`. Its PID and its process group stay its own until somebody calls run.wait()."""
+    process = os.pidfd_open(run.pid)
+    try:
+        if not is_over(process, timeout):
+            raise subprocess.TimeoutExpired(run.args, timeout)
     finally:
         os.close(process)
 

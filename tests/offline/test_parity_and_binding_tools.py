@@ -701,12 +701,6 @@ class DualGpuParityTests(unittest.TestCase):
                   "gpu_binding.KILL_TIMEOUT, bounded = 0.2, gpu_binding.run_bounded\n"
                   "gpu_binding.run_bounded = lambda command, timeout, **options: bounded(command, 0.2, **options)\n")
 
-    @staticmethod
-    def leave_stuck(root: Path, name: str) -> None:
-        """A command NAME that goes on for longer than a test, with its PID in root/stuck."""
-        (root / name).write_text(f"#!/bin/sh\necho $$ > '{root}/stuck.new'; mv '{root}/stuck.new' '{root}/stuck'; exec sleep 100\n")
-        (root / name).chmod(0o755)
-
     WRAPPERS = ("dual_gpu_parity", "with_host_lock")
 
     def start_wrapper(self, wrapper: str, root: Path, command: str, code: str = "") -> subprocess.Popen:
@@ -717,7 +711,7 @@ class DualGpuParityTests(unittest.TestCase):
                      "    done = dual_gpu_parity.sh_to_end(sys.argv[2], check=False)\nprint(done.stderr)\nsys.exit(done.returncode)\n")
         else:
             code += "import runpy\nsys.argv = ['', 'sh', '-c', f'{sys.argv[2]}; exit $?']\nrunpy.run_module('with_host_lock', run_name='__main__')\n"
-        return self.start_tool(code, str(root), command, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+        return self.start_tool(code, str(root), command, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TEST_ROOT": str(root)},
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     @staticmethod
@@ -736,7 +730,7 @@ class DualGpuParityTests(unittest.TestCase):
             with self.subTest(tool=tool), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 self.fake_sudo(td)
-                self.leave_stuck(root, "nvidia-smi")
+                processes.write_stand_in(root / "nvidia-smi", root)
                 for path in ("devices", "drivers/nvidia", "drivers/nvidia_rs"):
                     (root / path).mkdir(parents=True)
                 (root / "devices" / bdf).mkdir()
@@ -823,13 +817,11 @@ sys.exit(mode == "fails")
         (root / "sudo").write_text(self.BAD_SUDO.format(python=sys.executable, tools=str(ROOT / "tools"), mode=str(root / "mode")))
         (root / "sudo").chmod(0o755)
 
-    def assert_sudo_is_over(self, root: Path, orphan: bool = False) -> None:
-        """It is reaped, too, but for an orphan: that is up to process 1."""
+    def assert_sudo_is_over(self, root: Path) -> None:
+        """And reaped."""
         pid = int((root / "mode.pid").read_text())
-        if orphan:
-            self.assertTrue(processes.wait_pid_gone(pid))
-        else:
-            self.assertFalse(Path("/proc", str(pid)).exists())
+        self.assertFalse(Path("/proc", str(pid)).exists())
+        (root / "mode.pid").unlink()  # for end_run()
         with mock.patch.object(gpu_binding, "HOST_LOCK", root / "lock"):
             os.close(gpu_binding.lock_host())
 
@@ -991,6 +983,12 @@ sys.exit(mode == "fails")
     # All is well with the hand-over, but a stop has come before its end.
     STOP_AT_END = ("import os\nreceive = dual_gpu_parity.receive_lock\n"
                    "def stopped(*arguments):\n    os.kill(os.getpid(), signal.{stop})\n    return receive(*arguments)\ndual_gpu_parity.receive_lock = stopped\n")
+    # The same just before the last look, or right after it.
+    STOP_AT_LOOK = ("import os\nset_inheritable, ready = os.set_inheritable, []\n"
+                    "def stopped(*arguments):\n    set_inheritable(*arguments)\n    ready.append(1)\n    os.kill(os.getpid(), signal.{stop})\nos.set_inheritable = stopped\n")
+    STOP_AFTER_LOOK = ("import os\nset_inheritable, ready, look = os.set_inheritable, [], dual_gpu_parity.waiting_stops\n"
+                       "def noted(*arguments):\n    set_inheritable(*arguments)\n    ready.append(1)\nos.set_inheritable = noted\n"
+                       "def stopped():\n    found = look()\n    if ready:\n        os.kill(os.getpid(), signal.{stop})\n    return found\ndual_gpu_parity.waiting_stops = stopped\n")
     # Another one comes during the cleanup.
     STOP_AGAIN = ("import os, subprocess\nkill = subprocess.Popen.kill\n"
                   "def again(process):\n    os.kill(os.getpid(), signal.{stop})\n    kill(process)\nsubprocess.Popen.kill = again\n")
@@ -1001,7 +999,7 @@ sys.exit(mode == "fails")
         cases = [(mode, stop, "") for mode in ("hangs before", "hangs after") for stop in gpu_binding.STOP_SIGNALS]
         cases += [("hangs before", signal.SIGTERM, code) for code in (self.STOP_AT_START, self.STOP_AGAIN, self.NO_KILL)]
         cases += [("hangs before", signal.SIGINT, self.STOP_AGAIN + self.STOP_AT_START)]
-        cases += [("good", stop, self.STOP_AT_END) for stop in (signal.SIGINT, signal.SIGTERM)]
+        cases += [("good", stop, code) for code in (self.STOP_AT_END, self.STOP_AT_LOOK, self.STOP_AFTER_LOOK) for stop in (signal.SIGINT, signal.SIGTERM)]
         for wrapper, (mode, stop, code) in itertools.product(self.WRAPPERS, cases):
             with self.subTest(wrapper=wrapper, mode=mode, stop=stop.name, code=code), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1014,12 +1012,15 @@ sys.exit(mode == "fails")
                     text, _ = tool.communicate(timeout=30)
                     self.assertEqual(tool.returncode, -stop if wrapper == "with_host_lock" else -signal.SIGINT, text)
                     self.assertFalse((root / "ran").exists())
-                    if mode == "good":
+                    # with_host_lock.py leaves SIGTERM as it is, so after the last look that one ends it at once.
+                    if mode == "good" and (wrapper, stop, code) != ("with_host_lock", signal.SIGTERM, self.STOP_AFTER_LOOK):
                         self.assertIn("said by sudo", text)
                     if code == self.NO_KILL:
                         self.assertTrue(processes.end_by_pid_file(root / "mode.pid", root))
-                    if (root / "mode.pid").exists():
-                        self.assert_sudo_is_over(root, orphan=code == self.NO_KILL)
+                    elif (root / "mode.pid").exists():
+                        self.assert_sudo_is_over(root)
+                    with mock.patch.object(gpu_binding, "HOST_LOCK", root / "lock"):
+                        self.assertTrue(processes.lock_is_free(gpu_binding))
                 finally:
                     self.end_run(tool, root, "mode.pid")
 
@@ -1115,18 +1116,21 @@ sys.exit(mode == "fails")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self.fake_sudo(td)
-            self.leave_stuck(root, "ps")
+            processes.write_stand_in(root / "ps", root)
             (root / "source.c").touch()
             (root / "suite").write_text(f"#!/bin/sh\ntouch '{root}/ran'\n")
             (root / "suite").chmod(0o755)
-            done = subprocess.run([sys.executable, "-c", f"import sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n{self.UNKILLABLE}"
-                                   "import dual_gpu_parity as tool\nroot = pathlib.Path(sys.argv.pop(1))\ntool.HOST_LOCK, tool.OUT_DIR = root / 'lock', root\n"
-                                   "tool.SUITE_SRC, tool.SUITE_BIN = root / 'source.c', root / 'suite'\nsys.exit(tool.main())\n", td],
-                                  env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, check=False, timeout=60)
-            with mock.patch.object(gpu_binding, "HOST_LOCK", root / "lock"):
-                free = processes.lock_is_free(gpu_binding)  # ps does not keep it
-            self.assertEqual((processes.end_by_pid_file(root / "stuck", root), free), (True, True))
+            try:
+                done = subprocess.run([sys.executable, "-c", f"import sys\nsys.path.insert(0, {str(ROOT / 'tools')!r})\n{self.UNKILLABLE}"
+                                       "import dual_gpu_parity as tool\nroot = pathlib.Path(sys.argv.pop(1))\ntool.HOST_LOCK, tool.OUT_DIR = root / 'lock', root\n"
+                                       "tool.SUITE_SRC, tool.SUITE_BIN = root / 'source.c', root / 'suite'\nsys.exit(tool.main())\n", td],
+                                      env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "TEST_ROOT": td}, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, check=False, timeout=60)
+                with mock.patch.object(gpu_binding, "HOST_LOCK", root / "lock"):
+                    self.assertTrue(processes.lock_is_free(gpu_binding))  # ps does not keep it
+                self.assertTrue(processes.end_by_pid_file(root / "stuck", root))
+            finally:
+                processes.end_by_pid_file(root / "stuck", root)
             self.assertEqual(done.returncode, 1, done.stderr)
             self.assertIn("ABORT: this host is not healthy!", done.stdout)
             self.assertFalse((root / "ran").exists())
@@ -1155,9 +1159,9 @@ sys.exit(mode == "fails")
                     self.assertIsNone(real())
 
     def test_reload_and_parity_run_share_one_lock(self) -> None:
-        reload = (ROOT / "tools/dev_reload.sh").read_text()
+        reload = (ROOT / "tools/dev_reload.sh").read_text() + (ROOT / "tools/dev_reload_locked.sh").read_text()
         self.assertIn(f"\nLOCK_FILE={dual_gpu_parity.HOST_LOCK}\n", reload)
-        self.assertIn("\n    exec python3 tools/with_host_lock.py sh tools/dev_reload.sh --lock-held \"$@\"\n", reload)
+        self.assertIn("\nexec python3 tools/with_host_lock.py sh tools/dev_reload_locked.sh --lock-held \"$@\"\n", reload)
         self.assertEqual(dual_gpu_parity.HOST_LOCK, gpu_binding.HOST_LOCK)
 
     def test_only_the_default_pair_writes_the_tracked_report(self) -> None:
