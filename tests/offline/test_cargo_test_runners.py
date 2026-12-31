@@ -13,7 +13,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import processes
+if __package__:
+    from . import processes
+else:
+    import processes
 
 ROOT = Path(__file__).resolve().parents[2]
 

@@ -23,8 +23,11 @@ import unittest
 from unittest import mock
 import zlib
 
-import processes
-import stop_signals
+if __package__:
+    from . import processes, stop_signals
+else:
+    import processes
+    import stop_signals
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))

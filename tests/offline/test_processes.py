@@ -9,7 +9,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import processes
+if __package__:
+    from . import processes
+else:
+    import processes
 
 
 class EndByPidFileTests(unittest.TestCase):
@@ -228,6 +231,14 @@ class GroupTests(unittest.TestCase):
                 self.assertRaises(AssertionError, processes.signal_group, run, signal.SIGTERM)
                 processes.end_group(run)
                 kill.assert_not_called()
+
+    def test_strict_group_end_raises_what_signalling_fails_with(self):
+        run = processes.start_group(["/bin/sleep", "100"])
+        self.addCleanup(processes.end_group, run)
+        failure = PermissionError(errno.EPERM, "Operation not permitted")
+        with mock.patch.object(os, "killpg", side_effect=failure), self.assertRaises(PermissionError) as raised:
+            processes.end_group(run, strict=True)
+        self.assertIs(raised.exception, failure)
 
     def command_without_its_leader(self, pid_file):
         """Start a command whose leader ends before it, look at it, and end it. Returns the exit status of the leader."""

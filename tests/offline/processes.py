@@ -8,7 +8,10 @@ import subprocess
 import time
 from pathlib import Path
 
-import _process_group
+if __package__:
+    from . import _process_group
+else:
+    import _process_group
 
 
 def wait_pid_file(path: Path, timeout: float = 5.0) -> int:
@@ -136,9 +139,18 @@ def signal_group(run: subprocess.Popen, signum: int) -> None:
     os.killpg(run.pid, signum)
 
 
-def end_group(run: subprocess.Popen) -> None:
-    """SIGKILL what is left of the process group of `run`, if that is still its own, and reap `run`."""
-    _process_group._cleanup_group(run, None, None)
+def end_group(run: subprocess.Popen, *, strict: bool = False) -> None:
+    """SIGKILL what is left of the process group of `run`, if that is still its own, and reap `run`.
+
+    Best effort by default, so that it does not replace an exception that led here. With `strict`, an error while
+    checking the ownership or signalling the group is raised instead."""
+    if not strict:
+        _process_group._cleanup_group(run, None, None)
+        run.wait(10)
+        return
+    if _process_group._owns_group(run, None):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(run.pid, signal.SIGKILL)
     run.wait(10)
 
 

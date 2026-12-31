@@ -20,8 +20,11 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-import fake_root
-import stop_signals
+if __package__:
+    from . import fake_root, stop_signals
+else:
+    import fake_root
+    import stop_signals
 
 ROOT = Path(__file__).resolve().parents[2]
 

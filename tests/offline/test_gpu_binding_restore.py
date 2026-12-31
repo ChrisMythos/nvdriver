@@ -22,10 +22,14 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools/vm"))
 
 import dma_retention
-import fake_root
 import gpu_binding
 import probe_fb_stats
 import run_vfio_guest
+
+if __package__:
+    from . import fake_root
+else:
+    import fake_root
 
 
 TOKEN, OTHER = "00112233-4455-6677-8899-aabbccddeeff", "ffeeddcc-bbaa-4988-8766-554433221100"
@@ -787,20 +791,21 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual((over, self.lock_free), ([True], True))
 
     def test_rmmod_that_outlives_the_tool_keeps_the_lock(self):
-        run_bounded, left = gpu_binding.run_bounded, []
+        run_bounded = gpu_binding.run_bounded
+
+        def end(process):
+            process.kill()
+            process.communicate()
 
         def in_rmmod(_root, _kwargs):
             with mock.patch.object(subprocess.Popen, "kill"), mock.patch.object(gpu_binding, "KILL_TIMEOUT", 0.1):
                 try:
                     run_bounded(["sleep", "60"], timeout=0.1)
                 except subprocess.TimeoutExpired as error:
-                    left.append(error.process)
+                    self.addCleanup(end, error.process)  # also when run_restore() raises
                     raise
 
         code, report, _, binds = self.run_restore("nvidia_rs", None, in_rmmod=in_rmmod)
-        for process in left:
-            process.kill()
-            process.communicate()
         self.assertEqual((code, binds, self.lock_free), (1, 0, False))
         self.assertIn("timed out", report["error"])
 

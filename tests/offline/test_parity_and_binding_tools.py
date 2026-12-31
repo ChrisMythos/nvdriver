@@ -24,9 +24,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import fake_root
-import processes
-import stop_signals
+if __package__:
+    from . import fake_root, processes, stop_signals
+else:
+    import fake_root
+    import processes
+    import stop_signals
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -683,7 +686,7 @@ class DualGpuParityTests(unittest.TestCase):
             self.fake_sudo(td)
             started, done, lock = Path(td, "started"), Path(td, "done"), Path(td, "lock")
             tool = self.start_tool("dual_gpu_parity.HOST_LOCK = sys.argv[2]\n"
-                                   "assert dual_gpu_parity.host_lock() is not None\ndual_gpu_parity.sh_to_end(sys.argv[1])\n",
+                                   "lock = dual_gpu_parity.host_lock()\nassert lock is not None\ndual_gpu_parity.sh_to_end(sys.argv[1])\n",
                                    # The last command of the shell, so that the shell could leave its place to it.
                                    "sudo " + self.STUCK.removeprefix("echo x | ") + shlex.join([str(started), str(done)]), str(lock),
                                    env={**os.environ, "PATH": f"{td}:{os.environ['PATH']}"})
