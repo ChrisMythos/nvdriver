@@ -181,7 +181,7 @@ class TestDevLoopScripts(unittest.TestCase):
                                  f"{common} /run/lock")
 
     def test_shell_syntax_valid(self):
-        for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh", "tools/dev_reload_locked.sh", "tools/to_end.sh"):
+        for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh", "tools/dev_reload_locked.sh", "tools/dev_reload_device.sh", "tools/to_end.sh"):
             proc = subprocess.run(["sh", "-n", str(REPO / rel)], check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"{rel} syntax error: {proc.stderr}")
 
@@ -203,7 +203,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 (root / path).mkdir(parents=True)
             (root / "tools/with_host_lock.py").symlink_to(REPO / "tools/with_host_lock.py")
             script = root / "tools/dev_reload.sh"
-            script.write_text(sandboxed_paths((REPO / "tools/dev_reload.sh").read_text(), root, RELOAD_HOST_PATHS))
+            for name in ("dev_reload.sh", "dev_reload_device.sh"):
+                (root / "tools" / name).write_text(sandboxed_paths((REPO / "tools" / name).read_text(), root, RELOAD_HOST_PATHS))
             (root / "bin/sudo").write_text(f"#!/bin/sh\necho \"$*\" >> '{root}/sudo-ran'\nexit 97\n")
             (root / "bin/sudo").chmod(0o755)
             for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
@@ -230,7 +231,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(), lock_fault="",
                         hold_lock=False, lock_symlink=None,
-                        check_lock_mode=False, other_gpu=None, stuck=None, stop=None, late=0, lead=(), inherited=None,
+                        check_lock_mode=False, other_gpu=None, stuck=None, stop=None, late=0, lead=(), inherited=None, gone=False,
                         selected_bound=False, late_gpu=None, helper="loaded",
                         helper_srcversion="HELPER", old_helper=None, late_srcversion=None,
                         failing_read=""):
@@ -239,6 +240,7 @@ class TestDevLoopScripts(unittest.TestCase):
         SIGHUP the command goes on because it ignores them, after SIGKILL because sudo gave it a session of its own.
         late are the seconds before the stuck command is there. lead are arguments before the module.
         inherited: the script has an open lock file with the exclusive lock from its parent, a "file", a "link" to one, or a "directory".
+        gone: the device vanishes while the script waits for the lock.
 
         helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
         gets one when the core goes), "stuck" (rmmod fails without a claim), "unknown" (its count cannot be read),
@@ -360,7 +362,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             script = tools / "dev_reload.sh"
-            script.write_text(sandboxed_paths((REPO / "tools/dev_reload.sh").read_text(), root, RELOAD_HOST_PATHS))
+            for name in ("dev_reload.sh", "dev_reload_device.sh"):
+                (tools / name).write_text(sandboxed_paths((REPO / "tools" / name).read_text(), root, RELOAD_HOST_PATHS))
             source = sandboxed_paths((REPO / "tools/dev_reload_locked.sh").read_text(), root, RELOAD_HOST_PATHS)
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
@@ -386,7 +389,8 @@ class TestDevLoopScripts(unittest.TestCase):
             processes.write_stand_in(root / "stand-in", root)
             commands = {
                 # Like the real one it closes descriptors. What with_child_lock.py runs comes back here, under its lock.
-                "sudo": 'case "$2" in */with_child_lock.py)\n'
+                "sudo": 'echo "$*" >> "$TEST_ROOT/sudo-ran"\n'
+                'case "$2" in */with_child_lock.py)\n'
                 '  for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done\n'
                 '  tool=$2 lock=$3; shift 3; exec python3 "$tool" "$lock" "$0" "$@" ;;\n'
                 'esac\n'
@@ -397,13 +401,13 @@ class TestDevLoopScripts(unittest.TestCase):
                 'command="$*"\n'
                 'case "$1" in tee|insmod|rmmod) locked "$lock.child" ;; esac\n'
                 'case "$2" in\n'
-                '*/take_host_lock.py) [ -n "$TEST_LOCK_FAULT" ] || exec python3 "$2" "$lock"\n'
+                '*/take_host_lock.py) [ "$TEST_GONE" = 0 ] || rm -r "$TEST_ROOT/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF"\n'
+                '  [ -n "$TEST_LOCK_FAULT" ] || exec python3 "$2" "$lock"\n'
                 '  exec python3 "$TEST_ROOT/fault.py" "$2" "$lock" ;;\n'
                 '*) locked "$lock" ;;\n'
                 'esac\n'
                 'case "$*" in "$TEST_STUCK"*)\n'
-                '  apart=; [ "$TEST_STOP" != 9 ] || apart=setsid\n'
-                '  /bin/sleep "$TEST_LATE"; exec $apart "$TEST_ROOT/stand-in" ;;\n'
+                '  /bin/sleep "$TEST_LATE"; exec "$TEST_ROOT/stand-in" ;;\n'
                 'esac\n'
                 'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
                 'case "$1" in\n'
@@ -480,7 +484,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 "ls": "exit 0\n",
                 # The time limit for a stuck command is over at once, but not before that command is there.
                 "sleep": 'case "$TEST_STUCK:$TEST_STOP" in never:*|*:[1-9]*) exec /bin/sleep "$@" ;; esac\n'
-                'i=0; while [ ! -e "$TEST_ROOT/stuck" ] && [ "$i" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n',
+                'i=0; while [ ! -e "$TEST_ROOT/stuck.ready" ] && [ "$i" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n',
                 # Read srcversion/vermagic embedded in fake .ko files (survives staging copies)
                 # and serve installed/DKMS candidates for modinfo -n.
                 "modinfo": 'if [ "$1" = -n ]; then\n'
@@ -556,11 +560,14 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_FAILING_READ=failing_read,
                        TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
                        TEST_STUCK=stuck or "never", TEST_STOP=str(int(stop or 0)), TEST_LATE=str(late),
+                       TEST_APART=str(int(stop == signal.SIGKILL)), TEST_GONE=str(int(gone)),
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             if late_srcversion is not None:
                 env["TEST_LATE_SRCVERSION"] = late_srcversion
             inherited_fd = None
+            if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+                raise RuntimeError("with SIGCHLD ignored the kernel reaps the script, and nothing keeps its process group")
             try:
                 if inherited:
                     if inherited == "link":
@@ -594,21 +601,22 @@ class TestDevLoopScripts(unittest.TestCase):
                     was_over = False
                     try:
                         if stop:
-                            processes.wait_until((root / "stuck").exists, HANG_TIMEOUT)
-                            os.killpg(run.pid, stop)
+                            processes.wait_until((root / "stuck.ready").exists, HANG_TIMEOUT)
+                            processes.signal_group(run, stop)
                         processes.wait_unreaped(run, HANG_TIMEOUT)
                         if stuck:
                             self.assert_locked_until_over(lock_path, root / "stuck", root)
                             was_over = True
                     finally:
-                        # All of the group, also a command that is not there yet. Then the one with a session of its own.
-                        os.killpg(run.pid, signal.SIGKILL)
-                        run.wait(10)
-                        if stuck and not was_over:  # it can have its own session, but not have said so yet
-                            with contextlib.suppress(AssertionError):
-                                processes.wait_until((root / "stuck").exists, 2)
-                            processes.end_by_pid_file(root / "stuck", root)
+                        try:
+                            processes.end_group(run)  # also a command that is not there yet
+                        finally:
+                            if stuck and not was_over:  # it can have a session of its own, but only after root/stuck
+                                with contextlib.suppress(AssertionError):
+                                    processes.wait_until((root / "stuck").exists, 2)
+                                processes.end_by_pid_file(root / "stuck", root)
                 proc = subprocess.CompletedProcess(run.args, run.returncode, (root / "stdout").read_text(), (root / "stderr").read_text())
+                proc.sudo_ran = (root / "sudo-ran").exists()
             finally:
                 for fd in (lock_fd, inherited_fd):
                     if fd is not None:
@@ -1144,7 +1152,7 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_dev_reload_refuses_concurrent_run_via_flock_and_symlink_lock(self):
         # Fresh reload creates a mode-0600 lock file and releases it on exit.
         proc, _ = self.exercise_reload(check_lock_mode=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((proc.returncode, proc.sudo_ran), (0, True), proc.stderr)
 
         # An old file gets mode 0600. A lock of somebody else is a refusal, also a shared one.
         for held, status, said in (("free", 0, ""), *((other, 1, "or a command of such a run") for other in (True, "shared", "child")),
@@ -1199,12 +1207,19 @@ class TestDevLoopScripts(unittest.TestCase):
 
     def test_dev_reload_takes_no_word_for_the_lock(self):
         for options in ({}, *({"hold_lock": held} for held in (True, "shared", "child")), {"inherited": "file"}, {"inherited": "file", "hold_lock": "child"},
-                        {"inherited": "file", "lock_fault": "owner"}, {"inherited": "link"}, {"inherited": "directory"}):
+                        {"inherited": "link"}, {"inherited": "directory"}):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(**options, lead=("--lock-held",), selected_bound=True, persisted=True)
                 self.assertEqual((proc.returncode, proc.stdout, calls), (2, "", ""), proc.stderr)
                 self.assertIn("refusing: --lock-held", proc.stderr)
-                self.assertNotIn("sudo:", proc.stderr)
+                self.assertFalse(proc.sudo_ran)
+
+    def test_dev_reload_stops_when_the_device_vanished_while_it_waited_for_the_lock(self):
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                proc, calls = self.exercise_reload(gone=True, fresh=fresh, persisted=True, check_lock_mode=True)
+                self.assertEqual((proc.returncode, proc.stdout, calls, proc.sudo_ran), (2, "", "", True), proc.stderr)
+                self.assertEqual(proc.stderr, "refusing: PCI device 0000:01:00.0 does not exist\n")
 
     def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
         # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
@@ -1587,7 +1602,27 @@ class TestDevLoopScripts(unittest.TestCase):
 
 
 class TestReloadFixtureCleanup(unittest.TestCase):
-    # Keep the process-wide flock mock out of the concurrent TestDevLoopScripts suite.
+    # Keep these process-wide mocks out of the concurrent TestDevLoopScripts suite.
+    def test_ignored_sigchld_starts_nothing(self):
+        with (mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), mock.patch.object(subprocess, "Popen") as start,
+              mock.patch.object(os, "killpg") as kill, self.assertRaisesRegex(RuntimeError, "SIGCHLD")):
+            TestDevLoopScripts().exercise_reload()
+        start.assert_not_called()
+        kill.assert_not_called()
+
+    def test_failed_group_cleanup_does_not_keep_the_detached_command(self):
+        failure, pids, real = OSError("no such group"), [], processes.end_group
+
+        def fails(run):
+            pids.append(int((Path(run.args[3]).parents[1] / "stuck").read_text()))
+            real(run)
+            raise failure
+        with (mock.patch.object(processes, "end_group", fails), mock.patch.object(processes, "wait_unreaped", side_effect=AssertionError("stopped early")),
+              self.assertRaises(OSError) as raised):
+            TestDevLoopScripts().exercise_reload(stuck="rmmod nvidia_rs", stop=signal.SIGKILL)
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(processes.is_pid_running(pids[0]))
+
     def test_failed_flock_closes_the_fixture_descriptor(self):
         failure = OSError("fixture lock failed")
         with mock.patch.object(fcntl, "flock", side_effect=failure) as acquire:

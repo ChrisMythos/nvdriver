@@ -1,11 +1,12 @@
 #!/bin/sh
-# The run of tools/dev_reload.sh, which starts this under the lock of the host, after its checks of NV_RS_DEV_RELOAD_BDF.
+# The run of tools/dev_reload.sh, which starts this under the lock of the host.
 # Do not start it by hand. What it does, and its exit statuses, are explained there.
 set -u
 
 [ "${1:-}" = --lock-held ] || { echo "refusing: start tools/dev_reload.sh, which takes the lock of the host" >&2; exit 2; }
 shift
 
+. tools/dev_reload_device.sh
 . tools/to_end.sh
 LOCK_FILE=/run/nv-rs-dev-reload.lock
 # For each command that changes a module or the binding of a GPU. It keeps the second lock itself, so no other run

@@ -28,14 +28,7 @@
 # It takes the lock of the GPU tools itself. A command that is left behind keeps other runs away until it is over.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-# Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
-# On a multi-GPU or data-center host this script never runs unless that is set deliberately.
-NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-}
-case "$NV_RS_DEV_RELOAD_BDF" in
-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
-*) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
-esac
-[ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
+. tools/dev_reload_device.sh
 [ "${1:-}" != --lock-held ] || { echo "refusing: --lock-held is only for tools/dev_reload_locked.sh, which this script starts" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || {
     echo "refusing: python3 is needed for the lock, staged nv_rs_* symbols and modversion CRCs; no reload attempted" >&2

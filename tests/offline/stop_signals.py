@@ -2,9 +2,9 @@
 
 stop_signals.py COMMAND [ARGUMENT...] becomes the command after by_default(), for a test that has threads: no Python code
 may run between fork and exec there."""
-import os
 import signal
 import sys
+from pathlib import Path
 
 
 def by_default():
@@ -14,7 +14,7 @@ def by_default():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+    from gpu_binding import become
     by_default()
-    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):  # by Python
-        signal.signal(ignored, signal.SIG_DFL)
-    os.execvp(sys.argv[1], sys.argv[1:])
+    become(sys.argv[1:])

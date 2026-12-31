@@ -8,6 +8,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import _process_group
+
 
 def wait_pid_file(path: Path, timeout: float = 5.0) -> int:
     deadline = time.monotonic() + timeout
@@ -55,8 +57,15 @@ def wait_until(check, timeout: float = 10.0) -> None:
 
 
 def write_stand_in(path: Path, root: Path) -> None:
-    """A command that goes on for longer than a test, with its PID in root/stuck."""
-    path.write_text(f"#!/bin/sh\necho $$ > '{root}/stuck.new'; mv '{root}/stuck.new' '{root}/stuck'; exec /bin/sleep 100\n")
+    """A command that goes on for longer than a test. First its PID is in root/stuck, else it ends at once. With TEST_APART=1
+    it gets a session of its own then, with the same PID. Last there is root/stuck.ready."""
+    path.write_text(f"""#!/bin/sh
+if [ "$1" != apart ]; then
+    echo $$ > '{root}/stuck.new' && mv '{root}/stuck.new' '{root}/stuck' || exit 1
+    [ "$TEST_APART" != 1 ] || exec setsid "$0" apart
+fi
+: > '{root}/stuck.ready' && exec /bin/sleep 100
+""")
     path.chmod(0o755)
 
 
@@ -111,6 +120,19 @@ def wait_unreaped(run: subprocess.Popen, timeout: float) -> None:
             raise subprocess.TimeoutExpired(run.args, timeout)
     finally:
         os.close(process)
+
+
+def signal_group(run: subprocess.Popen, signum: int) -> None:
+    """For a `run` with a session of its own. Only while it is not reaped, else its number can be that of another group."""
+    if not _process_group._owns_group(run, None):
+        raise AssertionError(f"{run.args} is not there any more")
+    os.killpg(run.pid, signum)
+
+
+def end_group(run: subprocess.Popen) -> None:
+    """SIGKILL what is left of the process group of `run`, if that is still its own, and reap `run`."""
+    _process_group._cleanup_group(run, None, None)
+    run.wait(10)
 
 
 def lock_is_free(gpu_binding) -> bool:

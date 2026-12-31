@@ -97,5 +97,72 @@ class EndByPidFileTests(unittest.TestCase):
                 self.assertFalse(self.path.exists())
 
 
+class StandInTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        processes.write_stand_in(self.root / "stand-in", self.root)
+        (self.root / "bin").mkdir()
+
+    def replace(self, name, body):
+        (self.root / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+        (self.root / "bin" / name).chmod(0o755)
+
+    def start(self, apart):
+        # Behind a shell, as in the tests that use it: a leader of a group would get another PID from setsid.
+        run = subprocess.Popen(["/bin/sh", "-c", f"'{self.root}/stand-in'; exit $?"], start_new_session=True,
+                               env={"TEST_ROOT": str(self.root), "TEST_APART": str(apart), "PATH": f"{self.root}/bin:{os.defpath}"})
+        self.addCleanup(processes.end_group, run)
+        self.addCleanup(processes.end_by_pid_file, self.root / "stuck", self.root)
+        return run
+
+    def test_it_is_known_before_it_is_apart(self):
+        for apart in (0, 1):
+            with self.subTest(apart=apart):
+                run = self.start(apart)
+                processes.wait_until((self.root / "stuck.ready").exists)
+                pid = int((self.root / "stuck").read_text())
+                self.assertEqual(os.getsid(pid) == pid, bool(apart))
+                self.assertTrue(processes.end_by_pid_file(self.root / "stuck", self.root))
+                self.assertEqual(run.wait(10), 128 + signal.SIGKILL)
+                (self.root / "stuck.ready").unlink()
+
+    def test_without_a_pid_file_it_does_not_stay(self):
+        for name, body in (("mv", "exit 1"), ("mv", "exec /bin/rm -r '{0}'/stuck.new '{0}'/missing")):
+            with self.subTest(body=body):
+                self.replace(name, body.format(self.root))
+                self.assertEqual(self.start(1).wait(10), 1)
+                self.assertFalse((self.root / "stuck.ready").exists())
+
+    def test_one_that_stalls_after_it_is_apart_can_be_ended(self):
+        self.replace("setsid", "exec /usr/bin/setsid /bin/sh -c ': > \"$TEST_ROOT/stalled\"; exec /bin/sleep 100'")
+        run = self.start(1)
+        processes.wait_until((self.root / "stalled").exists)
+        self.assertFalse((self.root / "stuck.ready").exists())
+        self.assertTrue(processes.end_by_pid_file(self.root / "stuck", self.root))
+        self.assertEqual(run.wait(10), 128 + signal.SIGKILL)
+
+
+class GroupTests(unittest.TestCase):
+    def test_group_that_is_not_ours_any_more_gets_no_signal(self):
+        for reap in (lambda run: run.wait(10), lambda run: os.waitpid(run.pid, 0)):  # by its object, and by somebody else
+            run = subprocess.Popen(["/bin/true"], start_new_session=True)
+            reap(run)
+            with self.subTest(known=run.returncode is not None), mock.patch.object(os, "killpg") as kill:
+                self.assertRaises(AssertionError, processes.signal_group, run, signal.SIGTERM)
+                processes.end_group(run)
+                kill.assert_not_called()
+
+    def test_group_outlives_its_leader_until_it_is_ended(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 100 & echo $! > pid"], cwd=td, start_new_session=True)
+            processes.wait_unreaped(run, 10)
+            pid = int(Path(td, "pid").read_text())
+            self.assertTrue(processes.is_pid_running(pid))
+            processes.end_group(run)
+            self.assertEqual((run.returncode, processes.wait_pid_gone(pid)), (0, True))
+
+
 if __name__ == "__main__":
     unittest.main()
